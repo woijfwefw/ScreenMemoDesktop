@@ -1,0 +1,105 @@
+/*
+ * ScreenMemo 桌面端设计 token
+ * 配色：与 ScreenMemo Android 端一致的 Claude 系（lib/core/theme/app_theme.dart 逐值对齐）
+ *  - 主色 珊瑚橙 #D97757，奶油底 #FAF9F5，墨色 #141413
+ * 使用原则（见 docs/设计规范.md）：
+ *  - 截图网格区用最深底色（暗色 #0E0E0D），让截图自己发光；
+ *  - 强调色使用面积 < 5%：选中框、播放头、录制指示、检索命中；
+ *  - 标题可用衬线字体（--font-display）呼应 Claude 质感。
+ */
+
+:root {
+  --font-display: "Georgia", "Times New Roman", "Songti SC", "SimSun", serif;
+
+  /* -- 语义层：亮色（Android light palette） -- */
+  --bg-page: #FAF9F5;        /* background */
+  --bg-canvas: #F0EFEA;      /* 截图网格区（input/popover 级） */
+  --bg-surface: #F0EFEA;     /* 卡片/面板（popover） */
+  --bg-raised: #E8E6DC;      /* 悬停/输入框（card/muted） */
+  --text-primary: #141413;   /* foreground */
+  --text-secondary: #828179; /* mutedForeground */
+  --text-muted: #B0AFA6;
+  --border: #E3DED2;         /* outlineVariant */
+  --border-strong: #D8D4C9;  /* border */
+  --accent: #D97757;         /* primary */
+  --accent-fill: #D97757;
+  --accent-soft: #F2E0D7;    /* lightPrimaryContainer */
+  --on-accent: #FFFFFF;
+  --accent-text-on-soft: #5D372D;
+  --info: #6A9BCC;           /* secondary */
+  --success: #788C5D;
+  --danger: #D32F2F;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-page: #141413;        /* darkBackground */
+    --bg-canvas: #0E0E0D;      /* darkSurfaceContainerLowest，近黑画布 */
+    --bg-surface: #1F1E1B;     /* darkPopover/darkInput */
+    --bg-raised: #2A2926;      /* darkCard/darkMuted */
+    --text-primary: #FAF9F5;   /* darkForeground */
+    --text-secondary: #D8D1C4; /* darkMutedForeground */
+    --text-muted: #82807A;
+    --border: #3D3D3A;         /* darkBorder */
+    --border-strong: #4A4844;  /* darkOutlineVariant */
+    --accent: #D97757;
+    --accent-fill: #D97757;
+    --accent-soft: #5D372D;    /* darkPrimaryContainer */
+    --on-accent: #FFFFFF;
+    --accent-text-on-soft: #F2C4B0;
+    --info: #86ADD3;           /* darkSecondary */
+    --success: #788C5D;
+    --danger: #D32F2F;
+  }
+}
+
+/* 手动主题覆盖（设置页切换时挂到 <html data-theme="..."> 上） */
+:root[data-theme="light"] {
+  --bg-page: #FAF9F5;
+  --bg-canvas: #F0EFEA;
+  --bg-surface: #F0EFEA;
+  --bg-raised: #E8E6DC;
+  --text-primary: #141413;
+  --text-secondary: #828179;
+  --text-muted: #B0AFA6;
+  --border: #E3DED2;
+  --border-strong: #D8D4C9;
+  --accent: #D97757;
+  --accent-fill: #D97757;
+  --accent-soft: #F2E0D7;
+  --on-accent: #FFFFFF;
+  --accent-text-on-soft: #5D372D;
+  --info: #6A9BCC;
+  --success: #788C5D;
+  --danger: #D32F2F;
+}
+:root[data-theme="dark"] {
+  --bg-page: #141413;
+  --bg-canvas: #0E0E0D;
+  --bg-surface: #1F1E1B;
+  --bg-raised: #2A2926;
+  --text-primary: #FAF9F5;
+  --text-secondary: #D8D1C4;
+  --text-muted: #82807A;
+  --border: #3D3D3A;
+  --border-strong: #4A4844;
+  --accent: #D97757;
+  --accent-fill: #D97757;
+  --accent-soft: #5D372D;
+  --on-accent: #FFFFFF;
+  --accent-text-on-soft: #F2C4B0;
+  --info: #86ADD3;
+  --success: #788C5D;
+  --danger: #D32F2F;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", sans-serif;
+  background: var(--bg-page);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}

@@ -1,0 +1,16 @@
+[package]
+name = "memo-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "memo-engine"
+path = "src/main.rs"
+
+[dependencies]
+memo-core = { path = "../memo-core" }
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
