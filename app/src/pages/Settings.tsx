@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { applyTheme, themePref, type ThemePref } from "../theme";
 import { langPref, setLangPref, useT, type LangPref } from "../i18n";
+import { Select } from "../ui/Select";
+import { AiConfigCards } from "./Ai";
+import { emptySettings, type AiSettings } from "../ai/provider";
 
 export type EngineStatus = { running: boolean; pid: number | null; lastHeartbeatMs: number | null };
 export type EngineSettings = { captureIntervalMs: number; phashThreshold: number; autoStart: boolean };
@@ -128,6 +131,10 @@ export default function Settings({
   const t = useT();
   const [theme, setTheme] = useState<ThemePref>(themePref());
   const [lang, setLang] = useState<LangPref>(langPref());
+  const [aiSettings, setAiSettings] = useState<AiSettings | null>(null);
+  useEffect(() => {
+    invoke<AiSettings>("ai_settings").then(setAiSettings).catch(() => setAiSettings(emptySettings()));
+  }, []);
 
   return (
     <div className="st-page">
@@ -139,37 +146,35 @@ export default function Settings({
           <div className="st-row-main">
             <div className="st-row-title">{t("外观")}</div>
           </div>
-          <select
-            className="st-select"
+          <Select
             value={theme}
-            onChange={(e) => {
-              const v = e.target.value as ThemePref;
-              setTheme(v);
-              applyTheme(v);
+            onChange={(v) => {
+              setTheme(v as ThemePref);
+              applyTheme(v as ThemePref);
             }}
-          >
-            <option value="auto">{t("跟随系统")}</option>
-            <option value="light">{t("浅色")}</option>
-            <option value="dark">{t("深色")}</option>
-          </select>
+            options={[
+              { value: "auto", label: t("跟随系统") },
+              { value: "light", label: t("浅色") },
+              { value: "dark", label: t("深色") },
+            ]}
+          />
         </div>
         <div className="st-row">
           <div className="st-row-main">
             <div className="st-row-title">{t("语言")} / Language</div>
           </div>
-          <select
-            className="st-select"
+          <Select
             value={lang}
-            onChange={(e) => {
-              const v = e.target.value as LangPref;
-              setLang(v);
-              setLangPref(v);
+            onChange={(v) => {
+              setLang(v as LangPref);
+              setLangPref(v as LangPref);
             }}
-          >
-            <option value="auto">{t("跟随系统")}</option>
-            <option value="zh">中文</option>
-            <option value="en">English</option>
-          </select>
+            options={[
+              { value: "auto", label: t("跟随系统") },
+              { value: "zh", label: "中文" },
+              { value: "en", label: "English" },
+            ]}
+          />
         </div>
       </section>
 
@@ -247,20 +252,27 @@ export default function Settings({
               ；切换后重启录制引擎生效，全部记录会自动重识别
             </div>
           </div>
-          <select
-            className="st-select"
+          <Select
             value={ocrModel}
-            onChange={(e) => {
-              setOcrModel(e.target.value);
-              invoke("save_ocr_model", { model: e.target.value || null }).catch(() => {});
+            onChange={(v) => {
+              setOcrModel(v);
+              invoke("save_ocr_model", { model: v || null }).catch(() => {});
             }}
-          >
-            <option value="">最高精度（v6 small，推荐）</option>
-            <option value="medium">极限精度（v6 medium，慢 4 倍）</option>
-            <option value="mobile">轻量（v6 tiny）</option>
-          </select>
+            options={[
+              { value: "", label: "最高精度（v6 small，推荐）" },
+              { value: "medium", label: "极限精度（v6 medium，慢 4 倍）" },
+              { value: "mobile", label: "轻量（v6 tiny）" },
+            ]}
+          />
         </div>
       </section>
+
+      {aiSettings && (
+        <>
+          <div className="st-card-head" style={{ margin: "6px 2px" }}>AI 配置</div>
+          <AiConfigCards settings={aiSettings} onChange={setAiSettings} />
+        </>
+      )}
 
       <section className="card st-card">
         <div className="st-card-head">采集参数</div>
@@ -269,20 +281,16 @@ export default function Settings({
             <div className="st-row-title">截屏间隔</div>
             <div className="st-row-desc">每隔多久截取一帧；修改即时生效，无需重启引擎</div>
           </div>
-          <select
-            className="st-select"
-            value={settings?.captureIntervalMs ?? 5000}
-            onChange={(e) => settings && saveSettings({ ...settings, captureIntervalMs: Number(e.target.value) })}
-          >
-            {settings != null && !INTERVALS.includes(settings.captureIntervalMs) && (
-              <option value={settings.captureIntervalMs}>{settings.captureIntervalMs / 1000} 秒（自定义）</option>
-            )}
-            {INTERVALS.map((ms) => (
-              <option key={ms} value={ms}>
-                {ms / 1000} 秒
-              </option>
-            ))}
-          </select>
+          <Select
+            value={String(settings?.captureIntervalMs ?? 5000)}
+            onChange={(v) => settings && saveSettings({ ...settings, captureIntervalMs: Number(v) })}
+            options={[
+              ...(settings != null && !INTERVALS.includes(settings.captureIntervalMs)
+                ? [{ value: String(settings.captureIntervalMs), label: `${settings.captureIntervalMs / 1000} 秒（自定义）` }]
+                : []),
+              ...INTERVALS.map((ms) => ({ value: String(ms), label: `${ms / 1000} 秒` })),
+            ]}
+          />
         </div>
         <div className="st-row">
           <div className="st-row-main">
@@ -292,20 +300,16 @@ export default function Settings({
                 "画面没有实质变化时跳过，不重复记录"}
             </div>
           </div>
-          <select
-            className="st-select"
-            value={settings?.phashThreshold ?? 12}
-            onChange={(e) => settings && saveSettings({ ...settings, phashThreshold: Number(e.target.value) })}
-          >
-            {settings != null && !DEDUPE.some((d) => d.v === settings.phashThreshold) && (
-              <option value={settings.phashThreshold}>自定义（阈值 {settings.phashThreshold}）</option>
-            )}
-            {DEDUPE.map((d) => (
-              <option key={d.v} value={d.v}>
-                {d.label}
-              </option>
-            ))}
-          </select>
+          <Select
+            value={String(settings?.phashThreshold ?? 12)}
+            onChange={(v) => settings && saveSettings({ ...settings, phashThreshold: Number(v) })}
+            options={[
+              ...(settings != null && !DEDUPE.some((d) => d.v === settings.phashThreshold)
+                ? [{ value: String(settings.phashThreshold), label: `自定义（阈值 ${settings.phashThreshold}）` }]
+                : []),
+              ...DEDUPE.map((d) => ({ value: String(d.v), label: d.label })),
+            ]}
+          />
         </div>
       </section>
 
@@ -356,15 +360,15 @@ export default function Settings({
                 默认 WebP 无损：原图画质，体积约为 PNG 的一半；JPEG 更小但有损
               </div>
             </div>
-            <select
-              className="st-select"
+            <Select
               value={quality?.imageFormat ?? "webp"}
-              onChange={(e) => saveQuality({ imageFormat: e.target.value })}
-            >
-              <option value="webp">WebP（无损原图，推荐）</option>
-              <option value="jpeg">JPEG（有损）</option>
-              <option value="png">PNG（无损）</option>
-            </select>
+              onChange={(v) => saveQuality({ imageFormat: v })}
+              options={[
+                { value: "webp", label: "WebP（无损原图，推荐）" },
+                { value: "jpeg", label: "JPEG（有损）" },
+                { value: "png", label: "PNG（无损）" },
+              ]}
+            />
           </div>
         )}
         {!quality?.useTargetSize && (quality?.imageFormat ?? "jpeg") === "jpeg" && (
@@ -373,17 +377,11 @@ export default function Settings({
               <div className="st-row-title">JPEG 质量</div>
               <div className="st-row-desc">默认 82：清晰度与体积的平衡点</div>
             </div>
-            <select
-              className="st-select"
-              value={quality?.imageQuality ?? 82}
-              onChange={(e) => saveQuality({ imageQuality: Number(e.target.value) })}
-            >
-              {[60, 70, 82, 90, 100].map((q) => (
-                <option key={q} value={q}>
-                  {q}
-                </option>
-              ))}
-            </select>
+            <Select
+              value={String(quality?.imageQuality ?? 82)}
+              onChange={(v) => saveQuality({ imageQuality: Number(v) })}
+              options={[60, 70, 82, 90, 100].map((q) => ({ value: String(q), label: String(q) }))}
+            />
           </div>
         )}
       </section>

@@ -14,6 +14,7 @@ import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
 import { buildChatAgent } from "../ai/agent";
 import { fetchModels, sortModels } from "../ai/models";
+import { Combo, Select } from "../ui/Select";
 import {
   PROVIDER_PRESETS,
   emptySettings,
@@ -41,7 +42,7 @@ export function ModelSelect({
   placeholder?: string;
 }) {
   const [models, setModels] = useState<string[] | null>(null);
-  const [manual, setManual] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(false);
 
   useEffect(() => {
@@ -49,47 +50,27 @@ export function ModelSelect({
     setErr(false);
     if (!entry || !entryReady(entry)) return;
     let cancelled = false;
+    setLoading(true);
     const t = setTimeout(() => {
       fetchModels(entry)
         .then((ids) => !cancelled && setModels(sortModels(ids)))
-        .catch(() => !cancelled && setErr(true));
+        .catch(() => !cancelled && setErr(true))
+        .finally(() => !cancelled && setLoading(false));
     }, 400);
     return () => {
       cancelled = true;
       clearTimeout(t);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entry?.id, entry?.apiKey, entry?.baseUrl, entry?.provider]);
 
-  if (models && models.length > 0 && !manual) {
-    const inList = models.includes(value);
-    return (
-      <select
-        className="st-select ai-model-select"
-        value={inList ? value : "__manual__"}
-        onChange={(e) => {
-          if (e.target.value === "__manual__") setManual(true);
-          else onChange(e.target.value);
-        }}
-      >
-        {!inList && value && <option value="__manual__">{value}（手动）</option>}
-        {!inList && !value && <option value="__manual__">选择模型…</option>}
-        {models.map((m) => (
-          <option key={m} value={m}>
-            {m}
-          </option>
-        ))}
-        <option value="__manual__">手动输入…</option>
-      </select>
-    );
-  }
   return (
-    <input
+    <Combo
       value={value}
-      onChange={(e) => onChange(e.target.value)}
-      placeholder={err ? "拉取失败，手动填模型 ID" : (placeholder ?? "模型 ID")}
-      spellCheck={false}
-      autoFocus={manual}
-      onBlur={() => manual && value && setManual(false)}
+      onChange={onChange}
+      suggestions={models ?? []}
+      loading={loading}
+      placeholder={err ? "拉取失败，手动填模型 ID" : (placeholder ?? "模型 ID，可直接输入")}
     />
   );
 }
@@ -124,13 +105,11 @@ function ProviderForm({
     <div className="ai-form ai-provider-form">
       <label>
         <span>类型</span>
-        <select className="st-select" value={draft.provider} onChange={(e) => pickType(e.target.value)}>
-          {PROVIDER_PRESETS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.label}
-            </option>
-          ))}
-        </select>
+        <Select
+          value={draft.provider}
+          onChange={pickType}
+          options={PROVIDER_PRESETS.map((p) => ({ value: p.id, label: p.label }))}
+        />
       </label>
       <label>
         <span>名称</span>
@@ -196,14 +175,12 @@ function ProviderForm({
 
 /* ---------------- 提供商管理 + 用途绑定 ---------------- */
 
-function ManagerView({
+export function AiConfigCards({
   settings,
   onChange,
-  onDone,
 }: {
   settings: AiSettings;
   onChange: (s: AiSettings) => void;
-  onDone?: () => void;
 }) {
   const [editing, setEditing] = useState<ProviderEntry | null>(null);
   const [adding, setAdding] = useState(settings.providers.length === 0);
@@ -253,12 +230,7 @@ function ManagerView({
   };
 
   return (
-    <div className="st-page">
-      <h1 className="st-title">AI 提供商</h1>
-      <p className="ph-desc" style={{ marginBottom: 18 }}>
-        可配置多个提供商；「对话」与「动态归纳」各自选择提供商与模型。密钥只保存在本机（ai.json）。
-      </p>
-
+    <>
       <section className="card st-card">
         <div className="st-card-head">提供商</div>
         {settings.providers.map((p) =>
@@ -317,17 +289,11 @@ function ManagerView({
                   <div className="st-row-desc">{CTX_LABELS[ctx][1]}</div>
                 </div>
                 <span className="ai-ctx-pickers">
-                  <select
-                    className="st-select"
+                  <Select
                     value={entry?.id ?? ""}
-                    onChange={(e) => setContext(ctx, { providerId: e.target.value })}
-                  >
-                    {settings.providers.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(v) => setContext(ctx, { providerId: v })}
+                    options={settings.providers.map((p) => ({ value: p.id, label: p.name }))}
+                  />
                   <ModelSelect
                     entry={entry ?? null}
                     value={sel?.model ?? ""}
@@ -340,7 +306,26 @@ function ManagerView({
           })}
         </section>
       )}
+    </>
+  );
+}
 
+function ManagerView({
+  settings,
+  onChange,
+  onDone,
+}: {
+  settings: AiSettings;
+  onChange: (s: AiSettings) => void;
+  onDone?: () => void;
+}) {
+  return (
+    <div className="st-page">
+      <h1 className="st-title">AI 提供商</h1>
+      <p className="ph-desc" style={{ marginBottom: 18 }}>
+        可配置多个提供商；「对话」与「动态归纳」各自选择提供商与模型。密钥只保存在本机（ai.json）。
+      </p>
+      <AiConfigCards settings={settings} onChange={onChange} />
       {onDone && (
         <div className="ai-form-actions">
           <button className="btn btn-primary" disabled={!isContextConfigured(settings, "chat")} onClick={onDone}>

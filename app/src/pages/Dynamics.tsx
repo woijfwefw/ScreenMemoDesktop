@@ -12,6 +12,7 @@ import type { FrameRow } from "../types";
 import { cancelBatch, isAutoRunning, listAllDays, runDays, runSegment, type BatchProgress, type SegmentRow, type SegmentStructured } from "../ai/segments";
 import { isContextConfigured, resolveContext, type AiSettings } from "../ai/provider";
 import { ModelSelect } from "./Ai";
+import { Select } from "../ui/Select";
 
 const todayStr = () => {
   const d = new Date();
@@ -44,22 +45,24 @@ function SegmentCard({
   seg,
   running,
   appName,
+  icons,
   onOpenFrame,
   onRetry,
 }: {
   seg: SegmentRow;
   running: boolean;
   appName: (id: string | null) => string;
+  icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
   onRetry: (seg: SegmentRow) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const structured = useMemo(() => parseStructured(seg.result?.structuredJson ?? null), [seg.result]);
-  const apps = useMemo(() => {
+  const appIds = useMemo(() => {
     const seen = new Set<string>();
-    seg.samples.forEach((f) => f.appId && seen.add(appName(f.appId)));
+    seg.samples.forEach((f) => f.appId && seen.add(f.appId));
     return [...seen];
-  }, [seg.samples, appName]);
+  }, [seg.samples]);
   const done = seg.status === "completed" && seg.result?.outputText;
 
   return (
@@ -68,7 +71,17 @@ function SegmentCard({
         <span className="dy-time">
           {fmtHm(seg.startTime)} – {fmtHm(seg.endTime)}
         </span>
-        <span className="dy-apps">{apps.join(" · ")}</span>
+        <span className="dy-appicons" title={appIds.map((id) => appName(id)).join(" · ")}>
+          {appIds.slice(0, 8).map((id) =>
+            icons[id] ? (
+              <img className="dy-appicon" key={id} src={`data:image/png;base64,${icons[id]}`} alt={appName(id)} />
+            ) : (
+              <span className="dy-appletter" key={id}>
+                {appName(id).charAt(0)}
+              </span>
+            ),
+          )}
+        </span>
         <span className="dy-flex" />
         {running && (
           <span className="dy-status run">
@@ -139,10 +152,14 @@ function SegmentCard({
 
 export default function Dynamics({
   appName,
+  icons,
+  requestIcons,
   onOpenFrame,
   onGoAi,
 }: {
   appName: (id: string | null) => string;
+  icons: Record<string, string>;
+  requestIcons: (ids: string[]) => void;
   onOpenFrame: (f: FrameRow) => void;
   onGoAi: () => void;
 }) {
@@ -188,6 +205,13 @@ export default function Dynamics({
     setSegments(null);
     void reload(day);
   }, [day, reload]);
+
+  useEffect(() => {
+    if (!segments) return;
+    const ids = new Set<string>();
+    segments.forEach((s) => s.samples.forEach((f) => f.appId && ids.add(f.appId)));
+    requestIcons([...ids].slice(0, 40));
+  }, [segments, requestIcons]);
 
   // 打开弹窗时拉取全部日期（供「全部」范围显示天数）
   const openDialog = useCallback((kind: "backfill" | "rebuild") => {
@@ -298,42 +322,36 @@ export default function Dynamics({
         </div>
         <div className="dy-setting">
           <span className="dy-setting-label">时间窗</span>
-          <select
-            className="st-select"
-            value={dynSettings.segmentDurationSec ?? 300}
-            onChange={(e) => saveDyn({ segmentDurationSec: Number(e.target.value) })}
-          >
-            <option value={180}>3 分钟</option>
-            <option value={300}>5 分钟</option>
-            <option value={600}>10 分钟</option>
-          </select>
+          <Select
+            value={String(dynSettings.segmentDurationSec ?? 300)}
+            onChange={(v) => saveDyn({ segmentDurationSec: Number(v) })}
+            options={[
+              { value: "180", label: "3 分钟" },
+              { value: "300", label: "5 分钟" },
+              { value: "600", label: "10 分钟" },
+            ]}
+          />
         </div>
         <div className="dy-setting">
           <span className="dy-setting-label">采样</span>
-          <select
-            className="st-select"
-            value={dynSettings.segmentSampleIntervalSec ?? 20}
-            onChange={(e) => saveDyn({ segmentSampleIntervalSec: Number(e.target.value) })}
-          >
-            <option value={10}>10 秒</option>
-            <option value={20}>20 秒</option>
-            <option value={30}>30 秒</option>
-          </select>
+          <Select
+            value={String(dynSettings.segmentSampleIntervalSec ?? 20)}
+            onChange={(v) => saveDyn({ segmentSampleIntervalSec: Number(v) })}
+            options={[
+              { value: "10", label: "10 秒" },
+              { value: "20", label: "20 秒" },
+              { value: "30", label: "30 秒" },
+            ]}
+          />
         </div>
         {settings && settings.providers.length > 0 && (
           <div className="dy-setting dy-ctx">
             <span className="dy-setting-label">归纳用</span>
-            <select
-              className="st-select"
+            <Select
               value={segCtx?.entry.id ?? ""}
-              onChange={(e) => saveCtx({ providerId: e.target.value })}
-            >
-              {settings.providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+              onChange={(v) => saveCtx({ providerId: v })}
+              options={settings.providers.map((p) => ({ value: p.id, label: p.name }))}
+            />
             <ModelSelect
               entry={segCtx?.entry ?? null}
               value={settings.contexts["segments"]?.model ?? ""}
@@ -393,6 +411,7 @@ export default function Dynamics({
             seg={seg}
             running={runningId === seg.id}
             appName={appName}
+            icons={icons}
             onOpenFrame={onOpenFrame}
             onRetry={(s) => void generate([s])}
           />

@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import type { FrameRow } from "../types";
+import { Select } from "../ui/Select";
 
 type AppStat = { appId: string; count: number; totalSize: number; lastCapturedAt: number };
 type DayStat = { day: string; count: number };
@@ -149,34 +150,26 @@ function AppSettingsPanel({
             <div className="st-row-title">截屏间隔</div>
             <div className="st-row-desc">该应用在前台时的最小采集间隔</div>
           </div>
-          <select
-            className="st-select"
-            value={value.captureIntervalMs ?? ""}
-            onChange={(e) => save({ captureIntervalMs: e.target.value ? Number(e.target.value) : null })}
-          >
-            {INTERVALS.map(([ms, label]) => (
-              <option key={label} value={ms ?? ""}>
-                {label}
-              </option>
-            ))}
-          </select>
+          <Select
+            value={String(value.captureIntervalMs ?? "")}
+            onChange={(v) => save({ captureIntervalMs: v ? Number(v) : null })}
+            options={INTERVALS.map(([ms, label]) => ({ value: ms == null ? "" : String(ms), label }))}
+          />
         </div>
         <div className="st-row">
           <div className="st-row-main">
             <div className="st-row-title">目标大小</div>
             <div className="st-row-desc">限制该应用每帧文件大小（自动质量二分，强制 JPEG）</div>
           </div>
-          <select
-            className="st-select"
+          <Select
             value={value.useTargetSize == null ? "" : value.useTargetSize ? "1" : "0"}
-            onChange={(e) =>
-              save({ useTargetSize: e.target.value === "" ? null : e.target.value === "1" })
-            }
-          >
-            <option value="">跟随全局</option>
-            <option value="1">开启</option>
-            <option value="0">关闭</option>
-          </select>
+            onChange={(v) => save({ useTargetSize: v === "" ? null : v === "1" })}
+            options={[
+              { value: "", label: "跟随全局" },
+              { value: "1", label: "开启" },
+              { value: "0", label: "关闭" },
+            ]}
+          />
         </div>
         {value.useTargetSize === true && (
           <div className="st-row">
@@ -335,7 +328,6 @@ export default function Apps({
 
   const totalFrames = (stats ?? []).reduce((a, s) => a + s.count, 0);
   const totalSize = (stats ?? []).reduce((a, s) => a + s.totalSize, 0);
-  const SORT_LABELS = { time: "最近", count: "帧数", size: "大小" } as const;
   const sorted = [...(stats ?? [])].sort((a, b) => {
     const v =
       sortKey === "time"
@@ -348,29 +340,27 @@ export default function Apps({
 
   return (
     <div className="ap-page">
-      <h1 className="st-title">
-        应用
-        <span className="hm-sub" style={{ fontWeight: 400, marginLeft: 10 }}>
+      <div className="ap-list-head">
+        <h1 className="st-title" style={{ margin: 0 }}>
+          应用
+        </h1>
+        <span className="hm-sub">
           {stats ? `${stats.length} 个应用 · ${totalFrames} 帧 · ${fmtSize(totalSize)}` : "…"}
         </span>
         <span style={{ flex: 1 }} />
-        <button
-          className="hm-pill"
-          title="切换排序字段"
-          onClick={() =>
-            setSortKey((k) => (k === "time" ? "count" : k === "count" ? "size" : "time"))
-          }
-        >
-          按{SORT_LABELS[sortKey]}
-        </button>
-        <button
-          className="hm-nav-btn"
-          title={sortDesc ? "降序" : "升序"}
-          onClick={() => setSortDesc((v) => !v)}
-        >
+        <Select
+          value={sortKey}
+          onChange={(v) => setSortKey(v as typeof sortKey)}
+          options={[
+            { value: "time", label: "按最近" },
+            { value: "count", label: "按帧数" },
+            { value: "size", label: "按大小" },
+          ]}
+        />
+        <button className="hm-nav-btn" title={sortDesc ? "降序" : "升序"} onClick={() => setSortDesc((v) => !v)}>
           {sortDesc ? "↓" : "↑"}
         </button>
-      </h1>
+      </div>
       <div className="ap-list">
         {sorted.map((s) => (
           <button className="ap-row" key={s.appId || "unknown"} onClick={() => s.appId && setSelected(s.appId)}>

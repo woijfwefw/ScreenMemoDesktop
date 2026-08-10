@@ -775,7 +775,7 @@ function MainApp() {
 
         {page === "dynamics" && (
           <main className="hm-canvas">
-            <Dynamics appName={appName} onOpenFrame={setViewer} onGoAi={() => setPage("ai")} />
+            <Dynamics appName={appName} icons={icons} requestIcons={requestIcons} onOpenFrame={setViewer} onGoAi={() => setPage("ai")} />
           </main>
         )}
 

@@ -1824,3 +1824,92 @@ body.ob-noselect, body.ob-noselect * {
 .ai-provider-form { padding: 10px 0; border-top: 1px dashed var(--border); }
 .dy-ctx .st-select { max-width: 130px; }
 .dy-ctx input { width: 150px; font-size: 12px; }
+
+/* ---------------- 自定义下拉 / 组合框（替代原生 select） ---------------- */
+
+.cs { position: relative; display: inline-flex; }
+.cs-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 7px 12px;
+  cursor: pointer;
+  transition: border-color 0.12s ease;
+  max-width: 220px;
+}
+.cs-btn:hover, .cs-btn.open { border-color: var(--border-strong); }
+.cs-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-caret { color: var(--text-muted); flex: none; cursor: pointer; }
+.cs-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 100%;
+  max-width: 320px;
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--bg-page);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(20, 20, 19, 0.16);
+  padding: 4px;
+  z-index: 40;
+}
+.cs-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 7px 10px;
+  cursor: pointer;
+  text-align: left;
+}
+.cs-item:hover { background: var(--bg-raised); }
+.cs-item.on { color: var(--accent-text-on-soft); background: var(--accent-soft); }
+.cs-item-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-check { flex: none; font-size: 11px; }
+.cs-empty { padding: 8px 10px; font-size: 12px; color: var(--text-muted); }
+
+.cs-combo input {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 7px 26px 7px 12px;
+  width: 180px;
+}
+.cs-combo input:focus { outline: none; border-color: var(--accent-fill); }
+.cs-combo .cs-caret { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); }
+
+/* 事件卡片：应用 logo 链 */
+.dy-appicons { display: inline-flex; align-items: center; gap: 4px; }
+.dy-appicon { width: 18px; height: 18px; border-radius: 4px; display: block; }
+.dy-appletter {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent-text-on-soft);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 应用页头部（标题 + 统计 + 排序控件一行） */
+.ap-list-head { display: flex; align-items: center; gap: 12px; margin: 4px 0 14px; }
