@@ -210,10 +210,6 @@ export default function Dynamics({
   }, [day, reload]);
 
   const aiReady = settings != null && isConfigured(settings);
-  const pending = useMemo(
-    () => (segments ?? []).filter((s) => s.status === "pending" || s.status === "failed"),
-    [segments],
-  );
 
   const generate = useCallback(
     async (targets: SegmentRow[]) => {
@@ -347,11 +343,7 @@ export default function Dynamics({
               停止
             </button>
           </>
-        ) : aiReady ? (
-          <button className="btn btn-primary" disabled={pending.length === 0} onClick={() => void generate(pending)}>
-            {pending.length > 0 ? `生成动态（${pending.length} 个待归纳）` : "已全部归纳"}
-          </button>
-        ) : (
+        ) : aiReady ? null : (
           <button className="btn" onClick={onGoAi}>
             先去配置 AI 提供商
           </button>
