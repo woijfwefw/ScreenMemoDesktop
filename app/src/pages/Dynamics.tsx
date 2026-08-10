@@ -245,7 +245,6 @@ export default function Dynamics({
     segmentDurationSec?: number | null;
     segmentSampleIntervalSec?: number | null;
   }>({});
-  const [autoOn, setAutoOn] = useState(() => localStorage.getItem("sm_dyn_auto") !== "0");
   // 弹窗：选择 补全/重建 × 当天/全部
   const [dialog, setDialog] = useState<null | "backfill" | "rebuild">(null);
   const [scope, setScope] = useState<"day" | "all">("day");
@@ -402,20 +401,6 @@ export default function Dynamics({
         </div>
 
         <div className="dy-setting">
-          <span className="dy-setting-label">自动归纳</span>
-          <label className="sw sw-sm">
-            <input
-              type="checkbox"
-              checked={autoOn}
-              onChange={(e) => {
-                setAutoOn(e.target.checked);
-                localStorage.setItem("sm_dyn_auto", e.target.checked ? "1" : "0");
-              }}
-            />
-            <i />
-          </label>
-        </div>
-        <div className="dy-setting">
           <span className="dy-setting-label">时间窗</span>
           <NumInput
             value={Math.round((dynSettings.segmentDurationSec ?? 300) / 60)}
@@ -455,9 +440,12 @@ export default function Dynamics({
         {batch ? (
           <>
             <span className="dy-progress-wrap">
-              <span className="hm-sub dy-batch-label">
-                {batch.kind === "rebuild" ? "重建中" : "补全中"} {fmtDayLabel(batch.dayLabel)}（{batch.dayIndex}/
-                {batch.dayTotal} 天）· {batch.segDone + 1}/{batch.segTotal} 段 · {segCtx?.model}
+              <span
+                className="hm-sub dy-batch-label"
+                title={`${batch.kind === "rebuild" ? "重建" : "补全"} ${batch.dayLabel} · 模型 ${segCtx?.model ?? ""}`}
+              >
+                {batch.kind === "rebuild" ? "重建中" : "补全中"} {batch.dayIndex}/{batch.dayTotal} 天 ·{" "}
+                {batch.segDone + 1}/{batch.segTotal} 段
               </span>
               <span className="dy-progress">
                 <i
@@ -474,8 +462,8 @@ export default function Dynamics({
         ) : progress ? (
           <>
             <span className="dy-progress-wrap">
-              <span className="hm-sub">
-                归纳中 {progress.done + 1}/{progress.total} · {segCtx?.model}
+              <span className="hm-sub dy-batch-label" title={`模型 ${segCtx?.model ?? ""}`}>
+                归纳中 {progress.done + 1}/{progress.total} 段
               </span>
               <span className="dy-progress">
                 <i style={{ width: `${Math.round(((progress.done + 1) / progress.total) * 100)}%` }} />

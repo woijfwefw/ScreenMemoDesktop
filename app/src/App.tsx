@@ -363,8 +363,8 @@ function MainApp() {
   // 自动归纳动态（对齐安卓端后台增量：应用开着就定期补全今天的事件卡片；
   // 动态页设置里可关，默认开；AI 未配置时 autoRunDay 内部静默跳过）
   useEffect(() => {
+    // 自动归纳恒定开启：应用开着就持续把新时间段归纳成卡片
     const tick = async () => {
-      if (localStorage.getItem("sm_dyn_auto") === "0") return;
       await autoRunDay(todayStr(), appName);
       // 跨过午夜后昨天的尾窗再没有任何路径会规划它，顺手补一天
       const y = new Date(Date.now() - 86400000);

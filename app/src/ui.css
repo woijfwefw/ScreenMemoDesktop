@@ -1741,7 +1741,7 @@ body.ob-noselect, body.ob-noselect * {
 /* 动态设置（与日期同一行内联） */
 .dy-setting { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
 .dy-setting-label { color: var(--text-secondary); }
-.dy-toolbar { flex-wrap: wrap; row-gap: 8px; }
+.dy-toolbar { flex-wrap: nowrap; }
 
 /* 顶栏总览统计（对齐安卓首页统计条） */
 .hm-overview { font-size: 12px; color: var(--text-muted); margin-left: 4px; white-space: nowrap; }
@@ -1766,7 +1766,7 @@ body.ob-noselect, body.ob-noselect * {
 
 /* 动态工具栏与卡片左缘对齐（hm-dategroup 的 16px 缩进只属于顶栏） */
 .dy-toolbar .hm-dategroup { margin-left: 0; }
-.dy-batch-label { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dy-batch-label { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
 
 /* 补全/重建弹窗 */
 .dy-modal-mask {
@@ -1946,7 +1946,15 @@ body.ob-noselect, body.ob-noselect * {
 .ai-cli-note { width: 100%; font-size: 11.5px; line-height: 1.6; color: var(--text-muted); }
 
 /* 动态：进度条 / 流式文本 / 删除 */
-.dy-progress-wrap { display: inline-flex; flex-direction: column; gap: 5px; min-width: 260px; }
+/* 进度：标签与进度条同一行，绝不换行 */
+.dy-progress-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  white-space: nowrap;
+}
+.dy-progress-wrap .dy-progress { width: 120px; flex: none; }
 .dy-progress {
   display: block;
   height: 5px;
