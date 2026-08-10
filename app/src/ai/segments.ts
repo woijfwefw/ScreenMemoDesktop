@@ -361,8 +361,10 @@ export async function runSegment(
 
     const normalized = normalizeRefs(object, samples);
     // 空摘要不能落库成 completed：UI 判定 done 要求有正文，
-    // 否则卡片会卡在"既不显示内容也不能重试"的死状态
-    if (!normalized.overall_summary?.trim()) {
+    // 否则卡片会卡在"既不显示内容也不能重试"的死状态。
+    // 字面量 "null" 同样算空——zod 的 z.string() 放行它，存进去卡片会显示 "null"
+    const summary = normalized.overall_summary?.trim() ?? "";
+    if (!summary || summary.toLowerCase() === "null") {
       throw new Error("模型返回了空摘要");
     }
     const saved = resolveContext(settings, "segments")!;

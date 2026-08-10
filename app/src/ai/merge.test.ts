@@ -37,14 +37,23 @@ const frame = (id: number, capturedAt: number): FrameRow =>
 
 const MIN = 60_000;
 
+const SEP = "\n\n<!--sm:original-->\n\n";
+
 describe("splitMergedParts", () => {
-  it("按整行分隔线切分，忽略正文里的连字符", () => {
-    expect(splitMergedParts("A\n\n---\n\nB")).toEqual(["A", "B"]);
-    expect(splitMergedParts("含 a---b 的正文")).toEqual(["含 a---b 的正文"]);
+  it("按原始事件标记切分", () => {
+    expect(splitMergedParts(`A${SEP}B`)).toEqual(["A", "B"]);
   });
 
-  it("兼容 CRLF、多于三个连字符、行首行尾空白", () => {
-    expect(splitMergedParts("A\r\n  -----  \r\nB")).toEqual(["A", "B"]);
+  // 这条是这次移植里最贵的一个教训：安卓用 `---` 当分隔符，
+  // 而模型在引言和第一个小节之间写一条水平线是极常见的写法，
+  // 一旦被当成分隔符就会误判「已带原始事件」→ 上一段摘要不写入 → 上一段被删 → 永久丢失
+  it("模型自己写的 Markdown 水平线不是分隔符", () => {
+    const withRule = "这段时间在看视频。\n\n---\n\n## 关键操作\n- 浏览";
+    expect(splitMergedParts(withRule)).toEqual([withRule]);
+  });
+
+  it("兼容 CRLF 与标记行首尾空白", () => {
+    expect(splitMergedParts("A\r\n  <!--sm:original-->  \r\nB")).toEqual(["A", "B"]);
   });
 
   it("空内容与字面量 null 都算没有摘要", () => {
@@ -59,12 +68,12 @@ describe("originalPartsOf", () => {
   });
 
   it("已经是合并事件：丢掉第一段（合并后的总结），只取原始事件", () => {
-    const structured = JSON.stringify({ overall_summary: "合并总结\n\n---\n\n原A\n\n---\n\n原B" });
+    const structured = JSON.stringify({ overall_summary: `合并总结${SEP}原A${SEP}原B` });
     expect(originalPartsOf("合并总结", structured)).toEqual(["原A", "原B"]);
   });
 
   it("structured 优先于 output_text（两者可能不一致，前者才带原始事件）", () => {
-    const structured = JSON.stringify({ overall_summary: "新\n\n---\n\n旧" });
+    const structured = JSON.stringify({ overall_summary: `新${SEP}旧` });
     expect(originalPartsOf("只有新的", structured)).toEqual(["旧"]);
   });
 });
@@ -72,7 +81,7 @@ describe("originalPartsOf", () => {
 describe("attachOriginals", () => {
   it("把两段原始摘要追加到合并总结之后，写进 structured", () => {
     const r = attachOriginals("合并后", JSON.stringify({ overall_summary: "合并后" }), ["原A"], ["原B"]);
-    expect(JSON.parse(r.structuredJson!).overall_summary).toBe("合并后\n\n---\n\n原A\n\n---\n\n原B");
+    expect(JSON.parse(r.structuredJson!).overall_summary).toBe(`合并后${SEP}原A${SEP}原B`);
   });
 
   it("重复调用不会把原始事件翻倍", () => {
@@ -84,6 +93,13 @@ describe("attachOriginals", () => {
   it("structured 缺失时退化到正文里追加，原始摘要照样不丢", () => {
     const r = attachOriginals("合并后", null, ["原A"], ["原B"]);
     expect(splitMergedParts(r.outputText)).toEqual(["合并后", "原A", "原B"]);
+  });
+
+  it("合并总结里带 Markdown 水平线时，原始摘要照样要追加（否则上一段被删就没了）", () => {
+    const withRule = "看视频。\n\n---\n\n## 关键操作\n- 浏览";
+    const r = attachOriginals(withRule, JSON.stringify({ overall_summary: withRule }), ["原A"], []);
+    expect(JSON.parse(r.structuredJson!).overall_summary).toContain("原A");
+    expect(splitMergedParts(JSON.parse(r.structuredJson!).overall_summary)).toEqual([withRule, "原A"]);
   });
 
   it("没有原始摘要时原样返回", () => {
@@ -112,7 +128,10 @@ describe("buildTextFirstMerged", () => {
     expect(r.structured.apps).toEqual(["微信", "Safari"]);
     expect(r.structured.categories).toEqual(["聊天", "浏览"]);
     expect(r.structured.key_actions).toHaveLength(1);
-    expect(r.outputText).toBe("A 摘要\n\n---\n\nB 摘要");
+    // 兜底文本是「合并总结」本身，不能带原始事件标记：带了的话下一轮
+    // originalPartsOf 会把 A 摘要当成合并总结丢掉，而 A 那一段已被删除
+    expect(r.outputText).toBe("A 摘要\n\nB 摘要");
+    expect(splitMergedParts(r.outputText)).toEqual(["A 摘要\n\nB 摘要"]);
   });
 
   it("一边完全为空时不产生多余分隔线", () => {

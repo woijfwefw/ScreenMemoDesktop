@@ -1342,12 +1342,20 @@ fn day_segments(day: String) -> Result<Vec<SegmentRow>, String> {
         .prepare(&format!(
             "SELECT {SEGMENT_COLS}
              FROM segments s LEFT JOIN segment_results r ON r.segment_id = s.id
-             WHERE s.start_time < ?2 AND s.end_time > ?1 AND {ROOT_SEGMENT_WHERE}
+             WHERE s.start_time >= ?3 AND s.start_time < ?2 AND s.end_time > ?1
+               AND {ROOT_SEGMENT_WHERE}
              ORDER BY s.start_time DESC"
         ))
         .map_err(|e| e.to_string())?;
     let mut rows: Vec<SegmentRow> = stmt
-        .query_map(rusqlite::params![day_start, day_end], read_segment_row)
+        .query_map(
+            // 下界 = 当天零点往前 7 天：只有跨午夜的段落起点会落在当天之前。
+            // 没有下界的话 `start_time < 明天` 会退化成扫全部历史段落。
+            // 取 7 天而不是跨度上限 24 小时，是因为把跨度限制配成 0（不限制）时
+            // 合并可以横跨更久；真跨过 7 天的事件在后面的日子里不再显示。
+            rusqlite::params![day_start, day_end, day_start - 7 * 24 * 3600 * 1000],
+            read_segment_row,
+        )
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
@@ -1479,13 +1487,21 @@ fn merge_prev_candidate(segment_id: i64) -> Result<Option<MergePair>, String> {
          ORDER BY s.end_time DESC LIMIT 1"
     );
 
+    // 只把「没有匹配行」当成没有候选；SQL 出错必须冒泡，
+    // 否则会被上层记成「未找到上一事件」并永久闩上 merge_attempted
+    let no_rows = |e: rusqlite::Error| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other.to_string()),
+    };
     let mut found = conn
         .query_row(&overlap_sql, rusqlite::params![segment_id, start, end], read_segment_row)
-        .ok();
+        .map(Some)
+        .or_else(no_rows)?;
     if found.is_none() {
         found = conn
             .query_row(&prev_sql, rusqlite::params![segment_id, start], read_segment_row)
-            .ok();
+            .map(Some)
+            .or_else(no_rows)?;
     }
     let Some(prev) = found else { return Ok(None) };
     let cur = conn
@@ -1507,6 +1523,10 @@ fn merge_prev_candidate(segment_id: i64) -> Result<Option<MergePair>, String> {
 
 /// 记录一次合并判定的结果（无论是否真的合并）。
 /// 判定过程本身要留痕：UI 上「为什么这两条没合并」全靠这几列回答。
+///
+/// decision_json 传 None 时**保留**原值而不是清空：一次判定会先写入模型的
+/// 判定 JSON，再写一次收尾原因，无条件覆盖的话最需要复盘的那份原文
+/// （模型判成不同事件时到底说了什么）恰好每次都被抹掉。
 #[tauri::command]
 fn update_merge_decision(
     segment_id: i64,
@@ -1517,7 +1537,8 @@ fn update_merge_decision(
 ) -> Result<(), String> {
     let conn = open_db()?;
     conn.execute(
-        "UPDATE segments SET merge_prev_id = ?2, merge_decision_json = ?3,
+        "UPDATE segments SET merge_prev_id = ?2,
+             merge_decision_json = COALESCE(?3, merge_decision_json),
              merge_decision_reason = ?4, merge_forced = ?5, merge_decision_at = ?6
          WHERE id = ?1",
         rusqlite::params![
@@ -1571,7 +1592,12 @@ fn apply_merge(
     let (duration_ms, sample_interval_ms) = segment_params();
     let mut conn = open_db()?;
     let now_ms = chrono::Local::now().timestamp_millis();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    // IMMEDIATE 而不是默认的 DEFERRED：这个事务先读后写，而引擎进程正在
+    // 持续往 screenshots 写。WAL 下 DEFERRED 事务一旦在读之后才申请写锁，
+    // 期间有别人提交过就会拿到 SQLITE_BUSY_SNAPSHOT，busy_timeout 对这个错不生效。
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("开始合并事务失败：{e}"))?;
 
     let win = |id: i64| -> Result<(i64, i64), String> {
         tx.query_row(
@@ -1583,6 +1609,11 @@ fn apply_merge(
     };
     let (cur_start, cur_end) = win(segment_id)?;
     let (prev_start, prev_end) = win(prev_segment_id)?;
+    // 采样重扫必须限定在本段所属设备：手机导入的截图与桌面截图在同一张表里，
+    // 不过滤会把别的设备的画面吸进这条动态
+    let device_id: String = tx
+        .query_row("SELECT device_id FROM segments WHERE id = ?1", [segment_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
     let merged_start = cur_start.min(prev_start);
     let merged_end = cur_end.max(prev_end);
 
@@ -1605,10 +1636,11 @@ fn apply_merge(
     let in_window: Vec<(i64, i64)> = tx
         .prepare(
             "SELECT id, captured_at FROM screenshots
-             WHERE captured_at >= ?1 AND captured_at < ?2 ORDER BY captured_at ASC",
+             WHERE captured_at >= ?1 AND captured_at < ?2 AND device_id = ?3
+             ORDER BY captured_at ASC",
         )
         .map_err(|e| e.to_string())?
-        .query_map(rusqlite::params![merged_start, merged_end], |r| {
+        .query_map(rusqlite::params![merged_start, merged_end, device_id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .map_err(|e| e.to_string())?

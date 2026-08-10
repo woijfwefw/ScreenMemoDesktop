@@ -40,13 +40,25 @@ export type MergeProgress = (stage: string, detail: string, segId: number) => vo
 
 /* ---------------- 摘要拼装：合并后仍要能还原出原始事件 ---------------- */
 
-/** `---` 分隔线拆分（安卓 splitMergedEventSummaryParts） */
+/**
+ * 合并总结与原始事件之间的分隔标记。
+ *
+ * 安卓用的是 `---`，但那同时是 Markdown 的水平分割线——模型在引言与
+ * 第一个小节之间写一条 `---` 是极常见的写法，一旦命中就会被误判成
+ * 「这段已经带着原始事件了」，于是上一段的摘要一个字都不写入，
+ * 紧接着上一段就被物理删除，永久丢失。
+ * 换成 HTML 注释：Markdown 渲染出来什么都没有，模型也不会自己产出。
+ */
+const ORIGINAL_MARK = "<!--sm:original-->";
+const ORIGINAL_SEP = `\n\n${ORIGINAL_MARK}\n\n`;
+
+/** 按原始事件标记拆分：[合并后的总结, 原始事件1, 原始事件2, …] */
 export function splitMergedParts(summary: string): string[] {
   const t = summary.trim();
   if (!t || t.toLowerCase() === "null") return [];
   return summary
     .replace(/\r\n?/g, "\n")
-    .split(/^[ \t]*-{3,}[ \t]*$/m)
+    .split(new RegExp(`^[ \\t]*${ORIGINAL_MARK}[ \\t]*$`, "m"))
     .map((p) => p.trim())
     .filter((p) => p && p.toLowerCase() !== "null");
 }
@@ -97,7 +109,7 @@ export function attachOriginals(
   if (mergedParts.length > 1) return { outputText: mergedText, structuredJson: mergedStructured };
 
   const main = (mergedParts[0] ?? mergedOverall).trim();
-  const combined = [main || mergedOverall.trim(), ...originals].join("\n\n---\n\n");
+  const combined = [main || mergedOverall.trim(), ...originals].join(ORIGINAL_SEP);
   if (mergedObj) {
     return {
       outputText: mergedText,
@@ -107,7 +119,7 @@ export function attachOriginals(
   // structured 缺失时退化到正文里追加，前端照样能拆出原始事件
   const head = mergedText.trim();
   const body = head && head.toLowerCase() !== "null" ? head : main;
-  return { outputText: [body, ...originals].join("\n\n---\n\n"), structuredJson: mergedStructured };
+  return { outputText: [body, ...originals].join(ORIGINAL_SEP), structuredJson: mergedStructured };
 }
 
 const uniqStrings = (a: string[], b: string[]) =>
@@ -129,7 +141,10 @@ export function buildTextFirstMerged(
   const c = parseStructured(cur.structuredJson);
   const prevOverall = overallOf(prev.structuredJson, prev.outputText);
   const curOverall = overallOf(cur.structuredJson, cur.outputText);
-  const overall = [prevOverall, curOverall].filter(Boolean).join("\n\n---\n\n");
+  // 用普通空行拼接而不是原始事件标记：这份文本是**合并总结本身**（模型没给，
+  // 只能拿两段原文顶上）。若用标记，下一轮 originalPartsOf 会把它的第一段
+  // 当成「合并总结」丢掉，prev 的摘要就没了——而 prev 那一行已经被删除。
+  const overall = [prevOverall, curOverall].filter(Boolean).join("\n\n");
   const arr = <K extends "timeline" | "key_actions">(k: K) => [
     ...(Array.isArray(p?.[k]) ? (p![k] as SegmentStructured[K]) : []),
     ...(Array.isArray(c?.[k]) ? (c![k] as SegmentStructured[K]) : []),
@@ -227,7 +242,7 @@ function buildMergePrompt(
   lines.push("图片索引（仅使用序号引用图片）");
   attached.forEach((f, i) => lines.push(`  - [#${i + 1}] ${fmtHms(f.capturedAt)} | ${appName(f.appId)}`));
   if (textOnlyContext.length > 0) {
-    lines.push("", "以下时间点没有附带原图，只提供已有的行为记录（请视为事实，不要自行扩写）：");
+    lines.push("", "两段已有的行为记录（覆盖未附带原图的时间点，请视为事实，不要自行扩写）：");
     textOnlyContext.forEach((t) => lines.push(`- ${t}`));
   }
   return lines.join("\n");
@@ -238,15 +253,14 @@ function buildMergePrompt(
  * 桌面端的结构化结果里没有逐图描述，timeline 是最接近的等价物
  * （安卓那边用的是 image_descriptions 的文字范围）。
  */
-function textOnlyContextFrom(prev: SegmentRow, cur: SegmentRow, attached: FrameRow[]): string[] {
-  const attachedTimes = new Set(attached.map((f) => fmtHms(f.capturedAt)));
+function textOnlyContextFrom(prev: SegmentRow, cur: SegmentRow): string[] {
   const rows = [prev, cur].flatMap((s) => parseStructured(s.result?.structuredJson ?? null)?.timeline ?? []);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const t of rows) {
     const time = String(t?.time ?? "").trim();
     const text = `${time} ${String(t?.app ?? "").trim()} ${String(t?.summary ?? "").trim()}`.trim();
-    if (!time || !text || attachedTimes.has(time) || seen.has(text)) continue;
+    if (!time || !text || seen.has(text)) continue;
     seen.add(text);
     out.push(text);
     if (out.length >= 24) break;
@@ -438,7 +452,7 @@ async function mergeLoop(
           unionSamples.length,
           appName,
           forced,
-          textOnlyContextFrom(prev, cur, aiSamples),
+          textOnlyContextFrom(prev, cur),
         ),
         aiSamples,
         segmentSchema,
@@ -491,27 +505,35 @@ async function persistMerge(
   const curRes = { outputText: cur.result?.outputText ?? null, structuredJson: cur.result?.structuredJson ?? null };
 
   let structured = normalizeRefs(merged, aiSamples);
-  let outputText = structured.overall_summary?.trim() ?? "";
+  // 模型偶尔把必填的 overall_summary 填成字符串 "null"（zod 的 z.string() 放行）。
+  // 不当空处理的话正文会原样存成 "null"，卡片上就显示这四个字母
+  const rawOverall = structured.overall_summary?.trim() ?? "";
+  let outputText = rawOverall.toLowerCase() === "null" ? "" : rawOverall;
 
   // 模型没给正文 / 没给可用的 key_actions：用两段原始结果拼一个出来
   const hasKeyActionDetail = (structured.key_actions ?? []).some((a) => a?.detail?.trim());
+  // 正文用了兜底 = 正文已经逐字包含两段原文，再追加一次原始事件就是纯重复
+  let summaryFromFallback = false;
   if (!outputText || !hasKeyActionDetail) {
     const fb = buildTextFirstMerged(prevRes, curRes);
     if (!outputText) {
       outputText = fb.outputText;
       structured = { ...structured, overall_summary: fb.outputText };
+      summaryFromFallback = true;
     }
     if (!hasKeyActionDetail) structured = { ...structured, key_actions: fb.structured.key_actions };
     if (!structured.timeline?.length) structured = { ...structured, timeline: fb.structured.timeline };
   }
 
   // 原始事件摘要必须跟着走，否则删掉 prev 后它的内容就永久消失了
-  const patched = attachOriginals(
-    outputText,
-    JSON.stringify(structured),
-    originalPartsOf(prevRes.outputText, prevRes.structuredJson),
-    originalPartsOf(curRes.outputText, curRes.structuredJson),
-  );
+  const patched = summaryFromFallback
+    ? { outputText, structuredJson: JSON.stringify(structured) }
+    : attachOriginals(
+        outputText,
+        JSON.stringify(structured),
+        originalPartsOf(prevRes.outputText, prevRes.structuredJson),
+        originalPartsOf(curRes.outputText, curRes.structuredJson),
+      );
 
   // categories 取三方并集：模型经常只回当前段的标签
   const readCats = (raw: string | null | undefined): string[] => {

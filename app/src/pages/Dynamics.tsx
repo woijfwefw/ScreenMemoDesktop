@@ -299,9 +299,15 @@ export default function Dynamics({
   const [runningId, setRunningId] = useState<number | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const cancelRef = useRef(false);
+  // 合并参数在设置页改，这里不展示；但类型必须完整——saveDyn 是整体覆写，
+  // 少声明一个字段就会在保存时把它从 config 里删掉
   const [dynSettings, setDynSettings] = useState<{
     segmentDurationSec?: number | null;
     segmentSampleIntervalSec?: number | null;
+    mergeEnabled?: boolean | null;
+    mergeMaxSpanSec?: number | null;
+    mergeMaxGapSec?: number | null;
+    mergeMaxImages?: number | null;
   }>({});
   // 弹窗：选择 补全/重建 × 当天/全部
   const [dialog, setDialog] = useState<null | "backfill" | "rebuild">(null);
