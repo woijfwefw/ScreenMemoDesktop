@@ -1008,16 +1008,26 @@ fn local_day_range(day: &str) -> Result<(i64, i64), String> {
 }
 
 /// 规划某天的动态窗口（贪心非重叠固定长度窗，窗口起点锚定真实截图时间，
-/// 与安卓端 buildFullRebuildWorklist 同策略）。幂等：已覆盖的时间直接跳过。
-/// 返回新建的窗口数。
+/// 对齐安卓端 buildFullRebuildWorklist / planNonOverlappingWindows）。
+///
+/// 与安卓一致的三个要点：
+/// 1. **帧查询范围向后延伸一个窗口时长**：窗口起点在当天但可以跨越午夜，
+///    不延伸的话跨午夜那一窗会漏掉次日凌晨的帧；
+/// 2. **窗口起点必须落在当天**（否则次日规划时会重复生成重叠窗口）；
+/// 3. `include_tail=false`（增量）时跳过尚未走完的尾窗，
+///    `true`（重建）时把尾窗也建出来——否则最近的活动永远等不到动态。
+///
+/// 幂等：已被现有窗口覆盖的时间直接跳过。返回新建的窗口数。
 #[tauri::command]
-fn plan_segments(day: String) -> Result<u32, String> {
+fn plan_segments(day: String, include_tail: Option<bool>) -> Result<u32, String> {
     let (day_start, day_end) = local_day_range(&day)?;
-    let (duration_ms, sample_interval_ms) = segment_params();
     let now_ms = chrono::Local::now().timestamp_millis();
+    let (duration_ms, sample_interval_ms) = segment_params();
+    let include_tail = include_tail.unwrap_or(false);
     let conn = open_db()?;
 
-    // 该天全部帧（升序）
+    // 帧查询延伸一个窗口时长（跨午夜窗口的采样来源），但不超过当前时间
+    let frame_end = (day_end + duration_ms).min(now_ms.max(day_end));
     let mut stmt = conn
         .prepare(
             "SELECT id, captured_at, device_id FROM screenshots
@@ -1025,7 +1035,7 @@ fn plan_segments(day: String) -> Result<u32, String> {
         )
         .map_err(|e| e.to_string())?;
     let frames: Vec<(i64, i64, String)> = stmt
-        .query_map(rusqlite::params![day_start, day_end], |r| {
+        .query_map(rusqlite::params![day_start, frame_end], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .map_err(|e| e.to_string())?
@@ -1033,12 +1043,14 @@ fn plan_segments(day: String) -> Result<u32, String> {
         .map_err(|e| e.to_string())?;
     drop(stmt);
 
-    // 已有窗口（避免重复规划）
+    // 已有窗口同样按延伸范围查（起点在前一天的跨午夜窗口也要参与覆盖判定）
     let mut stmt = conn
         .prepare("SELECT start_time, end_time FROM segments WHERE end_time > ?1 AND start_time < ?2")
         .map_err(|e| e.to_string())?;
     let existing: Vec<(i64, i64)> = stmt
-        .query_map(rusqlite::params![day_start, day_end], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map(rusqlite::params![day_start - duration_ms, frame_end], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
@@ -1049,14 +1061,19 @@ fn plan_segments(day: String) -> Result<u32, String> {
     let mut cursor = 0usize;
     while cursor < frames.len() {
         let (_, anchor_at, ref device_id) = frames[cursor];
+        // 起点必须落在当天：跨午夜窗口归前一天，次日不再重复生成
+        if anchor_at >= day_end {
+            break;
+        }
         if covered(anchor_at) {
             cursor += 1;
             continue;
         }
         let win_start = anchor_at;
         let win_end = win_start + duration_ms;
-        if win_end > now_ms {
-            break; // 未来窗口不生成（窗口还没走完）
+        // 增量模式跳过尚未走完的尾窗；重建模式把它也建出来
+        if !include_tail && win_end > now_ms {
+            break;
         }
         let in_window: Vec<(i64, i64)> = frames
             .iter()
@@ -1099,7 +1116,12 @@ fn plan_segments(day: String) -> Result<u32, String> {
                 }
             }
         }
-        created += 1;
+        // 采样为空（窗内帧都被去重/删除）：窗口没有意义，直接清掉
+        if picked.is_empty() {
+            let _ = conn.execute("DELETE FROM segments WHERE id = ?1", [seg_id]);
+        } else {
+            created += 1;
+        }
         // 跳过本窗口覆盖的帧
         while cursor < frames.len() && frames[cursor].1 < win_end {
             cursor += 1;

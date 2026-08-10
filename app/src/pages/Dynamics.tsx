@@ -9,7 +9,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
-import { cancelBatch, isAutoRunning, listAllDays, runDays, runSegment, type BatchProgress, type SegmentRow, type SegmentStructured } from "../ai/segments";
+import { cancelBatch, clearFailCount, isAutoRunning, listAllDays, runDays, runSegment, type BatchProgress, type SegmentRow, type SegmentStructured } from "../ai/segments";
 import { isContextConfigured, resolveContext, type AiSettings } from "../ai/provider";
 import { ModelSelect } from "./Ai";
 import { Select } from "../ui/Select";
@@ -268,7 +268,7 @@ export default function Dynamics({
 
   const reload = useCallback(async (d: string) => {
     // 规划幂等：已覆盖窗口直接跳过，开销可忽略
-    await invoke("plan_segments", { day: d }).catch(() => {});
+    await invoke("plan_segments", { day: d, includeTail: false }).catch(() => {});
     const rows = await invoke<SegmentRow[]>("day_segments", { day: d }).catch(() => [] as SegmentRow[]);
     setSegments(rows);
     return rows;
@@ -525,7 +525,10 @@ export default function Dynamics({
             appName={appName}
             icons={icons}
             onOpenFrame={onOpenFrame}
-            onRetry={(s) => void generate([s])}
+            onRetry={(s) => {
+              clearFailCount(s.id);
+              void generate([s]);
+            }}
             onDelete={(s) => void deleteSegment(s)}
           />
         ))}

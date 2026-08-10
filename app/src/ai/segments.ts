@@ -113,7 +113,7 @@ export async function autoRunDay(
   if (!settings || !isContextConfigured(settings, "segments")) return;
   autoBusy = true;
   try {
-    await invoke("plan_segments", { day }).catch(() => {});
+    await invoke("plan_segments", { day, includeTail: false }).catch(() => {});
     const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
     const pending = rows.filter((s) => s.status === "pending").sort((a, b) => a.startTime - b.startTime);
     let done = 0;
@@ -142,6 +142,12 @@ export type BatchProgress = {
   /** 当前正在归纳的窗口 id（UI 据此在对应卡片上显示流式文本） */
   segId?: number;
 };
+
+/** 同一次应用运行内，单个窗口的失败重试上限（对齐安卓端的重试计数语义） */
+const MAX_RETRY = 2;
+const failCount = new Map<number, number>();
+/** 用户显式重试单卡时清零，让它能再试 */
+export const clearFailCount = (segId: number) => failCount.delete(segId);
 
 let batchCancel = false;
 let batchAbort: AbortController | null = null;
@@ -189,10 +195,18 @@ export async function runDays(
       if (opts.rebuild) {
         await invoke("reset_day_segments", { day }).catch(() => {});
       }
-      await invoke("plan_segments", { day }).catch(() => {});
+      // 重建：把尚未走完的尾窗也建出来（否则最近的活动永远没有动态）；
+      // 补全：只补已经走完的窗口，尾窗留给下一轮
+      await invoke("plan_segments", { day, includeTail: opts.rebuild }).catch(() => {});
       const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
       const targets = rows
-        .filter((s) => s.status === "pending" || (opts.rebuild ? false : s.status === "failed"))
+        .filter((s) => {
+          if (s.status === "pending") return true;
+          if (opts.rebuild) return false;
+          // 补全时重试失败段，但跳过重试已达上限的（否则每次点补全都把
+          // 历史失败全部重跑一遍，白烧额度）
+          return s.status === "failed" && (failCount.get(s.id) ?? 0) < MAX_RETRY;
+        })
         .sort((a, b) => a.startTime - b.startTime);
       for (let j = 0; j < targets.length; j++) {
         if (batchCancel) break;
@@ -213,7 +227,9 @@ export async function runDays(
             batchAbort?.signal,
           );
         } catch {
-          /* 已记录失败，跳过继续 */
+          // 记失败次数：连续失败的段不再无限重试
+          const id = targets[j].id;
+          failCount.set(id, (failCount.get(id) ?? 0) + 1);
         }
         await new Promise((r) => setTimeout(r, 1000));
       }
