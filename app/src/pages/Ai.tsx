@@ -310,7 +310,7 @@ export function AiConfigCards({
 
   const CTX_LABELS: Record<"chat" | "segments", [string, string]> = {
     chat: ["对话", "AI 助手问答使用"],
-    segments: ["动态归纳", "事件卡片归纳使用（需要能看图：API 视觉模型，或本地 Claude CLI）"],
+    segments: ["动态归纳", "事件卡片归纳使用（需要能看图：API 视觉模型，或本地 CLI）"],
   };
 
   return (

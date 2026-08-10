@@ -181,8 +181,11 @@ pub struct CliJsonArgs {
     model: Option<String>,
     /// JSON Schema（draft-07），claude 用 --json-schema 强约束输出
     schema: String,
-    /// 允许 CLI 读取的目录（截图所在目录）
+    /// 允许 CLI 读取的目录（claude 用 --add-dir 放开 Read）
     add_dir: String,
+    /// 图片绝对路径（codex 用 -i 直接附图；claude 无该旗标，走 Read 工具）
+    #[serde(default)]
+    images: Vec<String>,
     /// 轮次上限：每张图一次 Read 工具轮次，要给够
     max_turns: u32,
 }
@@ -478,9 +481,8 @@ pub async fn cli_generate_json(
 }
 
 fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<String, String> {
-    if args.kind != "claude" {
-        // codex 无 --json-schema 等价物，且 exec 的图片输入无官方文档背书
-        return Err("本地 Codex CLI 暂不支持看图归纳，请为「动态归纳」改用 Claude CLI 或 API 提供商".into());
+    if args.kind == "codex" {
+        return run_codex_json(args, on_event);
     }
     let mut cmd = Command::new(&args.path);
     cmd.arg("-p")
@@ -555,6 +557,81 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
     let text = v["result"].as_str().unwrap_or_default();
     extract_json_block(text)
         .ok_or_else(|| format!("CLI 未产出结构化结果：{}", first_chars(text, &stderr_text)))
+}
+
+/// Codex 的结构化生成：`codex exec -i <图> ... -` 直接附图（实测支持多图），
+/// 没有 --json-schema，改用提示词约定 JSON，再从答复里抠出 JSON 块。
+fn run_codex_json(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<String, String> {
+    let mut cmd = Command::new(&args.path);
+    cmd.arg("exec")
+        .arg("--json")
+        .args(["--sandbox", "read-only"])
+        .arg("--skip-git-repo-check")
+        .arg("--ephemeral")
+        .args(["--color", "never"]);
+    if let Some(m) = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        cmd.args(["--model", m]);
+    }
+    for img in &args.images {
+        cmd.args(["-i", img]);
+    }
+    cmd.arg("-") // 整个 stdin 当 prompt
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(p) = login_shell_path() {
+        cmd.env("PATH", p);
+    }
+    if let Ok(dir) = cli_sandbox_dir() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    // schema 无法强约束，改为写进提示词
+    let prompt = format!(
+        "{}\n\n只输出一个 JSON 对象，严格符合以下 JSON Schema，不要任何解释或代码块围栏：\n{}",
+        args.prompt, args.schema
+    );
+    let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
+    write_stdin(&mut child, &prompt);
+    let stdout = child.stdout.take().ok_or("无法读取 CLI 输出")?;
+
+    let mut answer = String::new();
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+        match v["type"].as_str().unwrap_or("") {
+            "item.started" | "item.updated" => {
+                // 有进度就推一点，让 UI 看得见在动
+                let _ = on_event.send(CliEvent::Delta { text: "·".into() });
+            }
+            "item.completed" => {
+                if v["item"]["type"] == "agent_message" {
+                    if let Some(t) = v["item"]["text"].as_str() {
+                        answer = t.to_string();
+                    }
+                }
+            }
+            "turn.failed" => {
+                let msg = v["error"]["message"].as_str().unwrap_or("未知错误");
+                return Err(format!("Codex 失败：{msg}"));
+            }
+            _ => {}
+        }
+    }
+    let stderr_text = child.stderr.take().map(read_capped).unwrap_or_default();
+    let _ = child.wait();
+
+    extract_json_block(&answer).ok_or_else(|| {
+        if answer.trim().is_empty() {
+            format!("Codex 没有返回内容：{}", first_chars("", &stderr_text))
+        } else {
+            format!("Codex 未产出 JSON：{}", first_chars(&answer, &stderr_text))
+        }
+    })
 }
 
 /// 从 result 行判断是否失败；失败时给可操作的中文提示。

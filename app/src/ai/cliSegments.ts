@@ -34,14 +34,18 @@ export async function runSegmentViaCli(
   onDelta?: (partial: string) => void,
 ): Promise<SegmentStructured> {
   const paths = samples.map((f) => f.absPath);
-  const prompt = [
-    head,
-    "",
-    "图片文件（请用 Read 工具逐个读取后再归纳，序号与上面的图片索引一一对应）：",
-    ...paths.map((p, i) => `#${i + 1} ${p}`),
-    "",
-    "读完全部图片后，只输出符合给定 JSON Schema 的结果。",
-  ].join("\n");
+  const isCodex = entry.provider === "codex-cli";
+  // codex 用 -i 直接附图（实测支持多图）；claude 没有该旗标，只能给路径让它用 Read 读
+  const prompt = isCodex
+    ? [head, "", "上述图片已作为附件提供，顺序与图片索引一致。"].join("\n")
+    : [
+        head,
+        "",
+        "图片文件（请用 Read 工具逐个读取后再归纳，序号与上面的图片索引一一对应）：",
+        ...paths.map((p, i) => `#${i + 1} ${p}`),
+        "",
+        "读完全部图片后，只输出符合给定 JSON Schema 的结果。",
+      ].join("\n");
 
   const schema = JSON.stringify(z.toJSONSchema(segmentSchema, { target: "draft-7" }));
   // CLI 没有 token 级增量，但每读一张图会有事件；累积起来当"正在做什么"的进度文本
@@ -56,12 +60,13 @@ export async function runSegmentViaCli(
   const raw = await invoke<string>("cli_generate_json", {
     onEvent: channel,
     args: {
-      kind: entry.provider === "claude-cli" ? "claude" : "codex",
+      kind: isCodex ? "codex" : "claude",
       path: entry.baseUrl.trim(),
       prompt,
       model: model || null,
       schema,
       addDir: commonDir(paths),
+      images: isCodex ? paths : [],
       // 每张图一次 Read 轮次，再留几轮给思考与产出
       maxTurns: paths.length + 6,
     },
