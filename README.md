@@ -69,7 +69,8 @@ cargo run -p memo-engine
 - [x] Rust workspace 骨架（SQLite + FTS5 中文检索已带测试）
 - [x] 首次启动引导（胶片时间线贯穿五步：隐私 / 搜索演示 / 权限 / 起点）
 - [x] 应用图标与品牌视觉（logo 母题：内容条 / 像素星 / 时间刻度尺）
-- [x] macOS 采集链路：定时截屏 → pHash 去重 → Vision OCR → 入库（引擎独立进程，UI 可启停）
+- [x] macOS 采集链路：定时截屏 → pHash 去重 → PP-OCRv5 OCR → 入库（引擎独立进程，UI 可启停）
+- [x] OCR 换代：PP-OCRv5 mobile ONNX 进程内推理（oar-ocr/ort，中文识别质量远超系统 Vision，Vision 降级为就绪前兜底；旧帧自动增量重识别）
 - [x] 时间线与搜索主界面（侧边栏网格档案、⌘K 全文检索、滚动增量加载）
 - [x] 收藏（星标 + 备注，备注纳入全文检索）
 - [x] 动态（AI 看图归纳事件卡片：5 分钟窗口 / 20 秒采样 / 三小节总结，对齐安卓端约定）

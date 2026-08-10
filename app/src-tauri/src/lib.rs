@@ -371,14 +371,15 @@ fn engine_binary() -> Result<PathBuf, String> {
             }
         }
     }
+    // debug/release 都存在时取最新构建的那个（OCR 在 release 下快一个数量级，
+    // 但开发迭代时新编的 debug 不能被旧 release 挡住）
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for profile in ["debug", "release"] {
-        let p = workspace.join("target").join(profile).join("memo-engine");
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-    Err("找不到 memo-engine 可执行文件，请先运行 cargo build -p memo-engine".into())
+    let newest = ["debug", "release"]
+        .iter()
+        .map(|p| workspace.join("target").join(p).join("memo-engine"))
+        .filter(|p| p.exists())
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    newest.ok_or_else(|| "找不到 memo-engine 可执行文件，请先运行 cargo build -p memo-engine".into())
 }
 
 fn status_of(child_slot: &EngineChild) -> EngineStatus {
@@ -755,6 +756,42 @@ fn frame_image_base64(id: i64, max_dim: Option<u32>) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
 }
 
+// ---------------- OCR 引擎状态（引擎写 ocr.status，壳进程读来展示） ----------------
+
+const PPOCR_ENGINE_NAME: &str = "ppocr-v5-mobile";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OcrStatus {
+    backend: String,
+    ready: bool,
+    pending_reocr: i64,
+}
+
+#[tauri::command]
+fn ocr_status() -> Result<OcrStatus, String> {
+    let dir = data_dir()?;
+    let (backend, ready) = std::fs::read_to_string(dir.join("ocr.status"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| {
+            (
+                v["backend"].as_str().unwrap_or("vision").to_string(),
+                v["ready"].as_bool().unwrap_or(false),
+            )
+        })
+        .unwrap_or_else(|| ("vision".into(), false));
+    let pending_reocr = open_db()?
+        .query_row(
+            "SELECT count(*) FROM screenshots
+             WHERE ocr_engine IS NULL OR (ocr_engine != ?1 AND ocr_engine != 'failed')",
+            [PPOCR_ENGINE_NAME],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(OcrStatus { backend, ready, pending_reocr })
+}
+
 // ---------------- 动态（AI 事件归纳）：窗口规划 / 结果存取 ----------------
 
 const SEGMENT_DURATION_MS: i64 = 5 * 60 * 1000; // 对齐安卓端 segment_duration_sec 默认 300s
@@ -1065,7 +1102,8 @@ pub fn run() {
             plan_segments,
             day_segments,
             save_segment_result,
-            mark_segment_failed
+            mark_segment_failed,
+            ocr_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

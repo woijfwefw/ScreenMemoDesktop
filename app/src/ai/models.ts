@@ -28,9 +28,9 @@ export async function fetchModels(s: AiSettings): Promise<string[]> {
   }
 
   if (s.provider === "gemini") {
-    // base 形如 https://generativelanguage.googleapis.com/v1beta
-    const url = `${base}/models?pageSize=1000&key=${encodeURIComponent(key)}`;
-    const res = await tauriFetch(url);
+    // base 形如 https://generativelanguage.googleapis.com/v1beta；key 走请求头，不进 URL
+    const url = `${base}/models?pageSize=1000`;
+    const res = await tauriFetch(url, { headers: { "x-goog-api-key": key } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as {
       models?: { name: string; supportedGenerationMethods?: string[] }[];
@@ -40,15 +40,22 @@ export async function fetchModels(s: AiSettings): Promise<string[]> {
       .map((m) => m.name.replace(/^models\//, ""));
   }
 
-  // OpenAI 兼容
-  const url = `${base}/models`;
-  const res = await tauriFetch(url, {
-    headers: key ? { Authorization: `Bearer ${key}` } : {},
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const json = (await res.json()) as { data?: { id: string }[] };
-  const ids = (json.data ?? []).map((m) => m.id);
-  return ids;
+  // OpenAI 兼容；硅基流动带过滤参数只取聊天模型
+  const query = s.provider === "siliconflow" ? "?type=text&sub_type=chat" : "";
+  const headers: Record<string, string> = key ? { Authorization: `Bearer ${key}` } : {};
+  const tryList = async (b: string) => {
+    const res = await tauriFetch(`${b}/models${query}`, { headers });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = (await res.json()) as { data?: { id: string }[] };
+    return (json.data ?? []).map((m) => m.id);
+  };
+  try {
+    return await tryList(base);
+  } catch (e) {
+    // 自定义网关可能填的是不带 /v1 的根地址，按惯例补 /v1 再试一次
+    if (!/\/v\d+$/.test(base)) return tryList(`${base}/v1`);
+    throw e;
+  }
 }
 
 /** 轻排序：常用对话模型靠前（含 chat/instruct/最新代号的），嵌入/音频/图像类沉底。 */

@@ -103,13 +103,46 @@ impl Store {
         self.data_dir.join(rel)
     }
 
-    /// 补写 OCR 全文（FTS 触发器会自动同步索引）。
-    pub fn set_ocr_text(&self, id: i64, text: &str) -> Result<()> {
+    /// 补写 OCR 全文并标注引擎（FTS 触发器会自动同步索引）。
+    pub fn set_ocr_text(&self, id: i64, text: &str, engine: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE screenshots SET ocr_text = ?2 WHERE id = ?1",
-            params![id, text],
+            "UPDATE screenshots SET ocr_text = ?2, ocr_engine = ?3 WHERE id = ?1",
+            params![id, text, engine],
         )?;
         Ok(())
+    }
+
+    /// 只标注引擎不动文本（识别失败/空结果时防止重试风暴）。
+    pub fn set_ocr_engine(&self, id: i64, engine: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE screenshots SET ocr_engine = ?2 WHERE id = ?1",
+            params![id, engine],
+        )?;
+        Ok(())
+    }
+
+    /// 下一个待用新引擎重识别的帧（新帧优先——搜索价值最高）。
+    pub fn next_reocr_frame(&self, target_engine: &str) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, file_path FROM screenshots
+                 WHERE ocr_engine IS NULL OR (ocr_engine != ?1 AND ocr_engine != 'failed')
+                 ORDER BY captured_at DESC LIMIT 1",
+                params![target_engine],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok())
+    }
+
+    /// 待重识别帧数（状态展示用）。
+    pub fn reocr_pending_count(&self, target_engine: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM screenshots
+             WHERE ocr_engine IS NULL OR (ocr_engine != ?1 AND ocr_engine != 'failed')",
+            params![target_engine],
+            |r| r.get(0),
+        )?)
     }
 
     /// 已记录的总帧数（日志/自检用）。

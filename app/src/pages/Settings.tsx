@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 export type EngineStatus = { running: boolean; pid: number | null; lastHeartbeatMs: number | null };
 export type EngineSettings = { captureIntervalMs: number; phashThreshold: number; autoStart: boolean };
 type AppInfo = { id: string; name: string; path?: string | null };
+type OcrStatus = { backend: string; ready: boolean; pendingReocr: number };
 
 const INTERVALS = [1000, 2000, 3000, 5000, 10000, 15000, 30000, 60000];
 const DEDUPE = [
@@ -31,6 +32,15 @@ export default function Settings({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [perm, setPerm] = useState<boolean | null>(null);
+  const [ocr, setOcr] = useState<OcrStatus | null>(null);
+
+  // OCR 引擎状态（PP-OCRv5 就绪进度 + 旧帧重识别余量）
+  useEffect(() => {
+    const load = () => invoke<OcrStatus>("ocr_status").then(setOcr).catch(() => {});
+    load();
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, []);
 
   useEffect(() => {
     invoke<EngineSettings>("engine_settings").then(setSettings).catch(() => {});
@@ -128,6 +138,27 @@ export default function Settings({
             />
             <i />
           </label>
+        </div>
+      </section>
+
+      <section className="card st-card">
+        <div className="st-card-head">文字识别</div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">
+              <span className={`st-dot${ocr?.ready ? " on" : ""}`} />
+              PP-OCRv5 中文识别引擎
+            </div>
+            <div className="st-row-desc">
+              {ocr?.ready
+                ? ocr.pendingReocr > 0
+                  ? `已就绪 · 正在用新引擎重识别旧记录，剩余 ${ocr.pendingReocr} 帧`
+                  : "已就绪 · 所有记录均为最新引擎识别"
+                : engine?.running
+                  ? "正在准备（首次需下载约 21MB 模型），期间由系统引擎兜底识别"
+                  : "引擎启动后自动准备；对中文屏幕文字的识别质量显著优于系统引擎"}
+            </div>
+          </div>
         </div>
       </section>
 

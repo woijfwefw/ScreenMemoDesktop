@@ -19,7 +19,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -56,7 +56,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             window_title TEXT,
             ocr_text     TEXT,
             starred      INTEGER NOT NULL DEFAULT 0,
-            note         TEXT
+            note         TEXT,
+            ocr_engine   TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_screenshots_time
             ON screenshots(device_id, captured_at);
@@ -75,6 +76,18 @@ fn migrate(conn: &Connection) -> Result<()> {
             ALTER TABLE screenshots ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
             ALTER TABLE screenshots ADD COLUMN note TEXT;
             "#,
+        )?;
+    }
+    // v5：记录每帧的 OCR 引擎（换更好的引擎后可增量重识别旧帧）
+    let has_ocr_engine: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('screenshots') WHERE name = 'ocr_engine'")?
+        .exists([])?;
+    if !has_ocr_engine {
+        conn.execute("ALTER TABLE screenshots ADD COLUMN ocr_engine TEXT", [])?;
+        // 已有 OCR 文本的旧帧标记为 vision（历史唯一引擎），无文本的留空待补
+        conn.execute(
+            "UPDATE screenshots SET ocr_engine = 'vision' WHERE ocr_text IS NOT NULL",
+            [],
         )?;
     }
     conn.execute_batch(

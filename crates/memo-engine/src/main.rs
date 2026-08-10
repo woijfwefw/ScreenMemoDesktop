@@ -6,6 +6,7 @@
 mod config;
 mod dedupe;
 mod frontmost;
+mod ocr_ppocr;
 #[cfg(target_os = "macos")]
 mod ocr_vision;
 mod store;
@@ -106,8 +107,24 @@ async fn main() -> Result<()> {
     let store = store::Store::open(&data_dir)?;
     info!(data_dir = %data_dir.display(), "数据库与存储就绪");
 
+    // OCR：PP-OCRv5 为主引擎（后台构建，首次需下载 ~21MB 模型）；
+    // 就绪前 macOS 用 Vision 兜底，就绪后新帧走 PP、旧帧增量重识别。
     #[cfg(target_os = "macos")]
     let ocr = ocr_vision::VisionOcr::ensure(&data_dir)?;
+    let ppocr: std::sync::Arc<std::sync::OnceLock<ocr_ppocr::PpOcr>> =
+        std::sync::Arc::new(std::sync::OnceLock::new());
+    write_ocr_status(&data_dir, false);
+    {
+        let cell = ppocr.clone();
+        let dir = data_dir.clone();
+        std::thread::spawn(move || match ocr_ppocr::PpOcr::ensure(&dir) {
+            Ok(pp) => {
+                let _ = cell.set(pp);
+                write_ocr_status(&dir, true);
+            }
+            Err(e) => warn!("PP-OCRv5 初始化失败（回退 Vision）: {e:#}"),
+        });
+    }
 
     // 默认参数：config.json 未配置时回退到环境变量，再回退到默认值
     let env_interval_ms = env_u64("SM_CAPTURE_INTERVAL_MS", 5000);
@@ -121,11 +138,34 @@ async fn main() -> Result<()> {
     let mut saved: u64 = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(cur_interval_ms));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 旧帧重识别：PP 就绪后每 3 秒补一帧，追平后空转（一次廉价查询）
+    let mut reocr_tick = tokio::time::interval(Duration::from_millis(3000));
+    reocr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
+            _ = reocr_tick.tick() => {
+                if let Some(pp) = ppocr.get() {
+                    if let Ok(Some((id, rel))) = store.next_reocr_frame(ocr_ppocr::ENGINE_NAME) {
+                        match pp.recognize(&store.abs_path(&rel)) {
+                            Ok(text) if !text.is_empty() => {
+                                if store.set_ocr_text(id, &text, ocr_ppocr::ENGINE_NAME).is_ok() {
+                                    let left = store.reocr_pending_count(ocr_ppocr::ENGINE_NAME).unwrap_or(0);
+                                    info!(id, chars = text.chars().count(), left, "旧帧重识别完成");
+                                }
+                            }
+                            // 无文字也标记引擎，避免同一帧被反复重试
+                            Ok(_) => { let _ = store.set_ocr_engine(id, ocr_ppocr::ENGINE_NAME); }
+                            Err(e) => {
+                                warn!(id, "旧帧重识别失败: {e:#}");
+                                let _ = store.set_ocr_engine(id, "failed");
+                            }
+                        }
+                    }
+                }
+            }
             _ = tick.tick() => {
                 rules.refresh();
                 // 间隔/阈值热生效（500ms 下限防误配置把机器打满）
@@ -143,11 +183,19 @@ async fn main() -> Result<()> {
                 match capture_once(&store, &mut deduper, &rules) {
                     Ok(Some(id)) => {
                         saved += 1;
-                        // OCR 补写（macOS Vision；失败不影响帧记录）
+                        // OCR 补写：PP-OCRv5 优先，未就绪/失败时回退 Vision（macOS）
+                        let pp_done = match ppocr.get() {
+                            Some(pp) => run_ppocr(&store, pp, id),
+                            None => false,
+                        };
                         #[cfg(target_os = "macos")]
-                        if let Some(ocr) = ocr.as_ref() {
-                            run_ocr(&store, ocr, id);
+                        if !pp_done {
+                            if let Some(ocr) = ocr.as_ref() {
+                                run_ocr(&store, ocr, id);
+                            }
                         }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = pp_done;
                         info!(id, saved, "已记录一帧");
                         if max_frames > 0 && saved >= max_frames {
                             info!("达到 SM_MAX_FRAMES={max_frames}，冒烟测试结束");
@@ -174,15 +222,47 @@ fn run_ocr(store: &store::Store, ocr: &ocr_vision::VisionOcr, id: i64) {
     let Ok(Some(rel)) = store.file_path_of(id) else { return };
     match ocr.recognize(&store.abs_path(&rel)) {
         Ok(text) if !text.is_empty() => {
-            if let Err(e) = store.set_ocr_text(id, &text) {
+            if let Err(e) = store.set_ocr_text(id, &text, "vision") {
                 warn!(id, "写入 OCR 文本失败: {e:#}");
             } else {
-                info!(id, chars = text.chars().count(), "OCR 完成");
+                info!(id, chars = text.chars().count(), "OCR 完成（Vision 兜底）");
             }
         }
         Ok(_) => {}
         Err(e) => warn!(id, "OCR 失败: {e:#}"),
     }
+}
+
+/// PP-OCRv5 识别一帧；返回 true 表示已处理（含空结果），false 让调用方回退 Vision。
+fn run_ppocr(store: &store::Store, pp: &ocr_ppocr::PpOcr, id: i64) -> bool {
+    let Ok(Some(rel)) = store.file_path_of(id) else { return false };
+    match pp.recognize(&store.abs_path(&rel)) {
+        Ok(text) if !text.is_empty() => {
+            if let Err(e) = store.set_ocr_text(id, &text, ocr_ppocr::ENGINE_NAME) {
+                warn!(id, "写入 OCR 文本失败: {e:#}");
+            } else {
+                info!(id, chars = text.chars().count(), "OCR 完成（PP-OCRv5）");
+            }
+            true
+        }
+        Ok(_) => {
+            let _ = store.set_ocr_engine(id, ocr_ppocr::ENGINE_NAME);
+            true
+        }
+        Err(e) => {
+            warn!(id, "PP-OCR 识别失败，回退 Vision: {e:#}");
+            false
+        }
+    }
+}
+
+/// OCR 引擎状态落盘（壳进程读取展示；ready = PP-OCRv5 已就绪）。
+fn write_ocr_status(data_dir: &std::path::Path, ready: bool) {
+    let backend = if ready { ocr_ppocr::ENGINE_NAME } else { "vision" };
+    let _ = std::fs::write(
+        data_dir.join("ocr.status"),
+        format!(r#"{{"backend":"{backend}","ready":{ready}}}"#),
+    );
 }
 
 /// 单次采集：返回 Some(row_id) 表示新记录了一帧。
