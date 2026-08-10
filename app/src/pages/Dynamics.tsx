@@ -272,7 +272,7 @@ export default function Dynamics({
         </div>
 
         <div className="dy-setting">
-          <span className="dy-setting-label" title="开着应用时，每 3 分钟自动把新产生的时间段归纳成事件卡片，无需手动操作">自动归纳</span>
+          <span className="dy-setting-label">自动归纳</span>
           <label className="sw sw-sm">
             <input
               type="checkbox"
@@ -284,6 +284,9 @@ export default function Dynamics({
             />
             <i />
           </label>
+          <span className="dy-setting-hint">
+            {autoOn ? "每 3 分钟自动把新时间段归纳成卡片" : "已关闭：仅手动补全/重建时归纳"}
+          </span>
         </div>
         <div className="dy-setting">
           <span className="dy-setting-label">时间窗</span>
