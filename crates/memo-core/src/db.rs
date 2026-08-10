@@ -19,7 +19,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -228,6 +228,39 @@ fn migrate(conn: &Connection) -> Result<()> {
             categories      TEXT,
             created_at      INTEGER
         );
+        "#,
+    )?;
+
+    // v9：AI 对话持久化（对齐安卓 ai_conversations / ai_messages_full）。
+    // 桌面端做简化版：会话元数据 + 全量转写稿 + 压缩摘要，
+    // 不做安卓的 raw/full 双表（那是为跨轮工具协议原样重放，桌面暂不需要）。
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS ai_conversations (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            title             TEXT NOT NULL DEFAULT '',
+            provider_id       TEXT,
+            model             TEXT,
+            summary           TEXT,
+            summary_tokens    INTEGER NOT NULL DEFAULT 0,
+            compaction_count  INTEGER NOT NULL DEFAULT 0,
+            created_at        INTEGER NOT NULL,
+            updated_at        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_conv_updated
+            ON ai_conversations(updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS ai_messages (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL REFERENCES ai_conversations(id),
+            role            TEXT NOT NULL,
+            content         TEXT NOT NULL,
+            -- 工具活动与证据引用的原始结构（UI 重放用）
+            parts_json      TEXT,
+            created_at      INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_msg_conv
+            ON ai_messages(conversation_id, id);
         "#,
     )?;
 

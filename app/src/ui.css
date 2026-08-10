@@ -2009,3 +2009,33 @@ body.ob-noselect, body.ob-noselect * {
   justify-content: center;
 }
 .hm-card-meta > span:last-child { white-space: nowrap; }
+
+/* AI 会话列表 */
+.ai-conv-menu { min-width: 260px; max-height: 380px; overflow-y: auto; }
+.ai-conv-menu .hm-item { padding: 0; }
+.ai-conv-open {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 8px 10px;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+}
+.ai-conv-del {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 12px;
+  opacity: 0;
+}
+.hm-item:hover .ai-conv-del { opacity: 1; }
+.ai-conv-del:hover { color: #c0392b; }

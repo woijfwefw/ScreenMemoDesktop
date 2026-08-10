@@ -1480,6 +1480,167 @@ fn save_app_settings(app_id: String, settings: AppSettings) -> Result<(), String
     write_config_map(m)
 }
 
+// ---------------- AI 对话持久化（对齐安卓 ai_conversations / ai_messages） ----------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Conversation {
+    id: i64,
+    title: String,
+    model: Option<String>,
+    updated_at: i64,
+    message_count: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatMessage {
+    #[serde(default)]
+    id: i64,
+    role: String,
+    content: String,
+    /// 工具活动/证据引用等结构化片段（原样存回，UI 重放用）
+    #[serde(default)]
+    parts_json: Option<String>,
+    #[serde(default)]
+    created_at: i64,
+}
+
+#[tauri::command]
+fn list_conversations() -> Result<Vec<Conversation>, String> {
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.id, c.title, c.model, c.updated_at,
+                    (SELECT count(*) FROM ai_messages m WHERE m.conversation_id = c.id)
+             FROM ai_conversations c ORDER BY c.updated_at DESC LIMIT 100",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Conversation {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                model: r.get(2)?,
+                updated_at: r.get(3)?,
+                message_count: r.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+#[tauri::command]
+fn create_conversation(title: Option<String>, model: Option<String>) -> Result<i64, String> {
+    let now = chrono::Local::now().timestamp_millis();
+    let conn = open_db()?;
+    conn.execute(
+        "INSERT INTO ai_conversations (title, model, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?3)",
+        rusqlite::params![title.unwrap_or_default(), model, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
+}
+
+#[tauri::command]
+fn load_messages(conversation_id: i64) -> Result<Vec<ChatMessage>, String> {
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, role, content, parts_json, created_at FROM ai_messages
+             WHERE conversation_id = ?1 ORDER BY id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([conversation_id], |r| {
+            Ok(ChatMessage {
+                id: r.get(0)?,
+                role: r.get(1)?,
+                content: r.get(2)?,
+                parts_json: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+/// 整会话覆盖写（对齐安卓 saveChatHistoryByCid：事务内 delete + 批量插入，
+/// 避免流式过程中反复增量写导致的半截状态）。
+#[tauri::command]
+fn save_messages(conversation_id: i64, messages: Vec<ChatMessage>) -> Result<(), String> {
+    let now = chrono::Local::now().timestamp_millis();
+    let mut conn = open_db()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM ai_messages WHERE conversation_id = ?1", [conversation_id])
+        .map_err(|e| e.to_string())?;
+    for (i, m) in messages.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO ai_messages (conversation_id, role, content, parts_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                conversation_id,
+                m.role,
+                m.content,
+                m.parts_json,
+                if m.created_at > 0 { m.created_at } else { now + i as i64 }
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    // 首条用户消息截断 30 字当标题（安卓同款；已有标题不覆盖）
+    let title: String = tx
+        .query_row(
+            "SELECT title FROM ai_conversations WHERE id = ?1",
+            [conversation_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    if title.trim().is_empty() {
+        if let Some(first) = messages.iter().find(|m| m.role == "user") {
+            let auto: String = first.content.chars().take(30).collect();
+            tx.execute(
+                "UPDATE ai_conversations SET title = ?2 WHERE id = ?1",
+                rusqlite::params![conversation_id, auto],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.execute(
+        "UPDATE ai_conversations SET updated_at = ?2 WHERE id = ?1",
+        rusqlite::params![conversation_id, now],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn rename_conversation(conversation_id: i64, title: String) -> Result<(), String> {
+    let conn = open_db()?;
+    conn.execute(
+        "UPDATE ai_conversations SET title = ?2, updated_at = ?3 WHERE id = ?1",
+        rusqlite::params![conversation_id, title, chrono::Local::now().timestamp_millis()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_conversation(conversation_id: i64) -> Result<(), String> {
+    let conn = open_db()?;
+    conn.execute("DELETE FROM ai_messages WHERE conversation_id = ?1", [conversation_id])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM ai_conversations WHERE id = ?1", [conversation_id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // ---------------- 收藏（星标 + 备注，备注纳入全文检索） ----------------
 
 #[tauri::command]
@@ -1572,6 +1733,12 @@ pub fn run() {
             ocr_model,
             reset_day_segments,
             delete_segment,
+            list_conversations,
+            create_conversation,
+            load_messages,
+            save_messages,
+            rename_conversation,
+            delete_conversation,
             cli_agent::detect_cli_agents,
             cli_agent::verify_cli_agent,
             cli_agent::cli_run,

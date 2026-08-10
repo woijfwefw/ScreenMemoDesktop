@@ -31,6 +31,39 @@ import {
 
 const saveSettings = (s: AiSettings) => invoke("save_ai_settings", { settings: s }).catch(() => {});
 
+type Conversation = { id: number; title: string; model: string | null; updatedAt: number; messageCount: number };
+type StoredMessage = { id: number; role: string; content: string; partsJson: string | null; createdAt: number };
+
+/** 落库：正文用于重放，工具活动等结构化片段原样存 parts_json */
+function toStored(m: any): Omit<StoredMessage, "id"> {
+  const text = (m.parts ?? [])
+    .filter((p: any) => p.type === "text")
+    .map((p: any) => p.text)
+    .join("");
+  const others = (m.parts ?? []).filter((p: any) => p.type !== "text");
+  return {
+    role: m.role,
+    content: text,
+    partsJson: others.length > 0 ? JSON.stringify(others) : null,
+    createdAt: 0,
+  };
+}
+
+/** 从库里还原成 useChat 的消息结构 */
+function toUiMessage(r: StoredMessage): any {
+  let extra: any[] = [];
+  try {
+    extra = r.partsJson ? JSON.parse(r.partsJson) : [];
+  } catch {
+    extra = [];
+  }
+  return {
+    id: `db_${r.id}`,
+    role: r.role,
+    parts: [...(r.content ? [{ type: "text", text: r.content }] : []), ...extra],
+  };
+}
+
 /* ---------------- 模型选择（按提供商拉取列表，可手动输入） ---------------- */
 
 export function ModelSelect({
@@ -537,9 +570,55 @@ function ChatView({
 
   const { messages, sendMessage, stop, status, error, clearError, setMessages } = useChat({ transport });
   const [input, setInput] = useState("");
+  const [convId, setConvId] = useState<number | null>(null);
+  const [convs, setConvs] = useState<Conversation[]>([]);
+  const [showList, setShowList] = useState(false);
+  const restoredRef = useRef(false);
   const busy = status === "submitted" || status === "streaming";
   const listRef = useRef<HTMLDivElement>(null);
   const chatCtx = resolveContext(settings, "chat");
+
+  const reloadConvs = useCallback(
+    () => invoke<Conversation[]>("list_conversations").then(setConvs).catch(() => {}),
+    [],
+  );
+
+  // 启动时恢复最近一次会话（对齐安卓的 chat_active_cid 语义）
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    (async () => {
+      const list = await invoke<Conversation[]>("list_conversations").catch(() => [] as Conversation[]);
+      setConvs(list);
+      const lastId = Number(localStorage.getItem("sm_chat_cid") || 0);
+      const target = list.find((c) => c.id === lastId) ?? list[0];
+      if (!target) return;
+      setConvId(target.id);
+      const rows = await invoke<StoredMessage[]>("load_messages", { conversationId: target.id }).catch(
+        () => [] as StoredMessage[],
+      );
+      if (rows.length > 0) setMessages(rows.map(toUiMessage));
+    })();
+  }, [setMessages]);
+
+  // 消息变化后落库（流式结束时才写，避免半截状态；整会话覆盖写）
+  useEffect(() => {
+    if (busy || messages.length === 0) return;
+    (async () => {
+      let id = convId;
+      if (id == null) {
+        id = await invoke<number>("create_conversation", { title: null, model: chatCtx?.model ?? null }).catch(
+          () => null,
+        );
+        if (id == null) return;
+        setConvId(id);
+        localStorage.setItem("sm_chat_cid", String(id));
+      }
+      await invoke("save_messages", { conversationId: id, messages: messages.map(toStored) }).catch(() => {});
+      void reloadConvs();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy, messages.length]);
 
   // 流式输出时贴底滚动（用户上翻超过一屏就不打扰）
   useEffect(() => {
@@ -564,11 +643,61 @@ function ChatView({
         <span className="ai-head-model" title={`${chatCtx?.entry.name ?? ""} · ${chatCtx?.model ?? ""}`}>
           {chatCtx?.entry.name} · {chatCtx?.model}
         </span>
-        {messages.length > 0 && (
-          <button className="link-quiet" style={{ margin: 0 }} onClick={() => setMessages([])}>
-            清空对话
+        <div className="hm-dd">
+          <button className={`hm-pill${showList ? " open" : ""}`} onClick={() => setShowList((v) => !v)}>
+            会话{convs.length > 0 ? `（${convs.length}）` : ""}
+            <span className="hm-caret">▾</span>
           </button>
-        )}
+          {showList && (
+            <div className="hm-menu hm-menu-right ai-conv-menu">
+              <button
+                className="hm-item hm-click"
+                onClick={() => {
+                  setShowList(false);
+                  setConvId(null);
+                  setMessages([]);
+                  localStorage.removeItem("sm_chat_cid");
+                }}
+              >
+                ＋ 新建对话
+              </button>
+              {convs.map((c) => (
+                <div className={`hm-item hm-click${c.id === convId ? " on" : ""}`} key={c.id}>
+                  <button
+                    className="ai-conv-open"
+                    onClick={async () => {
+                      setShowList(false);
+                      setConvId(c.id);
+                      localStorage.setItem("sm_chat_cid", String(c.id));
+                      const rows = await invoke<StoredMessage[]>("load_messages", {
+                        conversationId: c.id,
+                      }).catch(() => [] as StoredMessage[]);
+                      setMessages(rows.map(toUiMessage));
+                    }}
+                  >
+                    <span className="hm-item-name">{c.title || "未命名对话"}</span>
+                    <span className="hm-count">{c.messageCount}</span>
+                  </button>
+                  <button
+                    className="ai-conv-del"
+                    title="删除对话"
+                    onClick={async () => {
+                      await invoke("delete_conversation", { conversationId: c.id }).catch(() => {});
+                      if (c.id === convId) {
+                        setConvId(null);
+                        setMessages([]);
+                        localStorage.removeItem("sm_chat_cid");
+                      }
+                      void reloadConvs();
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
         <button className="link-quiet" style={{ margin: 0 }} onClick={onReconfigure}>
           配置
         </button>
