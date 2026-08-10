@@ -782,7 +782,7 @@ fn ocr_status() -> Result<OcrStatus, String> {
     let target = status
         .as_ref()
         .and_then(|v| v["target"].as_str())
-        .unwrap_or("ppocr-v5-best")
+        .unwrap_or("ppocr-v6-small")
         .to_string();
     let pending_reocr = open_db()?
         .query_row(
@@ -797,8 +797,52 @@ fn ocr_status() -> Result<OcrStatus, String> {
 
 // ---------------- 动态（AI 事件归纳）：窗口规划 / 结果存取 ----------------
 
-const SEGMENT_DURATION_MS: i64 = 5 * 60 * 1000; // 对齐安卓端 segment_duration_sec 默认 300s
-const SEGMENT_SAMPLE_INTERVAL_MS: i64 = 20 * 1000; // 采样间隔默认 20s
+/// 动态归纳参数（config.json 可调，对齐安卓端 user_settings 的
+/// segment_duration_sec=300 / segment_sample_interval_sec=20 默认值）。
+fn segment_params() -> (i64, i64) {
+    let m = read_config_map();
+    let duration_s = m
+        .get("segment_duration_sec")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(300)
+        .clamp(60, 3600);
+    let interval_s = m
+        .get("segment_sample_interval_sec")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20)
+        .clamp(5, 120);
+    (duration_s as i64 * 1000, interval_s as i64 * 1000)
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct DynamicsSettings {
+    segment_duration_sec: Option<u64>,
+    segment_sample_interval_sec: Option<u64>,
+}
+
+#[tauri::command]
+fn dynamics_settings() -> DynamicsSettings {
+    let m = read_config_map();
+    DynamicsSettings {
+        segment_duration_sec: m.get("segment_duration_sec").and_then(|v| v.as_u64()),
+        segment_sample_interval_sec: m.get("segment_sample_interval_sec").and_then(|v| v.as_u64()),
+    }
+}
+
+#[tauri::command]
+fn save_dynamics_settings(settings: DynamicsSettings) -> Result<(), String> {
+    let mut m = read_config_map();
+    match settings.segment_duration_sec {
+        Some(v) => { m.insert("segment_duration_sec".into(), v.clamp(60, 3600).into()); }
+        None => { m.remove("segment_duration_sec"); }
+    }
+    match settings.segment_sample_interval_sec {
+        Some(v) => { m.insert("segment_sample_interval_sec".into(), v.clamp(5, 120).into()); }
+        None => { m.remove("segment_sample_interval_sec"); }
+    }
+    write_config_map(m)
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -839,6 +883,7 @@ fn local_day_range(day: &str) -> Result<(i64, i64), String> {
 #[tauri::command]
 fn plan_segments(day: String) -> Result<u32, String> {
     let (day_start, day_end) = local_day_range(&day)?;
+    let (duration_ms, sample_interval_ms) = segment_params();
     let now_ms = chrono::Local::now().timestamp_millis();
     let conn = open_db()?;
 
@@ -879,7 +924,7 @@ fn plan_segments(day: String) -> Result<u32, String> {
             continue;
         }
         let win_start = anchor_at;
-        let win_end = win_start + SEGMENT_DURATION_MS;
+        let win_end = win_start + duration_ms;
         if win_end > now_ms {
             break; // 未来窗口不生成（窗口还没走完）
         }
@@ -904,10 +949,10 @@ fn plan_segments(day: String) -> Result<u32, String> {
             .map_err(|e| e.to_string())?;
 
         // 采样：每个 slot 取距目标时刻最近的一帧（同一帧不重复）
-        let slots = (SEGMENT_DURATION_MS / SEGMENT_SAMPLE_INTERVAL_MS).max(1);
+        let slots = (duration_ms / sample_interval_ms).max(1);
         let mut picked: Vec<i64> = Vec::new();
         for i in 0..slots {
-            let target = win_start + i * SEGMENT_SAMPLE_INTERVAL_MS;
+            let target = win_start + i * sample_interval_ms;
             if let Some((sid, _)) = in_window
                 .iter()
                 .min_by_key(|(_, t)| (t - target).abs())
@@ -1300,7 +1345,9 @@ pub fn run() {
             quality_settings,
             save_quality_settings,
             list_app_settings,
-            save_app_settings
+            save_app_settings,
+            dynamics_settings,
+            save_dynamics_settings
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

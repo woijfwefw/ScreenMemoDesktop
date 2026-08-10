@@ -10,7 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { generateObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
-import { buildModel, type AiSettings } from "./provider";
+import { buildModel, isConfigured, type AiSettings } from "./provider";
 
 /** 单事件送模型的图片硬上限（对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
@@ -90,6 +90,45 @@ function normalizeRefs(structured: SegmentStructured, samples: FrameRow[]): Segm
     ...structured,
     key_actions: structured.key_actions.map((a) => ({ ...a, ref_image: byIndex(a.ref_image) })),
   };
+}
+
+/* ---------------- 自动归纳（对齐安卓端"实时增量"路径的桌面版） ---------------- */
+
+// 模块级互斥：自动归纳与手动生成共用，避免同一窗口被并发归纳
+let autoBusy = false;
+export const isAutoRunning = () => autoBusy;
+
+/**
+ * 自动补全某天的动态：规划窗口 → 逐个归纳 pending（不碰 failed，失败留给手动重试）。
+ * AI 未配置或已有归纳在跑时静默返回。
+ */
+export async function autoRunDay(
+  day: string,
+  appName: (id: string | null) => string,
+  onProgress?: (done: number, total: number) => void,
+): Promise<void> {
+  if (autoBusy) return;
+  const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
+  if (!settings || !isConfigured(settings)) return;
+  autoBusy = true;
+  try {
+    await invoke("plan_segments", { day }).catch(() => {});
+    const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
+    const pending = rows.filter((s) => s.status === "pending").sort((a, b) => a.startTime - b.startTime);
+    let done = 0;
+    for (const seg of pending) {
+      try {
+        await runSegment(settings, seg, appName);
+      } catch {
+        /* 已被 mark_segment_failed 记录 */
+      }
+      done += 1;
+      onProgress?.(done, pending.length);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  } finally {
+    autoBusy = false;
+  }
 }
 
 /** 跑一个窗口的归纳并落库。抛错前会先 mark_segment_failed。 */

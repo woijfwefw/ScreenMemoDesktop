@@ -232,8 +232,8 @@ export default function Settings({
             <div className="st-row-title">目标大小</div>
             <div className="st-row-desc">
               {quality?.useTargetSize
-                ? "已开启：每帧自动压到目标大小以内（质量二分，强制 JPEG）"
-                : "限制每帧文件大小，长期录制最省磁盘；改动即时生效"}
+                ? "已开启：每帧自动压到目标大小以内（WebP 质量二分）"
+                : "关闭时按下方格式保存原图；开启后限制每帧文件大小，长期录制最省磁盘"}
             </div>
           </div>
           <label className="sw">
@@ -268,14 +268,17 @@ export default function Settings({
           <div className="st-row">
             <div className="st-row-main">
               <div className="st-row-title">图片格式</div>
-              <div className="st-row-desc">JPEG（推荐）体积小；PNG 无损但占用大</div>
+              <div className="st-row-desc">
+                默认 WebP 无损：原图画质，体积约为 PNG 的一半；JPEG 更小但有损
+              </div>
             </div>
             <select
               className="st-select"
-              value={quality?.imageFormat ?? "jpeg"}
+              value={quality?.imageFormat ?? "webp"}
               onChange={(e) => saveQuality({ imageFormat: e.target.value })}
             >
-              <option value="jpeg">JPEG</option>
+              <option value="webp">WebP（无损原图，推荐）</option>
+              <option value="jpeg">JPEG（有损）</option>
               <option value="png">PNG（无损）</option>
             </select>
           </div>

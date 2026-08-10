@@ -161,7 +161,9 @@ impl Store {
 }
 
 /// 按编码设置产出字节流与扩展名。
-/// 开启目标大小时强制走 JPEG（与安卓端"目标大小强制有损格式"同语义——PNG 无质量参数）。
+/// - 未开目标大小：WebP 默认走**无损原图**（体积约 PNG 一半），JPEG/PNG 按设置；
+/// - 开目标大小：强制有损（WebP 质量二分，压缩率优于 JPEG），
+///   与安卓端"目标大小强制有损格式"同语义。
 fn encode_frame(
     rgb: &image::RgbImage,
     encode: &crate::config::EffectiveEncode,
@@ -169,9 +171,10 @@ fn encode_frame(
     use crate::config::ImageFormat;
     if encode.use_target_size {
         let bytes = compress_to_target(rgb, encode.target_size_kb as usize * 1024)?;
-        return Ok((bytes, "jpg"));
+        return Ok((bytes, "webp"));
     }
     match encode.format {
+        ImageFormat::Webp => Ok((encode_webp_lossless(rgb)?, "webp")),
         ImageFormat::Png => {
             let mut bytes = Vec::new();
             rgb.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
@@ -190,7 +193,17 @@ fn encode_jpeg(rgb: &image::RgbImage, quality: u8) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// 目标大小压缩：质量二分（对齐安卓端 compressToTargetSize——12 轮，
+fn encode_webp_lossless(rgb: &image::RgbImage) -> Result<Vec<u8>> {
+    let enc = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
+    Ok(enc.encode_lossless().to_vec())
+}
+
+fn encode_webp_lossy(rgb: &image::RgbImage, quality: u8) -> Result<Vec<u8>> {
+    let enc = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
+    Ok(enc.encode(quality as f32).to_vec())
+}
+
+/// 目标大小压缩：WebP 质量二分（算法对齐安卓端 compressToTargetSize——12 轮，
 /// 记录「不超标里最大的」与「超标里最小的」，优先返回前者）。
 fn compress_to_target(rgb: &image::RgbImage, target_bytes: usize) -> Result<Vec<u8>> {
     let (mut lo, mut hi) = (1u8, 100u8);
@@ -201,7 +214,7 @@ fn compress_to_target(rgb: &image::RgbImage, target_bytes: usize) -> Result<Vec<
             break;
         }
         let q = lo + (hi - lo) / 2;
-        let bytes = encode_jpeg(rgb, q)?;
+        let bytes = encode_webp_lossy(rgb, q)?;
         if bytes.len() <= target_bytes {
             best_under = Some(bytes);
             lo = q + 1; // 还能再提质量
@@ -232,8 +245,8 @@ mod tests {
         let target = 60 * 1024;
         let bytes = compress_to_target(&img, target)?;
         assert!(bytes.len() <= target, "压缩结果 {} 超过目标 {target}", bytes.len());
-        // 目标大到质量 100 也达标时，应直接给最高质量
-        let q100 = encode_jpeg(&img, 100)?;
+        // 目标大到质量 100 也达标时，应直接给最高质量（二分与压缩同为 WebP）
+        let q100 = encode_webp_lossy(&img, 100)?;
         let roomy = compress_to_target(&img, q100.len() + 1024)?;
         assert_eq!(roomy.len(), q100.len());
         Ok(())

@@ -1719,3 +1719,11 @@ body.ob-noselect, body.ob-noselect * {
 .ap-danger { border-top: 1px dashed var(--border); margin-top: 6px; padding-top: 12px; }
 .ap-btn-danger { color: #c0392b; border-color: color-mix(in srgb, #c0392b 40%, transparent); }
 .ap-btn-danger:hover { background: color-mix(in srgb, #c0392b 8%, transparent); }
+
+/* 真实图标不加底色（字母兜底才需要色块） */
+.hm-appicon:has(img) { background: transparent; color: transparent; }
+
+/* 动态设置弹层 */
+.dy-config { padding: 12px 14px; width: 260px; }
+.dy-config-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; font-size: 13px; }
+.dy-config-note { font-size: 11.5px; color: var(--text-muted); margin: 2px 0 8px; }

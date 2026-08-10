@@ -70,7 +70,10 @@ cargo run -p memo-engine
 - [x] 首次启动引导（胶片时间线贯穿五步：隐私 / 搜索演示 / 权限 / 起点）
 - [x] 应用图标与品牌视觉（logo 母题：内容条 / 像素星 / 时间刻度尺）
 - [x] macOS 采集链路：定时截屏 → pHash 去重 → PP-OCRv5 OCR → 入库（引擎独立进程，UI 可启停）
-- [x] OCR 换代：PP-OCRv5 mobile ONNX 进程内推理（oar-ocr/ort，中文识别质量远超系统 Vision，Vision 降级为就绪前兜底；旧帧自动增量重识别）
+- [x] OCR 换代：PP-OCRv6 small ONNX 进程内推理（oar-ocr/ort；矩阵实验证明 v6 修复 v5 全系的 UI 小字掉字，单帧 6.5s，轻量档 v6 tiny 1.6s；Vision 降级为就绪前兜底，旧帧自动增量重识别）
+- [x] 截图默认 WebP（未开目标大小=无损原图，体积约 PNG 一半；目标大小=WebP 质量二分）
+- [x] 前台应用检测修复（activeApplication 实时字典替代 frontmostApplication 的启动时快照）
+- [x] 动态设置（时间窗长度/采样间隔可调 + 自动归纳开关，应用开着即自动补全当天事件卡片）
 - [x] 时间线与搜索主界面（侧边栏网格档案、⌘K 全文检索、滚动增量加载）
 - [x] 收藏（星标 + 备注，备注纳入全文检索）
 - [x] 动态（AI 看图归纳事件卡片：5 分钟窗口 / 20 秒采样 / 三小节总结，对齐安卓端约定）

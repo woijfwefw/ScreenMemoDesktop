@@ -21,14 +21,15 @@ use tracing::info;
 
 /// OCR 模型档位。
 ///
-/// 实测（M 系 MacBook Air，release）：server 全套单帧 ~25s 不可用；掉字根因在
-/// 识别（rec）阶段而非检测（det）——mobile det @1920 已能找全文本行。
-/// 故最高精度档 = mobile det（快）+ server rec（精度 90.1%），单帧秒级。
+/// 2026-08-10 矩阵实验结论（examples/ocr_probe.rs，M 系 MacBook Air release）：
+/// v5 系（mobile/server rec，各 unclip/box_thresh 组合）在 Retina UI 小字上
+/// 存在系统性掉字，调参无效；**PP-OCRv6 全系修复全部掉字探针**。
+/// 实测单帧：v6 small 6.5s / v6 tiny 1.6s / v6 medium 26s（过慢弃用）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModelTier {
-    /// 最高精度（默认）：mobile det + server rec（85MB）
+    /// 最高精度（默认）：PP-OCRv6 small（det 9.9MB + rec 21MB）
     Best,
-    /// 轻量：全 mobile（det 4.6MB + rec 15.8MB）
+    /// 轻量：PP-OCRv6 tiny（det 1.7MB + rec 4.5MB，约快 4 倍）
     Mobile,
 }
 
@@ -43,19 +44,29 @@ impl ModelTier {
     /// 标注在 screenshots.ocr_engine 上的引擎名（换档位会触发旧帧增量重识别）。
     pub fn engine_name(self) -> &'static str {
         match self {
-            Self::Best => "ppocr-v5-best",
-            Self::Mobile => "ppocr-v5-mobile",
+            Self::Best => "ppocr-v6-small",
+            Self::Mobile => "ppocr-v6-tiny",
         }
     }
 
     fn det_model(self) -> &'static str {
-        "pp-ocrv5_mobile_det.onnx"
+        match self {
+            Self::Best => "pp-ocrv6_small_det.onnx",
+            Self::Mobile => "pp-ocrv6_tiny_det.onnx",
+        }
     }
 
     fn rec_model(self) -> &'static str {
         match self {
-            Self::Best => "pp-ocrv5_server_rec.onnx",
-            Self::Mobile => "pp-ocrv5_mobile_rec.onnx",
+            Self::Best => "pp-ocrv6_small_rec.onnx",
+            Self::Mobile => "pp-ocrv6_tiny_rec.onnx",
+        }
+    }
+
+    fn dict(self) -> &'static str {
+        match self {
+            Self::Best => "ppocrv6_dict.txt",
+            Self::Mobile => "ppocrv6_tiny_dict.txt",
         }
     }
 }
@@ -75,7 +86,7 @@ impl PpOcr {
         // 模型缓存进数据目录，跟随用户数据一起迁移/清理
         std::env::set_var("OAR_HOME", data_dir.join("models"));
         let started = std::time::Instant::now();
-        let inner = OAROCRBuilder::new(tier.det_model(), tier.rec_model(), "ppocrv5_dict.txt")
+        let inner = OAROCRBuilder::new(tier.det_model(), tier.rec_model(), tier.dict())
             // 线程上限 4：server rec 需要吞吐，但仍给前台应用留余量
             .ort_session(OrtSessionConfig {
                 intra_threads: Some(4),

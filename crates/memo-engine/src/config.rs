@@ -28,6 +28,8 @@ pub struct EncodeSettings {
 #[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageFormat {
+    /// 默认：未开目标大小时无损原图（体积约 PNG 一半），开目标大小时有损二分
+    Webp,
     Jpeg,
     Png,
 }
@@ -161,7 +163,7 @@ impl CaptureRules {
     pub fn encode_for(&self, app_id: Option<&str>) -> EffectiveEncode {
         let g = &self.encode;
         let mut eff = EffectiveEncode {
-            format: g.image_format.unwrap_or(ImageFormat::Jpeg),
+            format: g.image_format.unwrap_or(ImageFormat::Webp),
             quality: g.image_quality.unwrap_or(82).clamp(1, 100),
             use_target_size: g.use_target_size.unwrap_or(false),
             target_size_kb: g.target_size_kb.unwrap_or(200).max(50),
