@@ -441,11 +441,18 @@ function TextWithEvidence({
   frames: Map<number, FrameRow>;
   onOpen: (f: FrameRow) => void;
 }) {
-  const parts = useMemo(() => text.split(/(\[frame:\s*[\d\s,]+\])/g), [text]);
+  // 容忍模型写出的各种变体：[frame: 12] / [frame:12,15] / 【frame: 12】/ 裸的 #12
+  const parts = useMemo(
+    () => text.split(/(\[frame:\s*[\d\s,]+\]|【frame:\s*[\d\s,]+】|(?:^|(?<=[\s，。；：)])）?)#\d{1,7}\b)/g),
+    [text],
+  );
   return (
     <>
       {parts.map((seg, i) => {
-        const m = seg.match(/^\[frame:\s*([\d\s,]+)\]$/);
+        const m =
+          seg.match(/^\[frame:\s*([\d\s,]+)\]$/) ??
+          seg.match(/^【frame:\s*([\d\s,]+)】$/) ??
+          seg.match(/^#(\d{1,7})$/);
         if (!m) {
           return seg ? (
             <div className="ai-md" key={i}>
@@ -465,11 +472,7 @@ function TextWithEvidence({
                 <button className="ai-evidence-chip" key={id} title={`查看帧 #${id}`} onClick={() => onOpen(f)}>
                   <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
                 </button>
-              ) : (
-                <span className="ai-evidence-miss" key={id}>
-                  #{id}
-                </span>
-              );
+              ) : null;
             })}
           </span>
         );

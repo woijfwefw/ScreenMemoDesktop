@@ -68,7 +68,11 @@ function flattenPrompt(prompt: any[]): string {
 }
 
 /** 检索与问题相关的屏幕记忆，拼成上下文块（CLI 无法调用我们的工具，只能预先喂） */
-async function buildMemoryContext(question: string, appName: (id: string | null) => string): Promise<string> {
+async function buildMemoryContext(
+  question: string,
+  appName: (id: string | null) => string,
+  onFrames?: (frames: FrameRow[]) => void,
+): Promise<string> {
   // 关键词：去掉常见疑问词，逐个检索取并集
   const stop = /^(我|的|了|吗|呢|什么|怎么|哪些|一下|帮我|请|今天|昨天|在|是|有|和|与)$/;
   const words = question
@@ -95,6 +99,9 @@ async function buildMemoryContext(question: string, appName: (id: string | null)
     rows.filter((_, i) => i % stride === 0).slice(0, 12).forEach((f) => seen.set(f.id, f));
   }
   const frames = [...seen.values()].sort((a, b) => b.capturedAt - a.capturedAt).slice(0, 24);
+  // 关键：交给 UI 缓存，否则回答里的 [frame: id] 找不到对应帧，
+  // 只能渲染成灰色的 #id 文本而不是可点的缩略图
+  onFrames?.(frames);
   if (frames.length === 0) return "（本地屏幕记忆里没有检索到相关记录）";
   return frames
     .map(
@@ -111,6 +118,7 @@ export function buildCliModel(
   entry: ProviderEntry,
   modelId: string,
   appName: (id: string | null) => string,
+  onFrames?: (frames: FrameRow[]) => void,
 ): LanguageModelV4 {
   const kind = cliKind(entry.provider);
   // baseUrl 字段在 CLI 提供商里复用为可执行文件路径
@@ -180,11 +188,16 @@ export function buildCliModel(
 
   const buildFullPrompt = async (prompt: any[]) => {
     const question = lastUserText(prompt);
-    const context = await buildMemoryContext(question, appName);
+    const context = await buildMemoryContext(question, appName, onFrames);
     return [
       "你是 ScreenMemo 的屏幕记忆助手。下面是从用户本机屏幕记录里检索到的相关片段（OCR 文本）。",
-      "请只依据这些片段回答；关键结论后面用 [frame: 帧id] 标注出处（id 必须来自片段，禁止编造）。",
-      "片段不足以回答时，如实说明并建议用户换个关键词。始终用简体中文回答。",
+      "请只依据这些片段回答。始终用简体中文回答。",
+      "",
+      "引用格式（重要）：关键结论后面必须写 [frame: 帧id] 标注出处，界面会把它渲染成可点击的截图。",
+      "  · 正确：完成了提供商配置 [frame: 438]；多个来源写 [frame: 438] [frame: 264]",
+      "  · 错误：写成 #438、（438）、frame 438 —— 这些都不会被识别成截图",
+      "  · id 必须来自下面片段里出现过的，禁止编造",
+      "片段不足以回答时，如实说明并建议用户换个关键词。",
       "",
       "=== 屏幕记忆片段 ===",
       context,

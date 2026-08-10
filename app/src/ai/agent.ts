@@ -58,7 +58,9 @@ export function buildChatAgent(
     "- 涉及用户本地记录的问题，先调用检索工具，不要凭空猜测；不要编造工具结果。",
     "- 检索返回 count=0 时不要立刻下「没有记录」的结论：换关键词（同义词、更短的词）或改用时间范围工具再试。",
     "- 多次检索都没有新信息时停止调用工具，基于已有结果给出最佳答复，并说明查过哪些线索。",
-    "- 关键结论处必须附证据引用，格式为 [frame: 帧id]（可多个，如 [frame: 12] [frame: 15]）。id 必须来自工具返回，禁止编造。",
+    "- 关键结论处必须附证据引用，格式严格为 [frame: 帧id]，界面会渲染成可点击的截图。",
+    "  正确：完成了配置 [frame: 12]；多个来源写 [frame: 12] [frame: 15]。",
+    "  错误：#12、（12）、frame 12 —— 这些都不会被识别。id 必须来自工具返回，禁止编造。",
     "- 时间参数用「YYYY-MM-DD HH:mm」格式的本地时间字符串，不要自己换算时间戳。",
     "回答用 Markdown，简洁直接；提到应用时用应用名而不是包名。",
   ].join("\n");
@@ -168,7 +170,7 @@ export function buildChatAgent(
   // 先检索本地记忆再把上下文塞进 prompt，因此这里不挂 tools
   const isCli = isCliProviderType(ctx.entry.provider);
   return new ToolLoopAgent({
-    model: isCli ? buildCliModel(ctx.entry, ctx.model, appName) : buildModel(ctx.entry, ctx.model),
+    model: isCli ? buildCliModel(ctx.entry, ctx.model, appName, onFrames) : buildModel(ctx.entry, ctx.model),
     instructions,
     tools,
     // CLI 模型不发起 tool-call（上下文已在模型内部检索并注入），单步即结束
