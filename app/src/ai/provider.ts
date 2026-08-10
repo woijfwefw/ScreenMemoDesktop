@@ -12,14 +12,48 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
 
-export type AiSettings = {
+/** 命名的提供商配置（对齐安卓 ai_providers） */
+export type ProviderEntry = {
+  id: string;
+  name: string;
   provider: string;
   apiKey: string;
   baseUrl: string;
-  model: string;
-  /** 动态归纳用的视觉模型；空 = 跟随 model（对齐安卓 ai_contexts 设计） */
-  segmentsModel: string;
 };
+
+/** 某个用途绑定的提供商与模型（对齐安卓 ai_contexts；key: "chat" | "segments"） */
+export type ContextSel = { providerId: string; model: string };
+
+export type AiSettings = {
+  providers: ProviderEntry[];
+  contexts: Record<string, ContextSel>;
+};
+
+export const emptySettings = (): AiSettings => ({ providers: [], contexts: {} });
+
+/** 解析某用途生效的（提供商, 模型）；providerId 失配时回退第一个提供商。 */
+export function resolveContext(
+  s: AiSettings,
+  ctx: "chat" | "segments",
+): { entry: ProviderEntry; model: string } | null {
+  const sel = s.contexts[ctx];
+  const entry = s.providers.find((p) => p.id === sel?.providerId) ?? s.providers[0];
+  if (!entry) return null;
+  // segments 未单独选模型时跟随 chat
+  const model = sel?.model?.trim() || (ctx === "segments" ? s.contexts["chat"]?.model?.trim() : "") || "";
+  return { entry, model };
+}
+
+export function entryReady(entry: ProviderEntry): boolean {
+  const preset = presetOf(entry.provider);
+  if (preset.needsKey && !entry.apiKey.trim()) return false;
+  return !!(entry.baseUrl.trim() || preset.baseUrl);
+}
+
+export function isContextConfigured(s: AiSettings, ctx: "chat" | "segments"): boolean {
+  const r = resolveContext(s, ctx);
+  return !!r && !!r.model && entryReady(r.entry);
+}
 
 export type ProviderPreset = {
   id: string;
@@ -93,22 +127,18 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
 export const presetOf = (id: string): ProviderPreset =>
   PROVIDER_PRESETS.find((p) => p.id === id) ?? PROVIDER_PRESETS[PROVIDER_PRESETS.length - 1];
 
+/** 兼容旧调用：整体可用 = 对话上下文可用。 */
 export function isConfigured(s: AiSettings): boolean {
-  if (!s.model.trim()) return false;
-  const preset = presetOf(s.provider);
-  if (preset.needsKey && !s.apiKey.trim()) return false;
-  if (!(s.baseUrl.trim() || preset.baseUrl)) return false;
-  return true;
+  return isContextConfigured(s, "chat");
 }
 
-/** 按设置构建一个 LanguageModel；modelOverride 用于动态归纳等独立上下文。 */
-export function buildModel(s: AiSettings, modelOverride?: string): LanguageModel {
-  const modelId = (modelOverride ?? s.model).trim();
-  const baseURL = (s.baseUrl.trim() || presetOf(s.provider).baseUrl) || undefined;
-  const apiKey = s.apiKey.trim() || undefined;
+/** 按提供商配置构建一个 LanguageModel。 */
+export function buildModel(entry: ProviderEntry, modelId: string): LanguageModel {
+  const baseURL = (entry.baseUrl.trim() || presetOf(entry.provider).baseUrl) || undefined;
+  const apiKey = entry.apiKey.trim() || undefined;
   const fetch = tauriFetch as typeof globalThis.fetch;
 
-  switch (s.provider) {
+  switch (entry.provider) {
     case "openai":
       return createOpenAI({ apiKey, baseURL, fetch })(modelId);
     case "claude":
@@ -118,7 +148,7 @@ export function buildModel(s: AiSettings, modelOverride?: string): LanguageModel
     default:
       // deepseek / siliconflow / moonshot / ollama / custom：统一走 OpenAI 兼容协议
       return createOpenAICompatible({
-        name: s.provider,
+        name: entry.provider,
         apiKey,
         // ollama 本地不需要 key，但兼容层要求 baseURL 一定存在
         baseURL: baseURL ?? "http://localhost:11434/v1",

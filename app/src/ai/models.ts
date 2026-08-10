@@ -7,11 +7,11 @@
  * - Gemini：GET {base}/models?key=…，过滤支持 generateContent 的条目
  */
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
-import { presetOf, type AiSettings } from "./provider";
+import { presetOf, type ProviderEntry } from "./provider";
 
 const trimSlash = (s: string) => s.replace(/\/+$/, "");
 
-export async function fetchModels(s: AiSettings): Promise<string[]> {
+export async function fetchModels(s: ProviderEntry): Promise<string[]> {
   const base = trimSlash(s.baseUrl.trim() || presetOf(s.provider).baseUrl);
   if (!base) throw new Error("请先填写 API 地址");
   const key = s.apiKey.trim();

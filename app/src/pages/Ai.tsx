@@ -1,8 +1,9 @@
 /**
- * AI 助手：基于屏幕记忆的对话问答。
+ * AI 助手：基于屏幕记忆的对话问答 + 多提供商管理。
  *
- * 纯前端跑通 Vercel AI SDK 的工具循环（DirectChatTransport，无自建后端），
- * 模型经工具检索本地 SQLite，回答里的 [frame: id] 引用渲染成截图缩略图，点击进查看器。
+ * 提供商模型对齐安卓端 ai_providers / ai_contexts：可配置多个命名提供商，
+ * 「对话」与「动态归纳」两个用途各自绑定提供商与模型。
+ * 对话经 Vercel AI SDK 的 DirectChatTransport 纯前端跑工具循环。
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
@@ -13,236 +14,346 @@ import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
 import { buildChatAgent } from "../ai/agent";
 import { fetchModels, sortModels } from "../ai/models";
-import { PROVIDER_PRESETS, isConfigured, presetOf, type AiSettings } from "../ai/provider";
+import {
+  PROVIDER_PRESETS,
+  emptySettings,
+  entryReady,
+  isContextConfigured,
+  presetOf,
+  resolveContext,
+  type AiSettings,
+  type ProviderEntry,
+} from "../ai/provider";
 
-/* ---------------- 配置面板 ---------------- */
+const saveSettings = (s: AiSettings) => invoke("save_ai_settings", { settings: s }).catch(() => {});
 
-type ModelFetchState =
-  | { kind: "idle" }
-  | { kind: "loading" }
-  | { kind: "ok"; models: string[] }
-  | { kind: "error"; message: string };
+/* ---------------- 模型选择（按提供商拉取列表，可手动输入） ---------------- */
 
-function ConfigPanel({
+export function ModelSelect({
+  entry,
   value,
-  onSaved,
-  onCancel,
+  onChange,
+  placeholder,
 }: {
-  value: AiSettings;
-  onSaved: (s: AiSettings) => void;
-  onCancel?: () => void;
+  entry: ProviderEntry | null;
+  value: string;
+  onChange: (m: string) => void;
+  placeholder?: string;
 }) {
-  const [draft, setDraft] = useState<AiSettings>(value);
-  const [fetchState, setFetchState] = useState<ModelFetchState>({ kind: "idle" });
-  const [showKey, setShowKey] = useState(false);
-  const [retryTick, setRetryTick] = useState(0);
-  const preset = presetOf(draft.provider);
-  const set = (patch: Partial<AiSettings>) => setDraft((d) => ({ ...d, ...patch }));
+  const [models, setModels] = useState<string[] | null>(null);
+  const [manual, setManual] = useState(false);
+  const [err, setErr] = useState(false);
 
-  const pickProvider = (id: string) => {
-    const p = presetOf(id);
-    setFetchState({ kind: "idle" });
-    setDraft((d) => ({
-      ...d,
-      provider: id,
-      baseUrl: p.baseUrl,
-      model: p.models[0] ?? "",
-    }));
-  };
-
-  // 凭据齐了就自动拉取模型列表（防抖 700ms；改 key/URL/提供商都会重拉）
-  const canFetch = (preset.needsKey ? draft.apiKey.trim().length > 0 : true) && !!(draft.baseUrl.trim() || preset.baseUrl);
   useEffect(() => {
-    if (!canFetch) {
-      setFetchState({ kind: "idle" });
-      return;
-    }
+    setModels(null);
+    setErr(false);
+    if (!entry || !entryReady(entry)) return;
     let cancelled = false;
-    setFetchState({ kind: "loading" });
     const t = setTimeout(() => {
-      fetchModels(draft)
-        .then((ids) => {
-          if (cancelled) return;
-          const models = sortModels(ids);
-          setFetchState({ kind: "ok", models });
-          // 当前值不在列表里且为空/预设默认时，自动选第一个
-          if (models.length > 0 && !models.includes(draft.model)) {
-            setDraft((d) => (models.includes(d.model) ? d : { ...d, model: models[0] }));
-          }
-        })
-        .catch((e) => {
-          if (!cancelled) setFetchState({ kind: "error", message: String(e?.message ?? e) });
-        });
-    }, 700);
+      fetchModels(entry)
+        .then((ids) => !cancelled && setModels(sortModels(ids)))
+        .catch(() => !cancelled && setErr(true));
+    }, 400);
     return () => {
       cancelled = true;
       clearTimeout(t);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.provider, draft.apiKey, draft.baseUrl, canFetch, retryTick]);
+  }, [entry?.id, entry?.apiKey, entry?.baseUrl, entry?.provider]);
 
-  const fetched = fetchState.kind === "ok" ? fetchState.models : null;
-
-  const save = () => {
-    invoke("save_ai_settings", { settings: draft }).catch(() => {});
-    onSaved(draft);
-  };
-
-  // 手动输入回退（下拉里选「手动输入…」切回文本框）
-  const [manualFields, setManualFields] = useState<{ model: boolean; segmentsModel: boolean }>({
-    model: false,
-    segmentsModel: false,
-  });
-
-  /** 模型选择框：拉到列表就用下拉（含手动输入回退），否则文本框 + 建议 */
-  const renderModelField = (field: "model" | "segmentsModel", placeholder: string, allowEmpty?: boolean) => {
-    const val = draft[field];
-    const manual = manualFields[field];
-    if (fetched != null && fetched.length > 0 && !manual) {
-      const inList = val === "" ? !!allowEmpty : fetched.includes(val);
-      return (
-        <select
-          className="st-select ai-model-select"
-          value={inList ? val : "__manual__"}
-          onChange={(e) => {
-            if (e.target.value === "__manual__") setManualFields((m) => ({ ...m, [field]: true }));
-            else set({ [field]: e.target.value } as Partial<AiSettings>);
-          }}
-        >
-          {allowEmpty && <option value="">跟随对话模型</option>}
-          {!inList && val !== "" && <option value="__manual__">{val}（手动）</option>}
-          {fetched.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-          <option value="__manual__">手动输入…</option>
-        </select>
-      );
-    }
+  if (models && models.length > 0 && !manual) {
+    const inList = models.includes(value);
     return (
-      <input
-        value={val}
-        onChange={(e) => set({ [field]: e.target.value } as Partial<AiSettings>)}
-        list={field === "model" ? "ai-models" : undefined}
-        placeholder={placeholder}
-        spellCheck={false}
-        autoFocus={manual}
-        onBlur={() => manual && val && setManualFields((m) => ({ ...m, [field]: false }))}
-      />
+      <select
+        className="st-select ai-model-select"
+        value={inList ? value : "__manual__"}
+        onChange={(e) => {
+          if (e.target.value === "__manual__") setManual(true);
+          else onChange(e.target.value);
+        }}
+      >
+        {!inList && value && <option value="__manual__">{value}（手动）</option>}
+        {!inList && !value && <option value="__manual__">选择模型…</option>}
+        {models.map((m) => (
+          <option key={m} value={m}>
+            {m}
+          </option>
+        ))}
+        <option value="__manual__">手动输入…</option>
+      </select>
     );
+  }
+  return (
+    <input
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={err ? "拉取失败，手动填模型 ID" : (placeholder ?? "模型 ID")}
+      spellCheck={false}
+      autoFocus={manual}
+      onBlur={() => manual && value && setManual(false)}
+    />
+  );
+}
+
+/* ---------------- 提供商编辑表单 ---------------- */
+
+function ProviderForm({
+  initial,
+  onSave,
+  onCancel,
+}: {
+  initial: ProviderEntry;
+  onSave: (e: ProviderEntry) => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState<ProviderEntry>(initial);
+  const [showKey, setShowKey] = useState(false);
+  const preset = presetOf(draft.provider);
+  const set = (patch: Partial<ProviderEntry>) => setDraft((d) => ({ ...d, ...patch }));
+
+  const pickType = (id: string) => {
+    const p = presetOf(id);
+    setDraft((d) => ({
+      ...d,
+      provider: id,
+      baseUrl: p.baseUrl,
+      name: d.name.trim() ? d.name : p.label,
+    }));
   };
 
   return (
-    <section className="card st-card ai-config">
-      <div className="st-card-head">AI 提供商</div>
-      <p className="st-note">
-        密钥只保存在本机数据目录（ai.json），请求从本机直连提供商，不经过任何中转。
-      </p>
-      <div className="ai-form">
+    <div className="ai-form ai-provider-form">
+      <label>
+        <span>类型</span>
+        <select className="st-select" value={draft.provider} onChange={(e) => pickType(e.target.value)}>
+          {PROVIDER_PRESETS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        <span>名称</span>
+        <input
+          value={draft.name}
+          onChange={(e) => set({ name: e.target.value })}
+          placeholder={preset.label}
+          spellCheck={false}
+        />
+      </label>
+      <label>
+        <span>API 地址</span>
+        <input
+          value={draft.baseUrl}
+          onChange={(e) => set({ baseUrl: e.target.value })}
+          placeholder={preset.baseUrl || "https://your-gateway.example.com/v1"}
+          spellCheck={false}
+        />
+      </label>
+      {preset.needsKey && (
         <label>
-          <span>提供商</span>
-          <select className="st-select" value={draft.provider} onChange={(e) => pickProvider(e.target.value)}>
-            {PROVIDER_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
+          <span>API Key</span>
+          <div className="ai-key-wrap">
+            <input
+              type={showKey ? "text" : "password"}
+              value={draft.apiKey}
+              onChange={(e) => set({ apiKey: e.target.value })}
+              placeholder="sk-…"
+              spellCheck={false}
+              autoComplete="off"
+            />
+            <button type="button" className="ai-eye" title={showKey ? "隐藏密钥" : "显示密钥"} onClick={() => setShowKey((v) => !v)}>
+              {showKey ? (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                  <path d="M14.12 14.12A3 3 0 1 1 9.88 9.88M1 1l22 22" />
+                </svg>
+              ) : (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              )}
+            </button>
+          </div>
         </label>
-        <label>
-          <span>API 地址</span>
-          <input
-            value={draft.baseUrl}
-            onChange={(e) => set({ baseUrl: e.target.value })}
-            placeholder={preset.baseUrl || "https://your-gateway.example.com/v1"}
-            spellCheck={false}
-          />
-        </label>
-        {preset.needsKey && (
-          <label>
-            <span>API Key</span>
-            <div className="ai-key-wrap">
-              <input
-                type={showKey ? "text" : "password"}
-                value={draft.apiKey}
-                onChange={(e) => set({ apiKey: e.target.value })}
-                placeholder="sk-…"
-                spellCheck={false}
-                autoComplete="off"
-              />
-              <button
-                type="button"
-                className="ai-eye"
-                title={showKey ? "隐藏密钥" : "显示密钥"}
-                onClick={() => setShowKey((v) => !v)}
-              >
-                {showKey ? (
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
-                    <path d="M14.12 14.12A3 3 0 1 1 9.88 9.88M1 1l22 22" />
-                  </svg>
-                ) : (
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                    <circle cx="12" cy="12" r="3" />
-                  </svg>
-                )}
-              </button>
-            </div>
-          </label>
-        )}
-        <label>
-          <span>对话模型</span>
-          {renderModelField("model", preset.models[0] ?? "模型 ID")}
-          <datalist id="ai-models">
-            {preset.models.map((m) => (
-              <option key={m} value={m} />
-            ))}
-          </datalist>
-        </label>
-        <label>
-          <span>动态归纳模型</span>
-          {renderModelField("segmentsModel", "留空 = 跟随对话模型（需要支持看图）", true)}
-        </label>
-        <div className="ai-fetch-state">
-          {fetchState.kind === "loading" && (
-            <>
-              <span className="ai-tool-spin" /> 正在拉取模型列表…
-            </>
-          )}
-          {fetchState.kind === "ok" && <>已拉取 {fetchState.models.length} 个模型，下拉选择即可</>}
-          {fetchState.kind === "error" && (
-            <>
-              <span className="ai-fetch-err">
-                {/^HTTP 401$/.test(fetchState.message)
-                  ? "网关拒绝了密钥（HTTP 401）：请核对 API Key 是否完整有效；个别网关的模型列表接口需要额外权限，可手动填写模型 ID 继续使用"
-                  : `拉取模型失败（${fetchState.message}），可手动填写模型 ID`}
-              </span>
-              <button className="link-quiet" style={{ margin: 0, flex: "none" }} onClick={() => setRetryTick((v) => v + 1)}>
-                重试
-              </button>
-            </>
-          )}
-        </div>
-      </div>
+      )}
       <div className="ai-form-actions">
-        {onCancel && (
-          <button className="btn" onClick={onCancel}>
-            取消
-          </button>
-        )}
-        <button className="btn btn-primary" onClick={save} disabled={!isConfigured(draft)}>
+        <button className="btn" onClick={onCancel}>
+          取消
+        </button>
+        <button
+          className="btn btn-primary"
+          disabled={!entryReady(draft)}
+          onClick={() => onSave({ ...draft, name: draft.name.trim() || preset.label })}
+        >
           保存
         </button>
       </div>
-    </section>
+    </div>
+  );
+}
+
+/* ---------------- 提供商管理 + 用途绑定 ---------------- */
+
+function ManagerView({
+  settings,
+  onChange,
+  onDone,
+}: {
+  settings: AiSettings;
+  onChange: (s: AiSettings) => void;
+  onDone?: () => void;
+}) {
+  const [editing, setEditing] = useState<ProviderEntry | null>(null);
+  const [adding, setAdding] = useState(settings.providers.length === 0);
+
+  const update = (next: AiSettings) => {
+    onChange(next);
+    void saveSettings(next);
+  };
+
+  const upsertProvider = (e: ProviderEntry) => {
+    const exists = settings.providers.some((p) => p.id === e.id);
+    const providers = exists
+      ? settings.providers.map((p) => (p.id === e.id ? e : p))
+      : [...settings.providers, e];
+    // 首个提供商自动绑定到两个用途
+    const contexts = { ...settings.contexts };
+    for (const ctx of ["chat", "segments"] as const) {
+      if (!contexts[ctx]?.providerId) contexts[ctx] = { providerId: e.id, model: contexts[ctx]?.model ?? "" };
+    }
+    update({ providers, contexts });
+    setEditing(null);
+    setAdding(false);
+  };
+
+  const removeProvider = (id: string) => {
+    const providers = settings.providers.filter((p) => p.id !== id);
+    const contexts = { ...settings.contexts };
+    for (const ctx of Object.keys(contexts)) {
+      if (contexts[ctx].providerId === id) {
+        contexts[ctx] = { providerId: providers[0]?.id ?? "", model: "" };
+      }
+    }
+    update({ providers, contexts });
+  };
+
+  const setContext = (ctx: "chat" | "segments", patch: Partial<{ providerId: string; model: string }>) => {
+    const cur = settings.contexts[ctx] ?? { providerId: settings.providers[0]?.id ?? "", model: "" };
+    // 换提供商时清空模型（各家模型列表不同）
+    const next = { ...cur, ...patch };
+    if (patch.providerId && patch.providerId !== cur.providerId) next.model = "";
+    update({ ...settings, contexts: { ...settings.contexts, [ctx]: next } });
+  };
+
+  const CTX_LABELS: Record<"chat" | "segments", [string, string]> = {
+    chat: ["对话", "AI 助手问答使用"],
+    segments: ["动态归纳", "事件卡片归纳使用（需要支持看图的模型）"],
+  };
+
+  return (
+    <div className="st-page">
+      <h1 className="st-title">AI 提供商</h1>
+      <p className="ph-desc" style={{ marginBottom: 18 }}>
+        可配置多个提供商；「对话」与「动态归纳」各自选择提供商与模型。密钥只保存在本机（ai.json）。
+      </p>
+
+      <section className="card st-card">
+        <div className="st-card-head">提供商</div>
+        {settings.providers.map((p) =>
+          editing?.id === p.id ? (
+            <ProviderForm key={p.id} initial={editing} onSave={upsertProvider} onCancel={() => setEditing(null)} />
+          ) : (
+            <div className="st-row" key={p.id}>
+              <div className="st-row-main">
+                <div className="st-row-title">{p.name}</div>
+                <div className="st-row-desc">
+                  {presetOf(p.provider).label} · {p.baseUrl || presetOf(p.provider).baseUrl}
+                </div>
+              </div>
+              <span style={{ display: "inline-flex", gap: 8 }}>
+                <button className="btn" onClick={() => setEditing(p)}>
+                  编辑
+                </button>
+                <button className="btn ap-btn-danger" onClick={() => removeProvider(p.id)}>
+                  删除
+                </button>
+              </span>
+            </div>
+          ),
+        )}
+        {adding ? (
+          <ProviderForm
+            initial={{
+              id: `p${Date.now().toString(36)}`,
+              name: "",
+              provider: "custom",
+              apiKey: "",
+              baseUrl: "",
+            }}
+            onSave={upsertProvider}
+            onCancel={() => setAdding(false)}
+          />
+        ) : (
+          <div className="st-row">
+            <button className="btn" onClick={() => setAdding(true)}>
+              + 添加提供商
+            </button>
+          </div>
+        )}
+      </section>
+
+      {settings.providers.length > 0 && (
+        <section className="card st-card">
+          <div className="st-card-head">用途绑定</div>
+          {(["chat", "segments"] as const).map((ctx) => {
+            const sel = settings.contexts[ctx];
+            const entry = settings.providers.find((p) => p.id === sel?.providerId) ?? settings.providers[0];
+            return (
+              <div className="st-row" key={ctx}>
+                <div className="st-row-main">
+                  <div className="st-row-title">{CTX_LABELS[ctx][0]}</div>
+                  <div className="st-row-desc">{CTX_LABELS[ctx][1]}</div>
+                </div>
+                <span className="ai-ctx-pickers">
+                  <select
+                    className="st-select"
+                    value={entry?.id ?? ""}
+                    onChange={(e) => setContext(ctx, { providerId: e.target.value })}
+                  >
+                    {settings.providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <ModelSelect
+                    entry={entry ?? null}
+                    value={sel?.model ?? ""}
+                    onChange={(m) => setContext(ctx, { model: m })}
+                    placeholder={ctx === "segments" ? "留空 = 跟随对话模型" : "模型 ID"}
+                  />
+                </span>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {onDone && (
+        <div className="ai-form-actions">
+          <button className="btn btn-primary" disabled={!isContextConfigured(settings, "chat")} onClick={onDone}>
+            完成
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
 /* ---------------- 消息渲染 ---------------- */
 
-/** 把文本按 [frame: 12] / [frame: 12, 15] 切开，引用渲染成缩略图链 */
 function TextWithEvidence({
   text,
   frames,
@@ -347,6 +458,7 @@ function ChatView({
   const [input, setInput] = useState("");
   const busy = status === "submitted" || status === "streaming";
   const listRef = useRef<HTMLDivElement>(null);
+  const chatCtx = resolveContext(settings, "chat");
 
   // 流式输出时贴底滚动（用户上翻超过一屏就不打扰）
   useEffect(() => {
@@ -368,8 +480,8 @@ function ChatView({
   return (
     <div className="ai-chat">
       <div className="ai-head">
-        <span className="ai-head-model" title={`${presetOf(settings.provider).label} · ${settings.model}`}>
-          {presetOf(settings.provider).label} · {settings.model}
+        <span className="ai-head-model" title={`${chatCtx?.entry.name ?? ""} · ${chatCtx?.model ?? ""}`}>
+          {chatCtx?.entry.name} · {chatCtx?.model}
         </span>
         {messages.length > 0 && (
           <button className="link-quiet" style={{ margin: 0 }} onClick={() => setMessages([])}>
@@ -475,31 +587,20 @@ export default function Ai({
     invoke<AiSettings>("ai_settings")
       .then((s) => {
         setSettings(s);
-        if (!isConfigured(s)) setEditing(true);
+        if (!isContextConfigured(s, "chat")) setEditing(true);
       })
-      .catch(() => setSettings({ provider: "openai", apiKey: "", baseUrl: "", model: "", segmentsModel: "" }));
+      .catch(() => setSettings(emptySettings()));
   }, []);
 
   if (!settings) return null;
 
-  if (editing || !isConfigured(settings)) {
+  if (editing || !isContextConfigured(settings, "chat")) {
     return (
-      <div className="st-page">
-        <h1 className="st-title">AI 助手</h1>
-        {!isConfigured(settings) && (
-          <p className="ph-desc" style={{ marginBottom: 18 }}>
-            配置一个 AI 提供商，就可以用自然语言问你的屏幕记忆了——回答自带截图出处。
-          </p>
-        )}
-        <ConfigPanel
-          value={settings}
-          onSaved={(s) => {
-            setSettings(s);
-            setEditing(false);
-          }}
-          onCancel={isConfigured(settings) ? () => setEditing(false) : undefined}
-        />
-      </div>
+      <ManagerView
+        settings={settings}
+        onChange={setSettings}
+        onDone={isContextConfigured(settings, "chat") ? () => setEditing(false) : undefined}
+      />
     );
   }
 

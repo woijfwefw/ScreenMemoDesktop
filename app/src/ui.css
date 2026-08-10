@@ -1807,3 +1807,20 @@ body.ob-noselect, body.ob-noselect * {
 .dy-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 .dy-setting-hint { font-size: 11.5px; color: var(--text-muted); }
+
+/* 多提供商：用途绑定选择器 + 动态工具栏归纳切换 */
+.ai-ctx-pickers { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.ai-ctx-pickers .st-select { max-width: 150px; }
+.ai-ctx-pickers input {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 7px 10px;
+  width: 190px;
+}
+.ai-provider-form { padding: 10px 0; border-top: 1px dashed var(--border); }
+.dy-ctx .st-select { max-width: 130px; }
+.dy-ctx input { width: 150px; font-size: 12px; }

@@ -10,7 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { generateObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
-import { buildModel, isConfigured, type AiSettings } from "./provider";
+import { buildModel, isContextConfigured, resolveContext, type AiSettings } from "./provider";
 
 /** 单事件送模型的图片硬上限（对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
@@ -109,7 +109,7 @@ export async function autoRunDay(
 ): Promise<void> {
   if (autoBusy) return;
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
-  if (!settings || !isConfigured(settings)) return;
+  if (!settings || !isContextConfigured(settings, "segments")) return;
   autoBusy = true;
   try {
     await invoke("plan_segments", { day }).catch(() => {});
@@ -168,7 +168,7 @@ export async function runDays(
 ): Promise<void> {
   if (autoBusy) return;
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
-  if (!settings || !isConfigured(settings)) return;
+  if (!settings || !isContextConfigured(settings, "segments")) return;
   autoBusy = true;
   batchCancel = false;
   try {
@@ -229,7 +229,9 @@ export async function runSegment(
       .join("\n");
     const text = `${SEGMENT_PROMPT}\n时间段：${fmtFull(seg.startTime)} - ${fmtFull(seg.endTime)}\n图片索引（仅使用序号引用图片）\n${index}`;
 
-    const model = buildModel(settings, settings.segmentsModel.trim() || undefined);
+    const ctx = resolveContext(settings, "segments");
+    if (!ctx || !ctx.model) throw new Error("尚未配置动态归纳的提供商/模型");
+    const model = buildModel(ctx.entry, ctx.model);
     const { object } = await generateObject({
       model,
       schema: segmentSchema,
@@ -245,10 +247,11 @@ export async function runSegment(
     });
 
     const normalized = normalizeRefs(object, samples);
+    const saved = resolveContext(settings, "segments")!;
     await invoke("save_segment_result", {
       segmentId: seg.id,
-      aiProvider: settings.provider,
-      aiModel: (settings.segmentsModel.trim() || settings.model).trim(),
+      aiProvider: saved.entry.name || saved.entry.provider,
+      aiModel: saved.model,
       outputText: normalized.overall_summary,
       structuredJson: JSON.stringify(normalized),
       categories: JSON.stringify(normalized.categories),

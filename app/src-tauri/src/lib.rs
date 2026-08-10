@@ -687,16 +687,72 @@ fn search_frames(query: String) -> Result<Vec<FrameRow>, String> {
 
 // ---------------- AI 设置（提供商/密钥/模型，存 ai.json；密钥只在本机） ----------------
 
-/// 对齐安卓端 ai_contexts 的简化版：对话与动态归纳可分别选模型
-/// （便宜的视觉模型跑批量归纳、强模型跑对话）。
-#[derive(Serialize, Deserialize, Default)]
+/// 多提供商 + 按用途选模型（对齐安卓端 ai_providers / ai_contexts）：
+/// providers 是命名的提供商配置列表；contexts 把「chat / segments」各自
+/// 绑定到某个提供商与模型（便宜的视觉模型跑批量归纳、强模型跑对话）。
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
-struct AiSettings {
+struct AiProviderEntry {
+    id: String,
+    name: String,
     provider: String,
     api_key: String,
     base_url: String,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase", default)]
+struct AiContextSel {
+    provider_id: String,
     model: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AiSettings {
+    providers: Vec<AiProviderEntry>,
+    contexts: std::collections::HashMap<String, AiContextSel>,
+    // v1 扁平格式的兼容读取字段（迁移后清空）
+    #[serde(skip_serializing_if = "String::is_empty")]
+    provider: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    api_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    base_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     segments_model: String,
+}
+
+impl AiSettings {
+    /// v1 扁平配置 → v2 多提供商结构（幂等；迁移后扁平字段清空）。
+    fn migrate(mut self) -> Self {
+        if self.providers.is_empty() && (!self.api_key.is_empty() || !self.model.is_empty()) {
+            let entry = AiProviderEntry {
+                id: "default".into(),
+                name: "默认提供商".into(),
+                provider: std::mem::take(&mut self.provider),
+                api_key: std::mem::take(&mut self.api_key),
+                base_url: std::mem::take(&mut self.base_url),
+            };
+            let chat_model = std::mem::take(&mut self.model);
+            let seg_model = {
+                let m = std::mem::take(&mut self.segments_model);
+                if m.is_empty() { chat_model.clone() } else { m }
+            };
+            self.contexts.insert(
+                "chat".into(),
+                AiContextSel { provider_id: entry.id.clone(), model: chat_model },
+            );
+            self.contexts.insert(
+                "segments".into(),
+                AiContextSel { provider_id: entry.id.clone(), model: seg_model },
+            );
+            self.providers.push(entry);
+        }
+        self
+    }
 }
 
 fn ai_settings_path() -> Result<PathBuf, String> {
@@ -708,8 +764,9 @@ fn ai_settings() -> AiSettings {
     ai_settings_path()
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str::<AiSettings>(&s).ok())
         .unwrap_or_default()
+        .migrate()
 }
 
 #[tauri::command]

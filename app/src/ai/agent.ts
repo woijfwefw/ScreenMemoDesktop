@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ToolLoopAgent, stepCountIs, tool } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
-import { buildModel, type AiSettings } from "./provider";
+import { buildModel, resolveContext, type AiSettings } from "./provider";
 
 const fmtLocal = (ms: number) => {
   const d = new Date(ms);
@@ -160,8 +160,10 @@ export function buildChatAgent(
     }),
   };
 
+  const ctx = resolveContext(settings, "chat");
+  if (!ctx) throw new Error("尚未配置 AI 提供商");
   return new ToolLoopAgent({
-    model: buildModel(settings),
+    model: buildModel(ctx.entry, ctx.model),
     instructions,
     tools,
     stopWhen: stepCountIs(10),

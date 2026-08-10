@@ -10,7 +10,8 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
 import { cancelBatch, isAutoRunning, listAllDays, runDays, runSegment, type BatchProgress, type SegmentRow, type SegmentStructured } from "../ai/segments";
-import { isConfigured, type AiSettings } from "../ai/provider";
+import { isContextConfigured, resolveContext, type AiSettings } from "../ai/provider";
+import { ModelSelect } from "./Ai";
 
 const todayStr = () => {
   const d = new Date();
@@ -216,11 +217,21 @@ export default function Dynamics({
     }
   }, [dialog, scope, day, allDays, appName, reload]);
 
-  const aiReady = settings != null && isConfigured(settings);
+  const aiReady = settings != null && isContextConfigured(settings, "segments");
+  const segCtx = settings ? resolveContext(settings, "segments") : null;
+  const saveCtx = (patch: Partial<{ providerId: string; model: string }>) => {
+    if (!settings) return;
+    const cur = settings.contexts["segments"] ?? { providerId: settings.providers[0]?.id ?? "", model: "" };
+    const next = { ...cur, ...patch };
+    if (patch.providerId && patch.providerId !== cur.providerId) next.model = "";
+    const s2 = { ...settings, contexts: { ...settings.contexts, segments: next } };
+    setSettings(s2);
+    invoke("save_ai_settings", { settings: s2 }).catch(() => {});
+  };
 
   const generate = useCallback(
     async (targets: SegmentRow[]) => {
-      if (!settings || !isConfigured(settings) || targets.length === 0) return;
+      if (!settings || !isContextConfigured(settings, "segments") || targets.length === 0) return;
       cancelRef.current = false;
       setProgress({ done: 0, total: targets.length });
       let done = 0;
@@ -284,9 +295,6 @@ export default function Dynamics({
             />
             <i />
           </label>
-          <span className="dy-setting-hint">
-            {autoOn ? "每 3 分钟自动把新时间段归纳成卡片" : "已关闭：仅手动补全/重建时归纳"}
-          </span>
         </div>
         <div className="dy-setting">
           <span className="dy-setting-label">时间窗</span>
@@ -312,13 +320,35 @@ export default function Dynamics({
             <option value={30}>30 秒</option>
           </select>
         </div>
+        {settings && settings.providers.length > 0 && (
+          <div className="dy-setting dy-ctx">
+            <span className="dy-setting-label">归纳用</span>
+            <select
+              className="st-select"
+              value={segCtx?.entry.id ?? ""}
+              onChange={(e) => saveCtx({ providerId: e.target.value })}
+            >
+              {settings.providers.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <ModelSelect
+              entry={segCtx?.entry ?? null}
+              value={settings.contexts["segments"]?.model ?? ""}
+              onChange={(m) => saveCtx({ model: m })}
+              placeholder="选择模型"
+            />
+          </div>
+        )}
         <span className="dy-flex" />
         {batch ? (
           <>
             <span className="hm-sub dy-batch-label">
               {batch.kind === "rebuild" ? "重建中" : "补全中"} {fmtDayLabel(batch.dayLabel)}（{batch.dayIndex}/
               {batch.dayTotal} 天）· {batch.segDone}/{batch.segTotal} 段 · 模型{" "}
-              {settings?.segmentsModel?.trim() || settings?.model}
+              {segCtx?.model}
             </span>
             <button className="btn" onClick={() => cancelBatch()}>
               停止
@@ -327,7 +357,7 @@ export default function Dynamics({
         ) : progress ? (
           <>
             <span className="hm-sub">
-              归纳中 {progress.done}/{progress.total} · 模型 {settings?.segmentsModel?.trim() || settings?.model}
+              归纳中 {progress.done}/{progress.total} · 模型 {segCtx?.model}
             </span>
             <button className="btn" onClick={() => (cancelRef.current = true)}>
               停止
@@ -393,7 +423,7 @@ export default function Dynamics({
               </span>
             </label>
             <p className="dy-modal-model">
-              使用模型：{settings?.segmentsModel?.trim() || settings?.model || "未配置"}
+              使用模型：{segCtx ? `${segCtx.entry.name} · ${segCtx.model || "未选模型"}` : "未配置"}
             </p>
             <div className="dy-modal-actions">
               <button className="btn" onClick={() => setDialog(null)}>
