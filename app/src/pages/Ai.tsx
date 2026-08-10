@@ -12,9 +12,16 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
 import { buildChatAgent } from "../ai/agent";
+import { fetchModels, sortModels } from "../ai/models";
 import { PROVIDER_PRESETS, isConfigured, presetOf, type AiSettings } from "../ai/provider";
 
 /* ---------------- 配置面板 ---------------- */
+
+type ModelFetchState =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "ok"; models: string[] }
+  | { kind: "error"; message: string };
 
 function ConfigPanel({
   value,
@@ -26,11 +33,13 @@ function ConfigPanel({
   onCancel?: () => void;
 }) {
   const [draft, setDraft] = useState<AiSettings>(value);
+  const [fetchState, setFetchState] = useState<ModelFetchState>({ kind: "idle" });
   const preset = presetOf(draft.provider);
   const set = (patch: Partial<AiSettings>) => setDraft((d) => ({ ...d, ...patch }));
 
   const pickProvider = (id: string) => {
     const p = presetOf(id);
+    setFetchState({ kind: "idle" });
     setDraft((d) => ({
       ...d,
       provider: id,
@@ -39,9 +48,87 @@ function ConfigPanel({
     }));
   };
 
+  // 凭据齐了就自动拉取模型列表（防抖 700ms；改 key/URL/提供商都会重拉）
+  const canFetch = (preset.needsKey ? draft.apiKey.trim().length > 0 : true) && !!(draft.baseUrl.trim() || preset.baseUrl);
+  useEffect(() => {
+    if (!canFetch) {
+      setFetchState({ kind: "idle" });
+      return;
+    }
+    let cancelled = false;
+    setFetchState({ kind: "loading" });
+    const t = setTimeout(() => {
+      fetchModels(draft)
+        .then((ids) => {
+          if (cancelled) return;
+          const models = sortModels(ids);
+          setFetchState({ kind: "ok", models });
+          // 当前值不在列表里且为空/预设默认时，自动选第一个
+          if (models.length > 0 && !models.includes(draft.model)) {
+            setDraft((d) => (models.includes(d.model) ? d : { ...d, model: models[0] }));
+          }
+        })
+        .catch((e) => {
+          if (!cancelled) setFetchState({ kind: "error", message: String(e?.message ?? e) });
+        });
+    }, 700);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft.provider, draft.apiKey, draft.baseUrl, canFetch]);
+
+  const fetched = fetchState.kind === "ok" ? fetchState.models : null;
+
   const save = () => {
     invoke("save_ai_settings", { settings: draft }).catch(() => {});
     onSaved(draft);
+  };
+
+  // 手动输入回退（下拉里选「手动输入…」切回文本框）
+  const [manualFields, setManualFields] = useState<{ model: boolean; segmentsModel: boolean }>({
+    model: false,
+    segmentsModel: false,
+  });
+
+  /** 模型选择框：拉到列表就用下拉（含手动输入回退），否则文本框 + 建议 */
+  const renderModelField = (field: "model" | "segmentsModel", placeholder: string, allowEmpty?: boolean) => {
+    const val = draft[field];
+    const manual = manualFields[field];
+    if (fetched != null && fetched.length > 0 && !manual) {
+      const inList = val === "" ? !!allowEmpty : fetched.includes(val);
+      return (
+        <select
+          className="st-select ai-model-select"
+          value={inList ? val : "__manual__"}
+          onChange={(e) => {
+            if (e.target.value === "__manual__") setManualFields((m) => ({ ...m, [field]: true }));
+            else set({ [field]: e.target.value } as Partial<AiSettings>);
+          }}
+        >
+          {allowEmpty && <option value="">跟随对话模型</option>}
+          {!inList && val !== "" && <option value="__manual__">{val}（手动）</option>}
+          {fetched.map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
+          <option value="__manual__">手动输入…</option>
+        </select>
+      );
+    }
+    return (
+      <input
+        value={val}
+        onChange={(e) => set({ [field]: e.target.value } as Partial<AiSettings>)}
+        list={field === "model" ? "ai-models" : undefined}
+        placeholder={placeholder}
+        spellCheck={false}
+        autoFocus={manual}
+        onBlur={() => manual && val && setManualFields((m) => ({ ...m, [field]: false }))}
+      />
+    );
   };
 
   return (
@@ -84,13 +171,7 @@ function ConfigPanel({
         )}
         <label>
           <span>对话模型</span>
-          <input
-            value={draft.model}
-            onChange={(e) => set({ model: e.target.value })}
-            list="ai-models"
-            placeholder={preset.models[0] ?? "模型 ID"}
-            spellCheck={false}
-          />
+          {renderModelField("model", preset.models[0] ?? "模型 ID")}
           <datalist id="ai-models">
             {preset.models.map((m) => (
               <option key={m} value={m} />
@@ -99,13 +180,21 @@ function ConfigPanel({
         </label>
         <label>
           <span>动态归纳模型</span>
-          <input
-            value={draft.segmentsModel}
-            onChange={(e) => set({ segmentsModel: e.target.value })}
-            placeholder="留空 = 跟随对话模型（需要支持看图）"
-            spellCheck={false}
-          />
+          {renderModelField("segmentsModel", "留空 = 跟随对话模型（需要支持看图）", true)}
         </label>
+        <div className="ai-fetch-state">
+          {fetchState.kind === "loading" && (
+            <>
+              <span className="ai-tool-spin" /> 正在拉取模型列表…
+            </>
+          )}
+          {fetchState.kind === "ok" && <>已拉取 {fetchState.models.length} 个模型，下拉选择即可</>}
+          {fetchState.kind === "error" && (
+            <span className="ai-fetch-err">
+              拉取模型失败（{fetchState.message}），可手动填写模型 ID
+            </span>
+          )}
+        </div>
       </div>
       <div className="ai-form-actions">
         {onCancel && (
