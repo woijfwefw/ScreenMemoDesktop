@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { applyTheme, themePref, type ThemePref } from "../theme";
+import { langPref, setLangPref, useT, type LangPref } from "../i18n";
 
 export type EngineStatus = { running: boolean; pid: number | null; lastHeartbeatMs: number | null };
 export type EngineSettings = { captureIntervalMs: number; phashThreshold: number; autoStart: boolean };
@@ -39,6 +41,11 @@ export default function Settings({
   const [error, setError] = useState<string | null>(null);
   const [perm, setPerm] = useState<boolean | null>(null);
   const [ocr, setOcr] = useState<OcrStatus | null>(null);
+  const [ocrModel, setOcrModel] = useState<string>("");
+
+  useEffect(() => {
+    invoke<string>("ocr_model").then(setOcrModel).catch(() => {});
+  }, []);
   const [quality, setQuality] = useState<QualitySettings | null>(null);
 
   useEffect(() => {
@@ -118,9 +125,53 @@ export default function Settings({
   const hbAge =
     engine?.lastHeartbeatMs != null ? Math.max(0, Math.round((Date.now() - engine.lastHeartbeatMs) / 1000)) : null;
 
+  const t = useT();
+  const [theme, setTheme] = useState<ThemePref>(themePref());
+  const [lang, setLang] = useState<LangPref>(langPref());
+
   return (
     <div className="st-page">
-      <h1 className="st-title">设置</h1>
+      <h1 className="st-title">{t("设置")}</h1>
+
+      <section className="card st-card">
+        <div className="st-card-head">{t("外观")}</div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">{t("外观")}</div>
+          </div>
+          <select
+            className="st-select"
+            value={theme}
+            onChange={(e) => {
+              const v = e.target.value as ThemePref;
+              setTheme(v);
+              applyTheme(v);
+            }}
+          >
+            <option value="auto">{t("跟随系统")}</option>
+            <option value="light">{t("浅色")}</option>
+            <option value="dark">{t("深色")}</option>
+          </select>
+        </div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">{t("语言")} / Language</div>
+          </div>
+          <select
+            className="st-select"
+            value={lang}
+            onChange={(e) => {
+              const v = e.target.value as LangPref;
+              setLang(v);
+              setLangPref(v);
+            }}
+          >
+            <option value="auto">{t("跟随系统")}</option>
+            <option value="zh">中文</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+      </section>
 
       <section className="card st-card">
         <div className="st-card-head">录制</div>
@@ -163,7 +214,15 @@ export default function Settings({
           <div className="st-row-main">
             <div className="st-row-title">
               <span className={`st-dot${ocr?.ready ? " on" : ""}`} />
-              PP-OCRv5 中文识别引擎（最高精度档）
+              {ocr?.backend === "ppocr-v6-small"
+                ? "PP-OCRv6 small 中文识别引擎（最高精度档）"
+                : ocr?.backend === "ppocr-v6-medium"
+                  ? "PP-OCRv6 medium 中文识别引擎（极限精度档）"
+                  : ocr?.backend === "ppocr-v6-tiny"
+                    ? "PP-OCRv6 tiny 中文识别引擎（轻量档）"
+                    : ocr?.backend?.startsWith("ppocr")
+                      ? `${ocr.backend} 中文识别引擎`
+                      : "文字识别引擎（准备中，暂由系统 Vision 兜底）"}
             </div>
             <div className="st-row-desc">
               {ocr?.ready
@@ -171,10 +230,35 @@ export default function Settings({
                   ? `已就绪 · 正在用新引擎重识别旧记录，剩余 ${ocr.pendingReocr} 帧`
                   : "已就绪 · 所有记录均为最新引擎识别"
                 : engine?.running
-                  ? "正在准备（首次需下载约 170MB 模型），期间由系统引擎兜底识别"
+                  ? "正在准备（首次需下载模型），期间由系统引擎兜底识别"
                   : "引擎启动后自动准备；对中文屏幕文字的识别质量显著优于系统引擎"}
             </div>
           </div>
+        </div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">识别档位</div>
+            <div className="st-row-desc">
+              {ocrModel === "medium"
+                ? "极限精度：比最高精度档多认约 1% 字符，但单帧约 26 秒，采集高峰会积压"
+                : ocrModel === "mobile"
+                  ? "轻量：单帧约 1.6 秒，精度略低于最高精度档"
+                  : "最高精度（推荐）：单帧约 6.5 秒，精度与速度的最优点"}
+              ；切换后重启录制引擎生效，全部记录会自动重识别
+            </div>
+          </div>
+          <select
+            className="st-select"
+            value={ocrModel}
+            onChange={(e) => {
+              setOcrModel(e.target.value);
+              invoke("save_ocr_model", { model: e.target.value || null }).catch(() => {});
+            }}
+          >
+            <option value="">最高精度（v6 small，推荐）</option>
+            <option value="medium">极限精度（v6 medium，慢 4 倍）</option>
+            <option value="mobile">轻量（v6 tiny）</option>
+          </select>
         </div>
       </section>
 

@@ -213,7 +213,7 @@ fn run_ocr(store: &store::Store, ocr: &ocr_vision::VisionOcr, id: i64) {
     let Ok(Some(rel)) = store.file_path_of(id) else { return };
     match ocr.recognize(&store.abs_path(&rel)) {
         Ok(text) if !text.is_empty() => {
-            if let Err(e) = store.set_ocr_text(id, &text, "vision") {
+            if let Err(e) = store.set_ocr_text(id, &text, "vision", None) {
                 warn!(id, "写入 OCR 文本失败: {e:#}");
             } else {
                 info!(id, chars = text.chars().count(), "OCR 完成（Vision 兜底）");
@@ -236,8 +236,8 @@ fn ocr_worker(store: &store::Store, pp: &ocr_ppocr::PpOcr) {
             continue;
         };
         match pp.recognize(&store.abs_path(&rel)) {
-            Ok(text) if !text.is_empty() => {
-                if store.set_ocr_text(id, &text, engine).is_ok() {
+            Ok((text, regions)) if !text.is_empty() => {
+                if store.set_ocr_text(id, &text, engine, Some(&regions)).is_ok() {
                     let left = store.reocr_pending_count(engine).unwrap_or(0);
                     info!(id, chars = text.chars().count(), left, "OCR 完成");
                 }

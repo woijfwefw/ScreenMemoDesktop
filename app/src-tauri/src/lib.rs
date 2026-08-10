@@ -485,6 +485,10 @@ struct HomeStats {
     last_captured_at: Option<i64>,
     devices: Vec<DeviceStat>,
     days: Vec<DayStat>,
+    /// 使用天数/应用数/总占用（对齐安卓首页统计条）
+    day_count: i64,
+    app_count: i64,
+    total_size: i64,
 }
 
 #[derive(Serialize)]
@@ -514,10 +518,13 @@ struct FrameRow {
     device_id: String,
     starred: bool,
     note: Option<String>,
+    ocr_regions: Option<String>,
+    file_size: i64,
 }
 
 /// FrameRow 的统一列清单，所有查询共用，防止列序漂移。
-const FRAME_COLS: &str = "id, captured_at, file_path, app_id, ocr_text, device_id, starred, note";
+const FRAME_COLS: &str =
+    "id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size";
 
 fn open_db() -> Result<rusqlite::Connection, String> {
     let dir = data_dir()?;
@@ -542,6 +549,8 @@ fn rows_to_frames(
                 device_id: r.get(5)?,
                 starred: r.get::<_, i64>(6)? != 0,
                 note: r.get(7)?,
+                ocr_regions: r.get(8)?,
+                file_size: r.get(9)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -599,7 +608,41 @@ fn home_stats() -> Result<HomeStats, String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
 
-    Ok(HomeStats { total_count, today_count, last_captured_at, devices, days })
+    let (app_count, total_size): (i64, i64) = conn
+        .query_row(
+            "SELECT count(DISTINCT app_id), coalesce(sum(file_size),0) FROM screenshots",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let day_count = days.len() as i64;
+    Ok(HomeStats { total_count, today_count, last_captured_at, devices, days, day_count, app_count, total_size })
+}
+
+/// 存储可视化数据：每日新增（数量+字节）走 home_stats 的 days 不够，这里带字节。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DaySize {
+    day: String,
+    count: i64,
+    bytes: i64,
+}
+
+#[tauri::command]
+fn storage_stats() -> Result<Vec<DaySize>, String> {
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT date(captured_at/1000, 'unixepoch', 'localtime') AS day, count(*), coalesce(sum(file_size),0)
+             FROM screenshots GROUP BY day ORDER BY day DESC LIMIT 30",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok(DaySize { day: r.get(0)?, count: r.get(1)?, bytes: r.get(2)? }))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
 }
 
 /// 某个本地日期（YYYY-MM-DD）的全部帧，时间倒序。
@@ -764,6 +807,30 @@ struct OcrStatus {
     backend: String,
     ready: bool,
     pending_reocr: i64,
+}
+
+/// OCR 档位选择（写 config.json，重启引擎生效）。空 = 默认 small。
+#[tauri::command]
+fn save_ocr_model(model: Option<String>) -> Result<(), String> {
+    let mut m = read_config_map();
+    match model.as_deref() {
+        Some("medium") | Some("mobile") => {
+            m.insert("ocr_model".into(), model.unwrap().into());
+        }
+        _ => {
+            m.remove("ocr_model");
+        }
+    }
+    write_config_map(m)
+}
+
+#[tauri::command]
+fn ocr_model() -> String {
+    read_config_map()
+        .get("ocr_model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 #[tauri::command]
@@ -1347,7 +1414,10 @@ pub fn run() {
             list_app_settings,
             save_app_settings,
             dynamics_settings,
-            save_dynamics_settings
+            save_dynamics_settings,
+            storage_stats,
+            save_ocr_model,
+            ocr_model
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

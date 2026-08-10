@@ -100,11 +100,11 @@ impl Store {
         self.data_dir.join(rel)
     }
 
-    /// 补写 OCR 全文并标注引擎（FTS 触发器会自动同步索引）。
-    pub fn set_ocr_text(&self, id: i64, text: &str, engine: &str) -> Result<()> {
+    /// 补写 OCR 全文与文本块坐标，并标注引擎（FTS 触发器会自动同步索引）。
+    pub fn set_ocr_text(&self, id: i64, text: &str, engine: &str, regions: Option<&str>) -> Result<()> {
         self.conn.execute(
-            "UPDATE screenshots SET ocr_text = ?2, ocr_engine = ?3 WHERE id = ?1",
-            params![id, text, engine],
+            "UPDATE screenshots SET ocr_text = ?2, ocr_engine = ?3, ocr_regions = ?4 WHERE id = ?1",
+            params![id, text, engine, regions.filter(|s| !s.is_empty())],
         )?;
         Ok(())
     }

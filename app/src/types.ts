@@ -9,6 +9,8 @@ export type FrameRow = {
   deviceId: string;
   starred: boolean;
   note: string | null;
+  ocrRegions: string | null;
+  fileSize: number;
 };
 
 export type HomeStats = {
@@ -17,6 +19,9 @@ export type HomeStats = {
   lastCapturedAt: number | null;
   devices: { id: string; name: string; platform: string; count: number }[];
   days: { day: string; count: number }[];
+  dayCount: number;
+  appCount: number;
+  totalSize: number;
 };
 
 export type AppInfo = { id: string; name: string; path?: string | null };

@@ -1240,12 +1240,27 @@ body.ob-noselect, body.ob-noselect * {
   max-height: 100%;
   box-shadow: 0 24px 64px rgba(20, 20, 19, 0.35);
 }
-.hm-viewer-body > img {
+.hm-viewer-imgwrap {
+  position: relative;
+  display: inline-block;
   max-width: calc(100% - 300px);
+  background: var(--bg-canvas);
+  align-self: center;
+}
+.hm-viewer-imgwrap img {
+  max-width: 100%;
   max-height: 82vh;
   object-fit: contain;
-  background: var(--bg-canvas);
   display: block;
+}
+/* 搜索命中高亮框（黄色） */
+.hm-hitbox {
+  position: absolute;
+  border: 2px solid #ffd400;
+  background: rgba(255, 212, 0, 0.18);
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25), 0 0 12px rgba(255, 212, 0, 0.35);
+  pointer-events: none;
 }
 .hm-viewer-side {
   width: 300px;
@@ -1723,19 +1738,28 @@ body.ob-noselect, body.ob-noselect * {
 /* 真实图标不加底色（字母兜底才需要色块） */
 .hm-appicon:has(img) { background: transparent; color: transparent; }
 
-/* 动态设置（平铺条） */
-.dy-settings {
-  display: flex;
-  align-items: center;
-  gap: 22px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
-  margin-bottom: 14px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--bg-surface);
-  font-size: 13px;
-}
-.dy-setting { display: flex; align-items: center; gap: 8px; }
+/* 动态设置（与日期同一行内联） */
+.dy-setting { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
 .dy-setting-label { color: var(--text-secondary); }
-.dy-setting-hint { font-size: 11.5px; color: var(--text-muted); }
+.dy-toolbar { flex-wrap: wrap; row-gap: 8px; }
+
+/* 顶栏总览统计（对齐安卓首页统计条） */
+.hm-overview { font-size: 12px; color: var(--text-muted); margin-left: 4px; white-space: nowrap; }
+
+/* ---------------- 存储可视化 ---------------- */
+
+.sv-bars { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
+.sv-bar-row { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+.sv-bar-name { width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); flex: none; }
+.sv-bar-track { flex: 1; height: 10px; border-radius: 6px; background: var(--bg-raised); overflow: hidden; }
+.sv-bar-track i { display: block; height: 100%; border-radius: 6px; background: var(--accent-fill); min-width: 2px; }
+.sv-bar-val { width: 76px; text-align: right; color: var(--text-muted); font-size: 11.5px; flex: none; }
+
+.sv-days { display: flex; align-items: flex-end; gap: 4px; height: 110px; padding: 8px 0 2px; }
+.sv-day { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 3px; min-width: 0; }
+.sv-day i { display: block; width: 100%; max-width: 22px; border-radius: 4px 4px 0 0; background: var(--accent-fill); opacity: 0.85; }
+.sv-day-label { font-size: 9.5px; color: var(--text-muted); }
+
+/* 卡片 meta 行内的小图标 */
+.hm-card-app { display: inline-flex; align-items: center; gap: 5px; }
+.hm-card-appicon { width: 14px; height: 14px; border-radius: 3px; flex: none; }

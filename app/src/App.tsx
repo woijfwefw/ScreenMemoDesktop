@@ -9,6 +9,12 @@ import Dynamics from "./pages/Dynamics";
 import type { AppInfo, FrameRow, HomeStats } from "./types";
 import { useIncrementalGrid } from "./hooks";
 import { autoRunDay } from "./ai/segments";
+import { fmtSize, parseRegions } from "./format";
+import StorageViz from "./pages/StorageViz";
+import { initTheme } from "./theme";
+import { useT } from "./i18n";
+
+initTheme();
 import logoUrl from "./assets/logo.png";
 
 const ONBOARD_KEY = "sm_onboarded";
@@ -79,6 +85,7 @@ const PLACEHOLDER: Partial<Record<Page, { title: string; desc: string; points: s
 /* ---------------- 主应用 ---------------- */
 
 function MainApp() {
+  const t = useT();
   const [page, setPage] = useState<Page>("timeline");
   const [stats, setStats] = useState<HomeStats | null>(null);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
@@ -335,6 +342,12 @@ function MainApp() {
   const gridKey = `${selectedDay}|${query.trim()}|${appFilter ?? ""}|${deviceFilter ?? ""}`;
   const { count: gridCount, hasMore, sentinelRef } = useIncrementalGrid(shown.length, gridKey);
 
+  // 已渲染窗口内出现的应用图标（卡片 meta 行显示 logo 用）
+  useEffect(() => {
+    const ids = [...new Set(shown.slice(0, gridCount).map((f) => f.appId).filter((x): x is string => !!x))];
+    requestIcons(ids.slice(0, 40));
+  }, [shown, gridCount, requestIcons]);
+
   // 按小时分组（只分组当前已渲染的窗口）
   const groups = useMemo(() => {
     const m = new Map<string, FrameRow[]>();
@@ -392,8 +405,13 @@ function MainApp() {
         <img src={logoUrl} className="shell-logo" alt="" />
         <span style={{ fontWeight: 600, fontSize: 15 }}>ScreenMemo</span>
         <span className={`hm-rec${recording ? " on" : ""}`}>
-          ● {recording ? "录制中" : "未录制"} · 今日 {stats?.todayCount ?? 0} 帧
+          ● {recording ? t("录制中") : t("未录制")} · 今日 {stats?.todayCount ?? 0} {t("帧")}
         </span>
+        {stats && (
+          <span className="hm-overview" title="使用天数 · 应用数 · 总帧数 · 总占用">
+            {stats.dayCount} 天 · {stats.appCount} 应用 · {stats.totalCount} 帧 · {fmtSize(stats.totalSize)}
+          </span>
+        )}
 
         {page === "timeline" && (
           <>
@@ -617,7 +635,7 @@ function MainApp() {
         <aside className="nav-side">
           {NAV_SECTIONS.map((sec) => (
             <div key={sec.title}>
-              <div className="hm-sec">{sec.title}</div>
+              <div className="hm-sec">{t(sec.title)}</div>
               {sec.items.map((it) => (
                 <button
                   key={it.key}
@@ -625,8 +643,8 @@ function MainApp() {
                   onClick={() => setPage(it.key)}
                 >
                   <NavIcon d={ICONS[it.key]} />
-                  <span className="nav-label">{it.label}</span>
-                  {it.soon && <span className="nav-soon">规划中</span>}
+                  <span className="nav-label">{t(it.label)}</span>
+                  {it.soon && <span className="nav-soon">{t("规划中")}</span>}
                 </button>
               ))}
             </div>
@@ -634,7 +652,7 @@ function MainApp() {
           <div className="nav-bottom">
             <div className="nav-rec" title={recording ? "点击停止录制" : "点击开始录制"}>
               <span className={`st-dot${recording ? " on" : ""}`} />
-              <span className="nav-label">{engineBusy ? "处理中…" : recording ? "录制中" : "未录制"}</span>
+              <span className="nav-label">{engineBusy ? t("处理中…") : recording ? t("录制中") : t("未录制")}</span>
               <label className="sw sw-sm">
                 <input type="checkbox" checked={recording} disabled={engineBusy} onChange={toggleRecording} />
                 <i />
@@ -642,7 +660,7 @@ function MainApp() {
             </div>
             <button className={`nav-item${page === "settings" ? " on" : ""}`} onClick={() => setPage("settings")}>
               <NavIcon d={ICONS.settings} />
-              <span className="nav-label">设置</span>
+              <span className="nav-label">{t("设置")}</span>
             </button>
           </div>
         </aside>
@@ -714,8 +732,15 @@ function MainApp() {
                         {f.starred ? "★" : "☆"}
                       </button>
                       <span className="hm-card-meta">
-                        <span className="hm-card-app">{appName(f.appId)}</span>
-                        <span>{fmtTime(f.capturedAt)}</span>
+                        <span className="hm-card-app">
+                          {f.appId && icons[f.appId] && (
+                            <img className="hm-card-appicon" src={`data:image/png;base64,${icons[f.appId]}`} alt="" />
+                          )}
+                          {appName(f.appId)}
+                        </span>
+                        <span>
+                          {fmtSize(f.fileSize)} · {fmtTime(f.capturedAt)}
+                        </span>
                       </span>
                     </div>
                   ))}
@@ -800,10 +825,13 @@ function MainApp() {
                   <div className="st-row-main">
                     <div className="st-row-title">全部记录</div>
                   </div>
-                  <span className="st-row-value">{stats?.totalCount ?? 0} 帧</span>
+                  <span className="st-row-value">
+                    {stats?.totalCount ?? 0} 帧 · {fmtSize(stats?.totalSize ?? 0)}
+                  </span>
                 </div>
-                <p className="st-note">存储占用分析、历史压缩与过期清理（对齐安卓端「存储分析」）规划中。</p>
               </section>
+              <StorageViz appName={appName} icons={icons} requestIcons={requestIcons} />
+              <p className="st-note">历史压缩与过期清理规划中。</p>
             </div>
           </main>
         )}
@@ -854,7 +882,7 @@ function MainApp() {
       {viewer && (
         <div className="hm-viewer" onClick={() => setViewer(null)}>
           <div className="hm-viewer-body" onClick={(e) => e.stopPropagation()}>
-            <img src={convertFileSrc(viewer.absPath)} alt="" />
+            <ViewerImage frame={viewer} highlight={results ? query.trim() : ""} />
             <div className="hm-viewer-side">
               <div className="hm-viewer-head">
                 <div>
@@ -892,6 +920,41 @@ function MainApp() {
         </div>
       )}
     </div>
+  );
+}
+
+/** 查看器大图：搜索态下把命中查询词的 OCR 文本块画成黄色高亮框。
+ *  坐标是原图像素系——按图片自然尺寸换算成百分比铺在图上（img 保持宽高比，
+ *  容器紧贴 img 实际显示区域，百分比天然对齐）。 */
+function ViewerImage({ frame, highlight }: { frame: FrameRow; highlight: string }) {
+  const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
+  const boxes = useMemo(() => {
+    const q = highlight.toLowerCase();
+    if (!q || !natural) return [];
+    return parseRegions(frame.ocrRegions).filter(([, , , , text]) => text.toLowerCase().includes(q));
+  }, [frame.ocrRegions, highlight, natural]);
+
+  return (
+    <span className="hm-viewer-imgwrap">
+      <img
+        src={convertFileSrc(frame.absPath)}
+        alt=""
+        onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+      />
+      {natural &&
+        boxes.map(([x, y, w, h], i) => (
+          <span
+            className="hm-hitbox"
+            key={i}
+            style={{
+              left: `${(x / natural.w) * 100}%`,
+              top: `${(y / natural.h) * 100}%`,
+              width: `${(w / natural.w) * 100}%`,
+              height: `${(h / natural.h) * 100}%`,
+            }}
+          />
+        ))}
+    </span>
   );
 }
 

@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { FrameRow } from "../types";
 import { useIncrementalGrid } from "../hooks";
+import { fmtSize } from "../format";
 
 const fmtTime = (ms: number) =>
   new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -85,7 +86,7 @@ export default function Favorites({
                     )}
                     {appName(f.appId)}
                   </span>
-                  <span>{fmtTime(f.capturedAt)}</span>
+                  <span>{fmtSize(f.fileSize)} · {fmtTime(f.capturedAt)}</span>
                 </span>
               </div>
             ))}

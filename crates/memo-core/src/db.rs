@@ -19,7 +19,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -58,7 +58,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             starred      INTEGER NOT NULL DEFAULT 0,
             note         TEXT,
             ocr_engine   TEXT,
-            file_size    INTEGER NOT NULL DEFAULT 0
+            file_size    INTEGER NOT NULL DEFAULT 0,
+            ocr_regions  TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_screenshots_time
             ON screenshots(device_id, captured_at);
@@ -88,6 +89,19 @@ fn migrate(conn: &Connection) -> Result<()> {
         // 已有 OCR 文本的旧帧标记为 vision（历史唯一引擎），无文本的留空待补
         conn.execute(
             "UPDATE screenshots SET ocr_engine = 'vision' WHERE ocr_text IS NOT NULL",
+            [],
+        )?;
+    }
+
+    // v7：OCR 文本块坐标（搜索命中在原图上画高亮框）。JSON: [[x,y,w,h,"text"],...]
+    let has_regions: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('screenshots') WHERE name = 'ocr_regions'")?
+        .exists([])?;
+    if !has_regions {
+        conn.execute("ALTER TABLE screenshots ADD COLUMN ocr_regions TEXT", [])?;
+        // 旧帧没有坐标：清掉 ocr_engine 让引擎重识别一轮补齐坐标
+        conn.execute(
+            "UPDATE screenshots SET ocr_engine = NULL WHERE ocr_engine IS NOT NULL AND ocr_engine != 'failed'",
             [],
         )?;
     }

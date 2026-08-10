@@ -60,12 +60,14 @@ function DaySection({
   day,
   count,
   appName,
+  icons,
   onOpenFrame,
 }: {
   appId: string;
   day: DayStat["day"];
   count: number;
   appName: (id: string | null) => string;
+  icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
 }) {
   const [frames, setFrames] = useState<FrameRow[] | null>(null);
@@ -87,8 +89,15 @@ function DaySection({
           <div className="hm-card" key={f.id} onClick={() => onOpenFrame(f)} role="button" tabIndex={0}>
             <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
             <span className="hm-card-meta">
-              <span className="hm-card-app">{appName(f.appId)}</span>
-              <span>{fmtTime(f.capturedAt)}</span>
+              <span className="hm-card-app">
+                {f.appId && icons[f.appId] && (
+                  <img className="hm-card-appicon" src={`data:image/png;base64,${icons[f.appId]}`} alt="" />
+                )}
+                {appName(f.appId)}
+              </span>
+              <span>
+                {fmtSize(f.fileSize)} · {fmtTime(f.capturedAt)}
+              </span>
             </span>
           </div>
         ))}
@@ -242,6 +251,9 @@ export default function Apps({
 }) {
   const [stats, setStats] = useState<AppStat[] | null>(null);
   const [settingsMap, setSettingsMap] = useState<Record<string, AppSettings>>({});
+  // 排序：对齐安卓首页（点击字段循环 时间/数量/大小，箭头切升降序）
+  const [sortKey, setSortKey] = useState<"time" | "count" | "size">("time");
+  const [sortDesc, setSortDesc] = useState(true);
   const [selected, setSelected] = useState<string | null>(null);
   const [days, setDays] = useState<DayStat[] | null>(null);
   const [visibleDays, setVisibleDays] = useState(5);
@@ -308,7 +320,7 @@ export default function Apps({
           </div>
         )}
         {(days ?? []).slice(0, visibleDays).map((d) => (
-          <DaySection key={d.day} appId={selected} day={d.day} count={d.count} appName={appName} onOpenFrame={onOpenFrame} />
+          <DaySection key={d.day} appId={selected} day={d.day} count={d.count} appName={appName} icons={icons} onOpenFrame={onOpenFrame} />
         ))}
         {days && days.length > visibleDays && (
           <div className="hm-more">
@@ -323,6 +335,16 @@ export default function Apps({
 
   const totalFrames = (stats ?? []).reduce((a, s) => a + s.count, 0);
   const totalSize = (stats ?? []).reduce((a, s) => a + s.totalSize, 0);
+  const SORT_LABELS = { time: "最近", count: "帧数", size: "大小" } as const;
+  const sorted = [...(stats ?? [])].sort((a, b) => {
+    const v =
+      sortKey === "time"
+        ? a.lastCapturedAt - b.lastCapturedAt
+        : sortKey === "count"
+          ? a.count - b.count
+          : a.totalSize - b.totalSize;
+    return sortDesc ? -v : v;
+  });
 
   return (
     <div className="ap-page">
@@ -331,9 +353,26 @@ export default function Apps({
         <span className="hm-sub" style={{ fontWeight: 400, marginLeft: 10 }}>
           {stats ? `${stats.length} 个应用 · ${totalFrames} 帧 · ${fmtSize(totalSize)}` : "…"}
         </span>
+        <span style={{ flex: 1 }} />
+        <button
+          className="hm-pill"
+          title="切换排序字段"
+          onClick={() =>
+            setSortKey((k) => (k === "time" ? "count" : k === "count" ? "size" : "time"))
+          }
+        >
+          按{SORT_LABELS[sortKey]}
+        </button>
+        <button
+          className="hm-nav-btn"
+          title={sortDesc ? "降序" : "升序"}
+          onClick={() => setSortDesc((v) => !v)}
+        >
+          {sortDesc ? "↓" : "↑"}
+        </button>
       </h1>
       <div className="ap-list">
-        {(stats ?? []).map((s) => (
+        {sorted.map((s) => (
           <button className="ap-row" key={s.appId || "unknown"} onClick={() => s.appId && setSelected(s.appId)}>
             <span className="hm-appicon ap-row-icon">
               {s.appId && icons[s.appId] ? (
