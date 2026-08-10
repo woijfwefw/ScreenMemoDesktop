@@ -1993,3 +1993,19 @@ body.ob-noselect, body.ob-noselect * {
 .dy-del:hover { background: var(--bg-raised); color: var(--text-primary); }
 .dy-del-confirm { display: inline-flex; gap: 8px; align-items: center; font-size: 12px; }
 .dy-del-yes { color: #c0392b !important; }
+
+/* 卡片 meta 只显示 logo（名称悬停可见），把宽度让给大小与时间 */
+.hm-card-app { flex: none; }
+.hm-card-appletter {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent-text-on-soft);
+  font-size: 9px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.hm-card-meta > span:last-child { white-space: nowrap; }

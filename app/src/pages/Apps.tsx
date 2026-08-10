@@ -90,11 +90,12 @@ function DaySection({
           <div className="hm-card" key={f.id} onClick={() => onOpenFrame(f)} role="button" tabIndex={0}>
             <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
             <span className="hm-card-meta">
-              <span className="hm-card-app">
-                {f.appId && icons[f.appId] && (
+              <span className="hm-card-app" title={appName(f.appId)}>
+                {f.appId && icons[f.appId] ? (
                   <img className="hm-card-appicon" src={`data:image/png;base64,${icons[f.appId]}`} alt="" />
+                ) : (
+                  <span className="hm-card-appletter">{appName(f.appId).charAt(0)}</span>
                 )}
-                {appName(f.appId)}
               </span>
               <span>
                 {fmtSize(f.fileSize)} · {fmtTime(f.capturedAt)}
