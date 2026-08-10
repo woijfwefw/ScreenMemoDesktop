@@ -19,7 +19,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -261,6 +261,19 @@ fn migrate(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_ai_msg_conv
             ON ai_messages(conversation_id, id);
+
+        -- v10：工具调用详情（对齐安卓 ai_tool_call_details，可按会话回溯排查）
+        CREATE TABLE IF NOT EXISTS ai_tool_calls (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            tool_name       TEXT NOT NULL,
+            arguments_json  TEXT,
+            result_summary  TEXT,
+            duration_ms     INTEGER,
+            created_at      INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_tool_conv
+            ON ai_tool_calls(conversation_id, id);
         "#,
     )?;
 

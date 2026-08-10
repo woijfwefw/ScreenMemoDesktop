@@ -786,7 +786,7 @@ function MainApp() {
 
         {page === "ai" && (
           <main className="page-canvas">
-            <Ai appName={appName} onOpenFrame={setViewer} />
+            <Ai appName={appName} icons={icons} onOpenFrame={setViewer} />
           </main>
         )}
 

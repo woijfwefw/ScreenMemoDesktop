@@ -1620,6 +1620,72 @@ fn save_messages(conversation_id: i64, messages: Vec<ChatMessage>) -> Result<(),
     Ok(())
 }
 
+/// 保存上下文压缩产出的摘要（对齐安卓 compactNow 的落库部分）。
+#[tauri::command]
+fn save_conversation_summary(
+    conversation_id: i64,
+    summary: String,
+    summary_tokens: i64,
+) -> Result<(), String> {
+    let conn = open_db()?;
+    conn.execute(
+        "UPDATE ai_conversations
+         SET summary = ?2, summary_tokens = ?3, compaction_count = compaction_count + 1,
+             updated_at = ?4
+         WHERE id = ?1",
+        rusqlite::params![
+            conversation_id,
+            summary,
+            summary_tokens,
+            chrono::Local::now().timestamp_millis()
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn load_conversation_summary(conversation_id: i64) -> Result<Option<String>, String> {
+    let conn = open_db()?;
+    Ok(conn
+        .query_row(
+            "SELECT summary FROM ai_conversations WHERE id = ?1",
+            [conversation_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap_or(None))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolCallRow {
+    tool_name: String,
+    arguments_json: Option<String>,
+    result_summary: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+/// 记录一次工具调用（对齐安卓 ai_tool_call_details）。
+#[tauri::command]
+fn save_tool_call(conversation_id: i64, call: ToolCallRow) -> Result<(), String> {
+    let conn = open_db()?;
+    conn.execute(
+        "INSERT INTO ai_tool_calls
+           (conversation_id, tool_name, arguments_json, result_summary, duration_ms, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            conversation_id,
+            call.tool_name,
+            call.arguments_json,
+            call.result_summary,
+            call.duration_ms,
+            chrono::Local::now().timestamp_millis()
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 fn rename_conversation(conversation_id: i64, title: String) -> Result<(), String> {
     let conn = open_db()?;
@@ -1739,6 +1805,9 @@ pub fn run() {
             save_messages,
             rename_conversation,
             delete_conversation,
+            save_conversation_summary,
+            load_conversation_summary,
+            save_tool_call,
             cli_agent::detect_cli_agents,
             cli_agent::verify_cli_agent,
             cli_agent::cli_run,

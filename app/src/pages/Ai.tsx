@@ -14,6 +14,8 @@ import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
 import { buildChatAgent } from "../ai/agent";
 import { fetchModels, sortModels } from "../ai/models";
+import { compactMessages, messagesTokens, capForModel, needsCompaction } from "../ai/budget";
+import { Chart, parseChart, renderAppMarkers } from "../ai/render";
 import { Combo, Select } from "../ui/Select";
 import { detectCliAgents, verifyCliAgent, type CliAgentInfo } from "../ai/cliModel";
 import {
@@ -468,12 +470,32 @@ function ManagerView({
 function TextWithEvidence({
   text,
   frames,
+  icons,
   onOpen,
 }: {
   text: string;
   frames: Map<number, FrameRow>;
+  icons: Record<string, string>;
   onOpen: (f: FrameRow) => void;
 }) {
+  // chart-v1 代码块先抽出来单独渲染，其余按 Markdown 走
+  const blocks = useMemo(() => text.split(/```chart-v1\s*([\s\S]*?)```/g), [text]);
+  if (blocks.length > 1) {
+    return (
+      <>
+        {blocks.map((b, i) =>
+          i % 2 === 1 ? (
+            (() => {
+              const spec = parseChart(b);
+              return spec ? <Chart spec={spec} key={i} /> : null;
+            })()
+          ) : b ? (
+            <TextWithEvidence key={i} text={b} frames={frames} icons={icons} onOpen={onOpen} />
+          ) : null,
+        )}
+      </>
+    );
+  }
   // 容忍模型写出的各种变体：[frame: 12] / [frame:12,15] / 【frame: 12】/ 裸的 #12
   const parts = useMemo(
     () => text.split(/(\[frame:\s*[\d\s,]+\]|【frame:\s*[\d\s,]+】|(?:^|(?<=[\s，。；：)])）?)#\d{1,7}\b)/g),
@@ -489,7 +511,11 @@ function TextWithEvidence({
         if (!m) {
           return seg ? (
             <div className="ai-md" key={i}>
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>{seg}</ReactMarkdown>
+              {/(\[app:\s*[^\]]+\])/.test(seg) ? (
+                <p>{renderAppMarkers(seg, icons)}</p>
+              ) : (
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{seg}</ReactMarkdown>
+              )}
             </div>
           ) : null;
         }
@@ -544,11 +570,13 @@ function toolSummary(part: any): string {
 function ChatView({
   settings,
   appName,
+  icons,
   onOpenFrame,
   onReconfigure,
 }: {
   settings: AiSettings;
   appName: (id: string | null) => string;
+  icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
   onReconfigure: () => void;
 }) {
@@ -568,12 +596,13 @@ function ChatView({
     [settings, appName, collectFrames],
   );
 
-  const { messages, sendMessage, stop, status, error, clearError, setMessages } = useChat({ transport });
+  const { messages, sendMessage, stop, status, error, clearError, setMessages, regenerate } = useChat({ transport });
   const [input, setInput] = useState("");
   const [convId, setConvId] = useState<number | null>(null);
   const [convs, setConvs] = useState<Conversation[]>([]);
   const [showList, setShowList] = useState(false);
   const restoredRef = useRef(false);
+  const loggedTools = useRef(new Set<string>());
   const busy = status === "submitted" || status === "streaming";
   const listRef = useRef<HTMLDivElement>(null);
   const chatCtx = resolveContext(settings, "chat");
@@ -627,11 +656,31 @@ function ChatView({
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 480) el.scrollTop = el.scrollHeight;
   }, [messages]);
 
-  const send = () => {
+  const [compacting, setCompacting] = useState(false);
+  const model = chatCtx?.model ?? "";
+  const usedTokens = useMemo(() => messagesTokens(messages), [messages]);
+  const capTokens = useMemo(() => capForModel(model), [model]);
+
+  const send = async () => {
     const text = input.trim();
-    if (!text || busy) return;
+    if (!text || busy || compacting) return;
     setInput("");
     clearError();
+    // 超过上限 90% 先压缩历史（对齐安卓 preflight compaction），再发送
+    if (needsCompaction(messages, model)) {
+      setCompacting(true);
+      try {
+        const prev = convId != null
+          ? await invoke<string | null>("load_conversation_summary", { conversationId: convId }).catch(() => null)
+          : null;
+        const res = await compactMessages(settings, messages, convId, appName, prev);
+        if (res) setMessages(res.messages as any);
+      } catch {
+        /* 压缩失败不挡发送，交给模型自己截断 */
+      } finally {
+        setCompacting(false);
+      }
+    }
     void sendMessage({ text });
   };
 
@@ -643,6 +692,14 @@ function ChatView({
         <span className="ai-head-model" title={`${chatCtx?.entry.name ?? ""} · ${chatCtx?.model ?? ""}`}>
           {chatCtx?.entry.name} · {chatCtx?.model}
         </span>
+        {messages.length > 0 && (
+          <span
+            className={`ai-tokens${usedTokens > capTokens * 0.9 ? " warn" : ""}`}
+            title={`已用约 ${usedTokens} / ${capTokens} tokens（超过 90% 会自动压缩历史）`}
+          >
+            {Math.round((usedTokens / capTokens) * 100)}%
+          </span>
+        )}
         <div className="hm-dd">
           <button className={`hm-pill${showList ? " open" : ""}`} onClick={() => setShowList((v) => !v)}>
             会话{convs.length > 0 ? `（${convs.length}）` : ""}
@@ -677,6 +734,18 @@ function ChatView({
                   >
                     <span className="hm-item-name">{c.title || "未命名对话"}</span>
                     <span className="hm-count">{c.messageCount}</span>
+                  </button>
+                  <button
+                    className="ai-conv-del"
+                    title="重命名"
+                    onClick={async () => {
+                      const name = window.prompt("重命名对话", c.title || "");
+                      if (name == null) return;
+                      await invoke("rename_conversation", { conversationId: c.id, title: name }).catch(() => {});
+                      void reloadConvs();
+                    }}
+                  >
+                    ✎
                   </button>
                   <button
                     className="ai-conv-del"
@@ -717,7 +786,7 @@ function ChatView({
             </div>
           </div>
         )}
-        {messages.map((m) => (
+        {messages.map((m, mi) => (
           <div className={`ai-msg ai-msg-${m.role}`} key={m.id}>
             {m.parts.map((p: any, i: number) => {
               if (p.type === "text")
@@ -726,10 +795,23 @@ function ChatView({
                     {p.text}
                   </div>
                 ) : (
-                  <TextWithEvidence key={i} text={p.text} frames={framesRef.current} onOpen={onOpenFrame} />
+                  <TextWithEvidence key={i} text={p.text} frames={framesRef.current} icons={icons} onOpen={onOpenFrame} />
                 );
               if (typeof p.type === "string" && p.type.startsWith("tool-")) {
                 const name = p.type.slice(5);
+                // 完成的工具调用落库一次（对齐安卓 ai_tool_call_details）
+                if (p.state === "output-available" && convId != null && !loggedTools.current.has(`${m.id}:${i}`)) {
+                  loggedTools.current.add(`${m.id}:${i}`);
+                  void invoke("save_tool_call", {
+                    conversationId: convId,
+                    call: {
+                      toolName: name,
+                      argumentsJson: JSON.stringify(p.input ?? {}),
+                      resultSummary: toolSummary(p).slice(0, 500),
+                      durationMs: null,
+                    },
+                  }).catch(() => {});
+                }
                 const running = p.state === "input-streaming" || p.state === "input-available";
                 return (
                   <div className={`ai-tool${running ? " run" : ""}`} key={i}>
@@ -741,6 +823,51 @@ function ChatView({
               }
               return null;
             })}
+            {!busy && (
+              <div className="ai-msg-acts">
+                <button
+                  className="link-quiet"
+                  title="复制内容"
+                  onClick={() => {
+                    const t = (m.parts as any[])
+                      .filter((p) => p.type === "text")
+                      .map((p) => p.text)
+                      .join("");
+                    void navigator.clipboard.writeText(t);
+                  }}
+                >
+                  复制
+                </button>
+                {m.role === "user" && (
+                  <button
+                    className="link-quiet"
+                    title="回填到输入框并删除此后的对话"
+                    onClick={() => {
+                      const t = (m.parts as any[])
+                        .filter((p) => p.type === "text")
+                        .map((p) => p.text)
+                        .join("");
+                      setInput(t);
+                      setMessages(messages.slice(0, mi) as any);
+                    }}
+                  >
+                    编辑重发
+                  </button>
+                )}
+                {m.role === "assistant" && mi === messages.length - 1 && (
+                  <button className="link-quiet" title="用同一个问题重新生成" onClick={() => void regenerate()}>
+                    重新生成
+                  </button>
+                )}
+                <button
+                  className="link-quiet ai-msg-del"
+                  title="删除这条消息"
+                  onClick={() => setMessages(messages.filter((_, i) => i !== mi) as any)}
+                >
+                  删除
+                </button>
+              </div>
+            )}
           </div>
         ))}
         {error && (
@@ -760,7 +887,7 @@ function ChatView({
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              send();
+              void send();
             }
           }}
           placeholder="问点什么…（Enter 发送，Shift+Enter 换行）"
@@ -772,8 +899,8 @@ function ChatView({
             停止
           </button>
         ) : (
-          <button className="btn btn-primary" onClick={send} disabled={!input.trim()}>
-            发送
+          <button className="btn btn-primary" onClick={() => void send()} disabled={!input.trim() || compacting}>
+            {compacting ? "压缩中…" : "发送"}
           </button>
         )}
       </div>
@@ -785,9 +912,11 @@ function ChatView({
 
 export default function Ai({
   appName,
+  icons,
   onOpenFrame,
 }: {
   appName: (id: string | null) => string;
+  icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
 }) {
   const [settings, setSettings] = useState<AiSettings | null>(null);
@@ -815,7 +944,13 @@ export default function Ai({
   }
 
   return (
-    <MemoChat settings={settings} appName={appName} onOpenFrame={onOpenFrame} onReconfigure={() => setEditing(true)} />
+    <MemoChat
+      settings={settings}
+      appName={appName}
+      icons={icons}
+      onOpenFrame={onOpenFrame}
+      onReconfigure={() => setEditing(true)}
+    />
   );
 }
 
@@ -823,6 +958,7 @@ export default function Ai({
 const MemoChat = memo(function MemoChat(props: {
   settings: AiSettings;
   appName: (id: string | null) => string;
+  icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
   onReconfigure: () => void;
 }) {
