@@ -14,3 +14,17 @@ anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+xcap = "0.9.8"
+image = "0.25.10"
+image_hasher = "3.1.1"
+sha2 = "0.11.0"
+serde_json.workspace = true
+hostname = "0.4.2"
+uuid = { version = "1.24.0", features = ["v4"] }
+chrono = "0.4.45"
+rusqlite = { workspace = true, features = ["bundled"] }
+serde.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
