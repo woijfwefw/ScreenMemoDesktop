@@ -2096,3 +2096,23 @@ body.ob-noselect, body.ob-noselect * {
 /* 排队中：进度条走动画表示在等待而不是停滞 */
 .cv-indeterminate { animation: dy-pulse 1.2s ease-in-out infinite; opacity: 0.45; }
 @keyframes dy-pulse { 50% { opacity: 0.15; } }
+
+/* ---- 动态合并 ---- */
+.dy-merged { flex: 0 0 auto; margin-left: 6px; }
+.dy-mergebtn {
+  width: auto;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.dy-actions { display: flex; align-items: center; gap: 14px; }
+.dy-originals {
+  margin-top: 10px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dy-original .hm-sub { margin-bottom: 4px; }

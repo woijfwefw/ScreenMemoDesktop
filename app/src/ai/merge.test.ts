@@ -1,0 +1,203 @@
+/**
+ * 合并逻辑的纯函数回归测试。
+ *
+ * 重点保护一条不变量：**合并会物理删除上一段，它的摘要只剩下当前段正文里
+ * 用 `---` 分隔的那几段**。这条一旦破，用户的数据是真的没了。
+ * 安卓那边为此专门留了 SegmentSummaryManagerMergePreserveTest。
+ */
+import { describe, expect, it } from "vitest";
+import {
+  attachOriginals,
+  buildTextFirstMerged,
+  checkLimits,
+  evenPick,
+  mergeSamples,
+  originalPartsOf,
+  splitMergedParts,
+} from "./merge";
+import type { SegmentRow } from "./segments";
+import type { FrameRow } from "../types";
+
+const seg = (p: Partial<SegmentRow> & { id: number; startTime: number; endTime: number }): SegmentRow => ({
+  status: "completed",
+  error: null,
+  result: null,
+  samples: [],
+  samplesTotal: 0,
+  merged: false,
+  mergeAttempted: false,
+  mergePrevId: null,
+  mergeDecisionReason: null,
+  mergeForced: false,
+  ...p,
+});
+
+const frame = (id: number, capturedAt: number): FrameRow =>
+  ({ id, capturedAt, absPath: `/f/${id}.webp`, appId: "app" }) as FrameRow;
+
+const MIN = 60_000;
+
+describe("splitMergedParts", () => {
+  it("按整行分隔线切分，忽略正文里的连字符", () => {
+    expect(splitMergedParts("A\n\n---\n\nB")).toEqual(["A", "B"]);
+    expect(splitMergedParts("含 a---b 的正文")).toEqual(["含 a---b 的正文"]);
+  });
+
+  it("兼容 CRLF、多于三个连字符、行首行尾空白", () => {
+    expect(splitMergedParts("A\r\n  -----  \r\nB")).toEqual(["A", "B"]);
+  });
+
+  it("空内容与字面量 null 都算没有摘要", () => {
+    expect(splitMergedParts("  ")).toEqual([]);
+    expect(splitMergedParts("null")).toEqual([]);
+  });
+});
+
+describe("originalPartsOf", () => {
+  it("普通事件：整段就是它自己的摘要", () => {
+    expect(originalPartsOf("只有一段", null)).toEqual(["只有一段"]);
+  });
+
+  it("已经是合并事件：丢掉第一段（合并后的总结），只取原始事件", () => {
+    const structured = JSON.stringify({ overall_summary: "合并总结\n\n---\n\n原A\n\n---\n\n原B" });
+    expect(originalPartsOf("合并总结", structured)).toEqual(["原A", "原B"]);
+  });
+
+  it("structured 优先于 output_text（两者可能不一致，前者才带原始事件）", () => {
+    const structured = JSON.stringify({ overall_summary: "新\n\n---\n\n旧" });
+    expect(originalPartsOf("只有新的", structured)).toEqual(["旧"]);
+  });
+});
+
+describe("attachOriginals", () => {
+  it("把两段原始摘要追加到合并总结之后，写进 structured", () => {
+    const r = attachOriginals("合并后", JSON.stringify({ overall_summary: "合并后" }), ["原A"], ["原B"]);
+    expect(JSON.parse(r.structuredJson!).overall_summary).toBe("合并后\n\n---\n\n原A\n\n---\n\n原B");
+  });
+
+  it("重复调用不会把原始事件翻倍", () => {
+    const once = attachOriginals("合并后", JSON.stringify({ overall_summary: "合并后" }), ["原A"], []);
+    const twice = attachOriginals("合并后", once.structuredJson, ["原A"], []);
+    expect(twice.structuredJson).toBe(once.structuredJson);
+  });
+
+  it("structured 缺失时退化到正文里追加，原始摘要照样不丢", () => {
+    const r = attachOriginals("合并后", null, ["原A"], ["原B"]);
+    expect(splitMergedParts(r.outputText)).toEqual(["合并后", "原A", "原B"]);
+  });
+
+  it("没有原始摘要时原样返回", () => {
+    const r = attachOriginals("合并后", null, [], []);
+    expect(r).toEqual({ outputText: "合并后", structuredJson: null });
+  });
+});
+
+describe("buildTextFirstMerged", () => {
+  it("模型不给结构时，用两段原始结果拼出可用的兜底", () => {
+    const prev = {
+      outputText: "A 摘要",
+      structuredJson: JSON.stringify({
+        apps: ["微信"],
+        categories: ["聊天"],
+        timeline: [{ time: "10:00:00", app: "微信", action: "聊天", summary: "聊天" }],
+        key_actions: [{ type: "other", app: "微信", detail: "发消息" }],
+        overall_summary: "A 摘要",
+      }),
+    };
+    const cur = {
+      outputText: "B 摘要",
+      structuredJson: JSON.stringify({ apps: ["微信", "Safari"], categories: ["浏览"], overall_summary: "B 摘要" }),
+    };
+    const r = buildTextFirstMerged(prev, cur);
+    expect(r.structured.apps).toEqual(["微信", "Safari"]);
+    expect(r.structured.categories).toEqual(["聊天", "浏览"]);
+    expect(r.structured.key_actions).toHaveLength(1);
+    expect(r.outputText).toBe("A 摘要\n\n---\n\nB 摘要");
+  });
+
+  it("一边完全为空时不产生多余分隔线", () => {
+    const r = buildTextFirstMerged({ outputText: null, structuredJson: null }, { outputText: "B", structuredJson: null });
+    expect(r.outputText).toBe("B");
+  });
+});
+
+describe("checkLimits", () => {
+  const prev = seg({ id: 1, startTime: 0, endTime: 5 * MIN });
+  const at = (startMin: number) => seg({ id: 2, startTime: startMin * MIN, endTime: (startMin + 5) * MIN });
+
+  it("跨度与间隔都在限制内时放行", () => {
+    expect(checkLimits(prev, at(5), {})).toBeNull();
+  });
+
+  it("恰好等于阈值仍然放行（安卓用的是严格大于）", () => {
+    // 跨度恰好 60 分钟
+    expect(checkLimits(prev, seg({ id: 2, startTime: 55 * MIN, endTime: 60 * MIN }), { mergeMaxSpanSec: 3600 })).toBeNull();
+    // 间隔恰好 10 分钟
+    expect(checkLimits(prev, at(15), { mergeMaxGapSec: 600 })).toBeNull();
+  });
+
+  it("超出跨度限制时拦下并说明原因", () => {
+    const r = checkLimits(prev, seg({ id: 2, startTime: 55 * MIN, endTime: 61 * MIN }), { mergeMaxSpanSec: 3600 });
+    expect(r).toContain("整体跨度限制");
+  });
+
+  it("超出间隔限制时拦下", () => {
+    expect(checkLimits(prev, at(16), { mergeMaxGapSec: 600 })).toContain("时间间隔限制");
+  });
+
+  it("阈值为 0 表示不限制，而不是零容忍", () => {
+    expect(checkLimits(prev, at(600), { mergeMaxSpanSec: 0, mergeMaxGapSec: 0 })).toBeNull();
+  });
+
+  it("负值按 0 处理（同样是不限制）", () => {
+    expect(checkLimits(prev, at(600), { mergeMaxSpanSec: -1, mergeMaxGapSec: -1 })).toBeNull();
+  });
+
+  it("两段重叠时间隔算 0，不能取绝对值", () => {
+    // cur 早于 prev 结束：间隔应为 0 而不是负数/绝对值
+    const overlapping = seg({ id: 2, startTime: 3 * MIN, endTime: 8 * MIN });
+    expect(checkLimits(prev, overlapping, { mergeMaxGapSec: 1 })).toBeNull();
+  });
+
+  it("prev 比 cur 晚时跨度仍按并集算", () => {
+    const later = seg({ id: 9, startTime: 60 * MIN, endTime: 65 * MIN });
+    const r = checkLimits(later, seg({ id: 2, startTime: 0, endTime: 5 * MIN }), { mergeMaxSpanSec: 3600 });
+    expect(r).toContain("整体跨度限制");
+  });
+
+  it("默认值对齐安卓：跨度 3 小时 / 间隔 1 小时", () => {
+    expect(checkLimits(prev, at(181), {})).toContain("整体跨度限制");
+    expect(checkLimits(prev, at(66), {})).toContain("时间间隔限制");
+  });
+});
+
+describe("evenPick", () => {
+  it("不足数量时原样返回", () => {
+    expect(evenPick([1, 2, 3], 5)).toEqual([1, 2, 3]);
+  });
+
+  it("均匀抽样且不越界、不重复到末尾之外", () => {
+    const r = evenPick([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 5);
+    expect(r).toHaveLength(5);
+    expect(r[0]).toBe(1);
+    expect(r.every((v) => v >= 1 && v <= 10)).toBe(true);
+  });
+
+  it("count <= 0 或空列表返回空", () => {
+    expect(evenPick([1, 2], 0)).toEqual([]);
+    expect(evenPick([], 3)).toEqual([]);
+  });
+});
+
+describe("mergeSamples", () => {
+  it("按拍摄时间排序并按 id 去重", () => {
+    const a = [frame(1, 300), frame(2, 100)];
+    const b = [frame(2, 100), frame(3, 200)];
+    expect(mergeSamples(a, b).map((f) => f.id)).toEqual([2, 3, 1]);
+  });
+
+  it("图片数预检看的是去重之后的数量", () => {
+    const a = [frame(1, 1), frame(2, 2)];
+    expect(mergeSamples(a, a)).toHaveLength(2);
+  });
+});

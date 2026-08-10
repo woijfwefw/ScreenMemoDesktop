@@ -16,6 +16,14 @@ type QualitySettings = {
   useTargetSize?: boolean | null;
   targetSizeKb?: number | null;
 };
+type DynamicsSettings = {
+  segmentDurationSec?: number | null;
+  segmentSampleIntervalSec?: number | null;
+  mergeEnabled?: boolean | null;
+  mergeMaxSpanSec?: number | null;
+  mergeMaxGapSec?: number | null;
+  mergeMaxImages?: number | null;
+};
 
 const INTERVALS = [1000, 2000, 3000, 5000, 10000, 15000, 30000, 60000];
 const DEDUPE = [
@@ -50,6 +58,16 @@ export default function Settings({
     invoke<string>("ocr_model").then(setOcrModel).catch(() => {});
   }, []);
   const [quality, setQuality] = useState<QualitySettings | null>(null);
+  const [dyn, setDyn] = useState<DynamicsSettings | null>(null);
+
+  useEffect(() => {
+    invoke<DynamicsSettings>("dynamics_settings").then(setDyn).catch(() => setDyn({}));
+  }, []);
+  const saveDyn = (patch: Partial<DynamicsSettings>) => {
+    const next = { ...(dyn ?? {}), ...patch };
+    setDyn(next);
+    invoke("save_dynamics_settings", { settings: next }).catch(() => {});
+  };
 
   useEffect(() => {
     invoke<QualitySettings>("quality_settings").then(setQuality).catch(() => setQuality({}));
@@ -383,6 +401,84 @@ export default function Settings({
               options={[60, 70, 82, 90, 100].map((q) => ({ value: String(q), label: String(q) }))}
             />
           </div>
+        )}
+      </section>
+
+      <section className="card st-card">
+        <div className="st-card-head">动态合并</div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">自动合并相邻的同一件事</div>
+            <div className="st-row-desc">
+              一段归纳完成后，模型会判断它和上一条是不是同一件事；是就并成一条更长的动态。
+              每次判断额外消耗一次 AI 调用，合并成功再消耗一次（重新生成合并后的总结）。
+            </div>
+          </div>
+          <label className="sw">
+            <input
+              type="checkbox"
+              checked={dyn?.mergeEnabled ?? true}
+              onChange={(e) => saveDyn({ mergeEnabled: e.target.checked })}
+            />
+            <i />
+          </label>
+        </div>
+        {(dyn?.mergeEnabled ?? true) && (
+          <>
+            <div className="st-row">
+              <div className="st-row-main">
+                <div className="st-row-title">合并后最长跨度（分钟）</div>
+                <div className="st-row-desc">
+                  合并会一路向前递归，这条是唯一的收敛保证；填 0 表示不限制（可能连锁合并出一条超长动态）
+                </div>
+              </div>
+              <input
+                className="ap-kb"
+                type="number"
+                min={0}
+                defaultValue={Math.round((dyn?.mergeMaxSpanSec ?? 3 * 3600) / 60)}
+                onBlur={(e) => {
+                  const min = Math.max(0, Number(e.target.value) || 0);
+                  e.target.value = String(min);
+                  saveDyn({ mergeMaxSpanSec: min * 60 });
+                }}
+              />
+            </div>
+            <div className="st-row">
+              <div className="st-row-main">
+                <div className="st-row-title">最大时间间隔（分钟）</div>
+                <div className="st-row-desc">两段之间空档超过这个值就不合并；填 0 表示不限制</div>
+              </div>
+              <input
+                className="ap-kb"
+                type="number"
+                min={0}
+                defaultValue={Math.round((dyn?.mergeMaxGapSec ?? 3600) / 60)}
+                onBlur={(e) => {
+                  const min = Math.max(0, Number(e.target.value) || 0);
+                  e.target.value = String(min);
+                  saveDyn({ mergeMaxGapSec: min * 60 });
+                }}
+              />
+            </div>
+            <div className="st-row">
+              <div className="st-row-main">
+                <div className="st-row-title">最大图片数</div>
+                <div className="st-row-desc">合并后采样帧超过这个数就不合并；填 0 表示不限制</div>
+              </div>
+              <input
+                className="ap-kb"
+                type="number"
+                min={0}
+                defaultValue={dyn?.mergeMaxImages ?? 200}
+                onBlur={(e) => {
+                  const n = Math.max(0, Number(e.target.value) || 0);
+                  e.target.value = String(n);
+                  saveDyn({ mergeMaxImages: n });
+                }}
+              />
+            </div>
+          </>
         )}
       </section>
 

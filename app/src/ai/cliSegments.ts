@@ -33,6 +33,21 @@ export async function runSegmentViaCli(
   samples: FrameRow[],
   onDelta?: (partial: string) => void,
 ): Promise<SegmentStructured> {
+  return runViaCli(entry, model, head, samples, segmentSchema, onDelta);
+}
+
+/**
+ * 用 CLI 跑一次「看图 + 按 schema 产出 JSON」。
+ * 归纳、合并判定、合并总结走的是同一条路，只有 schema 与提示词不同。
+ */
+export async function runViaCli<T extends z.ZodType>(
+  entry: ProviderEntry,
+  model: string,
+  head: string,
+  samples: FrameRow[],
+  outSchema: T,
+  onDelta?: (partial: string) => void,
+): Promise<z.infer<T>> {
   const paths = samples.map((f) => f.absPath);
   const isCodex = entry.provider === "codex-cli";
   // codex 用 -i 直接附图（实测支持多图）；claude 没有该旗标，只能给路径让它用 Read 读
@@ -47,7 +62,7 @@ export async function runSegmentViaCli(
         "读完全部图片后，只输出符合给定 JSON Schema 的结果。",
       ].join("\n");
 
-  const schema = JSON.stringify(z.toJSONSchema(segmentSchema, { target: "draft-7" }));
+  const schema = JSON.stringify(z.toJSONSchema(outSchema, { target: "draft-7" }));
   // CLI 没有 token 级增量，但每读一张图会有事件；累积起来当"正在做什么"的进度文本
   const channel = new Channel<CliEvent>();
   let acc = "";
@@ -73,7 +88,7 @@ export async function runSegmentViaCli(
     },
   });
 
-  const parsed = segmentSchema.safeParse(JSON.parse(raw));
+  const parsed = outSchema.safeParse(JSON.parse(raw));
   if (!parsed.success) {
     throw new Error(`CLI 返回的结构不符合预期：${parsed.error.issues[0]?.message ?? "校验失败"}`);
   }

@@ -9,7 +9,8 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
-import { cancelBatch, clearFailCount, isAutoRunning, listAllDays, runDays, runSegment, type BatchProgress, type SegmentRow, type SegmentStructured } from "../ai/segments";
+import { cancelBatch, clearFailCount, isAutoRunning, listAllDays, runDays, runSegment, withAiLock, type BatchProgress, type SegmentRow, type SegmentStructured } from "../ai/segments";
+import { splitMergedParts, tryMergeBackward } from "../ai/merge";
 import { isContextConfigured, resolveContext, type AiSettings } from "../ai/provider";
 import { ModelSelect } from "./Ai";
 import { Select } from "../ui/Select";
@@ -90,6 +91,8 @@ function SegmentCard({
   onOpenFrame,
   onRetry,
   onDelete,
+  onForceMerge,
+  merging,
 }: {
   seg: SegmentRow;
   running: boolean;
@@ -100,10 +103,20 @@ function SegmentCard({
   onOpenFrame: (f: FrameRow) => void;
   onRetry: (seg: SegmentRow) => void;
   onDelete: (seg: SegmentRow) => void;
+  onForceMerge: (seg: SegmentRow) => void;
+  /** 正在跑合并时的阶段文案 */
+  merging?: string;
 }) {
   const [confirmDel, setConfirmDel] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [showOriginals, setShowOriginals] = useState(false);
   const structured = useMemo(() => parseStructured(seg.result?.structuredJson ?? null), [seg.result]);
+  // 合并后的正文里，`---` 之后是被合并掉的原始事件摘要——那几段是它们
+  // 仅剩的痕迹（原段落已随合并物理删除），必须能展开看到
+  const originals = useMemo(
+    () => splitMergedParts(structured?.overall_summary ?? seg.result?.outputText ?? "").slice(1),
+    [structured, seg.result],
+  );
   const appIds = useMemo(() => {
     const seen = new Set<string>();
     seg.samples.forEach((f) => f.appId && seen.add(f.appId));
@@ -130,13 +143,39 @@ function SegmentCard({
             ),
           )}
         </span>
+        {seg.merged && (
+          <span
+            className="tag tag-accent dy-merged"
+            title={seg.mergeDecisionReason ?? "由相邻的同一事件合并而来"}
+          >
+            {seg.mergeForced ? "强制合并" : "合并事件"}
+          </span>
+        )}
         <span className="dy-flex" />
-        {running && (
+        {merging && (
+          <span className="dy-status run">
+            <span className="ai-tool-spin" /> {merging}
+          </span>
+        )}
+        {running && !merging && (
           <span className="dy-status run">
             <span className="ai-tool-spin" /> 归纳中…
           </span>
         )}
-        {!running && seg.status === "pending" && <span className="dy-status">待归纳</span>}
+        {!running && !merging && seg.status === "pending" && <span className="dy-status">待归纳</span>}
+        {!running && !merging && done && (
+          <button
+            className="dy-del dy-mergebtn"
+            title={
+              seg.mergeAttempted && seg.mergeDecisionReason
+                ? `并入上一条事件（跳过判定）\n上次判定：${seg.mergeDecisionReason}`
+                : "并入上一条事件（跳过判定，直接生成合并后的总结）"
+            }
+            onClick={() => onForceMerge(seg)}
+          >
+            ⌃合并
+          </button>
+        )}
         {!running &&
           (confirmDel ? (
             <span className="dy-del-confirm">
@@ -168,7 +207,7 @@ function SegmentCard({
             <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
           </button>
         ))}
-        {seg.samples.length > 10 && <span className="dy-thumb-more">+{seg.samples.length - 10}</span>}
+        {seg.samplesTotal > 10 && <span className="dy-thumb-more">+{seg.samplesTotal - 10}</span>}
       </div>
 
       {running && streaming && (
@@ -212,9 +251,28 @@ function SegmentCard({
               </div>
             )}
           </div>
-          <button className="link-quiet dy-toggle" onClick={() => setExpanded((v) => !v)}>
-            {expanded ? "收起" : "展开全部"}
-          </button>
+          <div className="dy-actions">
+            <button className="link-quiet dy-toggle" onClick={() => setExpanded((v) => !v)}>
+              {expanded ? "收起" : "展开全部"}
+            </button>
+            {originals.length > 0 && (
+              <button className="link-quiet dy-toggle" onClick={() => setShowOriginals((v) => !v)}>
+                {showOriginals ? "收起原始事件" : `原始事件（${originals.length}）`}
+              </button>
+            )}
+          </div>
+          {showOriginals && (
+            <div className="dy-originals">
+              {originals.map((text, i) => (
+                <div className="dy-original" key={i}>
+                  <div className="hm-sub">合并前事件 {i + 1}</div>
+                  <div className="ai-md">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </>
       )}
       {seg.status === "failed" && seg.error && <div className="st-error">{seg.error}</div>}
@@ -253,6 +311,8 @@ export default function Dynamics({
   // 正在归纳的窗口的流式文本（segId → 部分摘要）
   const [streamText, setStreamText] = useState<Record<number, string>>({});
   const [batchError, setBatchError] = useState<string | null>(null);
+  // 正在合并的段落与阶段文案（合并会跨两张卡片，单独于归纳进度之外展示）
+  const [mergeStage, setMergeStage] = useState<{ id: number; text: string } | null>(null);
 
   useEffect(() => {
     invoke<typeof dynSettings>("dynamics_settings").then(setDynSettings).catch(() => {});
@@ -274,6 +334,20 @@ export default function Dynamics({
     setSegments(rows);
     return rows;
   }, []);
+
+  /** 只读刷新：不做规划，用于跟上后台自动归纳与合并对列表的改动 */
+  const refreshOnly = useCallback(async (d: string) => {
+    const rows = await invoke<SegmentRow[]>("day_segments", { day: d }).catch(() => null);
+    if (rows) setSegments(rows);
+  }, []);
+
+  // 自动归纳在 App 层每 3 分钟跑一轮，会新增卡片、也会因为合并**删掉**卡片。
+  // 不轮询的话，屏幕上会留着一张数据库里已经不存在的卡片，点它必然报错。
+  useEffect(() => {
+    if (batch || progress || mergeStage) return;
+    const t = setInterval(() => void refreshOnly(day), 20_000);
+    return () => clearInterval(t);
+  }, [day, batch, progress, mergeStage, refreshOnly]);
 
   useEffect(() => {
     setSegments(null);
@@ -321,6 +395,10 @@ export default function Dynamics({
           if (p.segId != null) setRunningId(p.segId);
         },
         onDelta: (segId, partial) => setStreamText((m) => ({ ...m, [segId]: partial })),
+        // 合并会删掉上一张卡片，每段跑完都刷一次，否则屏幕上留着已不存在的卡片
+        onSegDone: (d) => {
+          if (d === day) void refreshOnly(day);
+        },
         onDayDone: (d) => {
           if (d === day) void reload(day);
         },
@@ -333,7 +411,7 @@ export default function Dynamics({
       setStreamText({});
       void reload(day);
     }
-  }, [dialog, scope, day, allDays, appName, reload]);
+  }, [dialog, scope, day, allDays, appName, reload, refreshOnly]);
 
   const aiReady = settings != null && isContextConfigured(settings, "segments");
   const segCtx = settings ? resolveContext(settings, "segments") : null;
@@ -358,8 +436,15 @@ export default function Dynamics({
         if (cancelRef.current) break;
         setRunningId(seg.id);
         try {
-          await runSegment(settings, seg, appName, (partial) =>
-            setStreamText((m) => ({ ...m, [seg.id]: partial })),
+          await runSegment(
+            settings,
+            seg,
+            appName,
+            (partial) => setStreamText((m) => ({ ...m, [seg.id]: partial })),
+            undefined,
+            // 单卡重试不顺带合并：用户点的是「把这一张修好」，
+            // 结果却让旁边一张完好的卡片消失，没人会预期
+            { merge: false },
           );
         } catch {
           /* 失败已被 mark_segment_failed 记录，卡片上可重试 */
@@ -384,6 +469,36 @@ export default function Dynamics({
       setSegments((rows) => (rows ? rows.filter((r) => r.id !== seg.id) : rows));
     },
     [],
+  );
+
+  // 强制合并：跳过硬限制与同一事件判定，直接把本段与上一条并成一条
+  const forceMerge = useCallback(
+    async (seg: SegmentRow) => {
+      if (!settings || !isContextConfigured(settings, "segments")) {
+        setBatchError("尚未配置动态归纳的提供商，请先到设置里配置");
+        return;
+      }
+      setBatchError(null);
+      setMergeStage({ id: seg.id, text: "准备合并…" });
+      try {
+        // 与自动归纳/批量补全共用同一把锁：合并会删段，两条链并行会互相
+        // 用过期内容覆盖对方的结果
+        const r = await withAiLock(() =>
+          tryMergeBackward(settings, seg, appName, {
+            forced: true,
+            onProgress: (_stage, detail, segId) => setMergeStage({ id: segId, text: detail }),
+          }),
+        );
+        // 合并要么改了两条卡片、要么什么都没改，两种都要让用户看到结果
+        if (r.kind !== "merged") setBatchError(`未合并：${r.reason}`);
+      } catch (e) {
+        setBatchError(String(e instanceof Error ? e.message : e));
+      } finally {
+        setMergeStage(null);
+        void reload(day);
+      }
+    },
+    [settings, appName, reload, day],
   );
 
   return (
@@ -458,7 +573,7 @@ export default function Dynamics({
               >
                 {batch.segTotal === 0
                   ? `${batch.kind === "rebuild" ? "重建" : "补全"}排队中（等自动归纳让出）…`
-                  : `${batch.kind === "rebuild" ? "重建中" : "补全中"} ${batch.dayIndex}/${batch.dayTotal} 天 · ${batch.segDone + 1}/${batch.segTotal} 段`}
+                  : `${batch.kind === "rebuild" ? "重建中" : "补全中"} ${batch.dayIndex}/${batch.dayTotal} 天 · ${batch.segDone + 1}/${batch.segTotal} 段${batch.stage ? ` · ${batch.stage}` : ""}`}
               </span>
               <span className="dy-progress">
                 <i
@@ -534,6 +649,8 @@ export default function Dynamics({
               void generate([s]);
             }}
             onDelete={(s) => void deleteSegment(s)}
+            onForceMerge={(s) => void forceMerge(s)}
+            merging={mergeStage?.id === seg.id ? mergeStage.text : undefined}
           />
         ))}
       </div>

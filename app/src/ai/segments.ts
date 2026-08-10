@@ -31,7 +31,18 @@ export type SegmentRow = {
   status: string;
   error: string | null;
   result: SegmentResultRow | null;
+  /** 渲染用采样帧（day_segments 会截断，合并链路请用 merge_prev_candidate 拿全量） */
   samples: FrameRow[];
+  /** 采样帧真实总数 */
+  samplesTotal: number;
+  /** 本段是合并出来的（安卓 merged_flag） */
+  merged: boolean;
+  /** 已做过合并判定：做过就不再自动重判，只能用户手动强制合并 */
+  mergeAttempted: boolean;
+  mergePrevId: number | null;
+  /** 展示用判定原因：模型的 reason 或系统硬限制说明 */
+  mergeDecisionReason: string | null;
+  mergeForced: boolean;
 };
 
 export const segmentSchema = z.object({
@@ -100,6 +111,27 @@ let autoBusy = false;
 export const isAutoRunning = () => autoBusy;
 
 /**
+ * 抢占这把互斥锁跑一段 AI 工作，跑完释放。
+ *
+ * 合并会**删除另一条段落**，所以任何能触发合并的入口都必须串行：
+ * 两条链同时跑时，各自在几十秒前把 prev 读进了内存，后提交的那条会拿
+ * 过期的内容覆盖先提交的结果，被删段的摘要就永久没了。
+ * 强制合并是用户点出来的、不走 runDays，必须显式加锁。
+ */
+export async function withAiLock<T>(fn: () => Promise<T>, waitMs = 30_000): Promise<T> {
+  for (let waited = 0; autoBusy && waited < waitMs; waited += 500) {
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (autoBusy) throw new Error("自动归纳正在进行，请稍后重试");
+  autoBusy = true;
+  try {
+    return await fn();
+  } finally {
+    autoBusy = false;
+  }
+}
+
+/**
  * 自动补全某天的动态：规划窗口 → 逐个归纳 pending（不碰 failed，失败留给手动重试）。
  * AI 未配置或已有归纳在跑时静默返回。
  */
@@ -146,6 +178,8 @@ export type BatchProgress = {
   segTotal: number;
   /** 当前正在归纳的窗口 id（UI 据此在对应卡片上显示流式文本） */
   segId?: number;
+  /** 当前子步骤（归纳完成后进入合并判定/合并总结时显示） */
+  stage?: string;
 };
 
 /** 同一次应用运行内，单个窗口的失败重试上限（对齐安卓端的重试计数语义） */
@@ -180,6 +214,8 @@ export async function runDays(
     appName: (id: string | null) => string;
     onProgress?: (p: BatchProgress) => void;
     onDayDone?: (day: string) => void;
+    /** 单个窗口跑完（含合并）时触发：合并可能删掉别的卡片，列表要跟上 */
+    onSegDone?: (day: string) => void;
     onDelta?: (segId: number, partial: string) => void;
   },
 ): Promise<void> {
@@ -189,7 +225,11 @@ export async function runDays(
   }
   if (autoBusy) throw new Error("自动归纳正在进行，请稍后重试");
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
-  if (!settings || !isContextConfigured(settings, "segments")) return;
+  // 手动触发的批量必须报错而不是静默返回：没配 AI 时点重建什么都不发生，
+  // 用户只会以为按钮坏了（自动归纳那条路径静默是对的，它是后台行为）
+  if (!settings || !isContextConfigured(settings, "segments")) {
+    throw new Error("尚未配置动态归纳的提供商，请先到设置里配置");
+  }
   autoBusy = true;
   batchCancel = false;
   batchAbort = new AbortController();
@@ -215,14 +255,17 @@ export async function runDays(
         .sort((a, b) => a.startTime - b.startTime);
       for (let j = 0; j < targets.length; j++) {
         if (batchCancel) break;
-        opts.onProgress?.({
-          dayLabel: day,
-          dayIndex: i + 1,
-          dayTotal: days.length,
-          segDone: j,
-          segTotal: targets.length,
-          segId: targets[j].id,
-        });
+        const emit = (stage?: string) =>
+          opts.onProgress?.({
+            dayLabel: day,
+            dayIndex: i + 1,
+            dayTotal: days.length,
+            segDone: j,
+            segTotal: targets.length,
+            segId: targets[j].id,
+            stage,
+          });
+        emit();
         try {
           await runSegment(
             settings,
@@ -230,12 +273,14 @@ export async function runDays(
             opts.appName,
             (partial) => opts.onDelta?.(targets[j].id, partial),
             batchAbort?.signal,
+            { onMergeProgress: (_s, detail) => emit(detail) },
           );
         } catch {
           // 记失败次数：连续失败的段不再无限重试
           const id = targets[j].id;
           failCount.set(id, (failCount.get(id) ?? 0) + 1);
         }
+        opts.onSegDone?.(day);
         await new Promise((r) => setTimeout(r, 1000));
       }
       opts.onDayDone?.(day);
@@ -255,6 +300,8 @@ export async function runSegment(
   onDelta?: (partialSummary: string) => void,
   /** 中止信号：用户点停止时立即断流，而不是等当前段跑完 */
   signal?: AbortSignal,
+  /** merge=false 用于「只重跑这一段」的场景，避免顺手改动相邻事件 */
+  opts?: { merge?: boolean; onMergeProgress?: (stage: string, detail: string, segId: number) => void },
 ): Promise<void> {
   try {
     // 采样超上限时均匀抽稀
@@ -319,14 +366,37 @@ export async function runSegment(
       throw new Error("模型返回了空摘要");
     }
     const saved = resolveContext(settings, "segments")!;
+    const structuredJson = JSON.stringify(normalized);
     await invoke("save_segment_result", {
       segmentId: seg.id,
       aiProvider: saved.entry.name || saved.entry.provider,
       aiModel: saved.model,
       outputText: normalized.overall_summary,
-      structuredJson: JSON.stringify(normalized),
+      structuredJson,
       categories: JSON.stringify(normalized.categories),
     });
+
+    // 归纳完成后立刻尝试向前合并（对齐安卓：合并是归纳链路的一步，不是独立任务）。
+    // 合并失败不影响本段——摘要已经落库了，合并只是锦上添花。
+    if (opts?.merge !== false) {
+      const fresh: SegmentRow = {
+        ...seg,
+        status: "completed",
+        error: null,
+        result: {
+          aiProvider: saved.entry.name || saved.entry.provider,
+          aiModel: saved.model,
+          outputText: normalized.overall_summary,
+          structuredJson,
+          categories: JSON.stringify(normalized.categories),
+        },
+      };
+      const { tryMergeBackward } = await import("./merge");
+      await tryMergeBackward(settings, fresh, appName, {
+        onProgress: opts?.onMergeProgress,
+        signal,
+      }).catch(() => {});
+    }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await invoke("mark_segment_failed", { segmentId: seg.id, error: msg.slice(0, 500) }).catch(() => {});

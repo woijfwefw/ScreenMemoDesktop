@@ -966,19 +966,56 @@ fn segment_params() -> (i64, i64) {
     (duration_s as i64 * 1000, interval_s as i64 * 1000)
 }
 
+/// 合并硬限制（对齐安卓 MERGE_DYNAMIC_MAX_SPAN_SEC / _GAP_SEC / _IMAGES 的默认值）。
+/// 返回 (是否启用, 最大跨度秒, 最大间隔秒, 最大图片数)；三个上限取 0 表示不限制。
+fn merge_params() -> (bool, i64, i64, i64) {
+    let m = read_config_map();
+    let enabled = m
+        .get("merge_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let span = m
+        .get("merge_max_span_sec")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3 * 3600)
+        .max(0);
+    let gap = m
+        .get("merge_max_gap_sec")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600)
+        .max(0);
+    let images = m
+        .get("merge_max_images")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(200)
+        .max(0);
+    (enabled, span, gap, images)
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct DynamicsSettings {
     segment_duration_sec: Option<u64>,
     segment_sample_interval_sec: Option<u64>,
+    merge_enabled: Option<bool>,
+    merge_max_span_sec: Option<i64>,
+    merge_max_gap_sec: Option<i64>,
+    merge_max_images: Option<i64>,
 }
 
 #[tauri::command]
 fn dynamics_settings() -> DynamicsSettings {
     let m = read_config_map();
+    let (enabled, span, gap, images) = merge_params();
     DynamicsSettings {
         segment_duration_sec: m.get("segment_duration_sec").and_then(|v| v.as_u64()),
         segment_sample_interval_sec: m.get("segment_sample_interval_sec").and_then(|v| v.as_u64()),
+        // 合并上限总是回具体值（而不是 None）：前端要拿它做本地预检与提示文案，
+        // 让「用了默认值」和「没配置」在前端看起来一样，省掉一处默认值重复定义
+        merge_enabled: Some(enabled),
+        merge_max_span_sec: Some(span),
+        merge_max_gap_sec: Some(gap),
+        merge_max_images: Some(images),
     }
 }
 
@@ -992,6 +1029,22 @@ fn save_dynamics_settings(settings: DynamicsSettings) -> Result<(), String> {
     match settings.segment_sample_interval_sec {
         Some(v) => { m.insert("segment_sample_interval_sec".into(), v.clamp(5, 120).into()); }
         None => { m.remove("segment_sample_interval_sec"); }
+    }
+    match settings.merge_enabled {
+        Some(v) => { m.insert("merge_enabled".into(), v.into()); }
+        None => { m.remove("merge_enabled"); }
+    }
+    match settings.merge_max_span_sec {
+        Some(v) => { m.insert("merge_max_span_sec".into(), v.clamp(0, 24 * 3600).into()); }
+        None => { m.remove("merge_max_span_sec"); }
+    }
+    match settings.merge_max_gap_sec {
+        Some(v) => { m.insert("merge_max_gap_sec".into(), v.clamp(0, 24 * 3600).into()); }
+        None => { m.remove("merge_max_gap_sec"); }
+    }
+    match settings.merge_max_images {
+        Some(v) => { m.insert("merge_max_images".into(), v.clamp(0, 5000).into()); }
+        None => { m.remove("merge_max_images"); }
     }
     write_config_map(m)
 }
@@ -1015,8 +1068,117 @@ struct SegmentRow {
     status: String,
     error: Option<String>,
     result: Option<SegmentResultRow>,
+    /// 渲染用采样帧（可能被 UI 上限截断，见 fill_segment_samples）
     samples: Vec<FrameRow>,
+    /// 采样帧真实总数（合并后可达数百，UI 据此显示「+N」）
+    samples_total: i64,
+    /// 本段是不是合并出来的（安卓 segments.merged_flag）
+    merged: bool,
+    /// 是否已经做过一次合并判定（做过就不再自动重试，避免反复烧额度）
+    merge_attempted: bool,
+    /// 判定时对比的上一段 id（该段合并成功后已被删除，仅作展示/排错用）
+    merge_prev_id: Option<i64>,
+    /// 展示用判定原因：模型给的 reason，或系统硬限制的说明
+    merge_decision_reason: Option<String>,
+    /// 是否用户强制合并（强制合并跳过硬限制与 same_event 判定）
+    merge_forced: bool,
 }
+
+/// segments 表在 SegmentRow 里用到的列（顺序与 read_segment_row 一一对应）
+const SEGMENT_COLS: &str = "s.id, s.start_time, s.end_time, s.status, s.error,
+     r.ai_provider, r.ai_model, r.output_text, r.structured_json, r.categories,
+     s.merged_flag, s.merge_attempted, s.merge_prev_id, s.merge_decision_reason, s.merge_forced";
+
+fn read_segment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SegmentRow> {
+    let output_text: Option<String> = r.get(7)?;
+    let structured: Option<String> = r.get(8)?;
+    let has_result = output_text.is_some() || structured.is_some();
+    Ok(SegmentRow {
+        id: r.get(0)?,
+        start_time: r.get(1)?,
+        end_time: r.get(2)?,
+        status: r.get(3)?,
+        error: r.get(4)?,
+        result: has_result.then(|| SegmentResultRow {
+            ai_provider: r.get(5).ok().flatten(),
+            ai_model: r.get(6).ok().flatten(),
+            output_text,
+            structured_json: structured,
+            categories: r.get(9).ok().flatten(),
+        }),
+        samples: Vec::new(),
+        samples_total: 0,
+        merged: r.get::<_, i64>(10).unwrap_or(0) != 0,
+        merge_attempted: r.get::<_, i64>(11).unwrap_or(0) != 0,
+        merge_prev_id: r.get(12).ok().flatten(),
+        merge_decision_reason: r.get(13).ok().flatten(),
+        merge_forced: r.get::<_, i64>(14).unwrap_or(0) != 0,
+    })
+}
+
+/// 段落是否为「根段落」：没有被合并进别的段落里（对齐安卓 rootSegmentWhere）。
+/// 指向已不存在的段落时也算根，避免历史脏数据把整条动态藏起来。
+///
+/// 注意：AI 语义合并走的是**物理删除** prev（见 apply_merge），不写 merged_into_id，
+/// 所以这个谓词目前恒真。留着是给「结构性重叠归一」用的——安卓那边用它把
+/// 重建产生的交错窗口收敛成一条，桌面端还没做那一步。
+const ROOT_SEGMENT_WHERE: &str = "(s.merged_into_id IS NULL OR s.merged_into_id <= 0
+     OR NOT EXISTS (SELECT 1 FROM segments root WHERE root.id = s.merged_into_id))";
+
+/// 给一批段落补上采样帧。
+///
+/// `limit` 是**渲染用**的上限：合并后的段落可能横跨几小时、带几百帧采样，
+/// 而每个 FrameRow 驮着 ocr_text + ocr_regions（实测平均 4 KB），
+/// 整天全量返回就是几十 MB 的 IPC 与 React 状态。
+/// 超限时按位置均匀抽（不是取前 N 张），否则几小时的合并事件只会显示
+/// 开头几分钟的缩略图。samples_total 保留真实总数供 UI 显示「+N」。
+fn fill_segment_samples(
+    conn: &rusqlite::Connection,
+    rows: &mut [SegmentRow],
+    limit: Option<usize>,
+) -> Result<(), String> {
+    let frame_sql = format!(
+        "SELECT s.{} FROM screenshots s
+         JOIN segment_samples m ON m.screenshot_id = s.id
+         WHERE m.segment_id = ?1 ORDER BY m.position_index ASC",
+        FRAME_COLS.replace(", ", ", s.")
+    );
+    let mut ids_stmt = conn
+        .prepare(
+            "SELECT screenshot_id FROM segment_samples WHERE segment_id = ?1
+             ORDER BY position_index ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    for row in rows.iter_mut() {
+        let ids: Vec<i64> = ids_stmt
+            .query_map([row.id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        row.samples_total = ids.len() as i64;
+        match limit {
+            Some(cap) if cap > 0 && ids.len() > cap => {
+                let step = ids.len() as f64 / cap as f64;
+                let picked: Vec<i64> = (0..cap)
+                    .map(|i| ids[((i as f64 * step) as usize).min(ids.len() - 1)])
+                    .collect();
+                let placeholders = vec!["?"; picked.len()].join(",");
+                let sql = format!(
+                    "SELECT {} FROM screenshots WHERE id IN ({placeholders}) ORDER BY captured_at ASC",
+                    FRAME_COLS
+                );
+                let params: Vec<&dyn rusqlite::ToSql> =
+                    picked.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
+                row.samples = rows_to_frames(conn, &sql, &params)?;
+            }
+            _ => row.samples = rows_to_frames(conn, &frame_sql, &[&row.id])?,
+        }
+    }
+    Ok(())
+}
+
+/// 动态页每张卡片实际渲染的缩略图数（卡片只显示 10 张，多给一点余量）
+const UI_SAMPLE_LIMIT: usize = 24;
 
 fn local_day_range(day: &str) -> Result<(i64, i64), String> {
     use chrono::{Local, NaiveDate, TimeZone};
@@ -1167,56 +1329,30 @@ fn plan_segments(day: String) -> Result<u32, String> {
 }
 
 /// 某天的全部动态窗口（含结果与采样帧，供动态页渲染）。
+///
+/// 按「与当天有时间重叠」取而不是「起点落在当天」：合并会把窗口起点前移，
+/// 一次跨午夜的合并会让卡片的 start_time 落到前一天，只看起点的话
+/// 这张卡片就从今天的列表里凭空消失了。跨午夜的事件在两天都出现，
+/// 与它横跨两天的事实一致。
 #[tauri::command]
 fn day_segments(day: String) -> Result<Vec<SegmentRow>, String> {
     let (day_start, day_end) = local_day_range(&day)?;
     let conn = open_db()?;
     let mut stmt = conn
-        .prepare(
-            "SELECT s.id, s.start_time, s.end_time, s.status, s.error,
-                    r.ai_provider, r.ai_model, r.output_text, r.structured_json, r.categories
+        .prepare(&format!(
+            "SELECT {SEGMENT_COLS}
              FROM segments s LEFT JOIN segment_results r ON r.segment_id = s.id
-             WHERE s.start_time >= ?1 AND s.start_time < ?2
-             ORDER BY s.start_time DESC",
-        )
+             WHERE s.start_time < ?2 AND s.end_time > ?1 AND {ROOT_SEGMENT_WHERE}
+             ORDER BY s.start_time DESC"
+        ))
         .map_err(|e| e.to_string())?;
     let mut rows: Vec<SegmentRow> = stmt
-        .query_map(rusqlite::params![day_start, day_end], |r| {
-            let output_text: Option<String> = r.get(7)?;
-            let has_result = output_text.is_some() || r.get::<_, Option<String>>(8)?.is_some();
-            Ok(SegmentRow {
-                id: r.get(0)?,
-                start_time: r.get(1)?,
-                end_time: r.get(2)?,
-                status: r.get(3)?,
-                error: r.get(4)?,
-                result: has_result.then(|| SegmentResultRow {
-                    ai_provider: r.get(5).ok().flatten(),
-                    ai_model: r.get(6).ok().flatten(),
-                    output_text,
-                    structured_json: r.get(8).ok().flatten(),
-                    categories: r.get(9).ok().flatten(),
-                }),
-                samples: Vec::new(),
-            })
-        })
+        .query_map(rusqlite::params![day_start, day_end], read_segment_row)
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
     drop(stmt);
-
-    for row in &mut rows {
-        row.samples = rows_to_frames(
-            &conn,
-            &format!(
-                "SELECT s.{} FROM screenshots s
-                 JOIN segment_samples m ON m.screenshot_id = s.id
-                 WHERE m.segment_id = ?1 ORDER BY m.position_index ASC",
-                FRAME_COLS.replace(", ", ", s.")
-            ),
-            &[&row.id],
-        )?;
-    }
+    fill_segment_samples(&conn, &mut rows, Some(UI_SAMPLE_LIMIT))?;
     Ok(rows)
 }
 
@@ -1252,12 +1388,15 @@ fn save_segment_result(
 
 /// 重建某天：删除该天全部窗口/采样引用/归纳结果（随后由前端重新规划+归纳）。
 /// 对齐安卓端 DynamicRebuildService 的按天重建语义。
+///
+/// 删除范围与 day_segments 的取数范围保持一致（按时间重叠而非起点），
+/// 否则跨午夜的合并事件会出现在今天的列表里、却删不掉。
 #[tauri::command]
 fn reset_day_segments(day: String) -> Result<u32, String> {
     let (day_start, day_end) = local_day_range(&day)?;
     let conn = open_db()?;
     let ids: Vec<i64> = conn
-        .prepare("SELECT id FROM segments WHERE start_time >= ?1 AND start_time < ?2")
+        .prepare("SELECT id FROM segments WHERE start_time < ?2 AND end_time > ?1")
         .map_err(|e| e.to_string())?
         .query_map(rusqlite::params![day_start, day_end], |r| r.get(0))
         .map_err(|e| e.to_string())?
@@ -1286,6 +1425,280 @@ fn delete_segment(segment_id: i64) -> Result<(), String> {
         .execute("DELETE FROM segments WHERE id = ?1", [segment_id])
         .map_err(|e| e.to_string())?;
     (n == 1).then_some(()).ok_or_else(|| "时间段不存在".into())
+}
+
+// ---------------- 动态合并（对齐安卓 SegmentSummaryManager 的向前合并链路） ----------------
+
+/// 「有可用结果」的判定：output_text 或 structured_json 至少一个非空且不是字面量 null。
+/// 与安卓 _hasUsableSegmentResult 同义，写成 SQL 以便直接参与候选查询。
+const HAS_USABLE_RESULT: &str = "(
+     (r.output_text IS NOT NULL AND LOWER(TRIM(r.output_text)) NOT IN ('', 'null'))
+     OR (r.structured_json IS NOT NULL AND LOWER(TRIM(r.structured_json)) NOT IN ('', 'null'))
+   )";
+
+/// 一次合并判定需要的两段（都带**完整**采样，不受 UI 上限截断）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MergePair {
+    prev: SegmentRow,
+    cur: SegmentRow,
+}
+
+/// 找出可与本段合并的「上一事件」，连同本段一起返回。
+///
+/// 候选规则：先找与本段时间窗相交的根段落，没有再退回本段开始时间之前
+/// 最近的一条已完成段落（对齐安卓 getOverlapOrPreviousCompletedSegmentWithResult
+/// 的两级回退）。相交优先是有意的：重建/补全可能产生跨度重叠的窗口，
+/// 先把重叠的收敛掉，否则同一段时间会在两条动态里各出现一次。
+///
+/// 两段都从库里现读：图片数量上限的判定与送模型的抽样都必须基于真实的
+/// 全量采样，用 day_segments 那份被截断的列表会算错。
+#[tauri::command]
+fn merge_prev_candidate(segment_id: i64) -> Result<Option<MergePair>, String> {
+    let conn = open_db()?;
+    let (start, end): (i64, i64) = conn
+        .query_row(
+            "SELECT start_time, end_time FROM segments WHERE id = ?1",
+            [segment_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "时间段不存在".to_string())?;
+
+    let overlap_sql = format!(
+        "SELECT {SEGMENT_COLS}
+         FROM segments s JOIN segment_results r ON r.segment_id = s.id
+         WHERE {ROOT_SEGMENT_WHERE} AND s.id <> ?1 AND s.status = 'completed'
+           AND s.start_time < ?3 AND s.end_time > ?2 AND {HAS_USABLE_RESULT}
+         ORDER BY s.start_time ASC, s.end_time ASC, s.id ASC LIMIT 1"
+    );
+    let prev_sql = format!(
+        "SELECT {SEGMENT_COLS}
+         FROM segments s JOIN segment_results r ON r.segment_id = s.id
+         WHERE {ROOT_SEGMENT_WHERE} AND s.id <> ?1 AND s.status = 'completed'
+           AND s.end_time <= ?2 AND {HAS_USABLE_RESULT}
+         ORDER BY s.end_time DESC LIMIT 1"
+    );
+
+    let mut found = conn
+        .query_row(&overlap_sql, rusqlite::params![segment_id, start, end], read_segment_row)
+        .ok();
+    if found.is_none() {
+        found = conn
+            .query_row(&prev_sql, rusqlite::params![segment_id, start], read_segment_row)
+            .ok();
+    }
+    let Some(prev) = found else { return Ok(None) };
+    let cur = conn
+        .query_row(
+            &format!(
+                "SELECT {SEGMENT_COLS} FROM segments s
+                 LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id = ?1"
+            ),
+            [segment_id],
+            read_segment_row,
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = vec![prev, cur];
+    fill_segment_samples(&conn, &mut rows, None)?;
+    let cur = rows.pop().unwrap();
+    let prev = rows.pop().unwrap();
+    Ok(Some(MergePair { prev, cur }))
+}
+
+/// 记录一次合并判定的结果（无论是否真的合并）。
+/// 判定过程本身要留痕：UI 上「为什么这两条没合并」全靠这几列回答。
+#[tauri::command]
+fn update_merge_decision(
+    segment_id: i64,
+    prev_segment_id: Option<i64>,
+    decision_json: Option<String>,
+    reason: Option<String>,
+    forced: bool,
+) -> Result<(), String> {
+    let conn = open_db()?;
+    conn.execute(
+        "UPDATE segments SET merge_prev_id = ?2, merge_decision_json = ?3,
+             merge_decision_reason = ?4, merge_forced = ?5, merge_decision_at = ?6
+         WHERE id = ?1",
+        rusqlite::params![
+            segment_id,
+            prev_segment_id,
+            decision_json,
+            reason,
+            i64::from(forced),
+            chrono::Local::now().timestamp_millis(),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 标记本段已做过合并判定：已判过的不再自动重试，否则每轮自动归纳都要重判一次。
+#[tauri::command]
+fn set_merge_attempted(segment_id: i64, attempted: bool) -> Result<(), String> {
+    let conn = open_db()?;
+    conn.execute(
+        "UPDATE segments SET merge_attempted = ?2 WHERE id = ?1",
+        rusqlite::params![segment_id, i64::from(attempted)],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 落地一次合并：把窗口扩成两段的并集、重算采样、写入合并后的结果，然后删掉被合并的上一段。
+///
+/// 全程一个事务。中途失败若只做一半，会出现「上一段没了但当前段还是旧摘要」这种
+/// 不可恢复的数据丢失——原摘要已经被物理删除，没有任何补救路径。
+///
+/// 采样重算 = 原两段样本的并集 ∪ 按采样规则重新覆盖合并窗口。
+/// 并集保证被删段的图片不会丢；重扫是为了补上两段之间空隙里的帧
+/// （对齐安卓 mergeSamples(mergedUniqueSamples, buildSamplesForSegment(curAfter))）。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn apply_merge(
+    segment_id: i64,
+    prev_segment_id: i64,
+    ai_provider: String,
+    ai_model: String,
+    output_text: String,
+    structured_json: String,
+    categories: String,
+    forced: bool,
+) -> Result<SegmentRow, String> {
+    if segment_id == prev_segment_id {
+        return Err("不能与自身合并".into());
+    }
+    let (duration_ms, sample_interval_ms) = segment_params();
+    let mut conn = open_db()?;
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let win = |id: i64| -> Result<(i64, i64), String> {
+        tx.query_row(
+            "SELECT start_time, end_time FROM segments WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| format!("时间段 #{id} 不存在"))
+    };
+    let (cur_start, cur_end) = win(segment_id)?;
+    let (prev_start, prev_end) = win(prev_segment_id)?;
+    let merged_start = cur_start.min(prev_start);
+    let merged_end = cur_end.max(prev_end);
+
+    // 1) 两段样本的并集（去重，按拍摄时间排序）
+    let mut ids: Vec<(i64, i64)> = tx
+        .prepare(
+            "SELECT DISTINCT sh.id, sh.captured_at FROM screenshots sh
+             JOIN segment_samples m ON m.screenshot_id = sh.id
+             WHERE m.segment_id IN (?1, ?2)",
+        )
+        .map_err(|e| e.to_string())?
+        .query_map(rusqlite::params![segment_id, prev_segment_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+
+    // 2) 按采样规则重扫合并后的窗口，补上空隙里的帧
+    let in_window: Vec<(i64, i64)> = tx
+        .prepare(
+            "SELECT id, captured_at FROM screenshots
+             WHERE captured_at >= ?1 AND captured_at < ?2 ORDER BY captured_at ASC",
+        )
+        .map_err(|e| e.to_string())?
+        .query_map(rusqlite::params![merged_start, merged_end], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    if !in_window.is_empty() {
+        let span = (merged_end - merged_start).max(duration_ms);
+        let slots = (span / sample_interval_ms).max(1);
+        let known: std::collections::HashSet<i64> = ids.iter().map(|(id, _)| *id).collect();
+        let mut added: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for i in 0..slots {
+            let target = merged_start + i * sample_interval_ms;
+            if let Some((sid, at)) = in_window
+                .iter()
+                .min_by_key(|(_, t)| (t - target).abs())
+                .copied()
+            {
+                if !known.contains(&sid) && added.insert(sid) {
+                    ids.push((sid, at));
+                }
+            }
+        }
+    }
+    ids.sort_by_key(|(id, at)| (*at, *id));
+
+    // 3) 删掉被合并段的全部痕迹（它的摘要已经并进当前段的正文里）
+    for table in ["segment_samples", "segment_results"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE segment_id = ?1"),
+            [prev_segment_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.execute("DELETE FROM segments WHERE id = ?1", [prev_segment_id])
+        .map_err(|e| e.to_string())?;
+
+    // 4) 扩展窗口 + 重写采样（先删后写：position_index 要连续，且窗口唯一索引
+    //    要等被合并段删掉之后才不会撞）
+    tx.execute(
+        "UPDATE segments SET start_time = ?2, end_time = ?3, merged_flag = 1,
+             merge_attempted = 1, merge_prev_id = ?4, merge_forced = ?5,
+             status = 'completed', error = NULL, updated_at = ?6
+         WHERE id = ?1",
+        rusqlite::params![
+            segment_id,
+            merged_start,
+            merged_end,
+            prev_segment_id,
+            i64::from(forced),
+            now_ms
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM segment_samples WHERE segment_id = ?1", [segment_id])
+        .map_err(|e| e.to_string())?;
+    for (pos, (sid, _)) in ids.iter().enumerate() {
+        tx.execute(
+            "INSERT OR IGNORE INTO segment_samples (segment_id, screenshot_id, position_index)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![segment_id, sid, pos as i64],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // 5) 合并后的结果覆盖当前段
+    tx.execute(
+        "INSERT INTO segment_results (segment_id, ai_provider, ai_model, output_text, structured_json, categories, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(segment_id) DO UPDATE SET
+           ai_provider = excluded.ai_provider, ai_model = excluded.ai_model,
+           output_text = excluded.output_text, structured_json = excluded.structured_json,
+           categories = excluded.categories, created_at = excluded.created_at",
+        rusqlite::params![segment_id, ai_provider, ai_model, output_text, structured_json, categories, now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    let mut rows: Vec<SegmentRow> = vec![conn
+        .query_row(
+            &format!(
+                "SELECT {SEGMENT_COLS} FROM segments s
+                 LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id = ?1"
+            ),
+            [segment_id],
+            read_segment_row,
+        )
+        .map_err(|e| e.to_string())?];
+    // 全量采样：调用方可能立刻用它做下一轮合并
+    fill_segment_samples(&conn, &mut rows, None)?;
+    Ok(rows.pop().unwrap())
 }
 
 /// 归纳失败标记（保留错误信息供重试展示）。
@@ -1806,6 +2219,10 @@ pub fn run() {
             day_segments,
             save_segment_result,
             mark_segment_failed,
+            merge_prev_candidate,
+            update_merge_decision,
+            set_merge_attempted,
+            apply_merge,
             ocr_status,
             app_stats,
             app_days,

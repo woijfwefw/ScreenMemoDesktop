@@ -19,7 +19,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -106,6 +106,22 @@ fn migrate(conn: &Connection) -> Result<()> {
             ALTER TABLE segments ADD COLUMN merge_decision_reason TEXT;
             ALTER TABLE segments ADD COLUMN merge_forced INTEGER NOT NULL DEFAULT 0;
             ALTER TABLE segments ADD COLUMN merge_decision_at INTEGER;
+            "#,
+        )?;
+    }
+
+    // v11：合并事件标记与判定原文。
+    // merged_flag 让 UI 能把「合并出来的事件」和普通事件区分开（安卓 segments.merged_flag）；
+    // merge_decision_json 保留模型判定的原始 JSON，出问题时能复盘是模型判错还是解析错。
+    let has_merged_flag: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('segments') WHERE name = 'merged_flag'")?
+        .exists([])?;
+    if has_segments_table(conn)? && !has_merged_flag {
+        conn.execute_batch(
+            r#"
+            ALTER TABLE segments ADD COLUMN merged_flag INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE segments ADD COLUMN merge_decision_json TEXT;
+            CREATE INDEX IF NOT EXISTS idx_segments_merged_into ON segments(merged_into_id);
             "#,
         )?;
     }
@@ -205,12 +221,17 @@ fn migrate(conn: &Connection) -> Result<()> {
             merge_prev_id         INTEGER,
             merge_decision_reason TEXT,
             merge_forced          INTEGER NOT NULL DEFAULT 0,
-            merge_decision_at     INTEGER
+            merge_decision_at     INTEGER,
+            -- v11 合并事件标记 + 判定原文
+            merged_flag           INTEGER NOT NULL DEFAULT 0,
+            merge_decision_json   TEXT
         );
         CREATE UNIQUE INDEX IF NOT EXISTS uniq_segments_window
             ON segments(device_id, start_time, end_time);
         CREATE INDEX IF NOT EXISTS idx_segments_start
             ON segments(start_time DESC);
+        CREATE INDEX IF NOT EXISTS idx_segments_merged_into
+            ON segments(merged_into_id);
 
         CREATE TABLE IF NOT EXISTS segment_samples (
             segment_id     INTEGER NOT NULL REFERENCES segments(id),
@@ -416,6 +437,83 @@ mod tests {
         assert_eq!(search_ids(&conn, "历史记录", 10)?, vec![1]);
         conn.execute("UPDATE screenshots SET note = '迁移后新增的备注' WHERE id = 1", [])?;
         assert_eq!(search_ids(&conn, "新增的备注", 10)?, vec![1]);
+
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// v10 老库升到 v11：补 merged_flag / merge_decision_json 两列，已有动态数据不动。
+    /// 这条路径只有真实用户的库会走到（新建库直接是 v11 的建表语句），
+    /// 补列写错的话表现是「打开就崩」，所以必须有一个只跑迁移的用例。
+    #[test]
+    fn migrates_v10_db_to_v11_merge_columns() -> Result<()> {
+        let dir = std::env::temp_dir().join("memo-core-test-db");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("mig11-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        // v10 的 segments：有 v8 的 6 个合并列，但没有 v11 的两列
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                r#"
+                CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL);
+                CREATE TABLE screenshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL REFERENCES devices(id),
+                    captured_at INTEGER NOT NULL,
+                    file_path TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    app_id TEXT, window_title TEXT, ocr_text TEXT
+                );
+                CREATE VIRTUAL TABLE screenshots_fts USING fts5(
+                    ocr_text, window_title,
+                    content='screenshots', content_rowid='id', tokenize='trigram'
+                );
+                CREATE TABLE segments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL REFERENCES devices(id),
+                    start_time INTEGER NOT NULL,
+                    end_time INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    error TEXT, created_at INTEGER, updated_at INTEGER,
+                    merge_attempted INTEGER NOT NULL DEFAULT 0,
+                    merged_into_id INTEGER,
+                    merge_prev_id INTEGER,
+                    merge_decision_reason TEXT,
+                    merge_forced INTEGER NOT NULL DEFAULT 0,
+                    merge_decision_at INTEGER
+                );
+                INSERT INTO devices VALUES ('d1', 'old', 'macos');
+                INSERT INTO segments (device_id, start_time, end_time, status)
+                VALUES ('d1', 1000, 2000, 'completed');
+                PRAGMA user_version = 10;
+                "#,
+            )?;
+        }
+
+        let conn = open(&path)?;
+        // 老动态还在，且新列拿到了默认值（不是 NULL——merged_flag 是 NOT NULL DEFAULT 0）
+        let (merged, decision): (i64, Option<String>) = conn.query_row(
+            "SELECT merged_flag, merge_decision_json FROM segments WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(merged, 0);
+        assert_eq!(decision, None);
+        // 合并查询依赖这个索引，漏建的话大库上会全表扫
+        let has_index: bool = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_segments_merged_into'")?
+            .exists([])?;
+        assert!(has_index);
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+
+        // 幂等：再打开一次不应该因为重复 ALTER 而失败
+        drop(conn);
+        let conn = open(&path)?;
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))?;
+        assert_eq!(n, 1);
 
         std::fs::remove_file(&path)?;
         Ok(())

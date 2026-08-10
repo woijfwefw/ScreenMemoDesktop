@@ -1,0 +1,550 @@
+/**
+ * 动态向前合并：把语义上属于同一件事的相邻时间窗收敛成一条更长的动态。
+ *
+ * 移植自安卓 SegmentSummaryManager.tryCompareAndMergeBackward，保留它的四段式：
+ *   找上一事件 → 硬限制预检 → AI 判定 same_event → 生成合并总结并落库 → 继续向前递归。
+ *
+ * 两条不能动的约定：
+ * 1. **原始事件摘要必须保留**。合并会物理删除上一段，它的摘要只剩下当前段正文里
+ *    用 `---` 分隔的那几段；丢了就再也找不回来（安卓踩过这个坑，有专门的回归测试）。
+ * 2. **判定过程要留痕**。无论合并与否都写 merge_decision_*，否则用户问
+ *    「为什么这两条没合并」时没有任何答案。
+ */
+import { invoke } from "@tauri-apps/api/core";
+import { generateObject } from "ai";
+import { z } from "zod";
+import type { FrameRow } from "../types";
+import { buildModel, isCliProviderType, resolveContext, type AiSettings } from "./provider";
+import { runViaCli } from "./cliSegments";
+import { segmentSchema, type SegmentRow, type SegmentStructured } from "./segments";
+
+/** 单次请求送模型的图片硬上限（与归纳一致，对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
+const IMAGE_HARD_LIMIT = 16;
+/** 向前递归的兜底上限：正常情况下跨度限制会先收敛，这里只防状态机意外自噬 */
+const MAX_MERGE_ROUNDS = 50;
+
+export type MergeLimits = {
+  mergeEnabled?: boolean | null;
+  mergeMaxSpanSec?: number | null;
+  mergeMaxGapSec?: number | null;
+  mergeMaxImages?: number | null;
+};
+
+export type MergeOutcome =
+  | { kind: "merged"; seg: SegmentRow; rounds: number }
+  | { kind: "skipped"; reason: string }
+  | { kind: "failed"; reason: string };
+
+/** 合并链路的进度回调（UI 用它显示"正在判定/正在合并"） */
+export type MergeProgress = (stage: string, detail: string, segId: number) => void;
+
+/* ---------------- 摘要拼装：合并后仍要能还原出原始事件 ---------------- */
+
+/** `---` 分隔线拆分（安卓 splitMergedEventSummaryParts） */
+export function splitMergedParts(summary: string): string[] {
+  const t = summary.trim();
+  if (!t || t.toLowerCase() === "null") return [];
+  return summary
+    .replace(/\r\n?/g, "\n")
+    .split(/^[ \t]*-{3,}[ \t]*$/m)
+    .map((p) => p.trim())
+    .filter((p) => p && p.toLowerCase() !== "null");
+}
+
+function parseStructured(json: string | null | undefined): Partial<SegmentStructured> | null {
+  const t = json?.trim();
+  if (!t || t.toLowerCase() === "null") return null;
+  try {
+    const v = JSON.parse(t);
+    return v && typeof v === "object" ? (v as Partial<SegmentStructured>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function overallOf(structuredJson: string | null | undefined, fallbackText: string | null | undefined): string {
+  const fromStructured = parseStructured(structuredJson)?.overall_summary?.trim();
+  if (fromStructured && fromStructured.toLowerCase() !== "null") return fromStructured;
+  const t = fallbackText?.trim();
+  return t && t.toLowerCase() !== "null" ? t : "";
+}
+
+/**
+ * 取一段的「原始事件摘要」列表。
+ * 段本身可能已经是合并结果（正文含 `---`），这时第一段是合并后的总结、
+ * 后面才是原始事件——只取后面的，否则每合并一次就把总结再嵌套一层。
+ */
+export function originalPartsOf(outputText: string | null, structuredJson: string | null): string[] {
+  const parts = splitMergedParts(overallOf(structuredJson, outputText));
+  if (parts.length === 0) return [];
+  return parts.length > 1 ? parts.slice(1) : parts;
+}
+
+/** 把两段的原始摘要用 `---` 追加到合并总结之后（安卓 attachOriginalSummariesToMergedResult） */
+export function attachOriginals(
+  mergedText: string,
+  mergedStructured: string | null,
+  prevOriginals: string[],
+  curOriginals: string[],
+): { outputText: string; structuredJson: string | null } {
+  const originals = [...prevOriginals, ...curOriginals].map((s) => s.trim()).filter(Boolean);
+  if (originals.length === 0) return { outputText: mergedText, structuredJson: mergedStructured };
+
+  const mergedObj = parseStructured(mergedStructured);
+  const mergedOverall = overallOf(mergedStructured, mergedText);
+  const mergedParts = splitMergedParts(mergedOverall);
+  // 已经带着原始事件了（重试/重入），再追加会翻倍
+  if (mergedParts.length > 1) return { outputText: mergedText, structuredJson: mergedStructured };
+
+  const main = (mergedParts[0] ?? mergedOverall).trim();
+  const combined = [main || mergedOverall.trim(), ...originals].join("\n\n---\n\n");
+  if (mergedObj) {
+    return {
+      outputText: mergedText,
+      structuredJson: JSON.stringify({ ...mergedObj, overall_summary: combined }),
+    };
+  }
+  // structured 缺失时退化到正文里追加，前端照样能拆出原始事件
+  const head = mergedText.trim();
+  const body = head && head.toLowerCase() !== "null" ? head : main;
+  return { outputText: [body, ...originals].join("\n\n---\n\n"), structuredJson: mergedStructured };
+}
+
+const uniqStrings = (a: string[], b: string[]) =>
+  [...new Set([...a, ...b].map((s) => s.trim()).filter(Boolean))];
+
+const listOf = (o: Partial<SegmentStructured> | null, key: "apps" | "categories"): string[] =>
+  Array.isArray(o?.[key]) ? (o![key] as string[]).map((s) => String(s).trim()).filter(Boolean) : [];
+
+/**
+ * 不依赖模型的结构化兜底（安卓 buildTextFirstMergedResult）：
+ * 模型返回的 structured 不可用时，直接把两段的结构拼起来，
+ * 至少保住 categories / timeline / key_actions 不丢。
+ */
+export function buildTextFirstMerged(
+  prev: { outputText: string | null; structuredJson: string | null },
+  cur: { outputText: string | null; structuredJson: string | null },
+): { outputText: string; structured: SegmentStructured } {
+  const p = parseStructured(prev.structuredJson);
+  const c = parseStructured(cur.structuredJson);
+  const prevOverall = overallOf(prev.structuredJson, prev.outputText);
+  const curOverall = overallOf(cur.structuredJson, cur.outputText);
+  const overall = [prevOverall, curOverall].filter(Boolean).join("\n\n---\n\n");
+  const arr = <K extends "timeline" | "key_actions">(k: K) => [
+    ...(Array.isArray(p?.[k]) ? (p![k] as SegmentStructured[K]) : []),
+    ...(Array.isArray(c?.[k]) ? (c![k] as SegmentStructured[K]) : []),
+  ];
+  return {
+    outputText: overall,
+    structured: {
+      apps: uniqStrings(listOf(p, "apps"), listOf(c, "apps")),
+      categories: uniqStrings(listOf(p, "categories"), listOf(c, "categories")),
+      timeline: arr("timeline") as SegmentStructured["timeline"],
+      key_actions: arr("key_actions") as SegmentStructured["key_actions"],
+      overall_summary: overall,
+    },
+  };
+}
+
+/* ---------------- 图片取样 ---------------- */
+
+/** 按时间均匀抽 count 张（安卓 evenPick） */
+export function evenPick<T>(list: T[], count: number): T[] {
+  if (list.length === 0 || count <= 0) return [];
+  if (list.length <= count) return list;
+  const step = list.length / count;
+  return Array.from({ length: count }, (_, i) => list[Math.min(list.length - 1, Math.floor(i * step))]);
+}
+
+/** 两段样本合并去重，按拍摄时间排序（安卓 mergeSamples） */
+export function mergeSamples(a: FrameRow[], b: FrameRow[]): FrameRow[] {
+  const seen = new Set<number>();
+  return [...a, ...b]
+    .sort((x, y) => x.capturedAt - y.capturedAt)
+    .filter((f) => (seen.has(f.id) ? false : (seen.add(f.id), true)));
+}
+
+const fmtHms = (ms: number) =>
+  new Date(ms).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+/* ---------------- AI 判定 ---------------- */
+
+const decisionSchema = z.object({
+  same_event: z.boolean().describe("两段是否属于同一件事"),
+  reason: z.string().describe("一句话判定理由"),
+  primary_activity: z.string().describe("watching|reading|browsing|shopping|working|other"),
+});
+type Decision = z.infer<typeof decisionSchema>;
+
+/** 判定提示词（移植安卓中文版，含"放宽"策略的三条） */
+function buildDecisionPrompt(prev: SegmentRow, cur: SegmentRow): string {
+  const gapMin = cur.startTime >= prev.endTime ? Math.floor((cur.startTime - prev.endTime) / 60000) : 0;
+  return [
+    "请判断两段时间是否属于同一用户事件：",
+    "注意：只根据画面语义与行为，不做 OCR 逐字比对；更关注是否为同一持续活动。",
+    "合并判定策略（放宽）：",
+    "- 若两段主要应用相同，或同属「视频观看/文章阅读/信息流浏览/社交浏览/购物浏览/办公操作」等同类行为，即使内容不同也视为同一事件；",
+    "- 时间间隔仅供参考，不设固定阈值；若后段延续了前段的同类行为或属于同一持续活动，倾向判定 same_event=true；",
+    "- 短暂且占比很小的打断（例如少量截图、短暂切换）应忽略；",
+    `段A：${fmtHms(prev.startTime)} - ${fmtHms(prev.endTime)}`,
+    `段B：${fmtHms(cur.startTime)} - ${fmtHms(cur.endTime)}`,
+    "两段各自的 overall_summary：",
+    `A: ${overallOf(prev.result?.structuredJson ?? null, prev.result?.outputText ?? null).slice(0, 1200)}`,
+    `B: ${overallOf(cur.result?.structuredJson ?? null, cur.result?.outputText ?? null).slice(0, 1200)}`,
+    `两段时间间隔约：${gapMin} 分钟`,
+    "无论截图内容是什么语言，reason 始终用简体中文。",
+  ].join("\n");
+}
+
+/** 合并总结提示词（移植安卓 buildMergePrompt 的中文默认头） */
+function buildMergePrompt(
+  prev: SegmentRow,
+  cur: SegmentRow,
+  attached: FrameRow[],
+  totalImages: number,
+  appName: (id: string | null) => string,
+  forced: boolean,
+  textOnlyContext: string[],
+): string {
+  const lines = [
+    "请基于以下图片产出合并后的总结；必须遵循以下规则（中文输出，结构化 JSON，行为导向，禁止逐图描述、禁止 OCR）：",
+    "- 直接理解图片内容，不要对每张图片逐条描述；产出用户在该时间段的「行为总结」（浏览/观看/聊天/购物/办公/设置/下载/分享/游戏 等），按应用或主题整合；",
+    "- 对视频标题、作者、品牌等独特信息，按屏幕原样保留；",
+    "- overall_summary 为纯 Markdown（禁止代码块围栏）：开头先输出一段无标题的简短总结，随后必须依次包含且只包含这三个二级小节：「## 关键操作」、「## 主要活动」、「## 重点内容」，每个小节用 \"- \" 输出至少 3 条要点；信息不足时给出占位但有意义的要点，禁止删除小节；",
+    "- 在「## 关键操作」中，将相邻/连续同类行为合并为区间，格式 \"HH:mm:ss-HH:mm:ss：行为描述\"，控制 3-8 条精要；",
+    "- key_actions 只记录敏感/重要操作（支付、登录、注册、授权、验证码等），没有就返回空数组；",
+    "- 这是两个事件合并后的整体总结：请覆盖完整时间范围，不要只描述其中一段。",
+    `合并后的时间范围：${fmtHms(Math.min(prev.startTime, cur.startTime))} - ${fmtHms(Math.max(prev.endTime, cur.endTime))}`,
+  ];
+  if (attached.length < totalImages) {
+    lines.push(
+      `注意：受模型图片数量限制，本次仅附带 ${attached.length} 张图片（上限 ${IMAGE_HARD_LIMIT}）；本事件共涉及 ${totalImages} 张。未附带的部分若有已知信息会在下方以文字给出，请不要凭空补全画面细节。`,
+    );
+  }
+  if (forced) {
+    lines.push("用户已确认需要强制合并：请直接生成合并后的总结，不需要判断是否属于同一事件。");
+  }
+  lines.push("图片索引（仅使用序号引用图片）");
+  attached.forEach((f, i) => lines.push(`  - [#${i + 1}] ${fmtHms(f.capturedAt)} | ${appName(f.appId)}`));
+  if (textOnlyContext.length > 0) {
+    lines.push("", "以下时间点没有附带原图，只提供已有的行为记录（请视为事实，不要自行扩写）：");
+    textOnlyContext.forEach((t) => lines.push(`- ${t}`));
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 未附带原图的时间点，用两段已有的 timeline 条目补上下文。
+ * 桌面端的结构化结果里没有逐图描述，timeline 是最接近的等价物
+ * （安卓那边用的是 image_descriptions 的文字范围）。
+ */
+function textOnlyContextFrom(prev: SegmentRow, cur: SegmentRow, attached: FrameRow[]): string[] {
+  const attachedTimes = new Set(attached.map((f) => fmtHms(f.capturedAt)));
+  const rows = [prev, cur].flatMap((s) => parseStructured(s.result?.structuredJson ?? null)?.timeline ?? []);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of rows) {
+    const time = String(t?.time ?? "").trim();
+    const text = `${time} ${String(t?.app ?? "").trim()} ${String(t?.summary ?? "").trim()}`.trim();
+    if (!time || !text || attachedTimes.has(time) || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+/** "#3" / "3" → 采样帧 id（与归纳的 normalizeRefs 同规则，作用在实际送模型的那批图上） */
+function normalizeRefs(structured: SegmentStructured, samples: FrameRow[]): SegmentStructured {
+  return {
+    ...structured,
+    key_actions: (structured.key_actions ?? []).map((a) => {
+      if (!a.ref_image) return a;
+      const n = Number(String(a.ref_image).replace(/^#/, "").trim());
+      const f = Number.isInteger(n) && n >= 1 ? samples[n - 1] : undefined;
+      return f ? { ...a, ref_image: String(f.id) } : a;
+    }),
+  };
+}
+
+async function callVision<T extends z.ZodType>(
+  settings: AiSettings,
+  prompt: string,
+  samples: FrameRow[],
+  schema: T,
+  signal?: AbortSignal,
+): Promise<z.infer<T>> {
+  const ctx = resolveContext(settings, "segments");
+  if (!ctx) throw new Error("尚未配置动态归纳的提供商");
+  if (isCliProviderType(ctx.entry.provider)) {
+    return runViaCli(ctx.entry, ctx.model, prompt, samples, schema);
+  }
+  if (!ctx.model) throw new Error("尚未配置动态归纳的模型");
+  const images = await Promise.all(
+    samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })),
+  );
+  const res = await generateObject({
+    model: buildModel(ctx.entry, ctx.model),
+    schema: schema as z.ZodType,
+    abortSignal: signal,
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: prompt },
+          ...images.map((b64) => ({ type: "image" as const, image: b64, mediaType: "image/jpeg" })),
+        ],
+      },
+    ],
+  });
+  // 再过一次 schema：generateObject 的返回类型跟不上泛型，顺手也挡住提供商的畸形输出
+  return schema.parse(res.object) as z.infer<T>;
+}
+
+/* ---------------- 主流程 ---------------- */
+
+/** 同一段落同时只允许一条合并链在跑 */
+const merging = new Set<number>();
+
+const recordDecision = (
+  segmentId: number,
+  prevSegmentId: number | null,
+  reason: string,
+  forced: boolean,
+  decisionJson?: string | null,
+) =>
+  invoke("update_merge_decision", {
+    segmentId,
+    prevSegmentId,
+    decisionJson: decisionJson ?? null,
+    reason: reason.slice(0, 500),
+    forced,
+  }).catch(() => {});
+
+const markAttempted = (segmentId: number) =>
+  invoke("set_merge_attempted", { segmentId, attempted: true }).catch(() => {});
+
+/**
+ * 尝试把 seg 与它前面的事件合并，成功后继续向前递归。
+ *
+ * @param forced 用户强制合并：跳过硬限制与 same_event 判定，只对第一轮生效
+ *               （递归下去的后续轮次回到自动判定，避免一次点击吃掉一整天）
+ */
+export async function tryMergeBackward(
+  settings: AiSettings,
+  seg: SegmentRow,
+  appName: (id: string | null) => string,
+  opts: { forced?: boolean; onProgress?: MergeProgress; signal?: AbortSignal } = {},
+): Promise<MergeOutcome> {
+  if (merging.has(seg.id)) return { kind: "skipped", reason: "该时间段正在合并中" };
+  merging.add(seg.id);
+  try {
+    return await mergeLoop(settings, seg, appName, opts);
+  } finally {
+    merging.delete(seg.id);
+  }
+}
+
+async function mergeLoop(
+  settings: AiSettings,
+  startSeg: SegmentRow,
+  appName: (id: string | null) => string,
+  opts: { forced?: boolean; onProgress?: MergeProgress; signal?: AbortSignal },
+): Promise<MergeOutcome> {
+  const limits = await invoke<MergeLimits>("dynamics_settings").catch(() => ({}) as MergeLimits);
+  let forced = opts.forced === true;
+  if (!forced && limits.mergeEnabled === false) return { kind: "skipped", reason: "已关闭自动合并" };
+
+  let cur = startSeg;
+  let rounds = 0;
+  // 合并成功后仍会继续向前判定，那次判定会覆盖 merge_decision_*。
+  // 安卓在这里会把 merge_forced 抹回 0、reason 换成「未找到上一事件」，
+  // 于是刚强制合并出来的卡片立刻丢掉强制标记、原因也答非所问。
+  // 这里改成：合并过就把「已合并 N 条」写进原因，并保留强制标记。
+  const everForced = forced;
+  const stop = async (
+    prevId: number | null,
+    reason: string,
+    kind: "skipped" | "failed" = "skipped",
+  ): Promise<MergeOutcome> => {
+    const text = rounds > 0 ? `已合并 ${rounds} 条相邻事件；${reason}` : reason;
+    await recordDecision(cur.id, prevId, text, everForced);
+    await markAttempted(cur.id);
+    return rounds > 0 ? { kind: "merged", seg: cur, rounds } : { kind, reason };
+  };
+
+  for (; rounds < MAX_MERGE_ROUNDS; rounds++) {
+    if (opts.signal?.aborted) break;
+    opts.onProgress?.("merge_find_previous", "检查是否需要合并", cur.id);
+    // 两段都现读：day_segments 给的 samples 是渲染用的截断版，
+    // 拿它算图片上限和抽样会算错（合并后的段可能有几百帧）
+    const pair = await invoke<{ prev: SegmentRow; cur: SegmentRow } | null>("merge_prev_candidate", {
+      segmentId: cur.id,
+    });
+    if (!pair) {
+      return stop(null, forced ? "强制合并失败：未找到上一事件" : "未找到上一事件，跳过合并");
+    }
+    const { prev } = pair;
+    cur = pair.cur;
+
+    if (!forced) {
+      const blocked = checkLimits(prev, cur, limits);
+      if (blocked) return stop(prev.id, blocked);
+    }
+
+    const unionSamples = mergeSamples(prev.samples, cur.samples);
+    // 图片数量限制看的是「合并后一共多少张」，强制合并不受限（用户自己要的）
+    const maxImages = limits.mergeMaxImages ?? 200;
+    if (!forced && maxImages > 0 && unionSamples.length > maxImages) {
+      return stop(prev.id, `触发图片数量限制：${unionSamples.length} 张 > ${maxImages} 张，系统禁止合并`);
+    }
+
+    const aiSamples = evenPick(unionSamples, IMAGE_HARD_LIMIT);
+    if (aiSamples.length === 0) return stop(prev.id, "两段都没有采样帧，无法判定");
+
+    if (!forced) {
+      opts.onProgress?.("merge_decision", "判定是否同一事件", cur.id);
+      let decision: Decision;
+      try {
+        decision = await callVision(
+          settings,
+          buildDecisionPrompt(prev, cur),
+          aiSamples,
+          decisionSchema,
+          opts.signal,
+        );
+      } catch (e) {
+        return stop(prev.id, `合并判定失败：${e instanceof Error ? e.message : String(e)}`, "failed");
+      }
+      const why = decision.reason?.trim() || (decision.same_event ? "模型判定同一事件" : "模型判定不是同一事件");
+      await recordDecision(cur.id, prev.id, why, everForced, JSON.stringify(decision));
+      if (!decision.same_event) return stop(prev.id, why);
+    } else {
+      await recordDecision(cur.id, prev.id, "用户强制合并：跳过判定，直接执行合并", true);
+    }
+
+    // 判定这一步可能跑了几十秒（CLI 更久且中途打不断），期间用户可能已经点了停止。
+    // 这里必须再查一次：否则「停止」之后还会再发一次请求，并且真的把上一段删掉。
+    if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
+    opts.onProgress?.("merge_summary", "生成合并后的总结", cur.id);
+    let merged: SegmentStructured;
+    try {
+      merged = await callVision(
+        settings,
+        buildMergePrompt(
+          prev,
+          cur,
+          aiSamples,
+          unionSamples.length,
+          appName,
+          forced,
+          textOnlyContextFrom(prev, cur, aiSamples),
+        ),
+        aiSamples,
+        segmentSchema,
+        opts.signal,
+      );
+    } catch (e) {
+      return stop(prev.id, `合并失败：${e instanceof Error ? e.message : String(e)}`, "failed");
+    }
+
+    // 落库前最后一道：合并总结也可能跑了很久
+    if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
+    cur = await persistMerge(settings, prev, cur, merged, aiSamples, forced);
+    opts.onProgress?.("merge_continue", "继续向前检查是否还能合并", cur.id);
+    // 强制只作用于用户点的那一次；后续轮次回到自动判定
+    forced = false;
+  }
+  return rounds > 0 ? { kind: "merged", seg: cur, rounds } : { kind: "skipped", reason: "没有可合并的事件" };
+}
+
+/** 硬限制预检：返回非空字符串表示禁止合并的原因（对齐安卓的跨度/间隔两条） */
+export function checkLimits(prev: SegmentRow, cur: SegmentRow, limits: MergeLimits): string | null {
+  const maxSpanSec = Math.max(0, limits.mergeMaxSpanSec ?? 3 * 3600);
+  const maxGapSec = Math.max(0, limits.mergeMaxGapSec ?? 3600);
+  const spanMs = Math.max(0, Math.max(prev.endTime, cur.endTime) - Math.min(prev.startTime, cur.startTime));
+  const gapMs = cur.startTime >= prev.endTime ? cur.startTime - prev.endTime : 0;
+  const details: string[] = [];
+  if (maxSpanSec > 0 && spanMs > maxSpanSec * 1000) {
+    details.push(`触发整体跨度限制：${Math.floor(spanMs / 60000)} 分钟 > ${Math.floor(maxSpanSec / 60)} 分钟`);
+  }
+  if (maxGapSec > 0 && gapMs > maxGapSec * 1000) {
+    details.push(`触发时间间隔限制：${Math.floor(gapMs / 60000)} 分钟 > ${Math.floor(maxGapSec / 60)} 分钟`);
+  }
+  return details.length > 0 ? `${details.join("；")}，系统禁止合并` : null;
+}
+
+/**
+ * 合并结果落库。顺序对齐安卓：先补齐结构 → 追加原始摘要 → 合并 categories → 写库。
+ * 模型对合并提示词的遵循度明显低于普通归纳（经常只回文本或漏 key_actions），
+ * 所以这里的兜底不是防御性编程，是必经路径。
+ */
+async function persistMerge(
+  settings: AiSettings,
+  prev: SegmentRow,
+  cur: SegmentRow,
+  merged: SegmentStructured,
+  aiSamples: FrameRow[],
+  forced: boolean,
+): Promise<SegmentRow> {
+  const prevRes = { outputText: prev.result?.outputText ?? null, structuredJson: prev.result?.structuredJson ?? null };
+  const curRes = { outputText: cur.result?.outputText ?? null, structuredJson: cur.result?.structuredJson ?? null };
+
+  let structured = normalizeRefs(merged, aiSamples);
+  let outputText = structured.overall_summary?.trim() ?? "";
+
+  // 模型没给正文 / 没给可用的 key_actions：用两段原始结果拼一个出来
+  const hasKeyActionDetail = (structured.key_actions ?? []).some((a) => a?.detail?.trim());
+  if (!outputText || !hasKeyActionDetail) {
+    const fb = buildTextFirstMerged(prevRes, curRes);
+    if (!outputText) {
+      outputText = fb.outputText;
+      structured = { ...structured, overall_summary: fb.outputText };
+    }
+    if (!hasKeyActionDetail) structured = { ...structured, key_actions: fb.structured.key_actions };
+    if (!structured.timeline?.length) structured = { ...structured, timeline: fb.structured.timeline };
+  }
+
+  // 原始事件摘要必须跟着走，否则删掉 prev 后它的内容就永久消失了
+  const patched = attachOriginals(
+    outputText,
+    JSON.stringify(structured),
+    originalPartsOf(prevRes.outputText, prevRes.structuredJson),
+    originalPartsOf(curRes.outputText, curRes.structuredJson),
+  );
+
+  // categories 取三方并集：模型经常只回当前段的标签
+  const readCats = (raw: string | null | undefined): string[] => {
+    const t = raw?.trim();
+    if (!t || t.toLowerCase() === "null") return [];
+    try {
+      const v = JSON.parse(t);
+      return Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : [];
+    } catch {
+      return t.split(/[,，;；\s]+/).map((s) => s.trim()).filter(Boolean);
+    }
+  };
+  const categories = uniqStrings(
+    uniqStrings(
+      listOf(parseStructured(prevRes.structuredJson), "categories"),
+      readCats(prev.result?.categories),
+    ),
+    uniqStrings(
+      uniqStrings(listOf(parseStructured(curRes.structuredJson), "categories"), readCats(cur.result?.categories)),
+      structured.categories ?? [],
+    ),
+  );
+  const finalStructured = { ...(parseStructured(patched.structuredJson) ?? structured), categories };
+
+  const ctx = resolveContext(settings, "segments");
+  return invoke<SegmentRow>("apply_merge", {
+    segmentId: cur.id,
+    prevSegmentId: prev.id,
+    aiProvider: ctx?.entry.name || ctx?.entry.provider || "unknown",
+    aiModel: ctx?.model ?? "",
+    outputText: patched.outputText,
+    structuredJson: JSON.stringify(finalStructured),
+    categories: JSON.stringify(categories),
+    forced,
+  });
+}
