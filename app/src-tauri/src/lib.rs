@@ -1212,6 +1212,20 @@ fn reset_day_segments(day: String) -> Result<u32, String> {
     Ok(ids.len() as u32)
 }
 
+/// 删除单个动态窗口（连同采样引用与归纳结果）。
+#[tauri::command]
+fn delete_segment(segment_id: i64) -> Result<(), String> {
+    let conn = open_db()?;
+    conn.execute("DELETE FROM segment_samples WHERE segment_id = ?1", [segment_id])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM segment_results WHERE segment_id = ?1", [segment_id])
+        .map_err(|e| e.to_string())?;
+    let n = conn
+        .execute("DELETE FROM segments WHERE id = ?1", [segment_id])
+        .map_err(|e| e.to_string())?;
+    (n == 1).then_some(()).ok_or_else(|| "时间段不存在".into())
+}
+
 /// 归纳失败标记（保留错误信息供重试展示）。
 #[tauri::command]
 fn mark_segment_failed(segment_id: i64, error: String) -> Result<(), String> {
@@ -1503,6 +1517,7 @@ pub fn run() {
             save_ocr_model,
             ocr_model,
             reset_day_segments,
+            delete_segment,
             cli_agent::detect_cli_agents,
             cli_agent::verify_cli_agent,
             cli_agent::cli_run,

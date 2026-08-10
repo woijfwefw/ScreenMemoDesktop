@@ -468,20 +468,25 @@ fn read_capped<R: std::io::Read>(r: R) -> String {
 /// 按路径读图（claude 的 Read 能读图片）——这是 CLI 侧唯一可靠的多图输入方式，
 /// 每张图消耗一次工具轮次，所以 max_turns 要给够。
 #[tauri::command]
-pub async fn cli_generate_json(args: CliJsonArgs) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || run_json_blocking(args))
+pub async fn cli_generate_json(
+    args: CliJsonArgs,
+    on_event: Channel<CliEvent>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || run_json_blocking(args, on_event))
         .await
         .map_err(|e| e.to_string())?
 }
 
-fn run_json_blocking(args: CliJsonArgs) -> Result<String, String> {
+fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<String, String> {
     if args.kind != "claude" {
         // codex 无 --json-schema 等价物，且 exec 的图片输入无官方文档背书
         return Err("本地 Codex CLI 暂不支持看图归纳，请为「动态归纳」改用 Claude CLI 或 API 提供商".into());
     }
     let mut cmd = Command::new(&args.path);
     cmd.arg("-p")
-        .args(["--output-format", "json"])
+        // stream-json 才有逐条事件（每读一张图一条），进度才看得见；
+        // 最终 result 行同样带 structured_output
+        .args(["--output-format", "stream-json", "--verbose"])
         .args(["--json-schema", &args.schema])
         // 只放开 Read（要读截图），其余工具关闭
         .args(["--tools", "Read"])
@@ -507,13 +512,37 @@ fn run_json_blocking(args: CliJsonArgs) -> Result<String, String> {
 
     let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
     write_stdin(&mut child, &args.prompt);
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    // 边读边把工具活动推给前端当进度（CLI 一次性产出结果，没有 token 级增量，
+    // 但每读一张图会有一条 assistant/tool 事件，足以让用户看到"在动"）
+    let stdout = child.stdout.take().ok_or("无法读取 CLI 输出")?;
+    let mut raw = String::new();
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        raw.push_str(&line);
+        raw.push('\n');
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            if v["type"] == "assistant" {
+                if let Some(parts) = v["message"]["content"].as_array() {
+                    for p in parts {
+                        if p["type"] == "tool_use" {
+                            let _ = on_event.send(CliEvent::Delta { text: "·".into() });
+                        } else if let Some(t) = p["text"].as_str() {
+                            let _ = on_event.send(CliEvent::Delta { text: t.to_string() });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let stderr_text = child.stderr.take().map(read_capped).unwrap_or_default();
+    let _ = child.wait();
 
-    // --output-format json 输出单个对象；结构化结果在 .structured_output
-    let v: serde_json::Value = serde_json::from_str(stdout.trim())
-        .map_err(|_| format!("CLI 输出不是 JSON：{}", first_chars(&stdout, &stderr)))?;
+    // stream-json：取最后一条 type=="result" 的行（单对象格式时它就是唯一一行）
+    let v: serde_json::Value = raw
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .find(|v| v["type"] == "result" || v.get("subtype").is_some())
+        .ok_or_else(|| format!("CLI 输出不是 JSON：{}", first_chars(&raw, &stderr_text)))?;
     // 成功判定要同时看 subtype 与 is_error：实测未登录时 CLI 会返回
     // subtype="success" 但 is_error=true、result="Not logged in · Please run /login"
     if let Some(msg) = result_error(&v) {
@@ -524,7 +553,8 @@ fn run_json_blocking(args: CliJsonArgs) -> Result<String, String> {
     }
     // 没有 structured_output（老版本 CLI 不支持 --json-schema）：从正文里抠 JSON
     let text = v["result"].as_str().unwrap_or_default();
-    extract_json_block(text).ok_or_else(|| format!("CLI 未产出结构化结果：{}", first_chars(text, &stderr)))
+    extract_json_block(text)
+        .ok_or_else(|| format!("CLI 未产出结构化结果：{}", first_chars(text, &stderr_text)))
 }
 
 /// 从 result 行判断是否失败；失败时给可操作的中文提示。

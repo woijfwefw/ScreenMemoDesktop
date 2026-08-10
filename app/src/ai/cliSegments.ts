@@ -6,7 +6,7 @@
  * 并用 `--json-schema` 强约束输出结构。每张图消耗一次工具轮次，
  * 所以轮次上限按图片数动态给。
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, Channel } from "@tauri-apps/api/core";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";
@@ -24,11 +24,14 @@ function commonDir(paths: string[]): string {
   return first.slice(0, i).join("/") || "/";
 }
 
+type CliEvent = { type: "delta"; text: string } | { type: "done"; ok: boolean } | { type: "error"; message: string };
+
 export async function runSegmentViaCli(
   entry: ProviderEntry,
   model: string,
   head: string,
   samples: FrameRow[],
+  onDelta?: (partial: string) => void,
 ): Promise<SegmentStructured> {
   const paths = samples.map((f) => f.absPath);
   const prompt = [
@@ -41,7 +44,17 @@ export async function runSegmentViaCli(
   ].join("\n");
 
   const schema = JSON.stringify(z.toJSONSchema(segmentSchema, { target: "draft-7" }));
+  // CLI 没有 token 级增量，但每读一张图会有事件；累积起来当"正在做什么"的进度文本
+  const channel = new Channel<CliEvent>();
+  let acc = "";
+  channel.onmessage = (msg) => {
+    if (msg.type === "delta") {
+      acc += msg.text;
+      onDelta?.(acc.slice(-800));
+    }
+  };
   const raw = await invoke<string>("cli_generate_json", {
+    onEvent: channel,
     args: {
       kind: entry.provider === "claude-cli" ? "claude" : "codex",
       path: entry.baseUrl.trim(),

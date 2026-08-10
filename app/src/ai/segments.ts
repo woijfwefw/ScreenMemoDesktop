@@ -7,7 +7,7 @@
  * 3. overall_summary 固定「## 关键操作 / ## 主要活动 / ## 重点内容」三小节。
  */
 import { invoke } from "@tauri-apps/api/core";
-import { generateObject } from "ai";
+import { streamObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, isContextConfigured, resolveContext, type AiSettings } from "./provider";
@@ -139,6 +139,8 @@ export type BatchProgress = {
   dayTotal: number;
   segDone: number;
   segTotal: number;
+  /** 当前正在归纳的窗口 id（UI 据此在对应卡片上显示流式文本） */
+  segId?: number;
 };
 
 let batchCancel = false;
@@ -165,9 +167,14 @@ export async function runDays(
     appName: (id: string | null) => string;
     onProgress?: (p: BatchProgress) => void;
     onDayDone?: (day: string) => void;
+    onDelta?: (segId: number, partial: string) => void;
   },
 ): Promise<void> {
-  if (autoBusy) return;
+  // 手动操作优先：自动归纳正在跑时等它让出（而不是静默什么都不做）
+  for (let waited = 0; autoBusy && waited < 30_000; waited += 500) {
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (autoBusy) throw new Error("自动归纳正在进行，请稍后重试");
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
   if (!settings || !isContextConfigured(settings, "segments")) return;
   autoBusy = true;
@@ -182,7 +189,7 @@ export async function runDays(
       await invoke("plan_segments", { day }).catch(() => {});
       const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
       const targets = rows
-        .filter((s) => s.status === "pending")
+        .filter((s) => s.status === "pending" || (opts.rebuild ? false : s.status === "failed"))
         .sort((a, b) => a.startTime - b.startTime);
       for (let j = 0; j < targets.length; j++) {
         if (batchCancel) break;
@@ -192,9 +199,12 @@ export async function runDays(
           dayTotal: days.length,
           segDone: j,
           segTotal: targets.length,
+          segId: targets[j].id,
         });
         try {
-          await runSegment(settings, targets[j], opts.appName);
+          await runSegment(settings, targets[j], opts.appName, (partial) =>
+            opts.onDelta?.(targets[j].id, partial),
+          );
         } catch {
           /* 已记录失败，跳过继续 */
         }
@@ -212,6 +222,8 @@ export async function runSegment(
   settings: AiSettings,
   seg: SegmentRow,
   appName: (id: string | null) => string,
+  /** 流式回调：生成过程中的部分摘要（UI 实时展示） */
+  onDelta?: (partialSummary: string) => void,
 ): Promise<void> {
   try {
     // 采样超上限时均匀抽稀
@@ -233,14 +245,14 @@ export async function runSegment(
     let object: SegmentStructured;
     if (isCliProviderType(ctx.entry.provider)) {
       // 本地 CLI：不能塞 base64，改为给绝对路径让它用 Read 工具逐张看图
-      object = await runSegmentViaCli(ctx.entry, ctx.model, head, samples);
+      object = await runSegmentViaCli(ctx.entry, ctx.model, head, samples, onDelta);
     } else {
       if (!ctx.model) throw new Error("尚未配置动态归纳的模型");
       const images = await Promise.all(
         samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })),
       );
       const model = buildModel(ctx.entry, ctx.model);
-      const res = await generateObject({
+      const res = streamObject({
         model,
         schema: segmentSchema,
         messages: [
@@ -253,7 +265,14 @@ export async function runSegment(
           },
         ],
       });
-      object = res.object;
+      // 边生成边把 overall_summary 的增量喂给 UI
+      if (onDelta) {
+        for await (const partial of res.partialObjectStream) {
+          const text = (partial as Partial<SegmentStructured>)?.overall_summary;
+          if (typeof text === "string" && text) onDelta(text);
+        }
+      }
+      object = await res.object;
     }
 
     const normalized = normalizeRefs(object, samples);

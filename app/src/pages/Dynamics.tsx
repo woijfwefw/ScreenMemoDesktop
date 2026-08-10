@@ -84,18 +84,24 @@ function NumInput({
 function SegmentCard({
   seg,
   running,
+  streaming,
   appName,
   icons,
   onOpenFrame,
   onRetry,
+  onDelete,
 }: {
   seg: SegmentRow;
   running: boolean;
+  /** 正在归纳时的流式文本（API 是摘要增量，CLI 是活动进度） */
+  streaming?: string;
   appName: (id: string | null) => string;
   icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
   onRetry: (seg: SegmentRow) => void;
+  onDelete: (seg: SegmentRow) => void;
 }) {
+  const [confirmDel, setConfirmDel] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const structured = useMemo(() => parseStructured(seg.result?.structuredJson ?? null), [seg.result]);
   const appIds = useMemo(() => {
@@ -129,6 +135,21 @@ function SegmentCard({
           </span>
         )}
         {!running && seg.status === "pending" && <span className="dy-status">待归纳</span>}
+        {!running &&
+          (confirmDel ? (
+            <span className="dy-del-confirm">
+              <button className="link-quiet" onClick={() => setConfirmDel(false)}>
+                取消
+              </button>
+              <button className="link-quiet dy-del-yes" onClick={() => onDelete(seg)}>
+                确认删除
+              </button>
+            </span>
+          ) : (
+            <button className="dy-del" title="删除这个时间段" onClick={() => setConfirmDel(true)}>
+              ✕
+            </button>
+          ))}
         {!running && seg.status === "failed" && (
           <span className="dy-status fail" title={seg.error ?? undefined}>
             失败
@@ -147,6 +168,15 @@ function SegmentCard({
         ))}
         {seg.samples.length > 10 && <span className="dy-thumb-more">+{seg.samples.length - 10}</span>}
       </div>
+
+      {running && streaming && (
+        <div className="dy-streaming">
+          <div className="ai-md">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{streaming}</ReactMarkdown>
+          </div>
+          <span className="dy-caret" />
+        </div>
+      )}
 
       {done && (
         <>
@@ -219,6 +249,9 @@ export default function Dynamics({
   const [scope, setScope] = useState<"day" | "all">("day");
   const [allDays, setAllDays] = useState<string[]>([]);
   const [batch, setBatch] = useState<(BatchProgress & { kind: "backfill" | "rebuild" }) | null>(null);
+  // 正在归纳的窗口的流式文本（segId → 部分摘要）
+  const [streamText, setStreamText] = useState<Record<number, string>>({});
+  const [batchError, setBatchError] = useState<string | null>(null);
 
   useEffect(() => {
     invoke<typeof dynSettings>("dynamics_settings").then(setDynSettings).catch(() => {});
@@ -270,13 +303,21 @@ export default function Dynamics({
       await runDays(days, {
         rebuild: kind === "rebuild",
         appName,
-        onProgress: (p) => setBatch({ ...p, kind }),
+        onProgress: (p) => {
+          setBatch({ ...p, kind });
+          if (p.segId != null) setRunningId(p.segId);
+        },
+        onDelta: (segId, partial) => setStreamText((m) => ({ ...m, [segId]: partial })),
         onDayDone: (d) => {
           if (d === day) void reload(day);
         },
       });
+    } catch (e) {
+      setBatchError(String(e instanceof Error ? e.message : e));
     } finally {
       setBatch(null);
+      setRunningId(null);
+      setStreamText({});
       void reload(day);
     }
   }, [dialog, scope, day, allDays, appName, reload]);
@@ -304,7 +345,9 @@ export default function Dynamics({
         if (cancelRef.current) break;
         setRunningId(seg.id);
         try {
-          await runSegment(settings, seg, appName);
+          await runSegment(settings, seg, appName, (partial) =>
+            setStreamText((m) => ({ ...m, [seg.id]: partial })),
+          );
         } catch {
           /* 失败已被 mark_segment_failed 记录，卡片上可重试 */
         }
@@ -316,8 +359,18 @@ export default function Dynamics({
       }
       setRunningId(null);
       setProgress(null);
+      setStreamText({});
     },
     [settings, appName, day],
+  );
+
+  // 删除单个时间段
+  const deleteSegment = useCallback(
+    async (seg: SegmentRow) => {
+      await invoke("delete_segment", { segmentId: seg.id }).catch(() => {});
+      setSegments((rows) => (rows ? rows.filter((r) => r.id !== seg.id) : rows));
+    },
+    [],
   );
 
   return (
@@ -399,10 +452,18 @@ export default function Dynamics({
         <span className="dy-flex" />
         {batch ? (
           <>
-            <span className="hm-sub dy-batch-label">
-              {batch.kind === "rebuild" ? "重建中" : "补全中"} {fmtDayLabel(batch.dayLabel)}（{batch.dayIndex}/
-              {batch.dayTotal} 天）· {batch.segDone}/{batch.segTotal} 段 · 模型{" "}
-              {segCtx?.model}
+            <span className="dy-progress-wrap">
+              <span className="hm-sub dy-batch-label">
+                {batch.kind === "rebuild" ? "重建中" : "补全中"} {fmtDayLabel(batch.dayLabel)}（{batch.dayIndex}/
+                {batch.dayTotal} 天）· {batch.segDone + 1}/{batch.segTotal} 段 · {segCtx?.model}
+              </span>
+              <span className="dy-progress">
+                <i
+                  style={{
+                    width: `${batch.segTotal > 0 ? Math.round(((batch.segDone + 1) / batch.segTotal) * 100) : 0}%`,
+                  }}
+                />
+              </span>
             </span>
             <button className="btn" onClick={() => cancelBatch()}>
               停止
@@ -410,8 +471,13 @@ export default function Dynamics({
           </>
         ) : progress ? (
           <>
-            <span className="hm-sub">
-              归纳中 {progress.done}/{progress.total} · 模型 {segCtx?.model}
+            <span className="dy-progress-wrap">
+              <span className="hm-sub">
+                归纳中 {progress.done + 1}/{progress.total} · {segCtx?.model}
+              </span>
+              <span className="dy-progress">
+                <i style={{ width: `${Math.round(((progress.done + 1) / progress.total) * 100)}%` }} />
+              </span>
             </span>
             <button className="btn" onClick={() => (cancelRef.current = true)}>
               停止
@@ -433,6 +499,15 @@ export default function Dynamics({
         )}
       </div>
 
+      {batchError && (
+        <div className="st-error" style={{ marginBottom: 12 }}>
+          {batchError}
+          <button className="link-quiet" onClick={() => setBatchError(null)}>
+            知道了
+          </button>
+        </div>
+      )}
+
       {segments && segments.length === 0 && (
         <div className="hm-empty">
           <p style={{ fontWeight: 500, marginBottom: 6 }}>这一天没有可归纳的记录</p>
@@ -446,10 +521,12 @@ export default function Dynamics({
             key={seg.id}
             seg={seg}
             running={runningId === seg.id}
+            streaming={streamText[seg.id]}
             appName={appName}
             icons={icons}
             onOpenFrame={onOpenFrame}
             onRetry={(s) => void generate([s])}
+            onDelete={(s) => void deleteSegment(s)}
           />
         ))}
       </div>
