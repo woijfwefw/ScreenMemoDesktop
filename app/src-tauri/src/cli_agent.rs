@@ -77,7 +77,28 @@ fn search_dirs() -> Vec<PathBuf> {
     for abs in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         push(PathBuf::from(abs));
     }
+    // npm 全局前缀：实测其 bin 目录常常不在 PATH 上（用 nvm/自管 node 时尤甚）
+    if let Some(prefix) = npm_global_prefix() {
+        push(PathBuf::from(&prefix).join("bin"));
+    }
+    // 自管 node 安装：~/.local/share/nodejs/<version>/bin
+    if let Ok(home) = std::env::var("HOME") {
+        let nodejs = PathBuf::from(&home).join(".local/share/nodejs");
+        if let Ok(entries) = std::fs::read_dir(&nodejs) {
+            for e in entries.flatten() {
+                push(e.path().join("bin"));
+            }
+        }
+    }
     dirs
+}
+
+/// `npm prefix -g`（拿不到就算了，别拖慢探测）。
+fn npm_global_prefix() -> Option<String> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let out = Command::new(shell).args(["-lc", "npm prefix -g 2>/dev/null"]).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 fn exe_names(kind: &str) -> [&'static str; 2] {
@@ -216,11 +237,13 @@ struct LineParser {
     kind: String,
     saw_delta: bool,
     saw_any: bool,
+    /// result 行报告的失败（未登录/额度等），优先于"没有输出"的泛化提示
+    error: Option<String>,
 }
 
 impl LineParser {
     fn new(kind: &str) -> Self {
-        Self { kind: kind.to_string(), saw_delta: false, saw_any: false }
+        Self { kind: kind.to_string(), saw_delta: false, saw_any: false, error: None }
     }
 
     fn push(&mut self, line: &str) -> Option<String> {
@@ -263,8 +286,18 @@ impl LineParser {
                         .join("");
                     (!text.is_empty()).then_some(text)
                 }
-                // 最后一行：前面什么都没拿到时兜底用 .result
-                Some("result") if !self.saw_any => v["result"].as_str().map(String::from),
+                // 最后一行：错误由 take_error 捕获（见下），正文兜底只在无产出时用
+                Some("result") => {
+                    if let Some(msg) = result_error(&v) {
+                        self.error = Some(msg);
+                        return None;
+                    }
+                    if self.saw_any {
+                        None
+                    } else {
+                        v["result"].as_str().map(String::from)
+                    }
+                }
                 _ => None,
             }
         } else {
@@ -363,7 +396,13 @@ pub fn cli_run(
                 let _ = on_event.send(CliEvent::Delta { text });
             }
         }
-        let err_text = stderr.map(read_capped).unwrap_or_default();
+        let mut err_text = stderr.map(read_capped).unwrap_or_default();
+        // CLI 自己报告的失败（未登录等）比 stderr 更准确
+        if let Some(msg) = parser.error.take() {
+            let _ = on_event.send(CliEvent::Error { message: msg });
+            return;
+        }
+        let _ = &mut err_text;
 
         // 一个字都没产出且 stderr 像是参数不认识：用最小参数集重试一次
         if !emitted && looks_like_bad_flag(&err_text) {
@@ -475,14 +514,10 @@ fn run_json_blocking(args: CliJsonArgs) -> Result<String, String> {
     // --output-format json 输出单个对象；结构化结果在 .structured_output
     let v: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|_| format!("CLI 输出不是 JSON：{}", first_chars(&stdout, &stderr)))?;
-    // 判成功只看 subtype（error_max_turns 时 is_error 可能是 false）
-    match v["subtype"].as_str() {
-        Some("success") => {}
-        Some("error_max_turns") => {
-            return Err("CLI 轮次用尽（图片较多时可调大轮次上限）".into());
-        }
-        Some(other) => return Err(format!("CLI 返回失败：{other}")),
-        None => {}
+    // 成功判定要同时看 subtype 与 is_error：实测未登录时 CLI 会返回
+    // subtype="success" 但 is_error=true、result="Not logged in · Please run /login"
+    if let Some(msg) = result_error(&v) {
+        return Err(msg);
     }
     if let Some(obj) = v.get("structured_output").filter(|o| !o.is_null()) {
         return serde_json::to_string(obj).map_err(|e| e.to_string());
@@ -490,6 +525,28 @@ fn run_json_blocking(args: CliJsonArgs) -> Result<String, String> {
     // 没有 structured_output（老版本 CLI 不支持 --json-schema）：从正文里抠 JSON
     let text = v["result"].as_str().unwrap_or_default();
     extract_json_block(text).ok_or_else(|| format!("CLI 未产出结构化结果：{}", first_chars(text, &stderr)))
+}
+
+/// 从 result 行判断是否失败；失败时给可操作的中文提示。
+fn result_error(v: &serde_json::Value) -> Option<String> {
+    let subtype = v["subtype"].as_str().unwrap_or("");
+    let is_error = v["is_error"].as_bool().unwrap_or(false);
+    let text = v["result"].as_str().unwrap_or("");
+    if subtype == "error_max_turns" {
+        return Some("CLI 轮次用尽（图片较多时可调大轮次上限）".into());
+    }
+    if !is_error && subtype == "success" {
+        return None;
+    }
+    // 未登录是最常见的失败，给出确切的解决方式
+    if text.contains("Not logged in") || text.contains("/login") {
+        return Some("该 CLI 尚未登录：请在终端运行一次 `claude`，输入 /login 完成登录后重试".into());
+    }
+    Some(if text.is_empty() {
+        format!("CLI 返回失败（{subtype}）")
+    } else {
+        format!("CLI 返回失败：{text}")
+    })
 }
 
 /// 从可能带 Markdown 围栏的正文里取出第一个完整 JSON 对象。
@@ -645,6 +702,37 @@ mod tests {
         assert!(text.contains("第二段增量。"), "实际输出: {text}");
         assert_eq!(text.matches("第二段增量。").count(), 1, "文本重复了: {text}");
         assert!(!text.contains("final"), "result 不该在有增量时重复计入: {text}");
+    }
+
+    /// 真实探测：本机装了 claude/codex 时应能找到（含不在 PATH 上的 npm 全局 bin）。
+    /// 未安装时跳过，不让 CI/他机失败。
+    #[test]
+    fn detects_installed_clis() {
+        let found = detect_cli_agents();
+        for a in &found {
+            assert!(!a.version.is_empty(), "{} 没拿到版本", a.kind);
+            assert!(std::path::Path::new(&a.path).is_file(), "{} 路径无效", a.kind);
+        }
+        // 至少验证不会 panic；有安装时打印便于人工核对
+        if !found.is_empty() {
+            println!("探测到: {:?}", found.iter().map(|a| (&a.kind, &a.version)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn reports_not_logged_in_as_error() {
+        // 实测样本：未登录时 subtype=success 但 is_error=true
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"is_error":true,"subtype":"success","result":"Not logged in · Please run /login"}"#,
+        )
+        .unwrap();
+        let msg = result_error(&v).expect("应判定为失败");
+        assert!(msg.contains("登录"), "提示应引导登录: {msg}");
+
+        // 正常成功不报错
+        let ok: serde_json::Value =
+            serde_json::from_str(r#"{"is_error":false,"subtype":"success","result":"hi"}"#).unwrap();
+        assert!(result_error(&ok).is_none());
     }
 
     #[test]
