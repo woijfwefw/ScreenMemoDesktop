@@ -363,12 +363,16 @@ function MainApp() {
   // 自动归纳动态（对齐安卓端后台增量：应用开着就定期补全今天的事件卡片；
   // 动态页设置里可关，默认开；AI 未配置时 autoRunDay 内部静默跳过）
   useEffect(() => {
-    const tick = () => {
+    const tick = async () => {
       if (localStorage.getItem("sm_dyn_auto") === "0") return;
-      void autoRunDay(todayStr(), appName);
+      await autoRunDay(todayStr(), appName);
+      // 跨过午夜后昨天的尾窗再没有任何路径会规划它，顺手补一天
+      const y = new Date(Date.now() - 86400000);
+      const yesterday = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, "0")}-${String(y.getDate()).padStart(2, "0")}`;
+      await autoRunDay(yesterday, appName);
     };
-    const first = setTimeout(tick, 30_000); // 启动 30 秒后首跑，避开打开应用的高峰
-    const t = setInterval(tick, 3 * 60_000);
+    const first = setTimeout(() => void tick(), 30_000); // 启动 30 秒后首跑，避开打开应用的高峰
+    const t = setInterval(() => void tick(), 3 * 60_000);
     return () => {
       clearTimeout(first);
       clearInterval(t);

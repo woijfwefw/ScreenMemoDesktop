@@ -113,7 +113,7 @@ export async function autoRunDay(
   if (!settings || !isContextConfigured(settings, "segments")) return;
   autoBusy = true;
   try {
-    await invoke("plan_segments", { day, includeTail: false }).catch(() => {});
+    await invoke("plan_segments", { day }).catch(() => {});
     const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
     const pending = rows.filter((s) => s.status === "pending").sort((a, b) => a.startTime - b.startTime);
     let done = 0;
@@ -193,11 +193,11 @@ export async function runDays(
       if (batchCancel) break;
       const day = days[i];
       if (opts.rebuild) {
-        await invoke("reset_day_segments", { day }).catch(() => {});
+        await invoke("reset_day_segments", { day });
       }
-      // 重建：把尚未走完的尾窗也建出来（否则最近的活动永远没有动态）；
-      // 补全：只补已经走完的窗口，尾窗留给下一轮
-      await invoke("plan_segments", { day, includeTail: opts.rebuild }).catch(() => {});
+      // 规划失败必须冒泡：重建已经删了这一天，静默吞掉会让用户看到"没有记录"
+      // 却查不出原因（摘要已物理删除）
+      await invoke("plan_segments", { day });
       const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
       const targets = rows
         .filter((s) => {
@@ -308,6 +308,11 @@ export async function runSegment(
     }
 
     const normalized = normalizeRefs(object, samples);
+    // 空摘要不能落库成 completed：UI 判定 done 要求有正文，
+    // 否则卡片会卡在"既不显示内容也不能重试"的死状态
+    if (!normalized.overall_summary?.trim()) {
+      throw new Error("模型返回了空摘要");
+    }
     const saved = resolveContext(settings, "segments")!;
     await invoke("save_segment_result", {
       segmentId: seg.id,

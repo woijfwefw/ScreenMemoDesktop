@@ -1014,16 +1014,16 @@ fn local_day_range(day: &str) -> Result<(i64, i64), String> {
 /// 1. **帧查询范围向后延伸一个窗口时长**：窗口起点在当天但可以跨越午夜，
 ///    不延伸的话跨午夜那一窗会漏掉次日凌晨的帧；
 /// 2. **窗口起点必须落在当天**（否则次日规划时会重复生成重叠窗口）；
-/// 3. `include_tail=false`（增量）时跳过尚未走完的尾窗，
-///    `true`（重建）时把尾窗也建出来——否则最近的活动永远等不到动态。
+/// 3. **不建尚未走完的尾窗**：桌面在规划时就把采样定死，若提前建出未来窗口，
+///    之后落在该区间的帧会被判为已覆盖却补不进采样（没有给已有窗口补采样的
+///    路径），数据反而丢失。尾窗留给下一轮规划（窗口走满后自然建出）。
 ///
 /// 幂等：已被现有窗口覆盖的时间直接跳过。返回新建的窗口数。
 #[tauri::command]
-fn plan_segments(day: String, include_tail: Option<bool>) -> Result<u32, String> {
+fn plan_segments(day: String) -> Result<u32, String> {
     let (day_start, day_end) = local_day_range(&day)?;
     let now_ms = chrono::Local::now().timestamp_millis();
     let (duration_ms, sample_interval_ms) = segment_params();
-    let include_tail = include_tail.unwrap_or(false);
     let conn = open_db()?;
 
     // 帧查询延伸一个窗口时长（跨午夜窗口的采样来源），但不超过当前时间
@@ -1055,7 +1055,17 @@ fn plan_segments(day: String, include_tail: Option<bool>) -> Result<u32, String>
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
     drop(stmt);
-    let covered = |t: i64| existing.iter().any(|(s, e)| t >= *s && t < *e);
+    // 安卓 planNonOverlappingWindows 的两条分支：
+    // covering  = 起点落在已有窗口内 → 跳到那个窗口结束再重判（skippedCovered）
+    // overlaps  = 起点没被覆盖但整窗与已有窗口相交 → 整窗丢弃（mergedShortGaps）
+    let covering = |t: i64| existing.iter().find(|(s, e)| t >= *s && t < *e).copied();
+    let overlaps = |ws: i64, we: i64| existing.iter().find(|(s, e)| *s < we && *e > ws).copied();
+    // 把游标推进到第一帧 >= 边界（整段跳跃，不逐帧试探）
+    fn advance(frames: &[(i64, i64, String)], cursor: &mut usize, boundary: i64) {
+        while *cursor < frames.len() && frames[*cursor].1 < boundary {
+            *cursor += 1;
+        }
+    }
 
     let mut created = 0u32;
     let mut cursor = 0usize;
@@ -1065,15 +1075,21 @@ fn plan_segments(day: String, include_tail: Option<bool>) -> Result<u32, String>
         if anchor_at >= day_end {
             break;
         }
-        if covered(anchor_at) {
-            cursor += 1;
+        // 起点被已有窗口覆盖：跳到那个窗口之后重判
+        if let Some((_, cov_end)) = covering(anchor_at) {
+            advance(&frames, &mut cursor, cov_end);
             continue;
         }
         let win_start = anchor_at;
         let win_end = win_start + duration_ms;
-        // 增量模式跳过尚未走完的尾窗；重建模式把它也建出来
-        if !include_tail && win_end > now_ms {
+        // 尚未走完的尾窗不建（见函数头注释）
+        if win_end > now_ms {
             break;
+        }
+        // 整窗与已有窗口相交：丢弃这一窗，跳到相交窗口之后
+        if let Some((_, ov_end)) = overlaps(win_start, win_end) {
+            advance(&frames, &mut cursor, ov_end);
+            continue;
         }
         let in_window: Vec<(i64, i64)> = frames
             .iter()
@@ -1123,9 +1139,7 @@ fn plan_segments(day: String, include_tail: Option<bool>) -> Result<u32, String>
             created += 1;
         }
         // 跳过本窗口覆盖的帧
-        while cursor < frames.len() && frames[cursor].1 < win_end {
-            cursor += 1;
-        }
+        advance(&frames, &mut cursor, win_end);
     }
     Ok(created)
 }
@@ -1339,6 +1353,20 @@ fn delete_app_frames(app_id: String) -> Result<i64, String> {
     let n = conn
         .execute("DELETE FROM screenshots WHERE app_id = ?1", [&app_id])
         .map_err(|e| e.to_string())?;
+    // 采样被清空的窗口成了空壳（每次补全都会因"没有采样帧"失败），一并清理
+    conn.execute(
+        "DELETE FROM segment_results WHERE segment_id IN
+         (SELECT id FROM segments s WHERE NOT EXISTS
+            (SELECT 1 FROM segment_samples m WHERE m.segment_id = s.id))",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM segments WHERE NOT EXISTS
+         (SELECT 1 FROM segment_samples m WHERE m.segment_id = segments.id)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(n as i64)
 }
 
@@ -1552,4 +1580,99 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod plan_tests {
+    /// 规划算法的纯逻辑版本（与 plan_segments 主循环同构），
+    /// 用于验证跨午夜、覆盖跳跃、整窗相交三种分支不会产出重叠窗口。
+    fn plan(
+        frames: &[i64],
+        existing: &[(i64, i64)],
+        duration: i64,
+        now: i64,
+        day_end: i64,
+    ) -> Vec<(i64, i64)> {
+        let covering = |t: i64| existing.iter().find(|(s, e)| t >= *s && t < *e).copied();
+        let overlaps = |ws: i64, we: i64| existing.iter().find(|(s, e)| *s < we && *e > ws).copied();
+        let advance = |cursor: &mut usize, boundary: i64| {
+            while *cursor < frames.len() && frames[*cursor] < boundary {
+                *cursor += 1;
+            }
+        };
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < frames.len() {
+            let anchor = frames[cursor];
+            if anchor >= day_end {
+                break;
+            }
+            if let Some((_, cov_end)) = covering(anchor) {
+                advance(&mut cursor, cov_end);
+                continue;
+            }
+            let (ws, we) = (anchor, anchor + duration);
+            if we > now {
+                break;
+            }
+            if let Some((_, ov_end)) = overlaps(ws, we) {
+                advance(&mut cursor, ov_end);
+                continue;
+            }
+            out.push((ws, we));
+            advance(&mut cursor, we);
+        }
+        out
+    }
+
+    const D: i64 = 300_000; // 5 分钟
+
+    #[test]
+    fn windows_never_overlap_each_other_or_existing() {
+        let frames: Vec<i64> = (0..40).map(|i| i * 30_000).collect(); // 每 30 秒一帧，共 20 分钟
+        let existing = [(600_000, 900_000)]; // 已有窗口占住第 10-15 分钟
+        let out = plan(&frames, &existing, D, 3_000_000, 3_000_000);
+
+        // 与已有窗口不相交
+        for (s, e) in &out {
+            assert!(
+                !existing.iter().any(|(es, ee)| es < e && ee > s),
+                "新窗 {s}..{e} 与已有窗口相交"
+            );
+        }
+        // 彼此不相交
+        for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                let (a, b) = (out[i], out[j]);
+                assert!(a.1 <= b.0 || b.1 <= a.0, "窗口 {a:?} 与 {b:?} 相交");
+            }
+        }
+    }
+
+    #[test]
+    fn skips_into_existing_window_then_resumes_after_it() {
+        // 起点正好落在已有窗口内 → 跳到它结束之后再建
+        let frames = [100_000, 650_000, 1_000_000];
+        let existing = [(600_000, 900_000)];
+        let out = plan(&frames, &existing, D, 5_000_000, 5_000_000);
+        assert_eq!(out, vec![(100_000, 400_000), (1_000_000, 1_300_000)]);
+    }
+
+    #[test]
+    fn drops_window_when_gap_too_short() {
+        // 起点没被覆盖，但整窗会撞上已有窗口（空隙不足一个窗口时长）→ 整窗丢弃
+        let frames = [500_000, 1_000_000];
+        let existing = [(600_000, 900_000)];
+        let out = plan(&frames, &existing, D, 5_000_000, 5_000_000);
+        assert_eq!(out, vec![(1_000_000, 1_300_000)], "空隙不足时不应产出压住已有窗的窗口");
+    }
+
+    #[test]
+    fn no_future_window_and_no_start_after_day_end() {
+        let now = 1_000_000;
+        // 尾窗未走完：不建
+        assert!(plan(&[900_000], &[], D, now, 5_000_000).is_empty());
+        // 起点超出当天：不建（跨午夜窗口归前一天）
+        assert!(plan(&[2_000_000], &[], D, 9_000_000, 1_500_000).is_empty());
+    }
 }

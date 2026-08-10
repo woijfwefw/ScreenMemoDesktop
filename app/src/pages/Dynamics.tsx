@@ -109,7 +109,9 @@ function SegmentCard({
     seg.samples.forEach((f) => f.appId && seen.add(f.appId));
     return [...seen];
   }, [seg.samples]);
-  const done = seg.status === "completed" && seg.result?.outputText;
+  const done = seg.status === "completed" && !!seg.result?.outputText?.trim();
+  // 已完成却没有正文（历史坏数据）：当作失败处理，让用户能重试
+  const emptyDone = seg.status === "completed" && !seg.result?.outputText?.trim();
 
   return (
     <article className={`dy-card${done ? "" : " dy-card-pending"}`}>
@@ -150,9 +152,9 @@ function SegmentCard({
               ✕
             </button>
           ))}
-        {!running && seg.status === "failed" && (
+        {!running && (seg.status === "failed" || emptyDone) && (
           <span className="dy-status fail" title={seg.error ?? undefined}>
-            失败
+            {emptyDone ? "空摘要" : "失败"}
             <button className="link-quiet" style={{ margin: "0 0 0 6px" }} onClick={() => onRetry(seg)}>
               重试
             </button>
@@ -268,7 +270,7 @@ export default function Dynamics({
 
   const reload = useCallback(async (d: string) => {
     // 规划幂等：已覆盖窗口直接跳过，开销可忽略
-    await invoke("plan_segments", { day: d, includeTail: false }).catch(() => {});
+    await invoke("plan_segments", { day: d }).catch(() => {});
     const rows = await invoke<SegmentRow[]>("day_segments", { day: d }).catch(() => [] as SegmentRow[]);
     setSegments(rows);
     return rows;
