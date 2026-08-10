@@ -11,6 +11,7 @@ import { generateObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, isContextConfigured, resolveContext, type AiSettings } from "./provider";
+import { runSegmentViaCli } from "./cliSegments";
 
 /** 单事件送模型的图片硬上限（对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
@@ -221,33 +222,39 @@ export async function runSegment(
     }
     if (samples.length === 0) throw new Error("该窗口没有采样帧");
 
-    const images = await Promise.all(
-      samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })),
-    );
+    const ctx = resolveContext(settings, "segments");
+    if (!ctx) throw new Error("尚未配置动态归纳的提供商");
+
     const index = samples
       .map((f, i) => `  - [#${i + 1}] ${fmtHms(f.capturedAt)} | ${appName(f.appId)}`)
       .join("\n");
-    const text = `${SEGMENT_PROMPT}\n时间段：${fmtFull(seg.startTime)} - ${fmtFull(seg.endTime)}\n图片索引（仅使用序号引用图片）\n${index}`;
+    const head = `${SEGMENT_PROMPT}\n时间段：${fmtFull(seg.startTime)} - ${fmtFull(seg.endTime)}\n图片索引（仅使用序号引用图片）\n${index}`;
 
-    const ctx = resolveContext(settings, "segments");
-    if (!ctx || !ctx.model) throw new Error("尚未配置动态归纳的提供商/模型");
+    let object: SegmentStructured;
     if (isCliProviderType(ctx.entry.provider)) {
-      throw new Error("动态归纳需要多图输入，本地 CLI 暂不支持；请为「动态归纳」选择一个 API 提供商");
+      // 本地 CLI：不能塞 base64，改为给绝对路径让它用 Read 工具逐张看图
+      object = await runSegmentViaCli(ctx.entry, ctx.model, head, samples);
+    } else {
+      if (!ctx.model) throw new Error("尚未配置动态归纳的模型");
+      const images = await Promise.all(
+        samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })),
+      );
+      const model = buildModel(ctx.entry, ctx.model);
+      const res = await generateObject({
+        model,
+        schema: segmentSchema,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: head },
+              ...images.map((b64) => ({ type: "image" as const, image: b64, mediaType: "image/jpeg" })),
+            ],
+          },
+        ],
+      });
+      object = res.object;
     }
-    const model = buildModel(ctx.entry, ctx.model);
-    const { object } = await generateObject({
-      model,
-      schema: segmentSchema,
-      messages: [
-        {
-          role: "user",
-          content: [
-            { type: "text", text },
-            ...images.map((b64) => ({ type: "image" as const, image: b64, mediaType: "image/jpeg" })),
-          ],
-        },
-      ],
-    });
 
     const normalized = normalizeRefs(object, samples);
     const saved = resolveContext(settings, "segments")!;

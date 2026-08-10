@@ -1506,6 +1506,7 @@ pub fn run() {
             cli_agent::detect_cli_agents,
             cli_agent::verify_cli_agent,
             cli_agent::cli_run,
+            cli_agent::cli_generate_json,
             cli_agent::cli_cancel
         ])
         .run(tauri::generate_context!())

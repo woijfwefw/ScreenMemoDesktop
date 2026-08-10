@@ -1,0 +1,62 @@
+/**
+ * 用本地 CLI 做动态归纳（看图）。
+ *
+ * CLI 不能像 API 那样直接吞 base64 多图，唯一可靠的多图输入方式是
+ * **给绝对路径 + 放开 Read 工具**（Claude Code 的 Read 能读图片），
+ * 并用 `--json-schema` 强约束输出结构。每张图消耗一次工具轮次，
+ * 所以轮次上限按图片数动态给。
+ */
+import { invoke } from "@tauri-apps/api/core";
+import { z } from "zod";
+import type { FrameRow } from "../types";
+import type { ProviderEntry } from "./provider";
+import { segmentSchema, type SegmentStructured } from "./segments";
+
+/** 采样帧的公共父目录：--add-dir 只放开这一处 */
+function commonDir(paths: string[]): string {
+  if (paths.length === 0) return "";
+  const split = paths.map((p) => p.split("/"));
+  const first = split[0];
+  let i = 0;
+  for (; i < first.length - 1; i++) {
+    if (!split.every((s) => s[i] === first[i])) break;
+  }
+  return first.slice(0, i).join("/") || "/";
+}
+
+export async function runSegmentViaCli(
+  entry: ProviderEntry,
+  model: string,
+  head: string,
+  samples: FrameRow[],
+): Promise<SegmentStructured> {
+  const paths = samples.map((f) => f.absPath);
+  const prompt = [
+    head,
+    "",
+    "图片文件（请用 Read 工具逐个读取后再归纳，序号与上面的图片索引一一对应）：",
+    ...paths.map((p, i) => `#${i + 1} ${p}`),
+    "",
+    "读完全部图片后，只输出符合给定 JSON Schema 的结果。",
+  ].join("\n");
+
+  const schema = JSON.stringify(z.toJSONSchema(segmentSchema, { target: "draft-7" }));
+  const raw = await invoke<string>("cli_generate_json", {
+    args: {
+      kind: entry.provider === "claude-cli" ? "claude" : "codex",
+      path: entry.baseUrl.trim(),
+      prompt,
+      model: model || null,
+      schema,
+      addDir: commonDir(paths),
+      // 每张图一次 Read 轮次，再留几轮给思考与产出
+      maxTurns: paths.length + 6,
+    },
+  });
+
+  const parsed = segmentSchema.safeParse(JSON.parse(raw));
+  if (!parsed.success) {
+    throw new Error(`CLI 返回的结构不符合预期：${parsed.error.issues[0]?.message ?? "校验失败"}`);
+  }
+  return parsed.data;
+}

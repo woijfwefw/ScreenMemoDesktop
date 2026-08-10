@@ -150,6 +150,22 @@ pub struct CliRunArgs {
     request_id: String,
 }
 
+/// 结构化生成（动态归纳用）：让 CLI 用 Read 工具看本地截图，产出符合 schema 的 JSON。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliJsonArgs {
+    kind: String,
+    path: String,
+    prompt: String,
+    model: Option<String>,
+    /// JSON Schema（draft-07），claude 用 --json-schema 强约束输出
+    schema: String,
+    /// 允许 CLI 读取的目录（截图所在目录）
+    add_dir: String,
+    /// 轮次上限：每张图一次 Read 工具轮次，要给够
+    max_turns: u32,
+}
+
 /// 构造只做文本生成的参数。
 /// `minimal=true` 是回退集：某些 CLI 版本不认识隔离类旗标时用它重试一次。
 ///
@@ -407,6 +423,114 @@ fn read_capped<R: std::io::Read>(r: R) -> String {
     out
 }
 
+/// 结构化生成：一次性调用，返回符合 schema 的 JSON 字符串。
+///
+/// 与对话模式的关键差异：**开放 Read 工具并 --add-dir 截图目录**，让 CLI 自己
+/// 按路径读图（claude 的 Read 能读图片）——这是 CLI 侧唯一可靠的多图输入方式，
+/// 每张图消耗一次工具轮次，所以 max_turns 要给够。
+#[tauri::command]
+pub async fn cli_generate_json(args: CliJsonArgs) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || run_json_blocking(args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn run_json_blocking(args: CliJsonArgs) -> Result<String, String> {
+    if args.kind != "claude" {
+        // codex 无 --json-schema 等价物，且 exec 的图片输入无官方文档背书
+        return Err("本地 Codex CLI 暂不支持看图归纳，请为「动态归纳」改用 Claude CLI 或 API 提供商".into());
+    }
+    let mut cmd = Command::new(&args.path);
+    cmd.arg("-p")
+        .args(["--output-format", "json"])
+        .args(["--json-schema", &args.schema])
+        // 只放开 Read（要读截图），其余工具关闭
+        .args(["--tools", "Read"])
+        .args(["--add-dir", &args.add_dir])
+        .args(["--max-turns", &args.max_turns.to_string()])
+        .arg("--strict-mcp-config")
+        .args(["--mcp-config", r#"{"mcpServers":{}}"#]);
+    if let Some(m) = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        cmd.args(["--model", m]);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(p) = login_shell_path() {
+        cmd.env("PATH", p);
+    }
+    if let Ok(dir) = cli_sandbox_dir() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
+    write_stdin(&mut child, &args.prompt);
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    // --output-format json 输出单个对象；结构化结果在 .structured_output
+    let v: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| format!("CLI 输出不是 JSON：{}", first_chars(&stdout, &stderr)))?;
+    // 判成功只看 subtype（error_max_turns 时 is_error 可能是 false）
+    match v["subtype"].as_str() {
+        Some("success") => {}
+        Some("error_max_turns") => {
+            return Err("CLI 轮次用尽（图片较多时可调大轮次上限）".into());
+        }
+        Some(other) => return Err(format!("CLI 返回失败：{other}")),
+        None => {}
+    }
+    if let Some(obj) = v.get("structured_output").filter(|o| !o.is_null()) {
+        return serde_json::to_string(obj).map_err(|e| e.to_string());
+    }
+    // 没有 structured_output（老版本 CLI 不支持 --json-schema）：从正文里抠 JSON
+    let text = v["result"].as_str().unwrap_or_default();
+    extract_json_block(text).ok_or_else(|| format!("CLI 未产出结构化结果：{}", first_chars(text, &stderr)))
+}
+
+/// 从可能带 Markdown 围栏的正文里取出第一个完整 JSON 对象。
+fn extract_json_block(text: &str) -> Option<String> {
+    let start = text.find('{')?;
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for i in start..bytes.len() {
+        let c = bytes[i] as char;
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(text[start..=i].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn first_chars(a: &str, b: &str) -> String {
+    let s = if a.trim().is_empty() { b } else { a };
+    s.trim().chars().take(300).collect()
+}
+
 /// 取消一次进行中的调用。
 #[tauri::command]
 pub fn cli_cancel(request_id: String, state: tauri::State<'_, CliChildren>) {
@@ -521,6 +645,15 @@ mod tests {
         assert!(text.contains("第二段增量。"), "实际输出: {text}");
         assert_eq!(text.matches("第二段增量。").count(), 1, "文本重复了: {text}");
         assert!(!text.contains("final"), "result 不该在有增量时重复计入: {text}");
+    }
+
+    #[test]
+    fn extracts_json_from_prose() {
+        // 老版本 CLI 不支持 --json-schema 时，从带围栏的正文里抠 JSON
+        let text = "好的，结果如下：\n```json\n{\"a\":1,\"b\":{\"c\":\"}\"}}\n```\n完毕";
+        let got = extract_json_block(text).expect("应能提取 JSON");
+        assert_eq!(got, r#"{"a":1,"b":{"c":"}"}}"#); // 字符串里的 } 不能误判为结束
+        assert!(extract_json_block("没有 JSON").is_none());
     }
 
     #[test]
