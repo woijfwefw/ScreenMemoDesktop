@@ -17,6 +17,9 @@ struct CaptureConfig {
     capture_interval_ms: Option<u64>,
     #[serde(default)]
     phash_threshold: Option<u32>,
+    /// OCR 模型档位："server"（默认，最高精度）| "mobile"（轻量）。仅启动时读取。
+    #[serde(default)]
+    ocr_model: Option<String>,
 }
 
 pub struct CaptureRules {
@@ -26,6 +29,7 @@ pub struct CaptureRules {
     /// None = 未配置，调用方回退到环境变量/默认值
     pub capture_interval_ms: Option<u64>,
     pub phash_threshold: Option<u32>,
+    pub ocr_model: Option<String>,
 }
 
 impl CaptureRules {
@@ -36,6 +40,7 @@ impl CaptureRules {
             excluded: HashSet::new(),
             capture_interval_ms: None,
             phash_threshold: None,
+            ocr_model: None,
         };
         rules.refresh();
         rules
@@ -56,6 +61,7 @@ impl CaptureRules {
             self.excluded = HashSet::new();
             self.capture_interval_ms = None;
             self.phash_threshold = None;
+            self.ocr_model = None;
             info!("配置文件不存在，采集规则重置为默认");
             return;
         }
@@ -71,6 +77,7 @@ impl CaptureRules {
         self.excluded = cfg.excluded_apps.into_iter().collect();
         self.capture_interval_ms = cfg.capture_interval_ms;
         self.phash_threshold = cfg.phash_threshold;
+        self.ocr_model = cfg.ocr_model;
         info!(
             excluded = self.excluded.len(),
             interval_ms = ?self.capture_interval_ms,

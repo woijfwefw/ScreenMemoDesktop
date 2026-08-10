@@ -1630,3 +1630,24 @@ body.ob-noselect, body.ob-noselect * {
   padding-left: 122px;
 }
 .ai-fetch-err { color: var(--danger, #c0392b); }
+
+/* API Key 可见性切换 */
+.ai-key-wrap { position: relative; display: flex; }
+.ai-key-wrap input { flex: 1; padding-right: 38px; }
+.ai-eye {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ai-eye:hover { background: var(--bg-raised); color: var(--text-primary); }

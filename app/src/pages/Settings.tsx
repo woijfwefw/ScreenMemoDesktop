@@ -147,7 +147,7 @@ export default function Settings({
           <div className="st-row-main">
             <div className="st-row-title">
               <span className={`st-dot${ocr?.ready ? " on" : ""}`} />
-              PP-OCRv5 中文识别引擎
+              PP-OCRv5 中文识别引擎（最高精度档）
             </div>
             <div className="st-row-desc">
               {ocr?.ready
@@ -155,7 +155,7 @@ export default function Settings({
                   ? `已就绪 · 正在用新引擎重识别旧记录，剩余 ${ocr.pendingReocr} 帧`
                   : "已就绪 · 所有记录均为最新引擎识别"
                 : engine?.running
-                  ? "正在准备（首次需下载约 21MB 模型），期间由系统引擎兜底识别"
+                  ? "正在准备（首次需下载约 170MB 模型），期间由系统引擎兜底识别"
                   : "引擎启动后自动准备；对中文屏幕文字的识别质量显著优于系统引擎"}
             </div>
           </div>

@@ -34,6 +34,8 @@ function ConfigPanel({
 }) {
   const [draft, setDraft] = useState<AiSettings>(value);
   const [fetchState, setFetchState] = useState<ModelFetchState>({ kind: "idle" });
+  const [showKey, setShowKey] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
   const preset = presetOf(draft.provider);
   const set = (patch: Partial<AiSettings>) => setDraft((d) => ({ ...d, ...patch }));
 
@@ -77,7 +79,7 @@ function ConfigPanel({
       clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.provider, draft.apiKey, draft.baseUrl, canFetch]);
+  }, [draft.provider, draft.apiKey, draft.baseUrl, canFetch, retryTick]);
 
   const fetched = fetchState.kind === "ok" ? fetchState.models : null;
 
@@ -160,13 +162,34 @@ function ConfigPanel({
         {preset.needsKey && (
           <label>
             <span>API Key</span>
-            <input
-              type="password"
-              value={draft.apiKey}
-              onChange={(e) => set({ apiKey: e.target.value })}
-              placeholder="sk-…"
-              spellCheck={false}
-            />
+            <div className="ai-key-wrap">
+              <input
+                type={showKey ? "text" : "password"}
+                value={draft.apiKey}
+                onChange={(e) => set({ apiKey: e.target.value })}
+                placeholder="sk-…"
+                spellCheck={false}
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                className="ai-eye"
+                title={showKey ? "隐藏密钥" : "显示密钥"}
+                onClick={() => setShowKey((v) => !v)}
+              >
+                {showKey ? (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                    <path d="M14.12 14.12A3 3 0 1 1 9.88 9.88M1 1l22 22" />
+                  </svg>
+                ) : (
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                )}
+              </button>
+            </div>
           </label>
         )}
         <label>
@@ -190,9 +213,16 @@ function ConfigPanel({
           )}
           {fetchState.kind === "ok" && <>已拉取 {fetchState.models.length} 个模型，下拉选择即可</>}
           {fetchState.kind === "error" && (
-            <span className="ai-fetch-err">
-              拉取模型失败（{fetchState.message}），可手动填写模型 ID
-            </span>
+            <>
+              <span className="ai-fetch-err">
+                {/^HTTP 401$/.test(fetchState.message)
+                  ? "网关拒绝了密钥（HTTP 401）：请核对 API Key 是否完整有效；个别网关的模型列表接口需要额外权限，可手动填写模型 ID 继续使用"
+                  : `拉取模型失败（${fetchState.message}），可手动填写模型 ID`}
+              </span>
+              <button className="link-quiet" style={{ margin: 0, flex: "none" }} onClick={() => setRetryTick((v) => v + 1)}>
+                重试
+              </button>
+            </>
           )}
         </div>
       </div>

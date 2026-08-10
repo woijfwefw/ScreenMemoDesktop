@@ -758,8 +758,6 @@ fn frame_image_base64(id: i64, max_dim: Option<u32>) -> Result<String, String> {
 
 // ---------------- OCR 引擎状态（引擎写 ocr.status，壳进程读来展示） ----------------
 
-const PPOCR_ENGINE_NAME: &str = "ppocr-v5-mobile";
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OcrStatus {
@@ -771,21 +769,26 @@ struct OcrStatus {
 #[tauri::command]
 fn ocr_status() -> Result<OcrStatus, String> {
     let dir = data_dir()?;
-    let (backend, ready) = std::fs::read_to_string(dir.join("ocr.status"))
+    let status = std::fs::read_to_string(dir.join("ocr.status"))
         .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map(|v| {
-            (
-                v["backend"].as_str().unwrap_or("vision").to_string(),
-                v["ready"].as_bool().unwrap_or(false),
-            )
-        })
-        .unwrap_or_else(|| ("vision".into(), false));
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let backend = status
+        .as_ref()
+        .and_then(|v| v["backend"].as_str())
+        .unwrap_or("vision")
+        .to_string();
+    let ready = status.as_ref().and_then(|v| v["ready"].as_bool()).unwrap_or(false);
+    // 待重识别数按引擎写入的目标档位统计（默认 server 档）
+    let target = status
+        .as_ref()
+        .and_then(|v| v["target"].as_str())
+        .unwrap_or("ppocr-v5-best")
+        .to_string();
     let pending_reocr = open_db()?
         .query_row(
             "SELECT count(*) FROM screenshots
              WHERE ocr_engine IS NULL OR (ocr_engine != ?1 AND ocr_engine != 'failed')",
-            [PPOCR_ENGINE_NAME],
+            [&target],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
