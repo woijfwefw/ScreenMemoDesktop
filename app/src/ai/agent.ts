@@ -9,7 +9,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { ToolLoopAgent, stepCountIs, tool } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
-import { buildModel, resolveContext, type AiSettings } from "./provider";
+import { buildModel, isCliProviderType, resolveContext, type AiSettings } from "./provider";
+import { buildCliModel } from "./cliModel";
 
 const fmtLocal = (ms: number) => {
   const d = new Date(ms);
@@ -162,10 +163,15 @@ export function buildChatAgent(
 
   const ctx = resolveContext(settings, "chat");
   if (!ctx) throw new Error("尚未配置 AI 提供商");
+
+  // 本地 CLI：自带 agent 循环、不接受我们的工具定义——改为在模型内部
+  // 先检索本地记忆再把上下文塞进 prompt，因此这里不挂 tools
+  const isCli = isCliProviderType(ctx.entry.provider);
   return new ToolLoopAgent({
-    model: buildModel(ctx.entry, ctx.model),
+    model: isCli ? buildCliModel(ctx.entry, ctx.model, appName) : buildModel(ctx.entry, ctx.model),
     instructions,
     tools,
-    stopWhen: stepCountIs(10),
+    // CLI 模型不发起 tool-call（上下文已在模型内部检索并注入），单步即结束
+    stopWhen: stepCountIs(isCli ? 1 : 10),
   });
 }

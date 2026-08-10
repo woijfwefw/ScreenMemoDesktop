@@ -10,7 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { generateObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
-import { buildModel, isContextConfigured, resolveContext, type AiSettings } from "./provider";
+import { buildModel, isCliProviderType, isContextConfigured, resolveContext, type AiSettings } from "./provider";
 
 /** 单事件送模型的图片硬上限（对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
@@ -231,6 +231,9 @@ export async function runSegment(
 
     const ctx = resolveContext(settings, "segments");
     if (!ctx || !ctx.model) throw new Error("尚未配置动态归纳的提供商/模型");
+    if (isCliProviderType(ctx.entry.provider)) {
+      throw new Error("动态归纳需要多图输入，本地 CLI 暂不支持；请为「动态归纳」选择一个 API 提供商");
+    }
     const model = buildModel(ctx.entry, ctx.model);
     const { object } = await generateObject({
       model,

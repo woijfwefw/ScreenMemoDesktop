@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+mod cli_agent;
+
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -234,7 +236,7 @@ fn write_config_map(map: serde_json::Map<String, serde_json::Value>) -> Result<(
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
-fn data_dir() -> Result<PathBuf, String> {
+pub(crate) fn data_dir() -> Result<PathBuf, String> {
     // 与 memo-engine 保持一致（crates/memo-engine/src/main.rs）
     #[cfg(target_os = "macos")]
     let base = std::env::var("HOME")
@@ -1457,6 +1459,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_http::init())
         .manage(EngineChild(std::sync::Mutex::new(None)))
+        .manage(cli_agent::CliChildren::default())
         .invoke_handler(tauri::generate_handler![
             open_screen_permission,
             screen_permission_granted,
@@ -1499,7 +1502,11 @@ pub fn run() {
             storage_stats,
             save_ocr_model,
             ocr_model,
-            reset_day_segments
+            reset_day_segments,
+            cli_agent::detect_cli_agents,
+            cli_agent::verify_cli_agent,
+            cli_agent::cli_run,
+            cli_agent::cli_cancel
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

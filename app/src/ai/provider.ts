@@ -45,6 +45,8 @@ export function resolveContext(
 }
 
 export function entryReady(entry: ProviderEntry): boolean {
+  // CLI 提供商：baseUrl 存的是可执行文件路径，必须有
+  if (isCliProviderType(entry.provider)) return !!entry.baseUrl.trim();
   const preset = presetOf(entry.provider);
   if (preset.needsKey && !entry.apiKey.trim()) return false;
   return !!(entry.baseUrl.trim() || preset.baseUrl);
@@ -52,7 +54,9 @@ export function entryReady(entry: ProviderEntry): boolean {
 
 export function isContextConfigured(s: AiSettings, ctx: "chat" | "segments"): boolean {
   const r = resolveContext(s, ctx);
-  return !!r && !!r.model && entryReady(r.entry);
+  if (!r || !entryReady(r.entry)) return false;
+  // CLI 可不指定模型（用其默认）；API 提供商必须选模型
+  return isCliProviderType(r.entry.provider) || !!r.model;
 }
 
 export type ProviderPreset = {
@@ -122,7 +126,25 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     models: [],
     needsKey: true,
   },
+  // 本地 CLI：不需要 Key（复用 CLI 自身登录），baseUrl 字段复用为可执行文件路径
+  {
+    id: "claude-cli",
+    label: "本地 Claude Code CLI",
+    baseUrl: "",
+    models: ["sonnet", "opus", "haiku"],
+    needsKey: false,
+  },
+  {
+    id: "codex-cli",
+    label: "本地 Codex CLI",
+    baseUrl: "",
+    models: ["gpt-5.4-codex", "gpt-5.4"],
+    needsKey: false,
+  },
 ];
+
+/** 本地 CLI 类型的提供商（走子进程而非 HTTP） */
+export const isCliProviderType = (id: string) => id === "claude-cli" || id === "codex-cli";
 
 export const presetOf = (id: string): ProviderPreset =>
   PROVIDER_PRESETS.find((p) => p.id === id) ?? PROVIDER_PRESETS[PROVIDER_PRESETS.length - 1];

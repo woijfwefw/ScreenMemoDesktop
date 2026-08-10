@@ -15,10 +15,12 @@ import type { FrameRow } from "../types";
 import { buildChatAgent } from "../ai/agent";
 import { fetchModels, sortModels } from "../ai/models";
 import { Combo, Select } from "../ui/Select";
+import { detectCliAgents, verifyCliAgent, type CliAgentInfo } from "../ai/cliModel";
 import {
   PROVIDER_PRESETS,
   emptySettings,
   entryReady,
+  isCliProviderType,
   isContextConfigured,
   presetOf,
   resolveContext,
@@ -49,6 +51,11 @@ export function ModelSelect({
     setModels(null);
     setErr(false);
     if (!entry || !entryReady(entry)) return;
+    // 本地 CLI 没有 /models 接口：用预设别名当建议，留空则用 CLI 默认模型
+    if (isCliProviderType(entry.provider)) {
+      setModels(presetOf(entry.provider).models);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     const t = setTimeout(() => {
@@ -88,8 +95,43 @@ function ProviderForm({
 }) {
   const [draft, setDraft] = useState<ProviderEntry>(initial);
   const [showKey, setShowKey] = useState(false);
+  const [detected, setDetected] = useState<CliAgentInfo[] | null>(null);
+  const [cliErr, setCliErr] = useState<string | null>(null);
   const preset = presetOf(draft.provider);
+  const isCli = isCliProviderType(draft.provider);
   const set = (patch: Partial<ProviderEntry>) => setDraft((d) => ({ ...d, ...patch }));
+
+  // 选到 CLI 类型时自动探测本机安装
+  useEffect(() => {
+    if (!isCli) return;
+    setCliErr(null);
+    let cancelled = false;
+    detectCliAgents()
+      .then((list) => {
+        if (cancelled) return;
+        setDetected(list);
+        const want = draft.provider === "claude-cli" ? "claude" : "codex";
+        const hit = list.find((a) => a.kind === want);
+        // 未填路径时自动填入探测结果
+        if (hit && !draft.baseUrl.trim()) set({ baseUrl: hit.path, name: draft.name.trim() || hit.name });
+      })
+      .catch(() => !cancelled && setDetected([]));
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft.provider, isCli]);
+
+  const checkPath = async () => {
+    setCliErr(null);
+    const kind = draft.provider === "claude-cli" ? "claude" : "codex";
+    try {
+      const info = await verifyCliAgent(kind, draft.baseUrl.trim());
+      setCliErr(`✓ ${info.name} ${info.version}`);
+    } catch (e) {
+      setCliErr(String(e));
+    }
+  };
 
   const pickType = (id: string) => {
     const p = presetOf(id);
@@ -120,16 +162,50 @@ function ProviderForm({
           spellCheck={false}
         />
       </label>
-      <label>
-        <span>API 地址</span>
-        <input
-          value={draft.baseUrl}
-          onChange={(e) => set({ baseUrl: e.target.value })}
-          placeholder={preset.baseUrl || "https://your-gateway.example.com/v1"}
-          spellCheck={false}
-        />
-      </label>
-      {preset.needsKey && (
+      {isCli ? (
+        <>
+          <label>
+            <span>可执行文件</span>
+            <input
+              value={draft.baseUrl}
+              onChange={(e) => set({ baseUrl: e.target.value })}
+              placeholder={draft.provider === "claude-cli" ? "/usr/local/bin/claude" : "/usr/local/bin/codex"}
+              spellCheck={false}
+            />
+          </label>
+          <div className="ai-cli-hint">
+            {detected == null ? (
+              "正在探测本机 CLI…"
+            ) : detected.length > 0 ? (
+              <>
+                探测到：
+                {detected.map((a) => (
+                  <button key={a.path} className="link-quiet" onClick={() => set({ baseUrl: a.path })}>
+                    {a.name} {a.version}
+                  </button>
+                ))}
+              </>
+            ) : (
+              "未探测到已安装的 CLI，可手动填写可执行文件路径"
+            )}
+            <button className="link-quiet" onClick={() => void checkPath()} disabled={!draft.baseUrl.trim()}>
+              测试
+            </button>
+            {cliErr && <div className={cliErr.startsWith("✓") ? "ai-cli-ok" : "ai-fetch-err"}>{cliErr}</div>}
+          </div>
+        </>
+      ) : (
+        <label>
+          <span>API 地址</span>
+          <input
+            value={draft.baseUrl}
+            onChange={(e) => set({ baseUrl: e.target.value })}
+            placeholder={preset.baseUrl || "https://your-gateway.example.com/v1"}
+            spellCheck={false}
+          />
+        </label>
+      )}
+      {!isCli && preset.needsKey && (
         <label>
           <span>API Key</span>
           <div className="ai-key-wrap">
