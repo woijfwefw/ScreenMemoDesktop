@@ -115,7 +115,12 @@ export async function autoRunDay(
   try {
     await invoke("plan_segments", { day }).catch(() => {});
     const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
-    const pending = rows.filter((s) => s.status === "pending").sort((a, b) => a.startTime - b.startTime);
+    // 每轮限量：自动归纳是后台行为，不该长时间占满 CPU/额度（下一轮继续补）
+    const AUTO_MAX_PER_TICK = 3;
+    const pending = rows
+      .filter((s) => s.status === "pending")
+      .sort((a, b) => a.startTime - b.startTime)
+      .slice(0, AUTO_MAX_PER_TICK);
     let done = 0;
     for (const seg of pending) {
       try {

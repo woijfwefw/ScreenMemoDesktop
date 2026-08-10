@@ -26,3 +26,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 lto = true
 codegen-units = 1
 strip = true
+
+# 开发构建下把「依赖」也编译成优化版：image/webp 这类计算密集库在 debug 下
+# 慢一个数量级（实测截图解码把壳进程 CPU 打到 81%）。自己的代码仍是 debug，
+# 断点与 panic 回溯不受影响。
+[profile.dev.package."*"]
+opt-level = 2

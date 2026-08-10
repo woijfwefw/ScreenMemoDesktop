@@ -94,6 +94,12 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    // 后台录制进程自降优先级：OCR 是持续的 CPU 负载，不该和前台应用抢
+    #[cfg(unix)]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+
     let data_dir = data_dir()?;
     std::fs::create_dir_all(&data_dir)?;
 

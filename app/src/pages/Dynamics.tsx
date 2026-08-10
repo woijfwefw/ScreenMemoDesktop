@@ -298,8 +298,20 @@ export default function Dynamics({
   const startBatch = useCallback(async () => {
     const kind = dialog!;
     setDialog(null);
-    if (isAutoRunning()) return;
+    setBatchError(null);
     const days = scope === "day" ? [day] : allDays;
+    // 自动归纳可能正在跑：runDays 内部会等它让出（最多 30 秒），
+    // 这里先给一个「排队中」的可见状态，避免点了像没反应
+    if (isAutoRunning()) {
+      setBatch({
+        kind,
+        dayLabel: days[0] ?? day,
+        dayIndex: 0,
+        dayTotal: days.length,
+        segDone: 0,
+        segTotal: 0,
+      });
+    }
     try {
       await runDays(days, {
         rebuild: kind === "rebuild",
@@ -444,13 +456,15 @@ export default function Dynamics({
                 className="hm-sub dy-batch-label"
                 title={`${batch.kind === "rebuild" ? "重建" : "补全"} ${batch.dayLabel} · 模型 ${segCtx?.model ?? ""}`}
               >
-                {batch.kind === "rebuild" ? "重建中" : "补全中"} {batch.dayIndex}/{batch.dayTotal} 天 ·{" "}
-                {batch.segDone + 1}/{batch.segTotal} 段
+                {batch.segTotal === 0
+                  ? `${batch.kind === "rebuild" ? "重建" : "补全"}排队中（等自动归纳让出）…`
+                  : `${batch.kind === "rebuild" ? "重建中" : "补全中"} ${batch.dayIndex}/${batch.dayTotal} 天 · ${batch.segDone + 1}/${batch.segTotal} 段`}
               </span>
               <span className="dy-progress">
                 <i
+                  className={batch.segTotal === 0 ? "cv-indeterminate" : undefined}
                   style={{
-                    width: `${batch.segTotal > 0 ? Math.round(((batch.segDone + 1) / batch.segTotal) * 100) : 0}%`,
+                    width: `${batch.segTotal > 0 ? Math.round(((batch.segDone + 1) / batch.segTotal) * 100) : 100}%`,
                   }}
                 />
               </span>

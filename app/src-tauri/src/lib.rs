@@ -362,26 +362,37 @@ fn engine_pid_alive() -> Option<u32> {
     None
 }
 
-/// 引擎可执行文件：打包后与主程序同目录（sidecar），开发时在 workspace target 下。
+/// 引擎可执行文件。
+///
+/// **优先 release**：OCR 走 ONNX 推理，debug 构建比 release 慢一个数量级
+/// （实测 debug 下引擎永久 99% CPU、追不上 5 秒一帧的采集节拍）。
+/// 原来先找「与壳进程同目录的兄弟文件」，而开发时壳进程就在 target/debug/，
+/// 于是永远选中 debug 版——这是「应用很卡」的根因。
+/// 打包后没有 target/ 目录，兄弟文件分支自然接管。
 fn engine_binary() -> Result<PathBuf, String> {
+    let name = if cfg!(windows) { "memo-engine.exe" } else { "memo-engine" };
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // 1) 开发：优先 workspace 的 release 产物
+    let release = workspace.join("target/release").join(name);
+    if release.exists() {
+        return Ok(release);
+    }
+    // 2) 打包：与主程序同目录的 sidecar
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let name = if cfg!(windows) { "memo-engine.exe" } else { "memo-engine" };
             let p = dir.join(name);
             if p.exists() {
                 return Ok(p);
             }
         }
     }
-    // debug/release 都存在时取最新构建的那个（OCR 在 release 下快一个数量级，
-    // 但开发迭代时新编的 debug 不能被旧 release 挡住）
-    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let newest = ["debug", "release"]
-        .iter()
-        .map(|p| workspace.join("target").join(p).join("memo-engine"))
-        .filter(|p| p.exists())
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    newest.ok_or_else(|| "找不到 memo-engine 可执行文件，请先运行 cargo build -p memo-engine".into())
+    // 3) 兜底：debug 产物（会明显更慢，仅用于没构建 release 时）
+    let debug = workspace.join("target/debug").join(name);
+    if debug.exists() {
+        return Ok(debug);
+    }
+    Err("找不到 memo-engine 可执行文件，请先运行 cargo build --release -p memo-engine".into())
 }
 
 fn status_of(child_slot: &EngineChild) -> EngineStatus {
@@ -846,19 +857,30 @@ fn frames_by_ids(ids: Vec<i64>) -> Result<Vec<FrameRow>, String> {
 #[tauri::command]
 fn frame_image_base64(id: i64, max_dim: Option<u32>) -> Result<String, String> {
     use base64::Engine;
+    let max_dim = max_dim.unwrap_or(1024).clamp(256, 2048);
+
+    // 缩略图落盘缓存：同一帧会被多次归纳（重建/重试），全尺寸无损 WebP 的
+    // 解码很贵，缓存后第二次起直接读文件
+    let cache_dir = data_dir()?.join("thumb-cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let cached = cache_dir.join(format!("{id}_{max_dim}.jpg"));
+    if let Ok(bytes) = std::fs::read(&cached) {
+        return Ok(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    }
+
     let conn = open_db()?;
     let rel: String = conn
         .query_row("SELECT file_path FROM screenshots WHERE id = ?1", [id], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     let abs = data_dir()?.join(rel);
     let img = image::open(&abs).map_err(|e| e.to_string())?;
-    let max_dim = max_dim.unwrap_or(1024).clamp(256, 2048);
     let img = img.thumbnail(max_dim, max_dim);
     let mut buf = Vec::new();
     let rgb = image::DynamicImage::ImageRgb8(img.to_rgb8());
     let mut cursor = std::io::Cursor::new(&mut buf);
     rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 72))
         .map_err(|e| e.to_string())?;
+    let _ = std::fs::write(&cached, &buf);
     Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
 }
 

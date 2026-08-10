@@ -2092,3 +2092,7 @@ body.ob-noselect, body.ob-noselect * {
   font-size: 9px; font-weight: 600;
   display: inline-flex; align-items: center; justify-content: center;
 }
+
+/* 排队中：进度条走动画表示在等待而不是停滞 */
+.cv-indeterminate { animation: dy-pulse 1.2s ease-in-out infinite; opacity: 0.45; }
+@keyframes dy-pulse { 50% { opacity: 0.15; } }
