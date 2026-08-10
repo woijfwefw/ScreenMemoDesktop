@@ -151,7 +151,6 @@ export default function Dynamics({
   const [runningId, setRunningId] = useState<number | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const cancelRef = useRef(false);
-  const [showConfig, setShowConfig] = useState(false);
   const [dynSettings, setDynSettings] = useState<{
     segmentDurationSec?: number | null;
     segmentSampleIntervalSec?: number | null;
@@ -261,58 +260,47 @@ export default function Dynamics({
             先去配置 AI 提供商
           </button>
         )}
-        <div className="hm-dd">
-          <button
-            className={`hm-pill${showConfig ? " open" : ""}`}
-            onClick={() => setShowConfig((v) => !v)}
-            title="动态设置"
+      </div>
+
+      <div className="dy-settings">
+        <div className="dy-setting">
+          <span className="dy-setting-label">自动归纳</span>
+          <label className="sw sw-sm">
+            <input
+              type="checkbox"
+              checked={autoOn}
+              onChange={(e) => {
+                setAutoOn(e.target.checked);
+                localStorage.setItem("sm_dyn_auto", e.target.checked ? "1" : "0");
+              }}
+            />
+            <i />
+          </label>
+          <span className="dy-setting-hint">开着应用时每 3 分钟自动补全今天</span>
+        </div>
+        <div className="dy-setting">
+          <span className="dy-setting-label">时间窗</span>
+          <select
+            className="st-select"
+            value={dynSettings.segmentDurationSec ?? 300}
+            onChange={(e) => saveDyn({ segmentDurationSec: Number(e.target.value) })}
           >
-            设置<span className="hm-caret">▾</span>
-          </button>
-          {showConfig && (
-            <div className="hm-menu hm-menu-right dy-config">
-              <div className="dy-config-row">
-                <span>自动归纳</span>
-                <label className="sw sw-sm">
-                  <input
-                    type="checkbox"
-                    checked={autoOn}
-                    onChange={(e) => {
-                      setAutoOn(e.target.checked);
-                      localStorage.setItem("sm_dyn_auto", e.target.checked ? "1" : "0");
-                    }}
-                  />
-                  <i />
-                </label>
-              </div>
-              <p className="dy-config-note">开着应用时每 3 分钟自动补全今天的事件卡片</p>
-              <div className="dy-config-row">
-                <span>时间窗长度</span>
-                <select
-                  className="st-select"
-                  value={dynSettings.segmentDurationSec ?? 300}
-                  onChange={(e) => saveDyn({ segmentDurationSec: Number(e.target.value) })}
-                >
-                  <option value={180}>3 分钟</option>
-                  <option value={300}>5 分钟（默认）</option>
-                  <option value={600}>10 分钟</option>
-                </select>
-              </div>
-              <div className="dy-config-row">
-                <span>采样间隔</span>
-                <select
-                  className="st-select"
-                  value={dynSettings.segmentSampleIntervalSec ?? 20}
-                  onChange={(e) => saveDyn({ segmentSampleIntervalSec: Number(e.target.value) })}
-                >
-                  <option value={10}>10 秒</option>
-                  <option value={20}>20 秒（默认）</option>
-                  <option value={30}>30 秒</option>
-                </select>
-              </div>
-              <p className="dy-config-note">只影响之后新规划的时间窗，已生成的不变</p>
-            </div>
-          )}
+            <option value={180}>3 分钟</option>
+            <option value={300}>5 分钟</option>
+            <option value={600}>10 分钟</option>
+          </select>
+        </div>
+        <div className="dy-setting">
+          <span className="dy-setting-label">采样间隔</span>
+          <select
+            className="st-select"
+            value={dynSettings.segmentSampleIntervalSec ?? 20}
+            onChange={(e) => saveDyn({ segmentSampleIntervalSec: Number(e.target.value) })}
+          >
+            <option value={10}>10 秒</option>
+            <option value={20}>20 秒</option>
+            <option value={30}>30 秒</option>
+          </select>
         </div>
       </div>
 

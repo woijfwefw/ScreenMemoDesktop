@@ -147,7 +147,18 @@ impl CaptureRules {
     }
 
     pub fn is_excluded(&self, app_id: Option<&str>) -> bool {
-        app_id.map(|id| self.excluded.contains(id)).unwrap_or(false)
+        let Some(id) = app_id else { return false };
+        // 内置排除自己：看自己的记忆没有意义，还会在动态里刷屏
+        // （dev 裸二进制按进程名出现，打包后按 bundle id / 产品名出现）
+        const SELF_APP_IDS: &[&str] = &[
+            "screenmemo-app",
+            "com.fqyw.screenmemo.desktop",
+            "ScreenMemoDesktop",
+        ];
+        if SELF_APP_IDS.contains(&id) {
+            return true;
+        }
+        self.excluded.contains(id)
     }
 
     /// 应用生效的采集间隔：use_custom 且配置了间隔才覆盖，否则 None（走全局）。
