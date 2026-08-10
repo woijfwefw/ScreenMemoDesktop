@@ -80,6 +80,10 @@ cargo run -p memo-engine
 
 桌面端是**独立产品**：不依赖手机端也完整可用；两端数据模型对齐（`device_id` 分区、追加写入），互通时按设备取并集合并、无冲突。
 
+## 字体声明
+
+本应用界面标题使用小米公司 [MiSans](https://hyperos.mi.com/font/) 字体（通过官方 npm 包 `misans` 集成）。MiSans 由小米公司提供并保留所有权利，允许免费商用；本项目遵照其许可协议在此进行显著声明，未对字体文件做任何修改。
+
 ## License
 
-[AGPL-3.0](LICENSE)（与 ScreenMemo Android 端一致）
+[AGPL-3.0](LICENSE)（与 ScreenMemo Android 端一致）。字体文件的授权以其各自许可协议为准，不适用 AGPL。

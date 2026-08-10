@@ -9,7 +9,8 @@
  */
 
 :root {
-  --font-display: "Georgia", "Times New Roman", "Songti SC", "SimSun", serif;
+  /* 标题字体：MiSans（小米，免费商用，需显著声明），Demibold 做大标题 */
+  --font-display: "MiSans", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
 
   /* -- 语义层：亮色（Android light palette） -- */
   --bg-page: #FAF9F5;        /* background */

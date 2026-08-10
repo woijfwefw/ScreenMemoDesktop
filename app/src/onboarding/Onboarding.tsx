@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { invoke } from "@tauri-apps/api/core";
 import logoUrl from "../assets/logo.png";
 
 const IS_MAC = navigator.userAgent.includes("Mac");
-const TOTAL = 5;
+const TOTAL = 6;
+
+type AppInfo = { id: string; name: string; path?: string | null };
+/** 浏览器预览环境（无 Tauri 后端）时的演示列表 */
+const DEMO_APPS: AppInfo[] = [
+  { id: "com.tencent.xinWeChat", name: "微信" },
+  { id: "com.tencent.qq", name: "QQ" },
+  { id: "com.google.Chrome", name: "Chrome" },
+  { id: "com.apple.Safari", name: "Safari" },
+  { id: "com.apple.mail", name: "邮件" },
+];
 
 /** 胶片时间线是贯穿整个引导的舞台，每一步以不同状态与它互动 */
 type StripMode = "drift" | "privacy" | "search" | "paused";
@@ -354,12 +364,108 @@ function CharTitle({ text }: { text: string }) {
   );
 }
 
-const STEP_MODES: StripMode[] = ["drift", "privacy", "search", IS_MAC ? "paused" : "drift", "drift"];
+const STEP_MODES: StripMode[] = [
+  "drift",
+  "privacy",
+  "search",
+  IS_MAC ? "paused" : "drift",
+  "privacy",
+  "drift",
+];
 
 export default function Onboarding({ onDone }: { onDone: () => void }) {
   const [step, setStep] = useState(0);
   const [query, setQuery] = useState("");
   const [pct, setPct] = useState(0);
+  const [permGranted, setPermGranted] = useState<boolean | null>(null);
+  const [apps, setApps] = useState<AppInfo[] | null>(null);
+  const [excluded, setExcluded] = useState<Set<string>>(new Set());
+  const [appFilter, setAppFilter] = useState("");
+  const [icons, setIcons] = useState<Record<string, string>>({});
+
+  // 记录范围步：拉取本机已安装应用 + 已保存的排除规则
+  useEffect(() => {
+    if (step !== 4 || apps !== null) return;
+    (async () => {
+      try {
+        const [list, saved] = await Promise.all([
+          invoke<AppInfo[]>("list_installed_apps"),
+          invoke<string[]>("load_capture_rules"),
+        ]);
+        setApps(list.length > 0 ? list : DEMO_APPS);
+        setExcluded(new Set(saved));
+        // 图标异步补齐（有磁盘缓存，二次进入秒出）
+        for (const a of list) {
+          if (!a.path) continue;
+          invoke<string | null>("app_icon", { id: a.id, path: a.path })
+            .then((b64) => {
+              if (b64) setIcons((prev) => ({ ...prev, [a.id]: b64 }));
+            })
+            .catch(() => {});
+        }
+      } catch {
+        setApps(DEMO_APPS); // 浏览器预览环境
+      }
+    })();
+  }, [step, apps]);
+
+  const saveExcluded = (next: Set<string>) => {
+    invoke("save_capture_rules", { excluded: [...next] }).catch(() => {});
+    return next;
+  };
+
+  const toggleApp = (id: string) => {
+    setExcluded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return saveExcluded(next);
+    });
+  };
+
+  const visibleApps = (apps ?? []).filter(
+    (a) =>
+      !appFilter ||
+      a.name.toLowerCase().includes(appFilter.toLowerCase()) ||
+      a.id.toLowerCase().includes(appFilter.toLowerCase()),
+  );
+
+  /** 全选：勾上当前可见的所有应用（从排除集中移除） */
+  const selectAllVisible = () => {
+    setExcluded((prev) => {
+      const next = new Set(prev);
+      visibleApps.forEach((a) => next.delete(a.id));
+      return saveExcluded(next);
+    });
+  };
+
+  /** 反选：当前可见应用的勾选状态取反 */
+  const invertVisible = () => {
+    setExcluded((prev) => {
+      const next = new Set(prev);
+      visibleApps.forEach((a) => {
+        if (next.has(a.id)) next.delete(a.id);
+        else next.add(a.id);
+      });
+      return saveExcluded(next);
+    });
+  };
+
+  // 权限步：每 2 秒向系统查询屏幕录制权限的真实状态
+  useEffect(() => {
+    if (step !== 3 || !IS_MAC) return;
+    let alive = true;
+    const check = () =>
+      invoke<boolean>("screen_permission_granted")
+        .then((v) => alive && setPermGranted(v))
+        .catch(() => alive && setPermGranted(null)); // 浏览器预览环境
+    check();
+    const timer = setInterval(check, 2000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [step]);
 
   const next = useCallback(
     () => (step === TOTAL - 1 ? onDone() : setStep((s) => s + 1)),
@@ -398,11 +504,9 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
 
   const openScreenPermission = async () => {
     try {
-      await openUrl(
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-      );
-    } catch {
-      /* 非 Tauri 环境忽略 */
+      await invoke("open_screen_permission");
+    } catch (e) {
+      console.warn("打开系统设置失败（浏览器预览环境下属预期）:", e);
     }
   };
 
@@ -413,7 +517,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
       <Sparkle size={12} style={{ bottom: "38%", right: "22%", animationDelay: "3s" }} />
       <Sparkle size={8} style={{ bottom: "44%", left: "18%", animationDelay: "2.2s" }} />
 
-      <div className="ob-stage" key={step}>
+      <div className={`ob-stage${step === 4 ? " no-strip" : ""}`} key={step}>
         {step === 0 && (
           <div className="ob-center">
             <img src={logoUrl} className="ob-logo ob-anim"
@@ -495,19 +599,30 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                   style={{ "--i": 2, width: "100%", maxWidth: 500, textAlign: "left" } as React.CSSProperties}>
                   <div className="ob-perm-icon">{IconDisplay}</div>
                   <div className="ob-perm-body">
-                    <p className="ob-item-title">屏幕录制</p>
+                    <p className="ob-item-title">
+                      屏幕录制{" "}
+                      {permGranted === true && (
+                        <span className="tag tag-accent" style={{ marginLeft: 4 }}>✓ 已生效</span>
+                      )}
+                      {permGranted === false && (
+                        <span className="tag" style={{ marginLeft: 4 }}>待授权</span>
+                      )}
+                    </p>
                     <p className="ob-item-desc">
-                      系统设置 → 隐私与安全性 → 屏幕录制，勾选 ScreenMemo
+                      系统设置 → 隐私与安全性 → 屏幕录制
                     </p>
                   </div>
-                  <button className="btn" onClick={openScreenPermission}>
-                    前往授权
-                  </button>
+                  {permGranted !== true && (
+                    <button className="btn" onClick={openScreenPermission}>
+                      前往授权
+                    </button>
+                  )}
                 </div>
                 <p className="ob-note ob-anim"
                   style={{ "--i": 3, maxWidth: "52ch" } as React.CSSProperties}>
-                  小提示：macOS 会定期（约每月）要求重新确认此授权，这是系统行为；
-                  届时 ScreenMemo 会暂停记录并在托盘提醒你，不会静默丢失数据。
+                  {permGranted === true
+                    ? "权限已生效。开发模式下它记在启动引擎的宿主应用名下，列表里暂时看不到 ScreenMemo 是正常的；正式安装版会以 ScreenMemo 自己的名字出现并申请授权。"
+                    : "开发模式下请在列表中勾选启动它的宿主应用（如终端 / Claude）；正式安装版会以 ScreenMemo 自己的名字出现。另外 macOS 会定期（约每月）要求重新确认授权，这是系统行为，届时会暂停记录并在托盘提醒你。"}
                 </p>
               </>
             )}
@@ -515,6 +630,60 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
         )}
 
         {step === 4 && (
+          <div className="ob-center">
+            <h1 className="ob-title ob-anim" style={{ "--i": 0 } as React.CSSProperties}>
+              哪些画面可以被记录
+            </h1>
+            <p className="ob-sub ob-anim" style={{ "--i": 1 } as React.CSSProperties}>
+              取消勾选的应用在前台时，引擎<strong>直接跳过、不截屏</strong>——
+              不产生任何数据。之后可在设置中随时调整。
+            </p>
+            <div className="ob-apps ob-anim" style={{ "--i": 2 } as React.CSSProperties}>
+              <div className="ob-apps-filter">
+                <input
+                  value={appFilter}
+                  onChange={(e) => setAppFilter(e.target.value)}
+                  placeholder="筛选应用…"
+                  spellCheck={false}
+                />
+                <button className="ob-apps-action" onClick={selectAllVisible}>全选</button>
+                <button className="ob-apps-action" onClick={invertVisible}>反选</button>
+              </div>
+              <div className="ob-apps-list">
+                {apps === null ? (
+                  <p className="ob-item-desc" style={{ padding: 16 }}>正在扫描已安装的应用…</p>
+                ) : (
+                  visibleApps
+                    .map((a) => (
+                      <label className="ob-app-row" key={a.id}>
+                        <input
+                          type="checkbox"
+                          checked={!excluded.has(a.id)}
+                          onChange={() => toggleApp(a.id)}
+                        />
+                        <span className="ob-app-icon">
+                          {icons[a.id] ? (
+                            <img src={`data:image/png;base64,${icons[a.id]}`} alt="" />
+                          ) : (
+                            a.name.charAt(0)
+                          )}
+                        </span>
+                        <span className="ob-app-name">{a.name}</span>
+                        <span className="ob-app-id">{a.id}</span>
+                      </label>
+                    ))
+                )}
+              </div>
+            </div>
+            <p className="ob-note ob-anim" style={{ "--i": 3 } as React.CSSProperties}>
+              {excluded.size > 0
+                ? `已排除 ${excluded.size} 个应用——它们的画面不会出现在任何记录里。`
+                : `已列出本机 ${apps?.length ?? 0} 个应用，当前全部记录。`}
+            </p>
+          </div>
+        )}
+
+        {step === 5 && (
           <div className="ob-center">
             <h1 className="ob-title ob-anim" style={{ "--i": 0 } as React.CSSProperties}>
               准备就绪
@@ -546,7 +715,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
         )}
       </div>
 
-      <MemoryStrip mode={STEP_MODES[step]} query={step === 2 ? query : ""} />
+      {step !== 4 && <MemoryStrip mode={STEP_MODES[step]} query={step === 2 ? query : ""} />}
 
       <div className="ob-nav">
         <div className="ob-ruler" aria-label={`第 ${step + 1} 步，共 ${TOTAL} 步`}>

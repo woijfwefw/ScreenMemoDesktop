@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ScreenMemo 标题字体候选（真实渲染）</title>
+<style>
+@import url("https://fontsapi.zeoseven.com/309/main/result.css");
+@import url("https://fontsapi.zeoseven.com/292/main/result.css");
+@import url("https://fontsapi.zeoseven.com/256/main/result.css");
+@import url("https://fontsapi.zeoseven.com/285/main/result.css");
+@import url("https://fontsapi.zeoseven.com/7/main/result.css");
+* { box-sizing: border-box; margin: 0; }
+body { background:#FAF9F5; color:#141413; padding:28px;
+  font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+h1 { font-size:18px; font-weight:600; margin-bottom:4px; }
+.sub { color:#828179; font-size:13px; margin-bottom:20px; }
+.card { background:#fff; border:1px solid #E3DED2; border-radius:14px;
+  padding:22px 26px; margin-bottom:16px; }
+.meta { display:flex; align-items:center; gap:8px; margin-bottom:14px; }
+.num { background:#F0EFEA; border-radius:6px; font-size:12px; font-weight:600; padding:1px 8px; }
+.nm { font-weight:600; font-size:14px; }
+.lic { font-size:11px; padding:2px 10px; border-radius:99px; background:#F2E0D7; color:#5D372D; }
+.lic.warn { background:#F0EFEA; color:#828179; }
+.vibe { font-size:12px; color:#828179; margin-left:auto; text-align:right; }
+.display { font-size:42px; line-height:1.2; margin-bottom:10px; font-weight:500; }
+.mid { font-size:22px; margin-bottom:12px; color:#141413; }
+.mid .hl { color:#D97757; }
+.body-sample { font-size:14px; line-height:1.8; color:#5F5E56; max-width:64ch; }
+.mixed { font-size:13px; color:#828179; margin-top:8px; letter-spacing:.02em; }
+.f0 { font-family: Georgia, "Songti SC", "SimSun", serif; }
+.f1 { font-family: "KingHwaOldSong", "Songti SC", serif; }
+.f2 { font-family: "LXGW WenKai", "Kaiti SC", serif; }
+.f3 { font-family: "Huiwen-mincho", "Songti SC", serif; }
+.f4 { font-family: "Noto Serif CJK", "Songti SC", serif; }
+.f5 { font-family: "Zhuque Fangsong (technical preview)", "Songti SC", serif; }
+</style></head><body>
+<h1>ScreenMemo 标题字体候选</h1>
+<p class="sub">每张卡片的大标题、副题与段落均用该字体真实渲染（webfont 按需加载，首次打开等几秒）。正文实际产品中仍用系统黑体，这里同字渲染只为看气质。</p>
+
+<div class="card">
+  <div class="meta"><span class="num">0</span><span class="nm">现状基线 · Georgia + 系统宋体</span><span class="lic warn">当前方案</span><span class="vibe">西文 Georgia、中文落系统宋体，风格不可控</span></div>
+  <div class="f0">
+    <p class="display">屏幕无痕，记忆有痕</p>
+    <p class="mid">搜一个词，<span class="hl">跳回那一刻</span> · 100% 本地 · 0 上传</p>
+    <p class="body-sample">ScreenMemo 会安静地记录你的屏幕，用本地 OCR 让每一刻都可检索、可回放——就像给时间装上了搜索框。</p>
+    <p class="mixed">ScreenMemo · 2026 年 8 月 9 日 14:10 · Vision OCR · SQLite FTS5</p>
+  </div>
+</div>
+
+<div class="card">
+  <div class="meta"><span class="num">1</span><span class="nm">京華老宋体</span><span class="lic">免费商用·可嵌入</span><span class="vibe">1961 年铅字复刻：桃形点、鹅头钩——老档案气质天花板</span></div>
+  <div class="f1">
+    <p class="display">屏幕无痕，记忆有痕</p>
+    <p class="mid">搜一个词，<span class="hl">跳回那一刻</span> · 100% 本地 · 0 上传</p>
+    <p class="body-sample">ScreenMemo 会安静地记录你的屏幕，用本地 OCR 让每一刻都可检索、可回放——就像给时间装上了搜索框。</p>
+    <p class="mixed">ScreenMemo · 2026 年 8 月 9 日 14:10 · Vision OCR · SQLite FTS5</p>
+  </div>
+</div>
+
+<div class="card">
+  <div class="meta"><span class="num">2</span><span class="nm">霞鹜文楷</span><span class="lic">OFL 开源</span><span class="vibe">手写温度——不是打印的记忆，是手记下来的记忆</span></div>
+  <div class="f2">
+    <p class="display">屏幕无痕，记忆有痕</p>
+    <p class="mid">搜一个词，<span class="hl">跳回那一刻</span> · 100% 本地 · 0 上传</p>
+    <p class="body-sample">ScreenMemo 会安静地记录你的屏幕，用本地 OCR 让每一刻都可检索、可回放——就像给时间装上了搜索框。</p>
+    <p class="mixed">ScreenMemo · 2026 年 8 月 9 日 14:10 · Vision OCR · SQLite FTS5</p>
+  </div>
+</div>
+
+<div class="card">
+  <div class="meta"><span class="num">3</span><span class="nm">汇文明朝体</span><span class="lic">免费商用·可嵌入</span><span class="vibe">五六十年代铅印书刊复原，"故纸堆"怀旧浓度最高</span></div>
+  <div class="f3">
+    <p class="display">屏幕无痕，记忆有痕</p>
+    <p class="mid">搜一个词，<span class="hl">跳回那一刻</span> · 100% 本地 · 0 上传</p>
+    <p class="body-sample">ScreenMemo 会安静地记录你的屏幕，用本地 OCR 让每一刻都可检索、可回放——就像给时间装上了搜索框。</p>
+    <p class="mixed">ScreenMemo · 2026 年 8 月 9 日 14:10 · Vision OCR · SQLite FTS5</p>
+  </div>
+</div>
+
+<div class="card">
+  <div class="meta"><span class="num">4</span><span class="nm">思源宋体</span><span class="lic">OFL 开源</span><span class="vibe">专业出版级，端正安全的保底选项</span></div>
+  <div class="f4">
+    <p class="display">屏幕无痕，记忆有痕</p>
+    <p class="mid">搜一个词，<span class="hl">跳回那一刻</span> · 100% 本地 · 0 上传</p>
+    <p class="body-sample">ScreenMemo 会安静地记录你的屏幕，用本地 OCR 让每一刻都可检索、可回放——就像给时间装上了搜索框。</p>
+    <p class="mixed">ScreenMemo · 2026 年 8 月 9 日 14:10 · Vision OCR · SQLite FTS5</p>
+  </div>
+</div>
+
+<div class="card">
+  <div class="meta"><span class="num">5</span><span class="nm">朱雀仿宋</span><span class="lic">OFL 开源</span><span class="vibe">1932 聚珍仿宋复兴，清瘦文人金石气（Beta、笔画偏细）</span></div>
+  <div class="f5">
+    <p class="display">屏幕无痕，记忆有痕</p>
+    <p class="mid">搜一个词，<span class="hl">跳回那一刻</span> · 100% 本地 · 0 上传</p>
+    <p class="body-sample">ScreenMemo 会安静地记录你的屏幕，用本地 OCR 让每一刻都可检索、可回放——就像给时间装上了搜索框。</p>
+    <p class="mixed">ScreenMemo · 2026 年 8 月 9 日 14:10 · Vision OCR · SQLite FTS5</p>
+  </div>
+</div>
+
+</body></html>
