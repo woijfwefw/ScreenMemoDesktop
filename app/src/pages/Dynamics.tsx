@@ -9,7 +9,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
-import { backfillAllDays, isAutoRunning, runSegment, type SegmentRow, type SegmentStructured } from "../ai/segments";
+import { cancelBatch, isAutoRunning, listAllDays, runDays, runSegment, type BatchProgress, type SegmentRow, type SegmentStructured } from "../ai/segments";
 import { isConfigured, type AiSettings } from "../ai/provider";
 
 const todayStr = () => {
@@ -156,11 +156,11 @@ export default function Dynamics({
     segmentSampleIntervalSec?: number | null;
   }>({});
   const [autoOn, setAutoOn] = useState(() => localStorage.getItem("sm_dyn_auto") !== "0");
-  const [backfilling, setBackfilling] = useState<string | null>(null);
-  const [confirmRebuild, setConfirmRebuild] = useState(false);
-
-  // generate 定义在下方，经 ref 引用避免声明顺序问题
-  const generateRef = useRef<((targets: SegmentRow[]) => Promise<void>) | null>(null);
+  // 弹窗：选择 补全/重建 × 当天/全部
+  const [dialog, setDialog] = useState<null | "backfill" | "rebuild">(null);
+  const [scope, setScope] = useState<"day" | "all">("day");
+  const [allDays, setAllDays] = useState<string[]>([]);
+  const [batch, setBatch] = useState<(BatchProgress & { kind: "backfill" | "rebuild" }) | null>(null);
 
   useEffect(() => {
     invoke<typeof dynSettings>("dynamics_settings").then(setDynSettings).catch(() => {});
@@ -188,26 +188,33 @@ export default function Dynamics({
     void reload(day);
   }, [day, reload]);
 
-  // 补全全部：逐天规划+归纳缺失窗口（对齐安卓 backfill）
-  const backfill = useCallback(async () => {
-    if (isAutoRunning()) return;
-    setBackfilling("准备中…");
-    try {
-      await backfillAllDays(appName, (label) => setBackfilling(label));
-      await reload(day);
-    } finally {
-      setBackfilling(null);
-    }
-  }, [appName, day, reload]);
+  // 打开弹窗时拉取全部日期（供「全部」范围显示天数）
+  const openDialog = useCallback((kind: "backfill" | "rebuild") => {
+    setScope("day");
+    setDialog(kind);
+    void listAllDays().then(setAllDays);
+  }, []);
 
-  // 重建当天：删除该天窗口与结果 → 重新规划 → 重新归纳（对齐安卓 rebuild）
-  const rebuildDay = useCallback(async () => {
-    setConfirmRebuild(false);
-    await invoke("reset_day_segments", { day }).catch(() => {});
-    const rows = await reload(day);
-    const pending = rows.filter((s) => s.status === "pending");
-    if (pending.length > 0) await generateRef.current?.(pending);
-  }, [day, reload]);
+  // 弹窗确认：按范围批量执行（对齐安卓 backfill/rebuild）
+  const startBatch = useCallback(async () => {
+    const kind = dialog!;
+    setDialog(null);
+    if (isAutoRunning()) return;
+    const days = scope === "day" ? [day] : allDays;
+    try {
+      await runDays(days, {
+        rebuild: kind === "rebuild",
+        appName,
+        onProgress: (p) => setBatch({ ...p, kind }),
+        onDayDone: (d) => {
+          if (d === day) void reload(day);
+        },
+      });
+    } finally {
+      setBatch(null);
+      void reload(day);
+    }
+  }, [dialog, scope, day, allDays, appName, reload]);
 
   const aiReady = settings != null && isConfigured(settings);
 
@@ -237,7 +244,6 @@ export default function Dynamics({
     },
     [settings, appName, day],
   );
-  generateRef.current = generate;
 
   return (
     <div className="dy-page">
@@ -266,7 +272,7 @@ export default function Dynamics({
         </div>
 
         <div className="dy-setting">
-          <span className="dy-setting-label">自动归纳</span>
+          <span className="dy-setting-label" title="开着应用时，每 3 分钟自动把新产生的时间段归纳成事件卡片，无需手动操作">自动归纳</span>
           <label className="sw sw-sm">
             <input
               type="checkbox"
@@ -304,46 +310,36 @@ export default function Dynamics({
           </select>
         </div>
         <span className="dy-flex" />
-        {aiReady && !progress && (
+        {batch ? (
           <>
-            <button
-              className="hm-pill"
-              disabled={backfilling != null}
-              title="扫描所有日期，规划并归纳缺失的时间窗"
-              onClick={() => void backfill()}
-            >
-              {backfilling ? `补全中 ${backfilling}` : "补全全部"}
+            <span className="hm-sub dy-batch-label">
+              {batch.kind === "rebuild" ? "重建中" : "补全中"} {fmtDayLabel(batch.dayLabel)}（{batch.dayIndex}/
+              {batch.dayTotal} 天）· {batch.segDone}/{batch.segTotal} 段 · 模型{" "}
+              {settings?.segmentsModel?.trim() || settings?.model}
+            </span>
+            <button className="btn" onClick={() => cancelBatch()}>
+              停止
             </button>
-            {confirmRebuild ? (
-              <span style={{ display: "inline-flex", gap: 6 }}>
-                <button className="hm-pill" onClick={() => setConfirmRebuild(false)}>
-                  取消
-                </button>
-                <button className="btn ap-btn-danger" onClick={() => void rebuildDay()}>
-                  确认重建
-                </button>
-              </span>
-            ) : (
-              <button
-                className="hm-pill"
-                title="删除这一天的全部事件卡片并重新归纳（会重新消耗 AI 调用）"
-                onClick={() => setConfirmRebuild(true)}
-              >
-                重建{fmtDayLabel(day)}
-              </button>
-            )}
           </>
-        )}
-        {progress ? (
+        ) : progress ? (
           <>
             <span className="hm-sub">
-              归纳中 {progress.done}/{progress.total}
+              归纳中 {progress.done}/{progress.total} · 模型 {settings?.segmentsModel?.trim() || settings?.model}
             </span>
             <button className="btn" onClick={() => (cancelRef.current = true)}>
               停止
             </button>
           </>
-        ) : aiReady ? null : (
+        ) : aiReady ? (
+          <>
+            <button className="hm-pill" title="规划并归纳缺失的时间窗（不动已完成的）" onClick={() => openDialog("backfill")}>
+              补全
+            </button>
+            <button className="hm-pill" title="删除后重新归纳（会重新消耗 AI 调用）" onClick={() => openDialog("rebuild")}>
+              重建
+            </button>
+          </>
+        ) : (
           <button className="btn" onClick={onGoAi}>
             先去配置 AI 提供商
           </button>
@@ -369,6 +365,47 @@ export default function Dynamics({
           />
         ))}
       </div>
+
+      {dialog && (
+        <div className="dy-modal-mask" onClick={() => setDialog(null)}>
+          <div className="dy-modal" onClick={(e) => e.stopPropagation()}>
+            <h3 className="dy-modal-title">{dialog === "rebuild" ? "重建动态" : "补全动态"}</h3>
+            <p className="dy-modal-desc">
+              {dialog === "rebuild"
+                ? "删除所选范围内的全部事件卡片，重新规划并归纳。会重新消耗 AI 调用。"
+                : "扫描所选范围，规划并归纳缺失的时间窗；已完成的卡片保持不动。"}
+            </p>
+            <label className={`dy-modal-opt${scope === "day" ? " on" : ""}`}>
+              <input type="radio" name="dy-scope" checked={scope === "day"} onChange={() => setScope("day")} />
+              <span>
+                <strong>{fmtDayLabel(day)}</strong>
+                <em>{segments ? `${segments.length} 个时间段` : ""}</em>
+              </span>
+            </label>
+            <label className={`dy-modal-opt${scope === "all" ? " on" : ""}`}>
+              <input type="radio" name="dy-scope" checked={scope === "all"} onChange={() => setScope("all")} />
+              <span>
+                <strong>全部日期</strong>
+                <em>{allDays.length > 0 ? `共 ${allDays.length} 天` : "…"}</em>
+              </span>
+            </label>
+            <p className="dy-modal-model">
+              使用模型：{settings?.segmentsModel?.trim() || settings?.model || "未配置"}
+            </p>
+            <div className="dy-modal-actions">
+              <button className="btn" onClick={() => setDialog(null)}>
+                取消
+              </button>
+              <button
+                className={dialog === "rebuild" ? "btn ap-btn-danger" : "btn btn-primary"}
+                onClick={() => void startBatch()}
+              >
+                {dialog === "rebuild" ? "开始重建" : "开始补全"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
