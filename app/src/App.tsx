@@ -2,26 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import Onboarding from "./onboarding/Onboarding";
 import Settings, { type EngineStatus, type EngineSettings } from "./pages/Settings";
+import Favorites from "./pages/Favorites";
+import Ai from "./pages/Ai";
+import Dynamics from "./pages/Dynamics";
+import type { AppInfo, FrameRow, HomeStats } from "./types";
+import { useIncrementalGrid } from "./hooks";
 import logoUrl from "./assets/logo.png";
 
 const ONBOARD_KEY = "sm_onboarded";
-
-type FrameRow = {
-  id: number;
-  capturedAt: number;
-  absPath: string;
-  appId: string | null;
-  ocrText: string | null;
-  deviceId: string;
-};
-type HomeStats = {
-  totalCount: number;
-  todayCount: number;
-  lastCapturedAt: number | null;
-  devices: { id: string; name: string; platform: string; count: number }[];
-  days: { day: string; count: number }[];
-};
-type AppInfo = { id: string; name: string; path?: string | null };
 type Page = "timeline" | "favorites" | "dynamics" | "ai" | "storage" | "import" | "settings";
 
 const fmtTime = (ms: number) =>
@@ -62,9 +50,9 @@ const NAV_SECTIONS: { title: string; items: { key: Page; label: string; soon?: b
     title: "记忆",
     items: [
       { key: "timeline", label: "时间线" },
-      { key: "favorites", label: "收藏", soon: true },
-      { key: "dynamics", label: "动态", soon: true },
-      { key: "ai", label: "AI 助手", soon: true },
+      { key: "favorites", label: "收藏" },
+      { key: "dynamics", label: "动态" },
+      { key: "ai", label: "AI 助手" },
     ],
   },
   {
@@ -77,21 +65,6 @@ const NAV_SECTIONS: { title: string; items: { key: Page; label: string; soon?: b
 ];
 
 const PLACEHOLDER: Partial<Record<Page, { title: string; desc: string; points: string[] }>> = {
-  favorites: {
-    title: "收藏",
-    desc: "给重要的帧加星标、写备注，备注纳入全文检索。",
-    points: ["截图网格与查看器里一键收藏", "自由备注，支持按备注搜索", "与安卓端收藏互通（导入后合并）"],
-  },
-  dynamics: {
-    title: "动态",
-    desc: "AI 把截图按时间段归纳成事件卡片，一天的屏幕自动变成一条可读的活动流。",
-    points: ["事件摘要 / 类别 / 标签，自动合并相邻事件", "每日总结与晨间建议", "对应安卓端「动态」页的完整能力"],
-  },
-  ai: {
-    title: "AI 助手",
-    desc: "基于你的屏幕记忆问答：检索截图、查看原图证据、给出带出处的回答。",
-    points: ["多提供商（OpenAI / Claude / Gemini…）", "工具调用：检索、看图、联网", "对话历史与上下文管理"],
-  },
   import: {
     title: "手机导入",
     desc: "导入 ScreenMemo 安卓端的 ZIP 备份，两端记录按设备合并到同一条时间线。",
@@ -116,6 +89,7 @@ function MainApp() {
   const [apps, setApps] = useState<AppInfo[]>([]);
   const [icons, setIcons] = useState<Record<string, string>>({});
   const [viewer, setViewer] = useState<FrameRow | null>(null);
+  const [favFrames, setFavFrames] = useState<FrameRow[] | null>(null);
   const [dataDir, setDataDir] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -198,6 +172,12 @@ function MainApp() {
         setTimeout(() => searchRef.current?.focus(), 0);
       }
       if (e.key === "Escape") {
+        // 备注框里按 Esc：失焦触发保存，不直接关查看器（否则输入丢失）
+        const t = e.target as HTMLElement;
+        if (t.tagName === "TEXTAREA") {
+          t.blur();
+          return;
+        }
         if (menu) setMenu(null);
         else if (viewer) setViewer(null);
         else if (query) setQuery("");
@@ -238,6 +218,46 @@ function MainApp() {
     [appMeta],
   );
 
+  // 收藏列表（进入收藏页时拉取；星标变更会把缓存置空触发重拉）
+  useEffect(() => {
+    if (page !== "favorites" || favFrames !== null) return;
+    invoke<FrameRow[]>("favorite_frames").then(setFavFrames).catch(() => setFavFrames([]));
+  }, [page, favFrames]);
+
+  // 星标/备注变更后，把补丁同步到所有持有该帧的状态（时间线/搜索/收藏/查看器）
+  const patchFrame = useCallback((id: number, patch: Partial<FrameRow>) => {
+    const apply = (list: FrameRow[] | null) =>
+      list && list.map((f) => (f.id === id ? { ...f, ...patch } : f));
+    setFrames((p) => apply(p) ?? []);
+    setResults((p) => apply(p));
+    setViewer((p) => (p && p.id === id ? { ...p, ...patch } : p));
+    setFavFrames((p) => {
+      if (!p) return p;
+      if (patch.starred === false) return p.filter((f) => f.id !== id);
+      return apply(p);
+    });
+  }, []);
+
+  const toggleStar = useCallback(
+    (f: FrameRow) => {
+      const next = !f.starred;
+      patchFrame(f.id, { starred: next });
+      invoke("set_star", { id: f.id, starred: next }).catch(() => patchFrame(f.id, { starred: f.starred }));
+      // 时间线里新收藏的帧要能立刻出现在收藏页
+      if (next) setFavFrames(null);
+    },
+    [patchFrame],
+  );
+
+  const saveNote = useCallback(
+    (f: FrameRow, note: string) => {
+      const value = note.trim() || null;
+      patchFrame(f.id, { note: value });
+      invoke("set_note", { id: f.id, note }).catch(() => patchFrame(f.id, { note: f.note }));
+    },
+    [patchFrame],
+  );
+
   // 当前视图帧集（搜索优先，其次应用/设备过滤）
   const shown = useMemo(() => {
     const base = results ?? frames;
@@ -255,6 +275,9 @@ function MainApp() {
   useEffect(() => {
     requestIcons(topApps.map(([id]) => id));
   }, [topApps, requestIcons]);
+  useEffect(() => {
+    if (favFrames) requestIcons([...new Set(favFrames.map((f) => f.appId).filter((x): x is string => !!x))]);
+  }, [favFrames, requestIcons]);
 
   // 日期索引
   const daysMap = useMemo(() => new Map((stats?.days ?? []).map((d) => [d.day, d.count])), [stats]);
@@ -304,17 +327,35 @@ function MainApp() {
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  // 按小时分组
+  // 滚动增量渲染：一次挂太多 <img> 会卡顿，按需追加
+  const gridKey = `${selectedDay}|${query.trim()}|${appFilter ?? ""}|${deviceFilter ?? ""}`;
+  const { count: gridCount, hasMore, sentinelRef } = useIncrementalGrid(shown.length, gridKey);
+
+  // 按小时分组（只分组当前已渲染的窗口）
   const groups = useMemo(() => {
     const m = new Map<string, FrameRow[]>();
-    shown.forEach((f) => {
+    shown.slice(0, gridCount).forEach((f) => {
       const key = results ? f.capturedAt && new Date(f.capturedAt).toLocaleDateString("zh-CN") : fmtHour(f.capturedAt);
       const k = String(key);
       if (!m.has(k)) m.set(k, []);
       m.get(k)!.push(f);
     });
     return [...m.entries()];
-  }, [shown, results]);
+  }, [shown, results, gridCount]);
+
+  // 导航栏录制开关（与设置页的启停共用引擎命令）
+  const [engineBusy, setEngineBusy] = useState(false);
+  const toggleRecording = useCallback(async () => {
+    if (engineBusy) return;
+    setEngineBusy(true);
+    try {
+      setEngine(await invoke<EngineStatus>(engine?.running ? "stop_engine" : "start_engine"));
+    } catch {
+      /* 设置页有完整的错误展示；这里保持开关状态由轮询纠正 */
+    } finally {
+      setEngineBusy(false);
+    }
+  }, [engineBusy, engine?.running]);
 
   // 心跳超过 90 秒（最大间隔 60s 的 1.5 倍）视为无响应，不再声称"录制中"
   const hbStale =
@@ -572,10 +613,17 @@ function MainApp() {
             </div>
           ))}
           <div className="nav-bottom">
+            <div className="nav-rec" title={recording ? "点击停止录制" : "点击开始录制"}>
+              <span className={`st-dot${recording ? " on" : ""}`} />
+              <span className="nav-label">{engineBusy ? "处理中…" : recording ? "录制中" : "未录制"}</span>
+              <label className="sw sw-sm">
+                <input type="checkbox" checked={recording} disabled={engineBusy} onChange={toggleRecording} />
+                <i />
+              </label>
+            </div>
             <button className={`nav-item${page === "settings" ? " on" : ""}`} onClick={() => setPage("settings")}>
               <NavIcon d={ICONS.settings} />
               <span className="nav-label">设置</span>
-              {!recording && <span className="nav-dot" title="未在录制" />}
             </button>
           </div>
         </aside>
@@ -627,17 +675,63 @@ function MainApp() {
                 </div>
                 <div className="hm-grid">
                   {list.map((f) => (
-                    <button className="hm-card" key={f.id} onClick={() => setViewer(f)}>
+                    <div
+                      className="hm-card"
+                      key={f.id}
+                      onClick={() => setViewer(f)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => e.key === "Enter" && setViewer(f)}
+                    >
                       <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
+                      <button
+                        className={`hm-star${f.starred ? " on" : ""}`}
+                        title={f.starred ? "取消收藏" : "收藏"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleStar(f);
+                        }}
+                      >
+                        {f.starred ? "★" : "☆"}
+                      </button>
                       <span className="hm-card-meta">
                         <span className="hm-card-app">{appName(f.appId)}</span>
                         <span>{fmtTime(f.capturedAt)}</span>
                       </span>
-                    </button>
+                    </div>
                   ))}
                 </div>
               </section>
             ))}
+            {hasMore && (
+              <div className="hm-more" ref={sentinelRef}>
+                已显示 {gridCount} / {shown.length} 帧，继续滚动加载…
+              </div>
+            )}
+          </main>
+        )}
+
+        {page === "favorites" && (
+          <main className="hm-canvas">
+            <Favorites
+              frames={favFrames}
+              appName={appName}
+              icons={icons}
+              onOpen={setViewer}
+              onUnstar={toggleStar}
+            />
+          </main>
+        )}
+
+        {page === "dynamics" && (
+          <main className="hm-canvas">
+            <Dynamics appName={appName} onOpenFrame={setViewer} onGoAi={() => setPage("ai")} />
+          </main>
+        )}
+
+        {page === "ai" && (
+          <main className="page-canvas">
+            <Ai appName={appName} onOpenFrame={setViewer} />
           </main>
         )}
 
@@ -737,10 +831,31 @@ function MainApp() {
           <div className="hm-viewer-body" onClick={(e) => e.stopPropagation()}>
             <img src={convertFileSrc(viewer.absPath)} alt="" />
             <div className="hm-viewer-side">
-              <p className="hm-viewer-title">{appName(viewer.appId)}</p>
-              <p className="hm-sub">
-                {new Date(viewer.capturedAt).toLocaleString("zh-CN", { hour12: false })}
-              </p>
+              <div className="hm-viewer-head">
+                <div>
+                  <p className="hm-viewer-title">{appName(viewer.appId)}</p>
+                  <p className="hm-sub">
+                    {new Date(viewer.capturedAt).toLocaleString("zh-CN", { hour12: false })}
+                  </p>
+                </div>
+                <button
+                  className={`hm-star hm-star-lg${viewer.starred ? " on" : ""}`}
+                  title={viewer.starred ? "取消收藏" : "收藏"}
+                  onClick={() => toggleStar(viewer)}
+                >
+                  {viewer.starred ? "★" : "☆"}
+                </button>
+              </div>
+              <textarea
+                className="hm-note"
+                key={viewer.id}
+                defaultValue={viewer.note ?? ""}
+                placeholder="写句备注（会进入全文检索）…"
+                spellCheck={false}
+                onBlur={(e) => {
+                  if ((viewer.note ?? "") !== e.target.value) saveNote(viewer, e.target.value);
+                }}
+              />
               <div className="hm-viewer-ocr">
                 {viewer.ocrText ? viewer.ocrText : <span className="hm-sub">这一帧没有识别到文字</span>}
               </div>

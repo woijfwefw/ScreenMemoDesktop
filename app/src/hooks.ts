@@ -1,0 +1,36 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+/**
+ * 网格滚动增量加载：一次只渲染 step 个卡片，底部哨兵进入视口时追加。
+ * 大量 <img> 一次性挂载会让 WebView 布局与解码卡顿，即使 loading=lazy 也扛不住 DOM 数量。
+ * resetKey 变化（切换日期/搜索词/过滤器）时回到首屏。
+ */
+export function useIncrementalGrid(total: number, resetKey: unknown, step = 120) {
+  const [count, setCount] = useState(step);
+  const obRef = useRef<IntersectionObserver | null>(null);
+
+  useEffect(() => {
+    setCount(step);
+  }, [resetKey, step]);
+
+  const sentinelRef = useCallback(
+    (el: HTMLElement | null) => {
+      obRef.current?.disconnect();
+      obRef.current = null;
+      if (!el) return;
+      const ob = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) setCount((c) => c + step);
+        },
+        { rootMargin: "600px" }, // 提前两屏开始加载，滚动到底前就绪
+      );
+      ob.observe(el);
+      obRef.current = ob;
+    },
+    [step],
+  );
+
+  useEffect(() => () => obRef.current?.disconnect(), []);
+
+  return { count: Math.min(count, total), hasMore: count < total, sentinelRef };
+}

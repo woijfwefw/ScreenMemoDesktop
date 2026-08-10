@@ -511,7 +511,12 @@ struct FrameRow {
     app_id: Option<String>,
     ocr_text: Option<String>,
     device_id: String,
+    starred: bool,
+    note: Option<String>,
 }
+
+/// FrameRow 的统一列清单，所有查询共用，防止列序漂移。
+const FRAME_COLS: &str = "id, captured_at, file_path, app_id, ocr_text, device_id, starred, note";
 
 fn open_db() -> Result<rusqlite::Connection, String> {
     let dir = data_dir()?;
@@ -534,6 +539,8 @@ fn rows_to_frames(
                 app_id: r.get(3)?,
                 ocr_text: r.get(4)?,
                 device_id: r.get(5)?,
+                starred: r.get::<_, i64>(6)? != 0,
+                note: r.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -608,9 +615,11 @@ fn day_frames(day: String) -> Result<Vec<FrameRow>, String> {
     let conn = open_db()?;
     rows_to_frames(
         &conn,
-        "SELECT id, captured_at, file_path, app_id, ocr_text, device_id
-         FROM screenshots WHERE captured_at >= ?1 AND captured_at < ?2
-         ORDER BY captured_at DESC LIMIT 1000",
+        &format!(
+            "SELECT {FRAME_COLS} FROM screenshots
+             WHERE captured_at >= ?1 AND captured_at < ?2
+             ORDER BY captured_at DESC LIMIT 1000"
+        ),
         &[&start, &end],
     )
 }
@@ -625,18 +634,408 @@ fn search_frames(query: String) -> Result<Vec<FrameRow>, String> {
     }
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
-        "SELECT id, captured_at, file_path, app_id, ocr_text, device_id
-         FROM screenshots WHERE id IN ({placeholders}) ORDER BY captured_at DESC"
+        "SELECT {FRAME_COLS} FROM screenshots WHERE id IN ({placeholders}) ORDER BY captured_at DESC"
     );
     let params: Vec<&dyn rusqlite::types::ToSql> =
         ids.iter().map(|id| id as &dyn rusqlite::types::ToSql).collect();
     rows_to_frames(&conn, &sql, &params)
 }
 
+// ---------------- AI 设置（提供商/密钥/模型，存 ai.json；密钥只在本机） ----------------
+
+/// 对齐安卓端 ai_contexts 的简化版：对话与动态归纳可分别选模型
+/// （便宜的视觉模型跑批量归纳、强模型跑对话）。
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AiSettings {
+    provider: String,
+    api_key: String,
+    base_url: String,
+    model: String,
+    segments_model: String,
+}
+
+fn ai_settings_path() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("ai.json"))
+}
+
+#[tauri::command]
+fn ai_settings() -> AiSettings {
+    ai_settings_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_ai_settings(settings: AiSettings) -> Result<(), String> {
+    let path = ai_settings_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    // 密钥文件收紧到仅本用户可读
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 任意本地时间范围的帧（AI 工具调用与动态归纳共用）。
+#[tauri::command]
+fn frames_in_range(
+    start_ms: i64,
+    end_ms: i64,
+    app_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<FrameRow>, String> {
+    let conn = open_db()?;
+    let limit = limit.unwrap_or(2000).min(5000) as i64;
+    match app_id {
+        Some(app) => rows_to_frames(
+            &conn,
+            &format!(
+                "SELECT {FRAME_COLS} FROM screenshots
+                 WHERE captured_at >= ?1 AND captured_at < ?2 AND app_id = ?3
+                 ORDER BY captured_at ASC LIMIT ?4"
+            ),
+            &[&start_ms, &end_ms, &app, &limit],
+        ),
+        None => rows_to_frames(
+            &conn,
+            &format!(
+                "SELECT {FRAME_COLS} FROM screenshots
+                 WHERE captured_at >= ?1 AND captured_at < ?2
+                 ORDER BY captured_at ASC LIMIT ?3"
+            ),
+            &[&start_ms, &end_ms, &limit],
+        ),
+    }
+}
+
+/// 按 id 批量取帧（AI 证据引用回查）。
+#[tauri::command]
+fn frames_by_ids(ids: Vec<i64>) -> Result<Vec<FrameRow>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = open_db()?;
+    let ids: Vec<i64> = ids.into_iter().take(200).collect();
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT {FRAME_COLS} FROM screenshots WHERE id IN ({placeholders}) ORDER BY captured_at ASC"
+    );
+    let params: Vec<&dyn rusqlite::types::ToSql> =
+        ids.iter().map(|id| id as &dyn rusqlite::types::ToSql).collect();
+    rows_to_frames(&conn, &sql, &params)
+}
+
+/// 帧图片的降采样 base64（送多模态模型；长边默认 1024、JPEG 质量 72，
+/// 与安卓端"控制单事件 payload"策略一致）。
+#[tauri::command]
+fn frame_image_base64(id: i64, max_dim: Option<u32>) -> Result<String, String> {
+    use base64::Engine;
+    let conn = open_db()?;
+    let rel: String = conn
+        .query_row("SELECT file_path FROM screenshots WHERE id = ?1", [id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let abs = data_dir()?.join(rel);
+    let img = image::open(&abs).map_err(|e| e.to_string())?;
+    let max_dim = max_dim.unwrap_or(1024).clamp(256, 2048);
+    let img = img.thumbnail(max_dim, max_dim);
+    let mut buf = Vec::new();
+    let rgb = image::DynamicImage::ImageRgb8(img.to_rgb8());
+    let mut cursor = std::io::Cursor::new(&mut buf);
+    rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 72))
+        .map_err(|e| e.to_string())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
+}
+
+// ---------------- 动态（AI 事件归纳）：窗口规划 / 结果存取 ----------------
+
+const SEGMENT_DURATION_MS: i64 = 5 * 60 * 1000; // 对齐安卓端 segment_duration_sec 默认 300s
+const SEGMENT_SAMPLE_INTERVAL_MS: i64 = 20 * 1000; // 采样间隔默认 20s
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentResultRow {
+    ai_provider: Option<String>,
+    ai_model: Option<String>,
+    output_text: Option<String>,
+    structured_json: Option<String>,
+    categories: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentRow {
+    id: i64,
+    start_time: i64,
+    end_time: i64,
+    status: String,
+    error: Option<String>,
+    result: Option<SegmentResultRow>,
+    samples: Vec<FrameRow>,
+}
+
+fn local_day_range(day: &str) -> Result<(i64, i64), String> {
+    use chrono::{Local, NaiveDate, TimeZone};
+    let date = NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|e| e.to_string())?;
+    let start = Local
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+        .single()
+        .ok_or("time")?
+        .timestamp_millis();
+    Ok((start, start + 24 * 3600 * 1000))
+}
+
+/// 规划某天的动态窗口（贪心非重叠固定长度窗，窗口起点锚定真实截图时间，
+/// 与安卓端 buildFullRebuildWorklist 同策略）。幂等：已覆盖的时间直接跳过。
+/// 返回新建的窗口数。
+#[tauri::command]
+fn plan_segments(day: String) -> Result<u32, String> {
+    let (day_start, day_end) = local_day_range(&day)?;
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let conn = open_db()?;
+
+    // 该天全部帧（升序）
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, captured_at, device_id FROM screenshots
+             WHERE captured_at >= ?1 AND captured_at < ?2 ORDER BY captured_at ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let frames: Vec<(i64, i64, String)> = stmt
+        .query_map(rusqlite::params![day_start, day_end], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+
+    // 已有窗口（避免重复规划）
+    let mut stmt = conn
+        .prepare("SELECT start_time, end_time FROM segments WHERE end_time > ?1 AND start_time < ?2")
+        .map_err(|e| e.to_string())?;
+    let existing: Vec<(i64, i64)> = stmt
+        .query_map(rusqlite::params![day_start, day_end], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+    let covered = |t: i64| existing.iter().any(|(s, e)| t >= *s && t < *e);
+
+    let mut created = 0u32;
+    let mut cursor = 0usize;
+    while cursor < frames.len() {
+        let (_, anchor_at, ref device_id) = frames[cursor];
+        if covered(anchor_at) {
+            cursor += 1;
+            continue;
+        }
+        let win_start = anchor_at;
+        let win_end = win_start + SEGMENT_DURATION_MS;
+        if win_end > now_ms {
+            break; // 未来窗口不生成（窗口还没走完）
+        }
+        let in_window: Vec<(i64, i64)> = frames
+            .iter()
+            .filter(|(_, t, _)| *t >= win_start && *t < win_end)
+            .map(|(id, t, _)| (*id, *t))
+            .collect();
+
+        conn.execute(
+            "INSERT OR IGNORE INTO segments (device_id, start_time, end_time, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'pending', ?4, ?4)",
+            rusqlite::params![device_id, win_start, win_end, now_ms],
+        )
+        .map_err(|e| e.to_string())?;
+        let seg_id: i64 = conn
+            .query_row(
+                "SELECT id FROM segments WHERE device_id = ?1 AND start_time = ?2 AND end_time = ?3",
+                rusqlite::params![device_id, win_start, win_end],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        // 采样：每个 slot 取距目标时刻最近的一帧（同一帧不重复）
+        let slots = (SEGMENT_DURATION_MS / SEGMENT_SAMPLE_INTERVAL_MS).max(1);
+        let mut picked: Vec<i64> = Vec::new();
+        for i in 0..slots {
+            let target = win_start + i * SEGMENT_SAMPLE_INTERVAL_MS;
+            if let Some((sid, _)) = in_window
+                .iter()
+                .min_by_key(|(_, t)| (t - target).abs())
+                .copied()
+            {
+                if !picked.contains(&sid) {
+                    picked.push(sid);
+                    conn.execute(
+                        "INSERT OR IGNORE INTO segment_samples (segment_id, screenshot_id, position_index)
+                         VALUES (?1, ?2, ?3)",
+                        rusqlite::params![seg_id, sid, i],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        created += 1;
+        // 跳过本窗口覆盖的帧
+        while cursor < frames.len() && frames[cursor].1 < win_end {
+            cursor += 1;
+        }
+    }
+    Ok(created)
+}
+
+/// 某天的全部动态窗口（含结果与采样帧，供动态页渲染）。
+#[tauri::command]
+fn day_segments(day: String) -> Result<Vec<SegmentRow>, String> {
+    let (day_start, day_end) = local_day_range(&day)?;
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, s.start_time, s.end_time, s.status, s.error,
+                    r.ai_provider, r.ai_model, r.output_text, r.structured_json, r.categories
+             FROM segments s LEFT JOIN segment_results r ON r.segment_id = s.id
+             WHERE s.start_time >= ?1 AND s.start_time < ?2
+             ORDER BY s.start_time DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows: Vec<SegmentRow> = stmt
+        .query_map(rusqlite::params![day_start, day_end], |r| {
+            let output_text: Option<String> = r.get(7)?;
+            let has_result = output_text.is_some() || r.get::<_, Option<String>>(8)?.is_some();
+            Ok(SegmentRow {
+                id: r.get(0)?,
+                start_time: r.get(1)?,
+                end_time: r.get(2)?,
+                status: r.get(3)?,
+                error: r.get(4)?,
+                result: has_result.then(|| SegmentResultRow {
+                    ai_provider: r.get(5).ok().flatten(),
+                    ai_model: r.get(6).ok().flatten(),
+                    output_text,
+                    structured_json: r.get(8).ok().flatten(),
+                    categories: r.get(9).ok().flatten(),
+                }),
+                samples: Vec::new(),
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+
+    for row in &mut rows {
+        row.samples = rows_to_frames(
+            &conn,
+            &format!(
+                "SELECT s.{} FROM screenshots s
+                 JOIN segment_samples m ON m.screenshot_id = s.id
+                 WHERE m.segment_id = ?1 ORDER BY m.position_index ASC",
+                FRAME_COLS.replace(", ", ", s.")
+            ),
+            &[&row.id],
+        )?;
+    }
+    Ok(rows)
+}
+
+/// 写入一次归纳结果并标记完成。
+#[tauri::command]
+fn save_segment_result(
+    segment_id: i64,
+    ai_provider: String,
+    ai_model: String,
+    output_text: String,
+    structured_json: String,
+    categories: String,
+) -> Result<(), String> {
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let conn = open_db()?;
+    conn.execute(
+        "INSERT INTO segment_results (segment_id, ai_provider, ai_model, output_text, structured_json, categories, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(segment_id) DO UPDATE SET
+           ai_provider = excluded.ai_provider, ai_model = excluded.ai_model,
+           output_text = excluded.output_text, structured_json = excluded.structured_json,
+           categories = excluded.categories, created_at = excluded.created_at",
+        rusqlite::params![segment_id, ai_provider, ai_model, output_text, structured_json, categories, now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE segments SET status = 'completed', error = NULL, updated_at = ?2 WHERE id = ?1",
+        rusqlite::params![segment_id, now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 归纳失败标记（保留错误信息供重试展示）。
+#[tauri::command]
+fn mark_segment_failed(segment_id: i64, error: String) -> Result<(), String> {
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let conn = open_db()?;
+    conn.execute(
+        "UPDATE segments SET status = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+        rusqlite::params![segment_id, error, now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ---------------- 收藏（星标 + 备注，备注纳入全文检索） ----------------
+
+#[tauri::command]
+fn set_star(id: i64, starred: bool) -> Result<(), String> {
+    let conn = open_db()?;
+    let n = conn
+        .execute(
+            "UPDATE screenshots SET starred = ?1 WHERE id = ?2",
+            rusqlite::params![starred as i64, id],
+        )
+        .map_err(|e| e.to_string())?;
+    (n == 1).then_some(()).ok_or_else(|| "帧不存在".into())
+}
+
+#[tauri::command]
+fn set_note(id: i64, note: String) -> Result<(), String> {
+    let conn = open_db()?;
+    let trimmed = note.trim();
+    let value = (!trimmed.is_empty()).then_some(trimmed);
+    let n = conn
+        .execute(
+            "UPDATE screenshots SET note = ?1 WHERE id = ?2",
+            rusqlite::params![value, id],
+        )
+        .map_err(|e| e.to_string())?;
+    (n == 1).then_some(()).ok_or_else(|| "帧不存在".into())
+}
+
+#[tauri::command]
+fn favorite_frames() -> Result<Vec<FrameRow>, String> {
+    let conn = open_db()?;
+    rows_to_frames(
+        &conn,
+        &format!(
+            "SELECT {FRAME_COLS} FROM screenshots
+             WHERE starred = 1 ORDER BY captured_at DESC LIMIT 2000"
+        ),
+        &[],
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_http::init())
         .manage(EngineChild(std::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             open_screen_permission,
@@ -654,7 +1053,19 @@ pub fn run() {
             stop_engine,
             home_stats,
             day_frames,
-            search_frames
+            search_frames,
+            set_star,
+            set_note,
+            favorite_frames,
+            ai_settings,
+            save_ai_settings,
+            frames_in_range,
+            frames_by_ids,
+            frame_image_base64,
+            plan_segments,
+            day_segments,
+            save_segment_result,
+            mark_segment_failed
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

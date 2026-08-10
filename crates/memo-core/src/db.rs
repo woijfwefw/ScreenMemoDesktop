@@ -19,14 +19,15 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
 
     // v1 → v2：FTS 从默认 unicode61 换成 trigram（unicode61 把连续汉字当一个词，
-    // 中文词语检索全部落空）。丢弃旧索引重建；新建库上这些 DROP 是无害空操作。
-    if version < 2 {
+    // 中文词语检索全部落空）。v2 → v3：收藏（星标+备注），备注列入 FTS。
+    // 结构变更都走「丢弃索引重建」；新建库上这些 DROP 是无害空操作。
+    if version < 3 {
         conn.execute_batch(
             r#"
             DROP TRIGGER IF EXISTS screenshots_ai;
@@ -53,41 +54,102 @@ fn migrate(conn: &Connection) -> Result<()> {
             content_hash TEXT NOT NULL,
             app_id       TEXT,
             window_title TEXT,
-            ocr_text     TEXT
+            ocr_text     TEXT,
+            starred      INTEGER NOT NULL DEFAULT 0,
+            note         TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_screenshots_time
             ON screenshots(device_id, captured_at);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_screenshots_hash
             ON screenshots(content_hash);
+        "#,
+    )?;
+
+    // 旧库补列（CREATE IF NOT EXISTS 不会给已有表加列；按列探测做到幂等）
+    let has_starred: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('screenshots') WHERE name = 'starred'")?
+        .exists([])?;
+    if !has_starred {
+        conn.execute_batch(
+            r#"
+            ALTER TABLE screenshots ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE screenshots ADD COLUMN note TEXT;
+            "#,
+        )?;
+    }
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_screenshots_starred
+            ON screenshots(starred) WHERE starred = 1;
 
         CREATE VIRTUAL TABLE IF NOT EXISTS screenshots_fts USING fts5(
             ocr_text,
             window_title,
+            note,
             content='screenshots',
             content_rowid='id',
             tokenize='trigram'
         );
         CREATE TRIGGER IF NOT EXISTS screenshots_ai AFTER INSERT ON screenshots BEGIN
-            INSERT INTO screenshots_fts(rowid, ocr_text, window_title)
-            VALUES (new.id, new.ocr_text, new.window_title);
+            INSERT INTO screenshots_fts(rowid, ocr_text, window_title, note)
+            VALUES (new.id, new.ocr_text, new.window_title, new.note);
         END;
         CREATE TRIGGER IF NOT EXISTS screenshots_ad AFTER DELETE ON screenshots BEGIN
-            INSERT INTO screenshots_fts(screenshots_fts, rowid, ocr_text, window_title)
-            VALUES ('delete', old.id, old.ocr_text, old.window_title);
+            INSERT INTO screenshots_fts(screenshots_fts, rowid, ocr_text, window_title, note)
+            VALUES ('delete', old.id, old.ocr_text, old.window_title, old.note);
         END;
         CREATE TRIGGER IF NOT EXISTS screenshots_au AFTER UPDATE ON screenshots BEGIN
-            INSERT INTO screenshots_fts(screenshots_fts, rowid, ocr_text, window_title)
-            VALUES ('delete', old.id, old.ocr_text, old.window_title);
-            INSERT INTO screenshots_fts(rowid, ocr_text, window_title)
-            VALUES (new.id, new.ocr_text, new.window_title);
+            INSERT INTO screenshots_fts(screenshots_fts, rowid, ocr_text, window_title, note)
+            VALUES ('delete', old.id, old.ocr_text, old.window_title, old.note);
+            INSERT INTO screenshots_fts(rowid, ocr_text, window_title, note)
+            VALUES (new.id, new.ocr_text, new.window_title, new.note);
         END;
         "#,
     )?;
 
-    if version < 2 {
+    if version < 3 {
         // 重建 trigram 索引（新建空库上同样无害）
         conn.execute("INSERT INTO screenshots_fts(screenshots_fts) VALUES('rebuild')", [])?;
     }
+
+    // v4：动态（AI 事件归纳）。窗口/采样/结果三张表，结构对齐安卓端
+    // segments / segment_samples / segment_results 的概念（简化：无合并链路字段）。
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS segments (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id  TEXT NOT NULL REFERENCES devices(id),
+            start_time INTEGER NOT NULL,
+            end_time   INTEGER NOT NULL,
+            status     TEXT NOT NULL DEFAULT 'pending',
+            error      TEXT,
+            created_at INTEGER,
+            updated_at INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uniq_segments_window
+            ON segments(device_id, start_time, end_time);
+        CREATE INDEX IF NOT EXISTS idx_segments_start
+            ON segments(start_time DESC);
+
+        CREATE TABLE IF NOT EXISTS segment_samples (
+            segment_id     INTEGER NOT NULL REFERENCES segments(id),
+            screenshot_id  INTEGER NOT NULL REFERENCES screenshots(id),
+            position_index INTEGER NOT NULL,
+            PRIMARY KEY (segment_id, screenshot_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS segment_results (
+            segment_id      INTEGER PRIMARY KEY REFERENCES segments(id),
+            ai_provider     TEXT,
+            ai_model        TEXT,
+            output_text     TEXT,
+            structured_json TEXT,
+            categories      TEXT,
+            created_at      INTEGER
+        );
+        "#,
+    )?;
+
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -123,6 +185,7 @@ pub fn search_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<i64>
         let mut stmt = conn.prepare(
             "SELECT id FROM screenshots
              WHERE ocr_text LIKE ?1 ESCAPE '\\' OR window_title LIKE ?1 ESCAPE '\\'
+                OR note LIKE ?1 ESCAPE '\\'
              ORDER BY captured_at DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(rusqlite::params![pattern, limit], |r| r.get(0))?;
@@ -171,6 +234,55 @@ mod tests {
         conn.execute("UPDATE screenshots SET ocr_text = '改成了别的内容' WHERE id = 2", [])?;
         assert!(search_ids(&conn, "季度预算", 10)?.is_empty());
         assert_eq!(search_ids(&conn, "别的内容", 10)?.len(), 1);
+        // 收藏备注纳入检索（trigram 与 LIKE 两条路径）
+        conn.execute("UPDATE screenshots SET starred = 1, note = '重要的转账凭证' WHERE id = 1", [])?;
+        assert_eq!(search_ids(&conn, "转账凭证", 10)?, vec![1]);
+        assert_eq!(search_ids(&conn, "转账", 10)?, vec![1]);
+
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_v2_db_to_v3() -> Result<()> {
+        let dir = std::env::temp_dir().join("memo-core-test-db");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("mig-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        // 手工造一个 v2 库（无 starred/note 列的旧结构）
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                r#"
+                CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL);
+                CREATE TABLE screenshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL REFERENCES devices(id),
+                    captured_at INTEGER NOT NULL,
+                    file_path TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    app_id TEXT, window_title TEXT, ocr_text TEXT
+                );
+                CREATE VIRTUAL TABLE screenshots_fts USING fts5(
+                    ocr_text, window_title,
+                    content='screenshots', content_rowid='id', tokenize='trigram'
+                );
+                INSERT INTO devices VALUES ('d1', 'old', 'macos');
+                INSERT INTO screenshots (device_id, captured_at, file_path, content_hash, ocr_text)
+                VALUES ('d1', 0, 'a.png', 'h1', '旧库里的历史记录');
+                PRAGMA user_version = 2;
+                "#,
+            )?;
+        }
+
+        let conn = open(&path)?;
+        // 旧数据补了默认值，历史 OCR 在重建后的索引里仍可检索
+        let starred: i64 = conn.query_row("SELECT starred FROM screenshots WHERE id = 1", [], |r| r.get(0))?;
+        assert_eq!(starred, 0);
+        assert_eq!(search_ids(&conn, "历史记录", 10)?, vec![1]);
+        conn.execute("UPDATE screenshots SET note = '迁移后新增的备注' WHERE id = 1", [])?;
+        assert_eq!(search_ids(&conn, "新增的备注", 10)?, vec![1]);
 
         std::fs::remove_file(&path)?;
         Ok(())

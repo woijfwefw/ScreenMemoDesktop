@@ -69,8 +69,11 @@ cargo run -p memo-engine
 - [x] Rust workspace 骨架（SQLite + FTS5 中文检索已带测试）
 - [x] 首次启动引导（胶片时间线贯穿五步：隐私 / 搜索演示 / 权限 / 起点）
 - [x] 应用图标与品牌视觉（logo 母题：内容条 / 像素星 / 时间刻度尺）
-- [ ] macOS 采集链路：ScreenCaptureKit 截屏 → pHash 去重 → OCR → 入库
-- [ ] 时间线与搜索主界面
+- [x] macOS 采集链路：定时截屏 → pHash 去重 → Vision OCR → 入库（引擎独立进程，UI 可启停）
+- [x] 时间线与搜索主界面（侧边栏网格档案、⌘K 全文检索、滚动增量加载）
+- [x] 收藏（星标 + 备注，备注纳入全文检索）
+- [x] 动态（AI 看图归纳事件卡片：5 分钟窗口 / 20 秒采样 / 三小节总结，对齐安卓端约定）
+- [x] AI 助手（Vercel AI SDK 多提供商，工具循环检索本地记忆，回答带截图出处）
 - [ ] 手机端 ZIP 备份导入
 - [ ] 系统托盘常驻 / 开机自启 / 看门狗
 - [ ] Windows 采集链路（Windows Graphics Capture + Windows OCR）

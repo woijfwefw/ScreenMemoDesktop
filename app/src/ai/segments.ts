@@ -1,0 +1,147 @@
+/**
+ * 动态归纳执行器：把一个时间窗的采样截图发给视觉模型，产出结构化事件卡片。
+ *
+ * 遵循安卓端动态链路的三个约定：
+ * 1. 不喂 OCR 文本——只发图片本体 + 「时间戳|应用名」索引清单；
+ * 2. 模型用 #序号 引用图片，落库前归一化回真实帧 id；
+ * 3. overall_summary 固定「## 关键操作 / ## 主要活动 / ## 重点内容」三小节。
+ */
+import { invoke } from "@tauri-apps/api/core";
+import { generateObject } from "ai";
+import { z } from "zod";
+import type { FrameRow } from "../types";
+import { buildModel, type AiSettings } from "./provider";
+
+/** 单事件送模型的图片硬上限（对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
+const IMAGE_HARD_LIMIT = 16;
+
+export type SegmentResultRow = {
+  aiProvider: string | null;
+  aiModel: string | null;
+  outputText: string | null;
+  structuredJson: string | null;
+  categories: string | null;
+};
+
+export type SegmentRow = {
+  id: number;
+  startTime: number;
+  endTime: number;
+  status: string;
+  error: string | null;
+  result: SegmentResultRow | null;
+  samples: FrameRow[];
+};
+
+export const segmentSchema = z.object({
+  apps: z.array(z.string()).describe("时间段内出现的应用名"),
+  categories: z.array(z.string()).describe("中文类别标签，如 办公、视频、聊天"),
+  timeline: z.array(
+    z.object({
+      time: z.string().describe("HH:mm:ss"),
+      app: z.string(),
+      action: z.string().describe("浏览|观看|聊天|购物|搜索|编辑|游戏|设置|下载|分享|其他"),
+      summary: z.string(),
+    }),
+  ),
+  key_actions: z.array(
+    z.object({
+      type: z
+        .string()
+        .describe("pay|login|register|permission_grant|oauth_authorize|purchase|captcha|other"),
+      app: z.string(),
+      ref_image: z.string().optional().describe("图片序号，如 #3"),
+      ref_time: z.string().optional().describe("HH:mm:ss"),
+      detail: z.string().describe("精简说明，避免敏感信息"),
+      confidence: z.number().optional(),
+    }),
+  ),
+  overall_summary: z.string().describe("Markdown 总结，含固定三小节"),
+});
+
+export type SegmentStructured = z.infer<typeof segmentSchema>;
+
+const fmtHms = (ms: number) =>
+  new Date(ms).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const fmtFull = (ms: number) => {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+};
+
+const SEGMENT_PROMPT = `请基于以下多张屏幕截图对该时间段做中文总结，输出结构化结果；必须严格遵循：
+- 直接理解图片内容，不要逐图描述；按应用/主题整合用户在该时间段的"行为总结"（浏览/观看/聊天/购物/办公/设置/下载/分享/游戏 等）；
+- 对视频标题、作者、品牌等独特信息，按屏幕原样在输出中保留；
+- 图片仅用序号引用（#1、#2…），序号见下方图片索引；
+- overall_summary 为纯 Markdown（禁止代码块围栏）：开头先输出一段无标题的简短总结，随后必须依次包含且只包含这三个二级小节："## 关键操作"、"## 主要活动"、"## 重点内容"，每个小节用 "- " 输出至少 3 条要点；信息不足时给出占位但有意义的要点（如"无明显关键操作"），禁止删除小节；
+- 在"## 关键操作"中，将相邻/连续同类行为合并为区间，格式 "HH:mm:ss-HH:mm:ss：行为描述"，控制 3-8 条精要；
+- key_actions 只记录敏感/重要操作（支付、登录、注册、授权、验证码等），没有就返回空数组；
+- 无论截图内容是什么语言，始终用简体中文输出。`;
+
+/** "#3" / "3" → 采样帧 id；解析失败原样保留 */
+function normalizeRefs(structured: SegmentStructured, samples: FrameRow[]): SegmentStructured {
+  const byIndex = (ref: string | undefined) => {
+    if (!ref) return ref;
+    const n = Number(ref.replace(/^#/, "").trim());
+    const f = Number.isInteger(n) && n >= 1 ? samples[n - 1] : undefined;
+    return f ? String(f.id) : ref;
+  };
+  return {
+    ...structured,
+    key_actions: structured.key_actions.map((a) => ({ ...a, ref_image: byIndex(a.ref_image) })),
+  };
+}
+
+/** 跑一个窗口的归纳并落库。抛错前会先 mark_segment_failed。 */
+export async function runSegment(
+  settings: AiSettings,
+  seg: SegmentRow,
+  appName: (id: string | null) => string,
+): Promise<void> {
+  try {
+    // 采样超上限时均匀抽稀
+    let samples = seg.samples;
+    if (samples.length > IMAGE_HARD_LIMIT) {
+      const stride = samples.length / IMAGE_HARD_LIMIT;
+      samples = Array.from({ length: IMAGE_HARD_LIMIT }, (_, i) => samples[Math.floor(i * stride)]);
+    }
+    if (samples.length === 0) throw new Error("该窗口没有采样帧");
+
+    const images = await Promise.all(
+      samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })),
+    );
+    const index = samples
+      .map((f, i) => `  - [#${i + 1}] ${fmtHms(f.capturedAt)} | ${appName(f.appId)}`)
+      .join("\n");
+    const text = `${SEGMENT_PROMPT}\n时间段：${fmtFull(seg.startTime)} - ${fmtFull(seg.endTime)}\n图片索引（仅使用序号引用图片）\n${index}`;
+
+    const model = buildModel(settings, settings.segmentsModel.trim() || undefined);
+    const { object } = await generateObject({
+      model,
+      schema: segmentSchema,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text },
+            ...images.map((b64) => ({ type: "image" as const, image: b64, mediaType: "image/jpeg" })),
+          ],
+        },
+      ],
+    });
+
+    const normalized = normalizeRefs(object, samples);
+    await invoke("save_segment_result", {
+      segmentId: seg.id,
+      aiProvider: settings.provider,
+      aiModel: (settings.segmentsModel.trim() || settings.model).trim(),
+      outputText: normalized.overall_summary,
+      structuredJson: JSON.stringify(normalized),
+      categories: JSON.stringify(normalized.categories),
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await invoke("mark_segment_failed", { segmentId: seg.id, error: msg.slice(0, 500) }).catch(() => {});
+    throw e;
+  }
+}
