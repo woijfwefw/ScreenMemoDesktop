@@ -69,6 +69,7 @@ export async function runSegmentViaCli(
       images: isCodex ? paths : [],
       // 每张图一次 Read 轮次，再留几轮给思考与产出
       maxTurns: paths.length + 6,
+      effort: entry.effort ?? "",
     },
   });
 

@@ -700,6 +700,9 @@ struct AiProviderEntry {
     provider: String,
     api_key: String,
     base_url: String,
+    /// 本地 CLI 的推理档位（low/medium/high/xhigh/max；空 = 跟随 CLI 自身配置）
+    #[serde(default)]
+    effort: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -737,6 +740,7 @@ impl AiSettings {
                 provider: std::mem::take(&mut self.provider),
                 api_key: std::mem::take(&mut self.api_key),
                 base_url: std::mem::take(&mut self.base_url),
+                effort: String::new(),
             };
             let chat_model = std::mem::take(&mut self.model);
             let seg_model = {

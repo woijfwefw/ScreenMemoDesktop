@@ -169,6 +169,9 @@ pub struct CliRunArgs {
     model: Option<String>,
     /// 前端生成的请求 id，用于取消
     request_id: String,
+    /// 推理档位（low/medium/high/xhigh/max）；空 = 跟随 CLI 自身配置
+    #[serde(default)]
+    effort: String,
 }
 
 /// 结构化生成（动态归纳用）：让 CLI 用 Read 工具看本地截图，产出符合 schema 的 JSON。
@@ -188,6 +191,9 @@ pub struct CliJsonArgs {
     images: Vec<String>,
     /// 轮次上限：每张图一次 Read 工具轮次，要给够
     max_turns: u32,
+    /// 推理档位；空 = 由调用方决定默认值
+    #[serde(default)]
+    effort: String,
 }
 
 
@@ -224,7 +230,7 @@ fn unsupported_effort_fallback(err: &str) -> Option<String> {
 ///   `--include-partial-messages` 才有真 token 增量；stream-json 必须配 `--verbose`。
 /// - codex：`exec -` 强制整个 stdin 当 prompt（绕开 ARG_MAX）；`--sandbox read-only`
 ///   是 exec 默认值但显式写出；`--ephemeral` 不落 session 文件（隐私敏感应用必选）。
-fn build_args(kind: &str, model: &Option<String>, minimal: bool) -> Vec<String> {
+fn build_args(kind: &str, model: &Option<String>, effort: &str, minimal: bool) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     let model = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
     if kind == "claude" {
@@ -242,12 +248,18 @@ fn build_args(kind: &str, model: &Option<String>, minimal: bool) -> Vec<String> 
         if let Some(m) = model {
             args.extend(["--model".into(), m.into()]);
         }
+        if !effort.is_empty() {
+            args.extend(["--effort".into(), effort.into()]);
+        }
     } else {
         args.push("exec".into());
         args.push("--json".into());
+        // 指定模型时必须显式给档位（用户 config 里的档位常与所选模型不兼容）
         if let Some(m) = model {
             args.extend(["--model".into(), m.into()]);
-            args.extend(codex_effort_args(true, "medium"));
+            args.extend(codex_effort_args(true, if effort.is_empty() { "medium" } else { effort }));
+        } else if !effort.is_empty() {
+            args.extend(codex_effort_args(true, effort));
         }
         if !minimal {
             args.extend(["--sandbox".into(), "read-only".into()]);
@@ -366,7 +378,7 @@ impl LineParser {
 ///   （claude 退出前最多排水 30 秒，提前 kill 会截断尾部）。
 fn spawn_cli(args: &CliRunArgs, minimal: bool, path_env: Option<&str>) -> std::io::Result<Child> {
     let mut cmd = Command::new(&args.path);
-    cmd.args(build_args(&args.kind, &args.model, minimal))
+    cmd.args(build_args(&args.kind, &args.model, &args.effort, minimal))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -525,6 +537,9 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
     if let Some(m) = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         cmd.args(["--model", m]);
     }
+    if !args.effort.is_empty() {
+        cmd.args(["--effort", &args.effort]);
+    }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(p) = login_shell_path() {
         cmd.env("PATH", p);
@@ -588,11 +603,12 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
 /// Codex 的结构化生成：`codex exec -i <图> ... -` 直接附图（实测支持多图），
 /// 没有 --json-schema，改用提示词约定 JSON，再从答复里抠出 JSON 块。
 fn run_codex_json(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<String, String> {
-    match run_codex_once(&args, &on_event, "medium") {
+    let want = if args.effort.is_empty() { "medium" } else { args.effort.as_str() };
+    match run_codex_once(&args, &on_event, want) {
         Err(e) => {
             // 推理档位不被该模型支持时，按报错里列出的受支持值重试一次
             if let Some(effort) = unsupported_effort_fallback(&e) {
-                if effort != "medium" {
+                if effort != want {
                     return run_codex_once(&args, &on_event, &effort);
                 }
             }
@@ -901,18 +917,19 @@ mod tests {
 
     #[test]
     fn builds_text_only_args() {
-        let claude = build_args("claude", &Some("sonnet".into()), false);
+        let claude = build_args("claude", &Some("sonnet".into()), "high", false);
         assert!(claude.contains(&"-p".to_string()));
         assert!(claude.contains(&"stream-json".to_string()));
         assert!(claude.contains(&"--verbose".to_string()));
         assert!(claude.contains(&"--tools".to_string())); // 禁用全部内建工具
         assert!(claude.contains(&"sonnet".to_string()));
+        assert!(claude.contains(&"--effort".to_string()) && claude.contains(&"high".to_string()));
         // 回退集不带隔离旗标，但保留基本输出格式
-        let minimal = build_args("claude", &None, true);
+        let minimal = build_args("claude", &None, "", true);
         assert!(minimal.contains(&"stream-json".to_string()));
         assert!(!minimal.contains(&"--tools".to_string()));
 
-        let codex = build_args("codex", &None, false);
+        let codex = build_args("codex", &None, "", false);
         assert_eq!(codex[0], "exec");
         assert!(codex.contains(&"read-only".to_string()));
         assert!(codex.contains(&"--ephemeral".to_string()));

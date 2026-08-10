@@ -155,7 +155,14 @@ export function buildCliModel(
         };
 
         invoke("cli_run", {
-          args: { kind, path: binPath, prompt: fullPrompt, model: modelId || null, requestId },
+          args: {
+            kind,
+            path: binPath,
+            prompt: fullPrompt,
+            model: modelId || null,
+            requestId,
+            effort: entry.effort ?? "",
+          },
           onEvent: channel,
         }).catch((e) => {
           push?.({ type: "error", error: new Error(String(e)) });

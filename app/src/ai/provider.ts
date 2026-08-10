@@ -19,7 +19,19 @@ export type ProviderEntry = {
   provider: string;
   apiKey: string;
   baseUrl: string;
+  /** 本地 CLI 的推理档位（low/medium/high/xhigh/max）；空 = 跟随 CLI 自身配置 */
+  effort?: string;
 };
+
+/** CLI 推理档位选项（claude --effort / codex model_reasoning_effort 共用） */
+export const EFFORT_OPTIONS = [
+  { value: "", label: "跟随 CLI 配置" },
+  { value: "low", label: "低（最快）" },
+  { value: "medium", label: "中（推荐）" },
+  { value: "high", label: "高" },
+  { value: "xhigh", label: "超高" },
+  { value: "max", label: "最高（部分模型不支持）" },
+];
 
 /** 某个用途绑定的提供商与模型（对齐安卓 ai_contexts；key: "chat" | "segments"） */
 export type ContextSel = { providerId: string; model: string };

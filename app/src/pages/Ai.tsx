@@ -17,6 +17,7 @@ import { fetchModels, sortModels } from "../ai/models";
 import { Combo, Select } from "../ui/Select";
 import { detectCliAgents, verifyCliAgent, type CliAgentInfo } from "../ai/cliModel";
 import {
+  EFFORT_OPTIONS,
   PROVIDER_PRESETS,
   emptySettings,
   entryReady,
@@ -192,6 +193,14 @@ function ProviderForm({
               测试
             </button>
             {cliErr && <div className={cliErr.startsWith("✓") ? "ai-cli-ok" : "ai-fetch-err"}>{cliErr}</div>}
+            <label style={{ gridColumn: "1 / -1", display: "grid", gridTemplateColumns: "110px 1fr", gap: 12, alignItems: "center" }}>
+              <span>推理档位</span>
+              <Select
+                value={draft.effort ?? ""}
+                onChange={(v) => set({ effort: v })}
+                options={EFFORT_OPTIONS}
+              />
+            </label>
             <div className="ai-cli-note">
               无需 API Key——复用该 CLI 自己的登录（首次请先在终端运行一次
               {draft.provider === "claude-cli" ? " claude " : " codex login "}
