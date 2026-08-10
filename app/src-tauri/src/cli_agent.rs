@@ -190,6 +190,31 @@ pub struct CliJsonArgs {
     max_turns: u32,
 }
 
+
+/// 指定模型时同时覆盖推理档位。
+/// 用户 config.toml 里的 model_reasoning_effort 是给他的默认模型配的
+/// （实测 "max"），我们换模型后继续继承它会被服务端拒（400 unsupported_value）。
+fn codex_effort_args(model_override: bool, effort: &str) -> Vec<String> {
+    if !model_override {
+        return Vec::new();
+    }
+    vec!["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]
+}
+
+/// 从错误文本里判断是不是推理档位不被支持，并挑一个它列出的受支持值。
+fn unsupported_effort_fallback(err: &str) -> Option<String> {
+    if !err.contains("reasoning.effort") && !err.contains("model_reasoning_effort") {
+        return None;
+    }
+    // 报错会列出 Supported values: 'none', 'low', 'medium', 'high', 'xhigh'
+    for candidate in ["high", "medium", "low"] {
+        if err.contains(&format!("'{candidate}'")) {
+            return Some(candidate.to_string());
+        }
+    }
+    Some("medium".into())
+}
+
 /// 构造只做文本生成的参数。
 /// `minimal=true` 是回退集：某些 CLI 版本不认识隔离类旗标时用它重试一次。
 ///
@@ -222,6 +247,7 @@ fn build_args(kind: &str, model: &Option<String>, minimal: bool) -> Vec<String> 
         args.push("--json".into());
         if let Some(m) = model {
             args.extend(["--model".into(), m.into()]);
+            args.extend(codex_effort_args(true, "medium"));
         }
         if !minimal {
             args.extend(["--sandbox".into(), "read-only".into()]);
@@ -562,6 +588,25 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
 /// Codex 的结构化生成：`codex exec -i <图> ... -` 直接附图（实测支持多图），
 /// 没有 --json-schema，改用提示词约定 JSON，再从答复里抠出 JSON 块。
 fn run_codex_json(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<String, String> {
+    match run_codex_once(&args, &on_event, "medium") {
+        Err(e) => {
+            // 推理档位不被该模型支持时，按报错里列出的受支持值重试一次
+            if let Some(effort) = unsupported_effort_fallback(&e) {
+                if effort != "medium" {
+                    return run_codex_once(&args, &on_event, &effort);
+                }
+            }
+            Err(e)
+        }
+        ok => ok,
+    }
+}
+
+fn run_codex_once(
+    args: &CliJsonArgs,
+    on_event: &Channel<CliEvent>,
+    effort: &str,
+) -> Result<String, String> {
     let mut cmd = Command::new(&args.path);
     cmd.arg("exec")
         .arg("--json")
@@ -569,9 +614,12 @@ fn run_codex_json(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<Stri
         .arg("--skip-git-repo-check")
         .arg("--ephemeral")
         .args(["--color", "never"]);
-    if let Some(m) = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        cmd.args(["--model", m]);
+    let has_model = args.model.as_deref().map(str::trim).is_some_and(|m| !m.is_empty());
+    if has_model {
+        cmd.args(["--model", args.model.as_deref().unwrap().trim()]);
     }
+    // 无论是否指定模型都显式给档位：用户 config 里的 max 常与所选模型不兼容
+    cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
     for img in &args.images {
         cmd.args(["-i", img]);
     }
