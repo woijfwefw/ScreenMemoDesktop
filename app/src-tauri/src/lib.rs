@@ -1030,6 +1030,193 @@ fn mark_segment_failed(segment_id: i64, error: String) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------- 应用维度：统计 / 按应用设置 / 截图质量（对齐安卓端模型） ----------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppStat {
+    app_id: String,
+    count: i64,
+    total_size: i64,
+    last_captured_at: i64,
+}
+
+/// 各应用的聚合统计（帧数/占用/最近一帧），驱动应用列表页。
+#[tauri::command]
+fn app_stats() -> Result<Vec<AppStat>, String> {
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT coalesce(app_id, ''), count(*), coalesce(sum(file_size),0), coalesce(max(captured_at),0)
+             FROM screenshots GROUP BY app_id ORDER BY max(captured_at) DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(AppStat {
+                app_id: r.get(0)?,
+                count: r.get(1)?,
+                total_size: r.get(2)?,
+                last_captured_at: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+/// 某应用有记录的日期清单（本地时区）。
+#[tauri::command]
+fn app_days(app_id: String) -> Result<Vec<DayStat>, String> {
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT date(captured_at/1000, 'unixepoch', 'localtime') AS day, count(*)
+             FROM screenshots WHERE app_id = ?1 GROUP BY day ORDER BY day DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([app_id], |r| Ok(DayStat { day: r.get(0)?, count: r.get(1)? }))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+/// 删除某应用的全部截图（文件 + 记录 + 采样引用）。返回删除的帧数。
+#[tauri::command]
+fn delete_app_frames(app_id: String) -> Result<i64, String> {
+    let dir = data_dir()?;
+    let conn = open_db()?;
+    let files: Vec<(i64, String)> = conn
+        .prepare("SELECT id, file_path FROM screenshots WHERE app_id = ?1")
+        .map_err(|e| e.to_string())?
+        .query_map([&app_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    for (id, rel) in &files {
+        let _ = std::fs::remove_file(dir.join(rel));
+        conn.execute("DELETE FROM segment_samples WHERE screenshot_id = ?1", [id])
+            .map_err(|e| e.to_string())?;
+    }
+    let n = conn
+        .execute("DELETE FROM screenshots WHERE app_id = ?1", [&app_id])
+        .map_err(|e| e.to_string())?;
+    Ok(n as i64)
+}
+
+/// 全局截图质量设置（与引擎共享 config.json，热生效）。
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+struct QualitySettings {
+    image_format: Option<String>,
+    image_quality: Option<u32>,
+    use_target_size: Option<bool>,
+    target_size_kb: Option<u32>,
+}
+
+#[tauri::command]
+fn quality_settings() -> QualitySettings {
+    let m = read_config_map();
+    QualitySettings {
+        image_format: m.get("image_format").and_then(|v| v.as_str()).map(String::from),
+        image_quality: m.get("image_quality").and_then(|v| v.as_u64()).map(|v| v as u32),
+        use_target_size: m.get("use_target_size").and_then(|v| v.as_bool()),
+        target_size_kb: m.get("target_size_kb").and_then(|v| v.as_u64()).map(|v| v as u32),
+    }
+}
+
+#[tauri::command]
+fn save_quality_settings(settings: QualitySettings) -> Result<(), String> {
+    let mut m = read_config_map();
+    match settings.image_format {
+        Some(f) => { m.insert("image_format".into(), f.into()); }
+        None => { m.remove("image_format"); }
+    }
+    match settings.image_quality {
+        Some(q) => { m.insert("image_quality".into(), q.clamp(1, 100).into()); }
+        None => { m.remove("image_quality"); }
+    }
+    match settings.use_target_size {
+        Some(t) => { m.insert("use_target_size".into(), t.into()); }
+        None => { m.remove("use_target_size"); }
+    }
+    match settings.target_size_kb {
+        Some(kb) => { m.insert("target_size_kb".into(), kb.max(50).into()); }
+        None => { m.remove("target_size_kb"); }
+    }
+    write_config_map(m)
+}
+
+/// 单应用自定义（use_custom 总闸 + 逐字段回退，语义对齐安卓端）。
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AppSettings {
+    use_custom: bool,
+    capture_interval_ms: Option<u64>,
+    image_format: Option<String>,
+    use_target_size: Option<bool>,
+    target_size_kb: Option<u32>,
+}
+
+fn app_settings_from_json(v: &serde_json::Value) -> AppSettings {
+    AppSettings {
+        use_custom: v.get("use_custom").and_then(|x| x.as_bool()).unwrap_or(false),
+        capture_interval_ms: v.get("capture_interval_ms").and_then(|x| x.as_u64()),
+        image_format: v.get("image_format").and_then(|x| x.as_str()).map(String::from),
+        use_target_size: v.get("use_target_size").and_then(|x| x.as_bool()),
+        target_size_kb: v.get("target_size_kb").and_then(|x| x.as_u64()).map(|x| x as u32),
+    }
+}
+
+/// 全部应用的自定义设置（应用列表页画「已自定义」徽章）。
+#[tauri::command]
+fn list_app_settings() -> std::collections::HashMap<String, AppSettings> {
+    read_config_map()
+        .get("apps")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.clone(), app_settings_from_json(v)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_app_settings(app_id: String, settings: AppSettings) -> Result<(), String> {
+    let mut m = read_config_map();
+    let apps = m
+        .entry("apps")
+        .or_insert_with(|| serde_json::json!({}));
+    let obj = apps.as_object_mut().ok_or("config.json apps 字段损坏")?;
+    // 存 snake_case（引擎 serde 的字段名），逐字段：None 即删除（回退全局）
+    let mut entry = serde_json::Map::new();
+    entry.insert("use_custom".into(), settings.use_custom.into());
+    if let Some(v) = settings.capture_interval_ms {
+        entry.insert("capture_interval_ms".into(), v.clamp(1000, 60_000).into());
+    }
+    if let Some(v) = settings.image_format {
+        entry.insert("image_format".into(), v.into());
+    }
+    if let Some(v) = settings.use_target_size {
+        entry.insert("use_target_size".into(), v.into());
+    }
+    if let Some(v) = settings.target_size_kb {
+        entry.insert("target_size_kb".into(), v.max(50).into());
+    }
+    // 完全默认且未启用自定义 → 干脆移除该条目，保持配置文件干净
+    if !settings.use_custom && entry.len() == 1 {
+        obj.remove(&app_id);
+    } else {
+        obj.insert(app_id, serde_json::Value::Object(entry));
+    }
+    write_config_map(m)
+}
+
 // ---------------- 收藏（星标 + 备注，备注纳入全文检索） ----------------
 
 #[tauri::command]
@@ -1106,7 +1293,14 @@ pub fn run() {
             day_segments,
             save_segment_result,
             mark_segment_failed,
-            ocr_status
+            ocr_status,
+            app_stats,
+            app_days,
+            delete_app_frames,
+            quality_settings,
+            save_quality_settings,
+            list_app_settings,
+            save_app_settings
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

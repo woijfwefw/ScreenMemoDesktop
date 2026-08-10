@@ -28,7 +28,7 @@ impl Store {
         })
     }
 
-    /// 保存一帧：JPEG 落盘 + 入库。返回 Some(row_id)；内容重复返回 None。
+    /// 保存一帧：按编码设置落盘 + 入库。返回 Some(row_id)；内容重复返回 None。
     pub fn save_frame(
         &self,
         img: &RgbaImage,
@@ -36,13 +36,10 @@ impl Store {
         app_id: Option<&str>,
         window_title: Option<&str>,
         ocr_text: Option<&str>,
+        encode: &crate::config::EffectiveEncode,
     ) -> Result<Option<i64>> {
-        // RGBA -> RGB -> JPEG(82)
         let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-        let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut Cursor::new(&mut bytes), 82)
-            .encode_image(&rgb)
-            .context("JPEG 编码失败")?;
+        let (bytes, ext) = encode_frame(&rgb, encode)?;
 
         let digest = Sha256::digest(&bytes);
         let content_hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -66,7 +63,7 @@ impl Store {
             .single()
             .context("非法时间戳")?;
         let rel = format!(
-            "screenshots/{}/{}_{}.jpg",
+            "screenshots/{}/{}_{}.{ext}",
             dt.format("%Y/%m/%d"),
             dt.format("%H%M%S_%3f"),
             &content_hash[..8]
@@ -79,9 +76,9 @@ impl Store {
 
         self.conn.execute(
             "INSERT INTO screenshots
-               (device_id, captured_at, file_path, content_hash, app_id, window_title, ocr_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![self.device_id, captured_at_ms, rel, content_hash, app_id, window_title, ocr_text],
+               (device_id, captured_at, file_path, content_hash, app_id, window_title, ocr_text, file_size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![self.device_id, captured_at_ms, rel, content_hash, app_id, window_title, ocr_text, bytes.len() as i64],
         )?;
         Ok(Some(self.conn.last_insert_rowid()))
     }
@@ -160,6 +157,86 @@ impl Store {
             params![query],
             |r| r.get(0),
         )?)
+    }
+}
+
+/// 按编码设置产出字节流与扩展名。
+/// 开启目标大小时强制走 JPEG（与安卓端"目标大小强制有损格式"同语义——PNG 无质量参数）。
+fn encode_frame(
+    rgb: &image::RgbImage,
+    encode: &crate::config::EffectiveEncode,
+) -> Result<(Vec<u8>, &'static str)> {
+    use crate::config::ImageFormat;
+    if encode.use_target_size {
+        let bytes = compress_to_target(rgb, encode.target_size_kb as usize * 1024)?;
+        return Ok((bytes, "jpg"));
+    }
+    match encode.format {
+        ImageFormat::Png => {
+            let mut bytes = Vec::new();
+            rgb.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .context("PNG 编码失败")?;
+            Ok((bytes, "png"))
+        }
+        ImageFormat::Jpeg => Ok((encode_jpeg(rgb, encode.quality)?, "jpg")),
+    }
+}
+
+fn encode_jpeg(rgb: &image::RgbImage, quality: u8) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut Cursor::new(&mut bytes), quality)
+        .encode_image(rgb)
+        .context("JPEG 编码失败")?;
+    Ok(bytes)
+}
+
+/// 目标大小压缩：质量二分（对齐安卓端 compressToTargetSize——12 轮，
+/// 记录「不超标里最大的」与「超标里最小的」，优先返回前者）。
+fn compress_to_target(rgb: &image::RgbImage, target_bytes: usize) -> Result<Vec<u8>> {
+    let (mut lo, mut hi) = (1u8, 100u8);
+    let mut best_under: Option<Vec<u8>> = None;
+    let mut best_over: Option<Vec<u8>> = None;
+    for _ in 0..12 {
+        if lo > hi {
+            break;
+        }
+        let q = lo + (hi - lo) / 2;
+        let bytes = encode_jpeg(rgb, q)?;
+        if bytes.len() <= target_bytes {
+            best_under = Some(bytes);
+            lo = q + 1; // 还能再提质量
+        } else {
+            best_over = Some(bytes);
+            hi = q.saturating_sub(1);
+        }
+        if hi == 0 {
+            break;
+        }
+    }
+    best_under
+        .or(best_over)
+        .context("目标大小压缩失败（未产出任何编码结果）")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_size_compression_stays_under_target() -> Result<()> {
+        // 带噪声的渐变图（纯色图任何质量都极小，测不出二分）
+        let img = image::RgbImage::from_fn(1280, 800, |x, y| {
+            let n = ((x * 31 + y * 17) % 255) as u8;
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, n])
+        });
+        let target = 60 * 1024;
+        let bytes = compress_to_target(&img, target)?;
+        assert!(bytes.len() <= target, "压缩结果 {} 超过目标 {target}", bytes.len());
+        // 目标大到质量 100 也达标时，应直接给最高质量
+        let q100 = encode_jpeg(&img, 100)?;
+        let roomy = compress_to_target(&img, q100.len() + 1024)?;
+        assert_eq!(roomy.len(), q100.len());
+        Ok(())
     }
 }
 

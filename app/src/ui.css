@@ -1651,3 +1651,71 @@ body.ob-noselect, body.ob-noselect * {
   justify-content: center;
 }
 .ai-eye:hover { background: var(--bg-raised); color: var(--text-primary); }
+
+/* ---------------- 应用页（列表 + 单应用图库 + 按应用设置） ---------------- */
+
+.ap-page { max-width: 900px; margin: 0 auto; padding: 4px 0 30px; }
+.ap-list { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.ap-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  font: inherit;
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.12s ease, transform 0.12s ease;
+}
+.ap-row:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+.ap-row-icon { width: 36px; height: 36px; font-size: 15px; position: relative; }
+.ap-row-icon img { width: 100%; height: 100%; }
+.ap-badge {
+  position: absolute;
+  right: -3px;
+  top: -3px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent-fill);
+  border: 2px solid var(--bg-surface);
+}
+.ap-row-main { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ap-row-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.ap-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0 16px;
+  position: sticky;
+  top: 0;
+  background: var(--bg-canvas);
+  z-index: 5;
+}
+.ap-head-icon { width: 42px; height: 42px; font-size: 18px; }
+.ap-head-icon img { width: 100%; height: 100%; }
+.ap-head-main { flex: 1; min-width: 0; }
+.ap-head-name { font-family: var(--font-display); font-weight: 600; font-size: 17px; }
+
+.ap-panel { margin-bottom: 18px; }
+.ap-panel-body { transition: opacity 0.15s ease; }
+.ap-panel-body.off { opacity: 0.5; pointer-events: none; }
+.ap-kb {
+  width: 90px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 10px;
+  text-align: right;
+}
+.ap-kb:focus { outline: none; border-color: var(--accent-fill); }
+.ap-danger { border-top: 1px dashed var(--border); margin-top: 6px; padding-top: 12px; }
+.ap-btn-danger { color: #c0392b; border-color: color-mix(in srgb, #c0392b 40%, transparent); }
+.ap-btn-danger:hover { background: color-mix(in srgb, #c0392b 8%, transparent); }

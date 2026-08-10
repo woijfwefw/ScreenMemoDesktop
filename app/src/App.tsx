@@ -3,6 +3,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import Onboarding from "./onboarding/Onboarding";
 import Settings, { type EngineStatus, type EngineSettings } from "./pages/Settings";
 import Favorites from "./pages/Favorites";
+import Apps from "./pages/Apps";
 import Ai from "./pages/Ai";
 import Dynamics from "./pages/Dynamics";
 import type { AppInfo, FrameRow, HomeStats } from "./types";
@@ -10,7 +11,7 @@ import { useIncrementalGrid } from "./hooks";
 import logoUrl from "./assets/logo.png";
 
 const ONBOARD_KEY = "sm_onboarded";
-type Page = "timeline" | "favorites" | "dynamics" | "ai" | "storage" | "import" | "settings";
+type Page = "timeline" | "apps" | "favorites" | "dynamics" | "ai" | "storage" | "import" | "settings";
 
 const fmtTime = (ms: number) =>
   new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
@@ -37,6 +38,7 @@ const NavIcon = ({ d }: { d: string }) => (
 );
 const ICONS: Record<Page, string> = {
   timeline: "M3 5h18M3 12h18M3 19h18M7 2v6M7 9v6M7 16v6", // 时间刻度
+  apps: "M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z",
   favorites: "M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.8 6.6 19.6l1.1-6L3.2 9.4l6.1-.8L12 3z",
   dynamics: "M13 3L4 14h6l-1 7 9-11h-6l1-7z",
   ai: "M8 9h8M8 13h5M21 12a8 8 0 1 1-3.2-6.4L21 4v8z",
@@ -50,6 +52,7 @@ const NAV_SECTIONS: { title: string; items: { key: Page; label: string; soon?: b
     title: "记忆",
     items: [
       { key: "timeline", label: "时间线" },
+      { key: "apps", label: "应用" },
       { key: "favorites", label: "收藏" },
       { key: "dynamics", label: "动态" },
       { key: "ai", label: "AI 助手" },
@@ -708,6 +711,12 @@ function MainApp() {
                 已显示 {gridCount} / {shown.length} 帧，继续滚动加载…
               </div>
             )}
+          </main>
+        )}
+
+        {page === "apps" && (
+          <main className="hm-canvas">
+            <Apps appName={appName} icons={icons} requestIcons={requestIcons} onOpenFrame={setViewer} />
           </main>
         )}
 

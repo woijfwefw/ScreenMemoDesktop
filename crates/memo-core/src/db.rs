@@ -19,7 +19,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -57,7 +57,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             ocr_text     TEXT,
             starred      INTEGER NOT NULL DEFAULT 0,
             note         TEXT,
-            ocr_engine   TEXT
+            ocr_engine   TEXT,
+            file_size    INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_screenshots_time
             ON screenshots(device_id, captured_at);
@@ -89,6 +90,35 @@ fn migrate(conn: &Connection) -> Result<()> {
             "UPDATE screenshots SET ocr_engine = 'vision' WHERE ocr_text IS NOT NULL",
             [],
         )?;
+    }
+
+    // v6：file_size 列（按应用聚合统计用；对齐安卓端 app_stats 的 total_size）。
+    // 旧帧从磁盘补一次真实大小（file_path 相对库文件所在目录）。
+    let has_file_size: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('screenshots') WHERE name = 'file_size'")?
+        .exists([])?;
+    if !has_file_size {
+        conn.execute(
+            "ALTER TABLE screenshots ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        let base = conn
+            .path()
+            .and_then(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf()));
+        if let Some(base) = base {
+            let rows: Vec<(i64, String)> = conn
+                .prepare("SELECT id, file_path FROM screenshots")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (id, rel) in rows {
+                if let Ok(meta) = std::fs::metadata(base.join(&rel)) {
+                    conn.execute(
+                        "UPDATE screenshots SET file_size = ?2 WHERE id = ?1",
+                        rusqlite::params![id, meta.len() as i64],
+                    )?;
+                }
+            }
+        }
     }
     conn.execute_batch(
         r#"

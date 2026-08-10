@@ -5,6 +5,12 @@ export type EngineStatus = { running: boolean; pid: number | null; lastHeartbeat
 export type EngineSettings = { captureIntervalMs: number; phashThreshold: number; autoStart: boolean };
 type AppInfo = { id: string; name: string; path?: string | null };
 type OcrStatus = { backend: string; ready: boolean; pendingReocr: number };
+type QualitySettings = {
+  imageFormat?: string | null;
+  imageQuality?: number | null;
+  useTargetSize?: boolean | null;
+  targetSizeKb?: number | null;
+};
 
 const INTERVALS = [1000, 2000, 3000, 5000, 10000, 15000, 30000, 60000];
 const DEDUPE = [
@@ -33,6 +39,16 @@ export default function Settings({
   const [error, setError] = useState<string | null>(null);
   const [perm, setPerm] = useState<boolean | null>(null);
   const [ocr, setOcr] = useState<OcrStatus | null>(null);
+  const [quality, setQuality] = useState<QualitySettings | null>(null);
+
+  useEffect(() => {
+    invoke<QualitySettings>("quality_settings").then(setQuality).catch(() => setQuality({}));
+  }, []);
+  const saveQuality = (patch: Partial<QualitySettings>) => {
+    const next = { ...(quality ?? {}), ...patch };
+    setQuality(next);
+    invoke("save_quality_settings", { settings: next }).catch(() => {});
+  };
 
   // OCR 引擎状态（PP-OCRv5 就绪进度 + 旧帧重识别余量）
   useEffect(() => {
@@ -207,6 +223,82 @@ export default function Settings({
             ))}
           </select>
         </div>
+      </section>
+
+      <section className="card st-card">
+        <div className="st-card-head">截图质量</div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">目标大小</div>
+            <div className="st-row-desc">
+              {quality?.useTargetSize
+                ? "已开启：每帧自动压到目标大小以内（质量二分，强制 JPEG）"
+                : "限制每帧文件大小，长期录制最省磁盘；改动即时生效"}
+            </div>
+          </div>
+          <label className="sw">
+            <input
+              type="checkbox"
+              checked={quality?.useTargetSize ?? false}
+              onChange={(e) => saveQuality({ useTargetSize: e.target.checked })}
+            />
+            <i />
+          </label>
+        </div>
+        {quality?.useTargetSize && (
+          <div className="st-row">
+            <div className="st-row-main">
+              <div className="st-row-title">目标大小（KB）</div>
+              <div className="st-row-desc">最低 50 KB；应用可在「应用」页单独覆盖</div>
+            </div>
+            <input
+              className="ap-kb"
+              type="number"
+              min={50}
+              defaultValue={quality.targetSizeKb ?? 200}
+              onBlur={(e) => {
+                const kb = Math.max(50, Number(e.target.value) || 200);
+                e.target.value = String(kb);
+                saveQuality({ targetSizeKb: kb });
+              }}
+            />
+          </div>
+        )}
+        {!quality?.useTargetSize && (
+          <div className="st-row">
+            <div className="st-row-main">
+              <div className="st-row-title">图片格式</div>
+              <div className="st-row-desc">JPEG（推荐）体积小；PNG 无损但占用大</div>
+            </div>
+            <select
+              className="st-select"
+              value={quality?.imageFormat ?? "jpeg"}
+              onChange={(e) => saveQuality({ imageFormat: e.target.value })}
+            >
+              <option value="jpeg">JPEG</option>
+              <option value="png">PNG（无损）</option>
+            </select>
+          </div>
+        )}
+        {!quality?.useTargetSize && (quality?.imageFormat ?? "jpeg") === "jpeg" && (
+          <div className="st-row">
+            <div className="st-row-main">
+              <div className="st-row-title">JPEG 质量</div>
+              <div className="st-row-desc">默认 82：清晰度与体积的平衡点</div>
+            </div>
+            <select
+              className="st-select"
+              value={quality?.imageQuality ?? 82}
+              onChange={(e) => saveQuality({ imageQuality: Number(e.target.value) })}
+            >
+              {[60, 70, 82, 90, 100].map((q) => (
+                <option key={q} value={q}>
+                  {q}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </section>
 
       <section className="card st-card">

@@ -153,6 +153,8 @@ async fn main() -> Result<()> {
     info!(interval_ms = cur_interval_ms, "开始采集：定时截屏 → 去重 → OCR → 入库");
 
     let mut saved: u64 = 0;
+    // 按应用自定义间隔的最近落盘时间（内存态即可，重启后首帧不受限）
+    let mut last_per_app: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(cur_interval_ms));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let shutdown = shutdown_signal();
@@ -174,7 +176,7 @@ async fn main() -> Result<()> {
                 // 心跳先于采集：被排除应用在前台、画面无变化时也能证明引擎活着
                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
                 let _ = std::fs::write(&heartbeat_path, now_ms.to_string());
-                match capture_once(&store, &mut deduper, &rules) {
+                match capture_once(&store, &mut deduper, &rules, &mut last_per_app) {
                     Ok(Some(id)) => {
                         saved += 1;
                         // PP 就绪后新帧交给 OCR 工作线程（它按新→旧优先处理）；
@@ -271,11 +273,26 @@ fn capture_once(
     store: &store::Store,
     deduper: &mut dedupe::FrameDeduper,
     rules: &config::CaptureRules,
+    last_per_app: &mut std::collections::HashMap<String, i64>,
 ) -> Result<Option<i64>> {
     // 隐私拦截在最前：被排除的应用在前台时，根本不截屏
     let app_id = frontmost::frontmost_app();
     if rules.is_excluded(app_id.as_deref()) {
         return Ok(None);
+    }
+
+    let captured_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+
+    // 按应用自定义间隔：该应用距上一次落盘不足间隔时跳过（全局节拍不受影响）
+    if let (Some(app), Some(interval)) = (app_id.as_deref(), rules.app_interval_ms(app_id.as_deref())) {
+        if let Some(last) = last_per_app.get(app) {
+            if captured_at_ms - last < interval as i64 {
+                return Ok(None);
+            }
+        }
     }
 
     let monitors = xcap::Monitor::all().context("枚举显示器失败（macOS 需要屏幕录制权限）")?;
@@ -292,13 +309,14 @@ fn capture_once(
         return Ok(None);
     }
 
-    let captured_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-
-    // 先落盘（OCR 由调用方补写，避免阻塞采集判定；后续演进为独立队列）
-    store.save_frame(&img, captured_at_ms, app_id.as_deref(), None, None)
+    let encode = rules.encode_for(app_id.as_deref());
+    let saved = store.save_frame(&img, captured_at_ms, app_id.as_deref(), None, None, &encode)?;
+    if saved.is_some() {
+        if let Some(app) = app_id {
+            last_per_app.insert(app, captured_at_ms);
+        }
+    }
+    Ok(saved)
 }
 
 fn data_dir() -> Result<std::path::PathBuf> {
