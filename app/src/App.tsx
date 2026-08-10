@@ -859,11 +859,7 @@ function MainApp() {
       <footer className="shell-footer">
         <span style={{ color: recording ? "var(--success)" : "var(--text-muted)" }}>●</span>
         <span>
-          {recording
-            ? `引擎运行中${engine?.pid ? ` · ${engine.pid}` : ""}`
-            : hbStale
-              ? "引擎无响应（心跳超时）"
-              : "引擎未运行"}
+          {recording ? t("引擎运行中") : hbStale ? t("引擎无响应（心跳超时）") : t("引擎未运行")}
         </span>
         <span className="hm-sub" style={{ marginLeft: 8 }}>
           共 {stats?.totalCount ?? 0} 帧

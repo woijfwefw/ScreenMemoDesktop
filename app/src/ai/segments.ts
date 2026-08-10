@@ -131,6 +131,41 @@ export async function autoRunDay(
   }
 }
 
+/**
+ * 补全全部：对每个有截图的日期规划窗口并归纳 pending（对齐安卓端
+ * backfillToLatest / 自动修复缺失动态）。逐天顺序执行，可通过返回值观察进度。
+ */
+export async function backfillAllDays(
+  appName: (id: string | null) => string,
+  onProgress?: (label: string) => void,
+): Promise<void> {
+  if (autoBusy) return;
+  const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
+  if (!settings || !isConfigured(settings)) return;
+  autoBusy = true;
+  try {
+    const stats = await invoke<{ days: { day: string; count: number }[] }>("home_stats");
+    // 旧 → 新逐天补全
+    const days = [...stats.days].sort((a, b) => a.day.localeCompare(b.day));
+    for (let i = 0; i < days.length; i++) {
+      const { day } = days[i];
+      onProgress?.(`${day}（${i + 1}/${days.length} 天）`);
+      await invoke("plan_segments", { day }).catch(() => {});
+      const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
+      for (const seg of rows.filter((s) => s.status === "pending").sort((a, b) => a.startTime - b.startTime)) {
+        try {
+          await runSegment(settings, seg, appName);
+        } catch {
+          /* 已记录失败，跳过继续 */
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  } finally {
+    autoBusy = false;
+  }
+}
+
 /** 跑一个窗口的归纳并落库。抛错前会先 mark_segment_failed。 */
 export async function runSegment(
   settings: AiSettings,

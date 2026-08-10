@@ -1190,7 +1190,7 @@ body.ob-noselect, body.ob-noselect * {
   border-color: var(--border-strong);
   box-shadow: 0 8px 20px rgba(20, 20, 19, 0.10);
 }
-.hm-card img {
+.hm-card > img {
   width: 100%;
   aspect-ratio: 16 / 10;
   object-fit: cover;

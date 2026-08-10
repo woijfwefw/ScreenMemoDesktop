@@ -1129,6 +1129,30 @@ fn save_segment_result(
     Ok(())
 }
 
+/// 重建某天：删除该天全部窗口/采样引用/归纳结果（随后由前端重新规划+归纳）。
+/// 对齐安卓端 DynamicRebuildService 的按天重建语义。
+#[tauri::command]
+fn reset_day_segments(day: String) -> Result<u32, String> {
+    let (day_start, day_end) = local_day_range(&day)?;
+    let conn = open_db()?;
+    let ids: Vec<i64> = conn
+        .prepare("SELECT id FROM segments WHERE start_time >= ?1 AND start_time < ?2")
+        .map_err(|e| e.to_string())?
+        .query_map(rusqlite::params![day_start, day_end], |r| r.get(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    for id in &ids {
+        conn.execute("DELETE FROM segment_samples WHERE segment_id = ?1", [id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM segment_results WHERE segment_id = ?1", [id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM segments WHERE id = ?1", [id])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(ids.len() as u32)
+}
+
 /// 归纳失败标记（保留错误信息供重试展示）。
 #[tauri::command]
 fn mark_segment_failed(segment_id: i64, error: String) -> Result<(), String> {
@@ -1417,7 +1441,8 @@ pub fn run() {
             save_dynamics_settings,
             storage_stats,
             save_ocr_model,
-            ocr_model
+            ocr_model,
+            reset_day_segments
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

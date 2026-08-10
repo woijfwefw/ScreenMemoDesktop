@@ -9,7 +9,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
-import { runSegment, type SegmentRow, type SegmentStructured } from "../ai/segments";
+import { backfillAllDays, isAutoRunning, runSegment, type SegmentRow, type SegmentStructured } from "../ai/segments";
 import { isConfigured, type AiSettings } from "../ai/provider";
 
 const todayStr = () => {
@@ -156,6 +156,11 @@ export default function Dynamics({
     segmentSampleIntervalSec?: number | null;
   }>({});
   const [autoOn, setAutoOn] = useState(() => localStorage.getItem("sm_dyn_auto") !== "0");
+  const [backfilling, setBackfilling] = useState<string | null>(null);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
+
+  // generate 定义在下方，经 ref 引用避免声明顺序问题
+  const generateRef = useRef<((targets: SegmentRow[]) => Promise<void>) | null>(null);
 
   useEffect(() => {
     invoke<typeof dynSettings>("dynamics_settings").then(setDynSettings).catch(() => {});
@@ -181,6 +186,27 @@ export default function Dynamics({
   useEffect(() => {
     setSegments(null);
     void reload(day);
+  }, [day, reload]);
+
+  // 补全全部：逐天规划+归纳缺失窗口（对齐安卓 backfill）
+  const backfill = useCallback(async () => {
+    if (isAutoRunning()) return;
+    setBackfilling("准备中…");
+    try {
+      await backfillAllDays(appName, (label) => setBackfilling(label));
+      await reload(day);
+    } finally {
+      setBackfilling(null);
+    }
+  }, [appName, day, reload]);
+
+  // 重建当天：删除该天窗口与结果 → 重新规划 → 重新归纳（对齐安卓 rebuild）
+  const rebuildDay = useCallback(async () => {
+    setConfirmRebuild(false);
+    await invoke("reset_day_segments", { day }).catch(() => {});
+    const rows = await reload(day);
+    const pending = rows.filter((s) => s.status === "pending");
+    if (pending.length > 0) await generateRef.current?.(pending);
   }, [day, reload]);
 
   const aiReady = settings != null && isConfigured(settings);
@@ -215,6 +241,7 @@ export default function Dynamics({
     },
     [settings, appName, day],
   );
+  generateRef.current = generate;
 
   return (
     <div className="dy-page">
@@ -281,6 +308,36 @@ export default function Dynamics({
           </select>
         </div>
         <span className="dy-flex" />
+        {aiReady && !progress && (
+          <>
+            <button
+              className="hm-pill"
+              disabled={backfilling != null}
+              title="扫描所有日期，规划并归纳缺失的时间窗"
+              onClick={() => void backfill()}
+            >
+              {backfilling ? `补全中 ${backfilling}` : "补全全部"}
+            </button>
+            {confirmRebuild ? (
+              <span style={{ display: "inline-flex", gap: 6 }}>
+                <button className="hm-pill" onClick={() => setConfirmRebuild(false)}>
+                  取消
+                </button>
+                <button className="btn ap-btn-danger" onClick={() => void rebuildDay()}>
+                  确认重建
+                </button>
+              </span>
+            ) : (
+              <button
+                className="hm-pill"
+                title="删除这一天的全部事件卡片并重新归纳（会重新消耗 AI 调用）"
+                onClick={() => setConfirmRebuild(true)}
+              >
+                重建{fmtDayLabel(day)}
+              </button>
+            )}
+          </>
+        )}
         {progress ? (
           <>
             <span className="hm-sub">
