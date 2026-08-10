@@ -20,7 +20,14 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$HOME/Library/Application Support/ScreenMemoDesktop/**",
+          "$APPDATA/ScreenMemoDesktop/**"
+        ]
+      }
     }
   },
   "bundle": {

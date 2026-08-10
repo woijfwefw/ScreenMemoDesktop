@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ScreenMemo 首页布局候选</title>
+<style>
+@import url("https://cdn.jsdelivr.net/npm/misans@4.1.0/lib/Normal/MiSans-Regular.min.css");
+@import url("https://cdn.jsdelivr.net/npm/misans@4.1.0/lib/Normal/MiSans-Demibold.min.css");
+:root {
+  --bg:#FAF9F5; --canvas:#F0EFEA; --surface:#fff; --raised:#E8E6DC;
+  --ink:#141413; --muted:#828179; --muted-strong:#B0AFA6;
+  --border:#E3DED2; --border-strong:#D8D4C9;
+  --accent:#D97757; --accent-soft:#F2E0D7; --accent-deep:#5D372D; --info:#6A9BCC;
+}
+* { box-sizing:border-box; margin:0; }
+body { background:var(--bg); color:var(--ink); padding:26px;
+  font-family:"MiSans",-apple-system,"PingFang SC",sans-serif; }
+h1 { font-size:19px; font-weight:600; margin-bottom:4px; }
+h2 { font-size:16px; font-weight:600; margin:30px 0 4px; }
+.sub { color:var(--muted); font-size:13px; margin-bottom:10px; max-width:88ch; line-height:1.7; }
+.mockwin { background:var(--bg); border:1px solid var(--border-strong); border-radius:14px;
+  overflow:hidden; box-shadow:0 16px 44px rgba(20,20,19,.10); margin-bottom:8px; }
+.titlebar { display:flex; align-items:center; gap:7px; padding:10px 14px; border-bottom:1px solid var(--border); }
+.tl { width:11px; height:11px; border-radius:50%; background:#EC6A5E; }
+.tl.y { background:#F4BF4F; } .tl.g { background:#61C554; }
+.tbname { font-weight:600; font-size:13px; margin-left:8px; }
+.rec { margin-left:auto; font-size:12px; color:var(--accent); }
+.statusbar { display:flex; gap:8px; padding:7px 16px; border-top:1px solid var(--border);
+  font-size:12px; color:var(--muted); align-items:center; }
+.statusbar .dot { color:var(--accent); } .sep { opacity:.5; } .right { margin-left:auto; }
+.kbd { font-size:10.5px; border:1px solid var(--border-strong); border-bottom-width:2px;
+  border-radius:4px; padding:0 5px; color:var(--muted); }
+.a-search { display:flex; align-items:center; gap:9px; width:380px; height:40px; padding:0 14px;
+  border-radius:11px; border:1px solid var(--border-strong); background:var(--surface); color:var(--muted); }
+.a-search.wide { width:460px; }
+.a-search .ph { font-size:13.5px; flex:1; }
+.chip2 { font-size:12px; padding:3px 12px; border-radius:99px; background:var(--raised); color:var(--ink); white-space:nowrap; }
+.chip2.off { background:transparent; color:var(--muted); }
+.chip2.sm { font-size:11px; padding:2px 9px; }
+i { display:block; height:4px; border-radius:2px; background:var(--border-strong); flex:none; }
+i.dim { opacity:.55; } i.ink { background:var(--info); opacity:.5; }
+.fbody { flex:1; min-height:0; display:flex; flex-direction:column; gap:5px; position:relative; }
+.hitchip { position:absolute; left:8px; bottom:6px; font-size:10.5px; padding:1px 7px; border-radius:4px;
+  background:var(--accent-soft); color:var(--accent-deep); font-weight:500; }
+.hitchip.big { font-size:13px; padding:3px 10px; left:14px; bottom:12px; }
+.fmeta { display:flex; justify-content:space-between; font-size:10.5px; color:var(--muted); padding-top:6px; }
+.fapp { font-weight:500; }
+.dim2 { opacity:.6; }
+/* A */
+.a-top { display:flex; align-items:center; justify-content:space-between; padding:14px 22px 10px; gap:16px; }
+.a-date { font-size:13.5px; color:var(--ink); }
+.a-main { padding:0 22px; }
+.a-preview { background:var(--canvas); border-radius:12px; padding:18px; }
+.a-frame { background:var(--surface); border:1px solid var(--border); border-radius:10px; height:300px;
+  padding:22px 26px; display:flex; flex-direction:column; gap:10px; position:relative; }
+.a-frame i { height:7px; border-radius:4px; }
+.a-meta { display:flex; gap:10px; align-items:center; font-size:12.5px; color:var(--muted); padding:12px 4px 2px; }
+.a-actions { margin-left:auto; display:flex; gap:8px; }
+.a-strip { position:relative; padding:16px 22px 6px; }
+.a-frames { display:flex; gap:12px; justify-content:center; }
+.sframe { width:88px; height:58px; background:var(--surface); border:1px solid var(--border); border-radius:8px;
+  padding:8px 10px; display:flex; flex-direction:column; opacity:.8; position:relative; }
+.sframe .stime { position:absolute; bottom:-17px; left:50%; transform:translateX(-50%);
+  font-size:9.5px; color:var(--muted); font-family:ui-monospace,Menlo,monospace; }
+.sframe.now { transform:scale(1.22); opacity:1; border-color:var(--accent); box-shadow:0 6px 16px rgba(217,119,87,.22); z-index:2; }
+.a-playhead { position:absolute; top:8px; bottom:18px; left:50%; width:1.5px; background:var(--accent); }
+.a-playhead::before { content:""; position:absolute; top:-4px; left:50%; transform:translateX(-50%);
+  width:5px; height:5px; border-radius:50%; background:var(--accent); }
+.a-ruler { height:24px; }
+/* B */
+.b-body { display:flex; min-height:560px; }
+.b-side { width:196px; border-right:1px solid var(--border); padding:14px; flex:none; }
+.b-status { font-size:13px; font-weight:500; margin-bottom:14px; line-height:1.5; }
+.b-status .dot { color:var(--accent); }
+.b-sub { font-size:11.5px; color:var(--muted); font-weight:400; }
+.b-sec { font-size:11px; color:var(--muted); margin:14px 0 6px; }
+.b-item { font-size:13px; padding:6px 10px; border-radius:8px; margin-bottom:2px; display:flex; gap:6px; align-items:center; }
+.b-item.on { background:var(--raised); font-weight:500; }
+.b-app { font-size:12.5px; padding:4px 10px; display:flex; gap:8px; align-items:center; color:var(--ink); }
+.b-appdot { width:8px; height:8px; border-radius:3px; background:var(--accent-soft); border:1px solid var(--border-strong); }
+.b-count { margin-left:auto; font-size:11px; color:var(--muted); }
+.b-main { flex:1; display:flex; flex-direction:column; min-width:0; }
+.b-top { display:flex; gap:10px; align-items:center; padding:12px 18px; }
+.b-canvas { flex:1; background:var(--canvas); padding:14px 18px; overflow:hidden; }
+.b-datehead { font-size:13px; font-weight:600; margin:6px 0 10px; display:flex; gap:8px; align-items:baseline; }
+.b-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:12px; margin-bottom:16px; }
+.fcard { background:var(--surface); border:1px solid var(--border); border-radius:9px; height:118px;
+  padding:10px 12px 8px; display:flex; flex-direction:column; }
+/* C */
+.c-body { display:flex; min-height:600px; }
+.c-main { flex:1; padding:18px 26px; min-width:0; }
+.c-datehead { font-size:17px; font-weight:600; margin-bottom:16px; }
+.c-line { position:relative; padding-left:70px; }
+.c-line::before { content:""; position:absolute; left:52px; top:6px; bottom:6px; width:1.5px; background:var(--border-strong); }
+.c-block { position:relative; margin-bottom:18px; }
+.c-time { position:absolute; left:-70px; top:14px; width:44px; text-align:right;
+  font-size:11.5px; color:var(--muted); font-family:ui-monospace,Menlo,monospace; }
+.c-block::before { content:""; position:absolute; left:-21px; top:18px; width:7px; height:7px;
+  border-radius:50%; background:var(--border-strong); }
+.c-card { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
+.c-thumbs { display:flex; gap:10px; margin-bottom:10px; }
+.c-thumb { width:120px; height:72px; background:var(--canvas); border:1px solid var(--border);
+  border-radius:8px; padding:9px 11px; display:flex; flex-direction:column; }
+.c-text { font-size:13.5px; line-height:1.7; margin-bottom:10px; }
+.c-meta { display:flex; gap:6px; align-items:center; }
+.c-nowline { position:relative; display:flex; align-items:center; gap:8px; color:var(--accent); font-size:12px; margin-left:-26px; }
+.c-nowdot { width:7px; height:7px; border-radius:50%; background:var(--accent); }
+.c-side { width:220px; border-left:1px solid var(--border); padding:18px 16px; flex:none; }
+.c-cal { margin-bottom:18px; }
+.c-calhead { font-size:13px; font-weight:600; margin-bottom:10px; }
+.c-calgrid { display:grid; grid-template-columns:repeat(7, 1fr); gap:4px; }
+.c-day { font-size:10.5px; color:var(--muted); text-align:center; padding:4px 0; border-radius:6px; }
+.c-day.has { background:var(--accent-soft); color:var(--accent-deep); }
+.c-day.on { background:var(--accent); color:#fff; font-weight:600; }
+.c-stat { background:var(--canvas); border-radius:10px; padding:12px 14px; margin-bottom:10px; }
+.c-statnum { font-size:19px; font-weight:600; }
+.badge { display:inline-block; font-size:11px; padding:2px 10px; border-radius:99px;
+  background:var(--accent-soft); color:var(--accent-deep); margin-left:8px; vertical-align:3px; }
+</style></head><body>
+<h1>ScreenMemo 首页布局候选</h1>
+<p class="sub">三套方向取自三个标杆产品的验证路线，全部用已定稿的设计语言（Claude 配色 + MiSans + 刻度尺/播放头母题）真实渲染。共同必备元素：全局搜索（⌘K）、录制状态、日期导航、设备来源（本机/手机）、底部状态栏。差异在「内容区把什么当主角」。</p>
+
+<h2>A · 回放沉浸式 <span class="badge">Rewind 路线</span></h2>
+<p class="sub">当前帧是绝对主角（大画面 + OCR 命中直接标在画面上），底部胶片时间线 + 播放头滑洗——引导页母题的自然延续。适合「回到那一刻」的核心体验，但列表检索效率一般。</p>
+
+<div class="mockwin">
+  <div class="titlebar"><span class="tl"></span><span class="tl y"></span><span class="tl g"></span>
+    <span class="tbname">ScreenMemo</span>
+    <span class="rec">● 录制中 · 今日 1,284 帧</span>
+  </div>
+  <div class="a-top">
+    <div class="a-search"><svg width="15" height="15" viewBox="0 0 20 20"><circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M13.5 13.5 L17.5 17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <span class="ph">搜索你的屏幕记忆…</span><span class="kbd">⌘K</span></div>
+    <div class="a-date">‹ &nbsp;8 月 10 日 周一&nbsp; ›</div>
+  </div>
+  <div class="a-main">
+    <div class="a-preview">
+      <div class="a-frame"><i style="width:64%;height:5px;background:var(--muted-strong)"></i><i class="dim" style="width:88%"></i><i class="dim" style="width:76%"></i><i style="width:100%;height:14px;border-radius:4px;opacity:.45"></i><span class="hitchip big">季度预算表</span></div>
+      <div class="a-meta"><span class="fapp">Notion</span><span>14:10:32</span><span class="dim2">·</span><span class="dim2">这台 Mac</span>
+        <span class="a-actions"><span class="chip2">复制文字</span><span class="chip2">收藏 ☆</span><span class="chip2">打开应用</span></span></div>
+    </div>
+  </div>
+  <div class="a-strip">
+    <div class="a-ruler"></div>
+    <div class="a-frames"><div class="sframe"><div class="fbody"><i class="dim" style="width:52%;height:7px;border-radius:5px"></i><i style="width:44%;height:7px;border-radius:5px;align-self:flex-end;background:var(--accent-soft);opacity:1"></i><i class="dim" style="width:38%;height:7px;border-radius:5px"></i></div><span class="stime">14:02</span></div><div class="sframe"><div class="fbody"><i style="width:64%;height:5px;background:var(--muted-strong)"></i><i class="dim" style="width:88%"></i><i class="dim" style="width:76%"></i><i style="width:100%;height:14px;border-radius:4px;opacity:.45"></i></div><span class="stime">14:04</span></div><div class="sframe"><div class="fbody"><span style="flex:1;display:grid;grid-template-columns:1fr 1fr 1fr;grid-template-rows:5px 1fr 1fr;gap:4px"><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span></span></div><span class="stime">14:09</span></div><div class="sframe"><div class="fbody"><i class="dim" style="width:52%;height:7px;border-radius:5px"></i><i style="width:44%;height:7px;border-radius:5px;align-self:flex-end;background:var(--accent-soft);opacity:1"></i><i class="dim" style="width:38%;height:7px;border-radius:5px"></i></div><span class="stime">14:13</span></div><div class="sframe"><div class="fbody"><span style="flex:1;display:flex;align-items:flex-end;gap:4px;padding-bottom:2px"><span style="flex:1;height:38%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:62%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:46%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:78%;border-radius:2px 2px 0 0;background:var(--accent-soft);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:30%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:56%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span></span></div><span class="stime">14:16</span></div><div class="sframe now"><div class="fbody"><i style="width:100%;height:5px;border-radius:3px;opacity:.5"></i><i class="dim" style="width:72%;margin-top:2px"></i><i class="dim" style="width:84%"></i><i class="dim" style="width:56%"></i></div><span class="stime">14:18</span></div><div class="sframe"><div class="fbody"><span style="flex:1;display:grid;grid-template-columns:1fr 1fr 1fr;grid-template-rows:5px 1fr 1fr;gap:4px"><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span></span></div><span class="stime">14:21</span></div><div class="sframe"><div class="fbody"><i style="width:70%"></i><i class="dim" style="width:52%"></i><i class="dim" style="width:62%"></i></div><span class="stime">14:26</span></div><div class="sframe"><div class="fbody"><i style="width:70%"></i><i class="dim" style="width:52%"></i><i class="dim" style="width:62%"></i></div><span class="stime">14:28</span></div><div class="sframe"><div class="fbody"><i style="width:70%"></i><i class="dim" style="width:52%"></i><i class="dim" style="width:62%"></i></div><span class="stime">14:33</span></div><div class="sframe"><div class="fbody"><span style="flex:1;display:grid;grid-template-columns:1fr 1fr 1fr;grid-template-rows:5px 1fr 1fr;gap:4px"><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span></span></div><span class="stime">14:41</span></div></div>
+    <span class="a-playhead"></span>
+  </div>
+  <div class="statusbar"><span class="dot">●</span> 引擎运行中 <span class="sep">·</span> 12.4 GB <span class="sep">·</span> 手机数据：上次导入 昨天 21:02 <span class="right">时间线缩放 ─●─</span></div>
+</div>
+
+<h2>B · 网格档案式 <span class="badge">Recall / 相册路线</span></h2>
+<p class="sub">检索效率优先：左侧栏（状态/设备/日期/应用过滤）+ 日期分组的截图墙。信息密度最高，最像「档案馆」，手机导入的数据也天然融入网格。回放沉浸感弱一些。</p>
+
+<div class="mockwin">
+  <div class="titlebar"><span class="tl"></span><span class="tl y"></span><span class="tl g"></span>
+    <span class="tbname">ScreenMemo</span>
+    <span class="rec">● 录制中</span>
+  </div>
+  <div class="b-body">
+    <aside class="b-side">
+      <div class="b-status"><span class="dot">●</span> 录制中<br><span class="b-sub">今日 1,284 帧 · 12.4 GB</span></div>
+      <div class="b-sec">设备</div>
+      <div class="b-item on">💻 这台 Mac</div>
+      <div class="b-item">📱 Xiaomi 15 <span class="b-count">昨日</span></div>
+      <div class="b-sec">日期</div>
+      <div class="b-item on">今天</div>
+      <div class="b-item">昨天</div>
+      <div class="b-item">8 月 8 日</div>
+      <div class="b-item">8 月 7 日</div>
+      <div class="b-sec">应用</div>
+      <div class="b-app"><span class="b-appdot"></span>Chrome<span class="b-count">412</span></div><div class="b-app"><span class="b-appdot"></span>Code<span class="b-count">286</span></div><div class="b-app"><span class="b-appdot"></span>微信<span class="b-count">154</span></div><div class="b-app"><span class="b-appdot"></span>Notion<span class="b-count">98</span></div><div class="b-app"><span class="b-appdot"></span>终端<span class="b-count">61</span></div>
+    </aside>
+    <main class="b-main">
+      <div class="b-top">
+        <div class="a-search wide"><svg width="15" height="15" viewBox="0 0 20 20"><circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M13.5 13.5 L17.5 17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span class="ph">搜索屏幕记忆…</span><span class="kbd">⌘K</span></div>
+        <span class="chip2">网格</span><span class="chip2 off">时间线</span>
+      </div>
+      <div class="b-canvas">
+        <div class="b-datehead">14:00 – 15:00 <span class="b-sub">86 帧</span></div>
+        <div class="b-grid"><div class="fcard" style=""><div class="fbody"><i style="width:100%;height:5px;border-radius:3px;opacity:.5"></i><i class="dim" style="width:72%;margin-top:2px"></i><i class="dim" style="width:84%"></i><i class="dim" style="width:56%"></i></div><div class="fmeta"><span class="fapp">Code</span><span class="ftime">14:11</span></div></div><div class="fcard" style=""><div class="fbody"><span style="flex:1;border-radius:5px;background:var(--raised);display:flex;align-items:center;justify-content:center"><span style="width:0;height:0;border-left:8px solid var(--muted-strong);border-top:5px solid transparent;border-bottom:5px solid transparent;margin-left:2px"></span></span><span style="position:relative;height:3px;border-radius:2px;background:var(--border-strong);display:block"><span style="position:absolute;left:62%;top:-1.5px;width:6px;height:6px;border-radius:50%;background:var(--accent)"></span></span></div><div class="fmeta"><span class="fapp">Figma</span><span class="ftime">14:27</span></div></div><div class="fcard" style=""><div class="fbody"><span style="flex:1;display:grid;grid-template-columns:1fr 1fr 1fr;grid-template-rows:5px 1fr 1fr;gap:4px"><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--muted-strong);opacity:.55"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span><span style="border-radius:3px;background:var(--raised)"></span></span></div><div class="fmeta"><span class="fapp">Notion</span><span class="ftime">14:34</span></div></div><div class="fcard" style=""><div class="fbody"><i class="dim" style="width:52%;height:7px;border-radius:5px"></i><i style="width:44%;height:7px;border-radius:5px;align-self:flex-end;background:var(--accent-soft);opacity:1"></i><i class="dim" style="width:38%;height:7px;border-radius:5px"></i></div><div class="fmeta"><span class="fapp">Safari</span><span class="ftime">14:40</span></div></div><div class="fcard" style=""><div class="fbody"><span style="flex:1;border-radius:5px;background:var(--raised);display:flex;align-items:center;justify-content:center"><span style="width:0;height:0;border-left:8px solid var(--muted-strong);border-top:5px solid transparent;border-bottom:5px solid transparent;margin-left:2px"></span></span><span style="position:relative;height:3px;border-radius:2px;background:var(--border-strong);display:block"><span style="position:absolute;left:62%;top:-1.5px;width:6px;height:6px;border-radius:50%;background:var(--accent)"></span></span></div><div class="fmeta"><span class="fapp">Notion</span><span class="ftime">14:46</span></div></div><div class="fcard" style=""><div class="fbody"><i style="width:100%;height:5px;border-radius:3px;opacity:.5"></i><i class="dim" style="width:72%;margin-top:2px"></i><i class="dim" style="width:84%"></i><i class="dim" style="width:56%"></i></div><div class="fmeta"><span class="fapp">邮件</span><span class="ftime">14:57</span></div></div><div class="fcard" style=""><div class="fbody"><span style="flex:1;display:flex;align-items:flex-end;gap:4px;padding-bottom:2px"><span style="flex:1;height:38%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:62%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:46%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:78%;border-radius:2px 2px 0 0;background:var(--accent-soft);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:30%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:56%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span></span></div><div class="fmeta"><span class="fapp">微信</span><span class="ftime">15:03</span></div></div><div class="fcard" style=""><div class="fbody"><span style="flex:1;border-radius:5px;background:var(--raised);display:flex;align-items:center;justify-content:center"><span style="width:0;height:0;border-left:8px solid var(--muted-strong);border-top:5px solid transparent;border-bottom:5px solid transparent;margin-left:2px"></span></span><span style="position:relative;height:3px;border-radius:2px;background:var(--border-strong);display:block"><span style="position:absolute;left:62%;top:-1.5px;width:6px;height:6px;border-radius:50%;background:var(--accent)"></span></span></div><div class="fmeta"><span class="fapp">终端</span><span class="ftime">15:15</span></div></div></div>
+        <div class="b-datehead">13:00 – 14:00 <span class="b-sub">124 帧</span></div>
+        <div class="b-grid"><div class="fcard" style=""><div class="fbody"><i style="width:100%;height:5px;border-radius:3px;opacity:.5"></i><i class="dim" style="width:72%;margin-top:2px"></i><i class="dim" style="width:84%"></i><i class="dim" style="width:56%"></i></div><div class="fmeta"><span class="fapp">终端</span><span class="ftime">13:05</span></div></div><div class="fcard" style=""><div class="fbody"><i class="dim" style="width:52%;height:7px;border-radius:5px"></i><i style="width:44%;height:7px;border-radius:5px;align-self:flex-end;background:var(--accent-soft);opacity:1"></i><i class="dim" style="width:38%;height:7px;border-radius:5px"></i></div><div class="fmeta"><span class="fapp">终端</span><span class="ftime">13:17</span></div></div><div class="fcard" style=""><div class="fbody"><span style="flex:1;display:flex;align-items:flex-end;gap:4px;padding-bottom:2px"><span style="flex:1;height:38%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:62%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:46%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:78%;border-radius:2px 2px 0 0;background:var(--accent-soft);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:30%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:56%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span></span></div><div class="fmeta"><span class="fapp">Figma</span><span class="ftime">13:23</span></div></div><div class="fcard" style=""><div class="fbody"><span style="flex:1;border-radius:5px;background:var(--raised);display:flex;align-items:center;justify-content:center"><span style="width:0;height:0;border-left:8px solid var(--muted-strong);border-top:5px solid transparent;border-bottom:5px solid transparent;margin-left:2px"></span></span><span style="position:relative;height:3px;border-radius:2px;background:var(--border-strong);display:block"><span style="position:absolute;left:62%;top:-1.5px;width:6px;height:6px;border-radius:50%;background:var(--accent)"></span></span></div><div class="fmeta"><span class="fapp">Code</span><span class="ftime">13:40</span></div></div></div>
+      </div>
+    </main>
+  </div>
+  <div class="statusbar"><span class="dot">●</span> 引擎运行中 <span class="sep">·</span> 已排除 3 个应用 <span class="right">导入手机备份…</span></div>
+</div>
+
+<h2>C · 日志叙事式 <span class="badge">Dayflow 路线</span></h2>
+<p class="sub">把一天读成日记：垂直时间线按小时聚合（代表帧 + OCR/AI 摘要 + 应用），右栏迷你日历与统计。叙事感最强、最适合每日回顾，依赖后续的摘要能力（初期可用 OCR 关键词凑）。</p>
+
+<div class="mockwin">
+  <div class="titlebar"><span class="tl"></span><span class="tl y"></span><span class="tl g"></span>
+    <span class="tbname">ScreenMemo</span>
+    <span class="rec">● 录制中</span>
+  </div>
+  <div class="c-body">
+    <main class="c-main">
+      <div class="a-search wide" style="margin:0 auto 18px"><svg width="15" height="15" viewBox="0 0 20 20"><circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M13.5 13.5 L17.5 17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span class="ph">搜索或问一问今天做了什么…</span><span class="kbd">⌘K</span></div>
+      <div class="c-datehead">8 月 10 日 周一 <span class="b-sub">· 已记录 6.2 小时</span></div>
+      <div class="c-line">
+        <div class="c-block">
+      <div class="c-time">15:00</div>
+      <div class="c-card">
+        <div class="c-thumbs"><div class="c-thumb"><div class="fbody"><i class="ink" style="width:46%"></i><i style="width:62%;margin-left:12%"></i><i class="dim" style="width:40%;margin-left:12%"></i><i style="width:30%"></i></div></div><div class="c-thumb"><div class="fbody"><span style="flex:1;margin:-8px -10px;background:#2E2D2A;padding:8px 10px;display:flex;flex-direction:column;gap:5px"><i style="width:40%;background:rgba(250,249,245,.45)"></i><i style="width:68%;background:rgba(250,249,245,.25)"></i><i style="width:26%;background:var(--accent);opacity:.85"></i></span></div></div></div>
+        <div class="c-text">在 ScreenMemoDesktop 里调试引导页的应用列表滚动，改了 flex 布局并提交推送。</div>
+        <div class="c-meta"><span class="chip2 sm">Code</span><span class="chip2 sm">终端</span><span class="b-sub" style="margin-left:auto">96 帧</span></div>
+      </div>
+    </div>
+        <div class="c-block">
+      <div class="c-time">14:00</div>
+      <div class="c-card">
+        <div class="c-thumbs"><div class="c-thumb"><div class="fbody"><i style="width:64%;height:5px;background:var(--muted-strong)"></i><i class="dim" style="width:88%"></i><i class="dim" style="width:76%"></i><i style="width:100%;height:14px;border-radius:4px;opacity:.45"></i></div></div><div class="c-thumb"><div class="fbody"><i class="dim" style="width:52%;height:7px;border-radius:5px"></i><i style="width:44%;height:7px;border-radius:5px;align-self:flex-end;background:var(--accent-soft);opacity:1"></i><i class="dim" style="width:38%;height:7px;border-radius:5px"></i></div></div></div>
+        <div class="c-text">整理季度预算表，和设计师在微信里讨论首页布局方向。</div>
+        <div class="c-meta"><span class="chip2 sm">Notion</span><span class="chip2 sm">微信</span><span class="b-sub" style="margin-left:auto">124 帧</span></div>
+      </div>
+    </div>
+        <div class="c-block">
+      <div class="c-time">11:00</div>
+      <div class="c-card">
+        <div class="c-thumbs"><div class="c-thumb"><div class="fbody"><i style="width:100%;height:5px;border-radius:3px;opacity:.5"></i><i class="dim" style="width:72%;margin-top:2px"></i><i class="dim" style="width:84%"></i><i class="dim" style="width:56%"></i></div></div><div class="c-thumb"><div class="fbody"><span style="flex:1;display:flex;align-items:flex-end;gap:4px;padding-bottom:2px"><span style="flex:1;height:38%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:62%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:46%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:78%;border-radius:2px 2px 0 0;background:var(--accent-soft);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:30%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span><span style="flex:1;height:56%;border-radius:2px 2px 0 0;background:var(--raised);border:1px solid var(--border);border-bottom:none"></span></span></div></div></div>
+        <div class="c-text">调研同类产品的时间线交互，收集了 Rewind 和 Dayflow 的截图。</div>
+        <div class="c-meta"><span class="chip2 sm">Chrome</span><span class="chip2 sm">Figma</span><span class="b-sub" style="margin-left:auto">86 帧</span></div>
+      </div>
+    </div>
+        <span class="c-nowline"><span class="c-nowdot"></span>现在</span>
+      </div>
+    </main>
+    <aside class="c-side">
+      <div class="c-cal">
+        <div class="c-calhead">2026 年 8 月</div>
+        <div class="c-calgrid"><span class="c-day">1</span><span class="c-day">2</span><span class="c-day">3</span><span class="c-day">4</span><span class="c-day">5</span><span class="c-day">6</span><span class="c-day has">7</span><span class="c-day has">8</span><span class="c-day has">9</span><span class="c-day on">10</span><span class="c-day">11</span><span class="c-day">12</span><span class="c-day">13</span><span class="c-day">14</span><span class="c-day">15</span><span class="c-day">16</span><span class="c-day">17</span><span class="c-day">18</span><span class="c-day">19</span><span class="c-day">20</span><span class="c-day">21</span><span class="c-day">22</span><span class="c-day">23</span><span class="c-day">24</span><span class="c-day">25</span><span class="c-day">26</span><span class="c-day">27</span><span class="c-day">28</span></div>
+      </div>
+      <div class="c-stat"><div class="c-statnum">1,284</div><div class="b-sub">今日帧数</div></div>
+      <div class="c-stat"><div class="c-statnum">Chrome</div><div class="b-sub">今日最常用</div></div>
+      <div class="c-stat"><div class="c-statnum">📱 昨天 21:02</div><div class="b-sub">手机数据上次导入</div></div>
+    </aside>
+  </div>
+  <div class="statusbar"><span class="dot">●</span> 引擎运行中 <span class="sep">·</span> AI 总结：本地未启用 <span class="right">生成今日回顾</span></div>
+</div>
+</body></html>

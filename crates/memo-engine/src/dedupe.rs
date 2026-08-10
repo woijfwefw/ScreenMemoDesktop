@@ -22,6 +22,11 @@ impl FrameDeduper {
         }
     }
 
+    /// 运行中调整阈值（配置热重载用）；保留上一帧哈希，立即按新阈值判定。
+    pub fn set_threshold(&mut self, threshold: u32) {
+        self.threshold = threshold;
+    }
+
     /// 返回 true 表示画面相对上一帧发生了变化，应当记录。
     pub fn changed(&mut self, img: &RgbaImage) -> bool {
         let hash = self.hasher.hash_image(img);

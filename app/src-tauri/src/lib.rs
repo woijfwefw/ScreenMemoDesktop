@@ -58,7 +58,7 @@ fn list_installed_apps() -> Vec<AppInfo> {
             "/System/Applications".to_string(),
             format!("{home}/Applications"),
         ];
-        let fm = unsafe { NSFileManager::defaultManager() };
+        let fm = NSFileManager::defaultManager();
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<AppInfo> = Vec::new();
 
@@ -85,7 +85,7 @@ fn list_installed_apps() -> Vec<AppInfo> {
                 }
                 let Some(path_str) = path.to_str() else { continue };
                 // 本地化显示名；个别环境会返回带 .app 的原始文件名，统一剥掉后缀
-                let raw = unsafe { fm.displayNameAtPath(&NSString::from_str(path_str)) }.to_string();
+                let raw = fm.displayNameAtPath(&NSString::from_str(path_str)).to_string();
                 let name = raw.strip_suffix(".app").unwrap_or(&raw).to_string();
                 out.push(AppInfo { id, name, path: Some(path_str.to_string()) });
             }
@@ -108,8 +108,8 @@ fn list_running_apps() -> Vec<AppInfo> {
     #[cfg(target_os = "macos")]
     {
         use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
-        let ws = unsafe { NSWorkspace::sharedWorkspace() };
-        let apps = unsafe { ws.runningApplications() };
+        let ws = NSWorkspace::sharedWorkspace();
+        let apps = ws.runningApplications();
         let mut out = Vec::new();
         for app in apps.iter() {
             if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
@@ -122,8 +122,7 @@ fn list_running_apps() -> Vec<AppInfo> {
                 .localizedName()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| id.clone());
-            let path = unsafe { app.bundleURL() }
-                .and_then(|u| unsafe { u.path() }.map(|p| p.to_string()));
+            let path = app.bundleURL().and_then(|u| u.path().map(|p| p.to_string()));
             out.push(AppInfo { id, name, path });
         }
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -195,10 +194,44 @@ fn app_icon(id: String, path: String) -> Option<String> {
     }
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct CaptureConfig {
-    #[serde(default)]
-    excluded_apps: Vec<String>,
+// config.json 是壳与引擎的共享配置（引擎每个采集周期热重载）。
+// 读写一律走 read-modify-write 合并，谁也不许整文件覆盖对方的字段。
+fn read_config_map() -> serde_json::Map<String, serde_json::Value> {
+    config_path()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_config_map(map: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let path = config_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // 现存文件损坏时先备份留证，而不是让 read_config_map 的空对象兜底静默覆盖用户数据
+    if path.exists() {
+        let parses = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .map(|v| v.is_object())
+            .unwrap_or(false);
+        if !parses {
+            let _ = std::fs::rename(&path, path.with_extension("json.corrupt"));
+        }
+    }
+    // 临时文件 + fsync + rename 原子替换：引擎每个采集周期热重载此文件，
+    // 绝不能让它读到截断/半写状态（排除清单瞬时清空 = 隐私应用被误采集）
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 fn data_dir() -> Result<PathBuf, String> {
@@ -223,37 +256,405 @@ fn config_path() -> Result<PathBuf, String> {
 /// 保存采集规则（被排除的应用在前台时，引擎直接跳过、不截屏）。
 #[tauri::command]
 fn save_capture_rules(excluded: Vec<String>) -> Result<(), String> {
-    let path = config_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let cfg = CaptureConfig { excluded_apps: excluded };
-    std::fs::write(&path, serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+    let mut map = read_config_map();
+    map.insert("excluded_apps".into(), serde_json::json!(excluded));
+    write_config_map(map)
 }
 
 /// 读取当前采集规则。
 #[tauri::command]
 fn load_capture_rules() -> Vec<String> {
-    config_path()
-        .ok()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<CaptureConfig>(&b).ok())
-        .map(|c| c.excluded_apps)
+    read_config_map()
+        .get("excluded_apps")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default()
+}
+
+// ---------------- 引擎设置（截屏间隔等，引擎热重载生效） ----------------
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineSettings {
+    capture_interval_ms: u64,
+    phash_threshold: u32,
+    auto_start: bool,
+}
+
+#[tauri::command]
+fn engine_settings() -> EngineSettings {
+    let m = read_config_map();
+    EngineSettings {
+        capture_interval_ms: m.get("capture_interval_ms").and_then(|v| v.as_u64()).unwrap_or(5000),
+        phash_threshold: m.get("phash_threshold").and_then(|v| v.as_u64()).unwrap_or(12) as u32,
+        auto_start: m.get("auto_start").and_then(|v| v.as_bool()).unwrap_or(true),
+    }
+}
+
+#[tauri::command]
+fn save_engine_settings(settings: EngineSettings) -> Result<(), String> {
+    let mut m = read_config_map();
+    m.insert("capture_interval_ms".into(), settings.capture_interval_ms.max(500).into());
+    m.insert("phash_threshold".into(), settings.phash_threshold.into());
+    m.insert("auto_start".into(), settings.auto_start.into());
+    write_config_map(m)
+}
+
+#[tauri::command]
+fn data_dir_path() -> Result<String, String> {
+    data_dir().map(|d| d.to_string_lossy().into_owned())
+}
+
+/// 在访达/资源管理器中打开数据目录。
+#[tauri::command]
+fn open_data_dir() -> Result<(), String> {
+    let dir = data_dir()?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = dir;
+    Ok(())
+}
+
+// ---------------- 引擎进程控制（spawn/SIGINT，pidfile + 心跳判活） ----------------
+
+/// 本进程 spawn 出的引擎子进程句柄（仅用于回收，不作为存活依据——
+/// 引擎设计上脱离 UI 存活，跨应用重启后只有 pidfile 可信）。
+struct EngineChild(std::sync::Mutex<Option<std::process::Child>>);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineStatus {
+    running: bool,
+    pid: Option<u32>,
+    last_heartbeat_ms: Option<i64>,
+}
+
+/// pidfile 记录的进程存活且确实是 memo-engine 才算运行中。
+fn engine_pid_alive() -> Option<u32> {
+    let dir = data_dir().ok()?;
+    let pid: u32 = std::fs::read_to_string(dir.join("engine.pid")).ok()?.trim().parse().ok()?;
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .ok()?;
+        let comm = String::from_utf8_lossy(&out.stdout);
+        (out.status.success() && comm.trim().ends_with("memo-engine")).then_some(pid)
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .to_lowercase()
+            .contains("memo-engine")
+            .then_some(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
+}
+
+/// 引擎可执行文件：打包后与主程序同目录（sidecar），开发时在 workspace target 下。
+fn engine_binary() -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let name = if cfg!(windows) { "memo-engine.exe" } else { "memo-engine" };
+            let p = dir.join(name);
+            if p.exists() {
+                return Ok(p);
+            }
+        }
+    }
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for profile in ["debug", "release"] {
+        let p = workspace.join("target").join(profile).join("memo-engine");
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    Err("找不到 memo-engine 可执行文件，请先运行 cargo build -p memo-engine".into())
+}
+
+fn status_of(child_slot: &EngineChild) -> EngineStatus {
+    // 回收本进程 spawn 且已退出的子进程：不 wait 会留僵尸，让 ps 误判存活
+    if let Ok(mut guard) = child_slot.0.lock() {
+        if let Some(child) = guard.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                *guard = None;
+            }
+        }
+    }
+    let pid = engine_pid_alive();
+    let last_heartbeat_ms = data_dir()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join("engine.heartbeat")).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    EngineStatus { running: pid.is_some(), pid, last_heartbeat_ms }
+}
+
+// 三个进程控制命令都是 async：内部有等待/子进程探测，同步版本会卡死主线程
+// （Tauri 2 的同步命令在 macOS 主线程上执行）。
+
+#[tauri::command]
+async fn engine_status(state: tauri::State<'_, EngineChild>) -> Result<EngineStatus, String> {
+    Ok(status_of(state.inner()))
+}
+
+#[tauri::command]
+async fn start_engine(state: tauri::State<'_, EngineChild>) -> Result<EngineStatus, String> {
+    if engine_pid_alive().is_none() {
+        let bin = engine_binary()?;
+        let dir = data_dir()?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("engine.log"))
+            .map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log);
+        // 脱离壳进程的进程组：UI 退出或 Ctrl-C 不牵连录制（screenpipe 模式）
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn().map_err(|e| format!("启动引擎失败: {e}"))?;
+        *state.0.lock().map_err(|e| e.to_string())? = Some(child);
+        // 引擎拿到 flock 后写 pidfile；轮询最多 2 秒，快启动早返回
+        for _ in 0..20 {
+            if engine_pid_alive().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    Ok(status_of(state.inner()))
+}
+
+#[tauri::command]
+async fn stop_engine(state: tauri::State<'_, EngineChild>) -> Result<EngineStatus, String> {
+    if let Some(pid) = engine_pid_alive() {
+        #[cfg(unix)]
+        {
+            unsafe { libc::kill(pid as i32, libc::SIGINT) };
+            // 引擎在 tick 间隙才响应信号，一次采集+OCR 可能耗时数秒——宽限 5 秒再强杀
+            for _ in 0..50 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if engine_pid_alive().is_none() {
+                    break;
+                }
+            }
+            if engine_pid_alive().is_some() {
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                if let Ok(dir) = data_dir() {
+                    let _ = std::fs::remove_file(dir.join("engine.pid"));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            if let Ok(mut guard) = state.0.lock() {
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.kill();
+                }
+                *guard = None;
+            }
+        }
+    }
+    Ok(status_of(state.inner()))
+}
+
+// ---------------- 主界面数据读取（直连引擎的 SQLite，WAL 并发只读） ----------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeStats {
+    total_count: i64,
+    today_count: i64,
+    last_captured_at: Option<i64>,
+    devices: Vec<DeviceStat>,
+    days: Vec<DayStat>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceStat {
+    id: String,
+    name: String,
+    platform: String,
+    count: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DayStat {
+    day: String,
+    count: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameRow {
+    id: i64,
+    captured_at: i64,
+    abs_path: String,
+    app_id: Option<String>,
+    ocr_text: Option<String>,
+    device_id: String,
+}
+
+fn open_db() -> Result<rusqlite::Connection, String> {
+    let dir = data_dir()?;
+    memo_core::db::open(&dir.join("screenmemo.db")).map_err(|e| e.to_string())
+}
+
+fn rows_to_frames(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::types::ToSql],
+) -> Result<Vec<FrameRow>, String> {
+    let dir = data_dir()?;
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params, |r| {
+            Ok(FrameRow {
+                id: r.get(0)?,
+                captured_at: r.get(1)?,
+                abs_path: dir.join(r.get::<_, String>(2)?).to_string_lossy().into_owned(),
+                app_id: r.get(3)?,
+                ocr_text: r.get(4)?,
+                device_id: r.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn home_stats() -> Result<HomeStats, String> {
+    use chrono::{Local, TimeZone};
+    let conn = open_db()?;
+    let total_count: i64 = conn
+        .query_row("SELECT count(*) FROM screenshots", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let today = Local::now().date_naive();
+    let start = Local
+        .from_local_datetime(&today.and_hms_opt(0, 0, 0).unwrap())
+        .single()
+        .ok_or("time")?
+        .timestamp_millis();
+    let today_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM screenshots WHERE captured_at >= ?1",
+            rusqlite::params![start],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let last_captured_at: Option<i64> = conn
+        .query_row("SELECT max(captured_at) FROM screenshots", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT d.id, d.name, d.platform, count(s.id)
+             FROM devices d LEFT JOIN screenshots s ON s.device_id = d.id
+             GROUP BY d.id ORDER BY count(s.id) DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let devices = stmt
+        .query_map([], |r| {
+            Ok(DeviceStat { id: r.get(0)?, name: r.get(1)?, platform: r.get(2)?, count: r.get(3)? })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT date(captured_at/1000, 'unixepoch', 'localtime') AS day, count(*)
+             FROM screenshots GROUP BY day ORDER BY day DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let days = stmt
+        .query_map([], |r| Ok(DayStat { day: r.get(0)?, count: r.get(1)? }))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(HomeStats { total_count, today_count, last_captured_at, devices, days })
+}
+
+/// 某个本地日期（YYYY-MM-DD）的全部帧，时间倒序。
+#[tauri::command]
+fn day_frames(day: String) -> Result<Vec<FrameRow>, String> {
+    use chrono::{Local, NaiveDate, TimeZone};
+    let date = NaiveDate::parse_from_str(&day, "%Y-%m-%d").map_err(|e| e.to_string())?;
+    let start = Local
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+        .single()
+        .ok_or("time")?
+        .timestamp_millis();
+    let end = start + 24 * 3600 * 1000;
+    let conn = open_db()?;
+    rows_to_frames(
+        &conn,
+        "SELECT id, captured_at, file_path, app_id, ocr_text, device_id
+         FROM screenshots WHERE captured_at >= ?1 AND captured_at < ?2
+         ORDER BY captured_at DESC LIMIT 1000",
+        &[&start, &end],
+    )
+}
+
+/// 全文检索（trigram 索引 + 短查询 LIKE 回退，复用 memo-core 的混合策略）。
+#[tauri::command]
+fn search_frames(query: String) -> Result<Vec<FrameRow>, String> {
+    let conn = open_db()?;
+    let ids = memo_core::db::search_ids(&conn, &query, 200).map_err(|e| e.to_string())?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id, captured_at, file_path, app_id, ocr_text, device_id
+         FROM screenshots WHERE id IN ({placeholders}) ORDER BY captured_at DESC"
+    );
+    let params: Vec<&dyn rusqlite::types::ToSql> =
+        ids.iter().map(|id| id as &dyn rusqlite::types::ToSql).collect();
+    rows_to_frames(&conn, &sql, &params)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(EngineChild(std::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             open_screen_permission,
             screen_permission_granted,
             list_installed_apps,
             app_icon,
             save_capture_rules,
-            load_capture_rules
+            load_capture_rules,
+            engine_settings,
+            save_engine_settings,
+            data_dir_path,
+            open_data_dir,
+            engine_status,
+            start_engine,
+            stop_engine,
+            home_stats,
+            day_frames,
+            search_frames
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

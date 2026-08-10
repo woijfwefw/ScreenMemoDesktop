@@ -4,7 +4,7 @@
 #[cfg(target_os = "macos")]
 pub fn frontmost_app() -> Option<String> {
     use objc2_app_kit::NSWorkspace;
-    let ws = unsafe { NSWorkspace::sharedWorkspace() };
+    let ws = NSWorkspace::sharedWorkspace();
     let app = ws.frontmostApplication()?;
     let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
     let name = app.localizedName().map(|s| s.to_string());
