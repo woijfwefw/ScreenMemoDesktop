@@ -1913,3 +1913,20 @@ body.ob-noselect, body.ob-noselect * {
 
 /* 应用页头部（标题 + 统计 + 排序控件一行） */
 .ap-list-head { display: flex; align-items: center; gap: 12px; margin: 4px 0 14px; }
+
+/* 动态页加宽（工具栏一行放得下）+ 数字组合框 */
+.dy-page { max-width: 1160px; }
+.dy-numcombo { display: inline-flex; align-items: center; gap: 5px; }
+.dy-unit { font-size: 12px; color: var(--text-muted); }
+.dy-numinput {
+  width: 56px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 7px 10px;
+  text-align: right;
+}
+.dy-numinput:focus { outline: none; border-color: var(--accent-fill); }

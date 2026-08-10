@@ -41,6 +41,46 @@ function parseStructured(json: string | null): SegmentStructured | null {
   }
 }
 
+
+/** 数字输入框（自由输入，失焦/回车时按范围夹紧并提交） */
+function NumInput({
+  value,
+  unit,
+  min,
+  max,
+  onCommit,
+}: {
+  value: number;
+  unit: string;
+  min: number;
+  max: number;
+  onCommit: (n: number) => void;
+}) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  const commit = () => {
+    const n = Math.round(Number(text));
+    if (!Number.isFinite(n)) return setText(String(value));
+    const clamped = Math.min(max, Math.max(min, n));
+    setText(String(clamped));
+    if (clamped !== value) onCommit(clamped);
+  };
+  return (
+    <span className="dy-numcombo">
+      <input
+        className="dy-numinput"
+        value={text}
+        inputMode="numeric"
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()}
+        title={`${min}–${max} ${unit}`}
+      />
+      <span className="dy-unit">{unit}</span>
+    </span>
+  );
+}
+
 function SegmentCard({
   seg,
   running,
@@ -322,26 +362,22 @@ export default function Dynamics({
         </div>
         <div className="dy-setting">
           <span className="dy-setting-label">时间窗</span>
-          <Select
-            value={String(dynSettings.segmentDurationSec ?? 300)}
-            onChange={(v) => saveDyn({ segmentDurationSec: Number(v) })}
-            options={[
-              { value: "180", label: "3 分钟" },
-              { value: "300", label: "5 分钟" },
-              { value: "600", label: "10 分钟" },
-            ]}
+          <NumInput
+            value={Math.round((dynSettings.segmentDurationSec ?? 300) / 60)}
+            unit="分钟"
+            min={1}
+            max={60}
+            onCommit={(n) => saveDyn({ segmentDurationSec: n * 60 })}
           />
         </div>
         <div className="dy-setting">
           <span className="dy-setting-label">采样</span>
-          <Select
-            value={String(dynSettings.segmentSampleIntervalSec ?? 20)}
-            onChange={(v) => saveDyn({ segmentSampleIntervalSec: Number(v) })}
-            options={[
-              { value: "10", label: "10 秒" },
-              { value: "20", label: "20 秒" },
-              { value: "30", label: "30 秒" },
-            ]}
+          <NumInput
+            value={dynSettings.segmentSampleIntervalSec ?? 20}
+            unit="秒"
+            min={5}
+            max={120}
+            onCommit={(n) => saveDyn({ segmentSampleIntervalSec: n })}
           />
         </div>
         {settings && settings.providers.length > 0 && (
