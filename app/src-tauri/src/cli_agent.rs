@@ -422,7 +422,7 @@ pub fn cli_run(
         .map_err(|e| format!("启动 CLI 失败: {e}"))?;
     write_stdin(&mut child, &args.prompt);
     let stdout = child.stdout.take().ok_or("无法读取 CLI 输出")?;
-    let stderr = child.stderr.take();
+    let stderr_rx = drain_stderr_async(child.stderr.take());
 
     if let Ok(mut map) = state.0.lock() {
         map.insert(args.request_id.clone(), child);
@@ -437,7 +437,7 @@ pub fn cli_run(
                 let _ = on_event.send(CliEvent::Delta { text });
             }
         }
-        let mut err_text = stderr.map(read_capped).unwrap_or_default();
+        let mut err_text = stderr_rx.recv().unwrap_or_default();
         // CLI 自己报告的失败（未登录等）比 stderr 更准确
         if let Some(msg) = parser.error.take() {
             let _ = on_event.send(CliEvent::Error { message: msg });
@@ -458,8 +458,9 @@ pub fn cli_run(
                         }
                     }
                 }
-                let retry_err = retry.stderr.take().map(read_capped).unwrap_or_default();
+                let retry_rx = drain_stderr_async(retry.stderr.take());
                 let _ = retry.wait();
+                let retry_err = retry_rx.recv().unwrap_or_default();
                 let _ = on_event.send(if emitted {
                     CliEvent::Done { ok: true }
                 } else {
@@ -487,6 +488,20 @@ fn write_stdin(child: &mut Child, prompt: &str) {
         let _ = stdin.write_all(prompt.as_bytes());
         drop(stdin); // 必须关闭，CLI 才知道输入结束
     }
+}
+
+/// 后台线程并发排空 stderr。
+/// 串行「先读完 stdout 再读 stderr」会在 CLI 往 stderr 写满管道缓冲区（macOS 64KiB）时
+/// 双向死锁：子进程阻塞在 write(stderr)，父进程阻塞在 read(stdout)。
+fn drain_stderr_async(
+    stderr: Option<std::process::ChildStderr>,
+) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let text = stderr.map(read_capped).unwrap_or_default();
+        let _ = tx.send(text);
+    });
+    rx
 }
 
 fn read_capped<R: std::io::Read>(r: R) -> String {
@@ -555,6 +570,8 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
 
     let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
     write_stdin(&mut child, &args.prompt);
+    // stderr 必须并发排空（见 drain_stderr_async 的死锁说明）
+    let stderr_rx = drain_stderr_async(child.stderr.take());
     // 边读边把工具活动推给前端当进度（CLI 一次性产出结果，没有 token 级增量，
     // 但每读一张图会有一条 assistant/tool 事件，足以让用户看到"在动"）
     let stdout = child.stdout.take().ok_or("无法读取 CLI 输出")?;
@@ -576,8 +593,8 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
             }
         }
     }
-    let stderr_text = child.stderr.take().map(read_capped).unwrap_or_default();
     let _ = child.wait();
+    let stderr_text = stderr_rx.recv().unwrap_or_default();
 
     // stream-json：取最后一条 type=="result" 的行（单对象格式时它就是唯一一行）
     let v: serde_json::Value = raw
@@ -662,6 +679,7 @@ fn run_codex_once(
     );
     let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
     write_stdin(&mut child, &prompt);
+    let stderr_rx = drain_stderr_async(child.stderr.take());
     let stdout = child.stdout.take().ok_or("无法读取 CLI 输出")?;
 
     let mut answer = String::new();
@@ -686,8 +704,8 @@ fn run_codex_once(
             _ => {}
         }
     }
-    let stderr_text = child.stderr.take().map(read_capped).unwrap_or_default();
     let _ = child.wait();
+    let stderr_text = stderr_rx.recv().unwrap_or_default();
 
     extract_json_block(&answer).ok_or_else(|| {
         if answer.trim().is_empty() {
@@ -857,6 +875,7 @@ mod tests {
             prompt: "上下文测试".into(),
             model: None,
             request_id: "t1".into(),
+            effort: String::new(),
         };
         let mut child = spawn_cli(&args, false, None).expect("spawn 模拟 CLI");
         write_stdin(&mut child, &args.prompt);
@@ -904,6 +923,40 @@ mod tests {
         let ok: serde_json::Value =
             serde_json::from_str(r#"{"is_error":false,"subtype":"success","result":"hi"}"#).unwrap();
         assert!(result_error(&ok).is_none());
+    }
+
+    /// 回归测试：stderr 写满管道缓冲区（>64KiB）时不能死锁。
+    /// 串行「先读 stdout 到 EOF 再读 stderr」会互锁，必须并发排空。
+    #[test]
+    fn survives_noisy_stderr() {
+        let fake = std::path::PathBuf::from(
+            "/private/tmp/claude-501/-Users-wuko-ScreenMemo/4697586c-bfd0-4969-98cb-ecaf72f21cbc/scratchpad/fakecli/noisy-claude",
+        );
+        if !fake.is_file() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(&fake);
+            cmd.arg("-p").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = cmd.spawn().expect("spawn");
+            write_stdin(&mut child, "x");
+            let stderr_rx = drain_stderr_async(child.stderr.take());
+            let out = child.stdout.take().unwrap();
+            let mut lines = 0;
+            for _ in BufReader::new(out).lines().map_while(Result::ok) {
+                lines += 1;
+            }
+            let _ = child.wait();
+            let err = stderr_rx.recv().unwrap_or_default();
+            let _ = tx.send((lines, err.len()));
+        });
+        // 死锁的话这里会超时
+        let (lines, err_len) = rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("并发排空后不应死锁");
+        assert_eq!(lines, 1, "应读到最终 result 行");
+        assert!(err_len > 0, "stderr 应被排空");
     }
 
     #[test]

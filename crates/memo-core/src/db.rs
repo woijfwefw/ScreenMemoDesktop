@@ -19,7 +19,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -90,6 +90,23 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute(
             "UPDATE screenshots SET ocr_engine = 'vision' WHERE ocr_text IS NOT NULL",
             [],
+        )?;
+    }
+
+    // v8：动态前向合并字段（旧库补列；相邻同类事件合并成一条更长的时间线）
+    let has_merge: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('segments') WHERE name = 'merged_into_id'")?
+        .exists([])?;
+    if has_segments_table(conn)? && !has_merge {
+        conn.execute_batch(
+            r#"
+            ALTER TABLE segments ADD COLUMN merge_attempted INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE segments ADD COLUMN merged_into_id INTEGER;
+            ALTER TABLE segments ADD COLUMN merge_prev_id INTEGER;
+            ALTER TABLE segments ADD COLUMN merge_decision_reason TEXT;
+            ALTER TABLE segments ADD COLUMN merge_forced INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE segments ADD COLUMN merge_decision_at INTEGER;
+            "#,
         )?;
     }
 
@@ -181,7 +198,14 @@ fn migrate(conn: &Connection) -> Result<()> {
             status     TEXT NOT NULL DEFAULT 'pending',
             error      TEXT,
             created_at INTEGER,
-            updated_at INTEGER
+            updated_at INTEGER,
+            -- v8 合并链路（对齐安卓 SegmentSummaryManager 的前向合并）
+            merge_attempted       INTEGER NOT NULL DEFAULT 0,
+            merged_into_id        INTEGER,
+            merge_prev_id         INTEGER,
+            merge_decision_reason TEXT,
+            merge_forced          INTEGER NOT NULL DEFAULT 0,
+            merge_decision_at     INTEGER
         );
         CREATE UNIQUE INDEX IF NOT EXISTS uniq_segments_window
             ON segments(device_id, start_time, end_time);
@@ -209,6 +233,12 @@ fn migrate(conn: &Connection) -> Result<()> {
 
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
+}
+
+fn has_segments_table(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='segments'")?
+        .exists([])?)
 }
 
 /// 全文检索（混合策略）：

@@ -144,9 +144,11 @@ export type BatchProgress = {
 };
 
 let batchCancel = false;
-/** 请求中止正在进行的批量补全/重建（当前段跑完后停下）。 */
+let batchAbort: AbortController | null = null;
+/** 中止批量补全/重建：立即断掉正在进行的那一段的流，并停止后续。 */
 export const cancelBatch = () => {
   batchCancel = true;
+  batchAbort?.abort();
 };
 
 /** 所有有截图的日期（旧 → 新），供「全部」范围使用。 */
@@ -179,6 +181,7 @@ export async function runDays(
   if (!settings || !isContextConfigured(settings, "segments")) return;
   autoBusy = true;
   batchCancel = false;
+  batchAbort = new AbortController();
   try {
     for (let i = 0; i < days.length; i++) {
       if (batchCancel) break;
@@ -202,8 +205,12 @@ export async function runDays(
           segId: targets[j].id,
         });
         try {
-          await runSegment(settings, targets[j], opts.appName, (partial) =>
-            opts.onDelta?.(targets[j].id, partial),
+          await runSegment(
+            settings,
+            targets[j],
+            opts.appName,
+            (partial) => opts.onDelta?.(targets[j].id, partial),
+            batchAbort?.signal,
           );
         } catch {
           /* 已记录失败，跳过继续 */
@@ -214,6 +221,7 @@ export async function runDays(
     }
   } finally {
     autoBusy = false;
+    batchAbort = null;
   }
 }
 
@@ -224,6 +232,8 @@ export async function runSegment(
   appName: (id: string | null) => string,
   /** 流式回调：生成过程中的部分摘要（UI 实时展示） */
   onDelta?: (partialSummary: string) => void,
+  /** 中止信号：用户点停止时立即断流，而不是等当前段跑完 */
+  signal?: AbortSignal,
 ): Promise<void> {
   try {
     // 采样超上限时均匀抽稀
@@ -252,9 +262,15 @@ export async function runSegment(
         samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })),
       );
       const model = buildModel(ctx.entry, ctx.model);
+      // 流内错误（401/429/中断）不会让 partialObjectStream 抛出，只能靠 onError 捕获
+      let streamErr: unknown = null;
       const res = streamObject({
         model,
         schema: segmentSchema,
+        abortSignal: signal,
+        onError: ({ error }) => {
+          streamErr = error;
+        },
         messages: [
           {
             role: "user",
@@ -265,13 +281,13 @@ export async function runSegment(
           },
         ],
       });
-      // 边生成边把 overall_summary 的增量喂给 UI
-      if (onDelta) {
-        for await (const partial of res.partialObjectStream) {
-          const text = (partial as Partial<SegmentStructured>)?.overall_summary;
-          if (typeof text === "string" && text) onDelta(text);
-        }
+      // 必须无条件消费：AI SDK 的 object promise 只在流被拉到 finish 才 settle，
+      // 没有消费者时 TransformStream 不推进，await res.object 会永久挂起
+      for await (const partial of res.partialObjectStream) {
+        const text = (partial as Partial<SegmentStructured>)?.overall_summary;
+        if (typeof text === "string" && text) onDelta?.(text);
       }
+      if (streamErr) throw streamErr instanceof Error ? streamErr : new Error(String(streamErr));
       object = await res.object;
     }
 
