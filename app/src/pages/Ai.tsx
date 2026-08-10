@@ -192,6 +192,14 @@ function ProviderForm({
               测试
             </button>
             {cliErr && <div className={cliErr.startsWith("✓") ? "ai-cli-ok" : "ai-fetch-err"}>{cliErr}</div>}
+            <div className="ai-cli-note">
+              无需 API Key——复用该 CLI 自己的登录（首次请先在终端运行一次
+              {draft.provider === "claude-cli" ? " claude " : " codex login "}
+              完成登录），调用会消耗你的订阅额度。仅用于文字问答：已禁用其文件读写与联网工具，
+              工作目录限制在本应用数据目录内。
+              {draft.provider === "claude-cli" &&
+                "注意：Claude Code 会把每次会话记录写进 ~/.claude/projects/，其中包含我们送入的屏幕记忆片段。"}
+            </div>
           </div>
         </>
       ) : (

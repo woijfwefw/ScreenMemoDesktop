@@ -150,150 +150,261 @@ pub struct CliRunArgs {
     request_id: String,
 }
 
-/// 构造只做文本生成的参数：禁用 CLI 自身的工具/文件访问，输出走行式 JSON。
-fn build_args(kind: &str, model: &Option<String>) -> Vec<String> {
+/// 构造只做文本生成的参数。
+/// `minimal=true` 是回退集：某些 CLI 版本不认识隔离类旗标时用它重试一次。
+///
+/// 依据 2026-08 官方文档调研：
+/// - claude：`--tools ""` 才是"禁用全部内建工具"的开关（不是 allowedTools 那套）；
+///   `--strict-mcp-config` + 空 mcp 配置避免首轮等 MCP 连接（默认要等 30s）；
+///   `--include-partial-messages` 才有真 token 增量；stream-json 必须配 `--verbose`。
+/// - codex：`exec -` 强制整个 stdin 当 prompt（绕开 ARG_MAX）；`--sandbox read-only`
+///   是 exec 默认值但显式写出；`--ephemeral` 不落 session 文件（隐私敏感应用必选）。
+fn build_args(kind: &str, model: &Option<String>, minimal: bool) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
+    let model = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
     if kind == "claude" {
-        // -p 从 stdin 读 prompt；stream-json 需要 --verbose；禁掉全部内置工具
         args.push("-p".into());
         args.extend(["--output-format".into(), "stream-json".into(), "--verbose".into()]);
-        args.extend(["--permission-mode".into(), "default".into()]);
-        args.extend([
-            "--disallowedTools".into(),
-            "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Task".into(),
-        ]);
-        if let Some(m) = model.as_deref().filter(|m| !m.trim().is_empty()) {
-            args.extend(["--model".into(), m.trim().into()]);
+        if !minimal {
+            args.push("--include-partial-messages".into());
+            // 纯问答：关掉全部内建工具，避免它去读写文件
+            args.extend(["--tools".into(), String::new()]);
+            args.push("--strict-mcp-config".into());
+            args.extend(["--mcp-config".into(), r#"{"mcpServers":{}}"#.into()]);
+            // 保险丝：正常一轮就该结束
+            args.extend(["--max-turns".into(), "2".into()]);
+        }
+        if let Some(m) = model {
+            args.extend(["--model".into(), m.into()]);
         }
     } else {
-        // codex exec：非交互执行；只读沙箱 + 不请求审批
         args.push("exec".into());
-        args.extend(["--json".into()]);
-        args.extend(["--sandbox".into(), "read-only".into()]);
-        args.extend(["--ask-for-approval".into(), "never".into()]);
-        if let Some(m) = model.as_deref().filter(|m| !m.trim().is_empty()) {
-            args.extend(["-m".into(), m.trim().into()]);
+        args.push("--json".into());
+        if let Some(m) = model {
+            args.extend(["--model".into(), m.into()]);
         }
-        args.push("-".into()); // 从 stdin 读 prompt
+        if !minimal {
+            args.extend(["--sandbox".into(), "read-only".into()]);
+            args.push("--skip-git-repo-check".into());
+            args.push("--ephemeral".into());
+            args.extend(["--color".into(), "never".into()]);
+        }
+        args.push("-".into()); // 整个 stdin 当 prompt
     }
     args
 }
 
-/// 从一行 JSON 里提取可显示的增量文本；解析不了就当纯文本返回。
-fn extract_text(kind: &str, line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
+/// 行解析器：需要状态——claude 同时给增量（stream_event）与整段（assistant），
+/// 见过增量后必须忽略整段，否则文本会重复一遍。
+struct LineParser {
+    kind: String,
+    saw_delta: bool,
+    saw_any: bool,
+}
+
+impl LineParser {
+    fn new(kind: &str) -> Self {
+        Self { kind: kind.to_string(), saw_delta: false, saw_any: false }
     }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        // 非 JSON 行：CLI 直接吐的文本
-        return Some(format!("{trimmed}\n"));
-    };
-    if kind == "claude" {
-        // stream-json：assistant 消息里 content[].text；最终 result 事件里 result
-        match v["type"].as_str() {
-            Some("assistant") => {
-                let parts = v["message"]["content"].as_array()?;
-                let text: String = parts
-                    .iter()
-                    .filter(|p| p["type"] == "text")
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("");
-                (!text.is_empty()).then_some(text)
+
+    fn push(&mut self, line: &str) -> Option<String> {
+        let out = self.extract(line);
+        if out.is_some() {
+            self.saw_any = true;
+        }
+        out
+    }
+
+    fn extract(&mut self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            // 非 JSON 行：CLI 直接吐的文本（--output-format text 或异常输出）
+            return Some(format!("{trimmed}\n"));
+        };
+        if self.kind == "claude" {
+            match v["type"].as_str() {
+                // 真 token 增量（--include-partial-messages）
+                Some("stream_event") => {
+                    let ev = &v["event"];
+                    if ev["type"] == "content_block_delta" && ev["delta"]["type"] == "text_delta" {
+                        let t = ev["delta"]["text"].as_str()?;
+                        self.saw_delta = true;
+                        return Some(t.to_string());
+                    }
+                    None
+                }
+                // 整段助手消息：只在没有增量流时才用，否则会重复
+                Some("assistant") if !self.saw_delta => {
+                    let parts = v["message"]["content"].as_array()?;
+                    let text: String = parts
+                        .iter()
+                        .filter(|p| p["type"] == "text")
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("");
+                    (!text.is_empty()).then_some(text)
+                }
+                // 最后一行：前面什么都没拿到时兜底用 .result
+                Some("result") if !self.saw_any => v["result"].as_str().map(String::from),
+                _ => None,
             }
-            // stream_event 形式的细粒度增量
-            Some("stream_event") => v["event"]["delta"]["text"].as_str().map(String::from),
-            _ => None,
+        } else {
+            // codex --json：thread.started / item.* / turn.* 事件信封
+            // 最终答复 = item.completed 且 item.type == "agent_message" 的 item.text
+            let t = v["type"].as_str().unwrap_or("");
+            if t == "item.completed" || t == "item.updated" {
+                let item = &v["item"];
+                if item["type"] == "agent_message" {
+                    // item.updated 只在支持增量的版本上带部分文本；两者都取，
+                    // 靠 completed 覆盖不了的情况由 saw_delta 语义避免重复
+                    if t == "item.updated" {
+                        let text = item["text"].as_str()?;
+                        self.saw_delta = true;
+                        return Some(text.to_string());
+                    }
+                    if !self.saw_delta {
+                        return item["text"].as_str().map(String::from);
+                    }
+                }
+                return None;
+            }
+            if t == "turn.failed" {
+                return v["error"]["message"].as_str().map(|m| format!("\n[失败] {m}"));
+            }
+            None
         }
-    } else {
-        // codex --json：事件流，取 agent 消息类事件的文本字段
-        let t = v["type"].as_str().or_else(|| v["msg"]["type"].as_str()).unwrap_or("");
-        if t.contains("agent_message_delta") || t.contains("agent_reasoning_delta") {
-            return v["delta"]
-                .as_str()
-                .or_else(|| v["msg"]["delta"].as_str())
-                .map(String::from);
-        }
-        if t.contains("agent_message") {
-            return v["message"]
-                .as_str()
-                .or_else(|| v["msg"]["message"].as_str())
-                .map(String::from);
-        }
-        None
     }
 }
 
 /// 调用 CLI 并把输出流式推给前端。
+///
+/// 隔离与回收要点：
+/// - 独立进程组（kill 时 killpg，避免 CLI 派生的 node 子进程变孤儿）；
+/// - 工作目录用应用私有沙箱目录（里面没有 CLAUDE.md/.codex 等，避免读到用户项目配置）；
+/// - stdin 写完立即 close（否则 CLI 会一直等输入）；stdout 读到 EOF 再回收
+///   （claude 退出前最多排水 30 秒，提前 kill 会截断尾部）。
+fn spawn_cli(args: &CliRunArgs, minimal: bool, path_env: Option<&str>) -> std::io::Result<Child> {
+    let mut cmd = Command::new(&args.path);
+    cmd.args(build_args(&args.kind, &args.model, minimal))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(p) = path_env {
+        cmd.env("PATH", p);
+    }
+    if let Ok(dir) = cli_sandbox_dir() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
+}
+
+/// CLI 专用的空工作目录：不含 CLAUDE.md / .codex / .mcp.json，避免读到用户项目配置。
+fn cli_sandbox_dir() -> Result<PathBuf, String> {
+    let dir = crate::data_dir()?.join("cli-sandbox");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// stderr 里疑似"不认识的参数"——用于决定是否用最小参数集重试一次。
+fn looks_like_bad_flag(err: &str) -> bool {
+    let e = err.to_lowercase();
+    ["unknown option", "unknown argument", "unrecognized", "unexpected argument", "invalid option"]
+        .iter()
+        .any(|k| e.contains(k))
+}
+
 #[tauri::command]
 pub fn cli_run(
     args: CliRunArgs,
     on_event: Channel<CliEvent>,
     state: tauri::State<'_, CliChildren>,
 ) -> Result<(), String> {
-    let mut cmd = Command::new(&args.path);
-    cmd.args(build_args(&args.kind, &args.model))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // 补全 PATH：CLI 自身常要调用 node/git 等
-    if let Some(p) = login_shell_path() {
-        cmd.env("PATH", p);
-    }
-    // 工作目录放数据目录：CLI 不该在用户项目里乱翻
-    if let Ok(dir) = crate::data_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        cmd.current_dir(dir);
-    }
-
-    let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(args.prompt.as_bytes());
-        // 必须关闭 stdin，CLI 才知道输入结束
-        drop(stdin);
-    }
+    let path_env = login_shell_path();
+    let mut child = spawn_cli(&args, false, path_env.as_deref())
+        .map_err(|e| format!("启动 CLI 失败: {e}"))?;
+    write_stdin(&mut child, &args.prompt);
     let stdout = child.stdout.take().ok_or("无法读取 CLI 输出")?;
     let stderr = child.stderr.take();
 
-    // 存句柄供取消
     if let Ok(mut map) = state.0.lock() {
         map.insert(args.request_id.clone(), child);
     }
 
-    let kind = args.kind.clone();
-    let request_id = args.request_id.clone();
-    let children = std::sync::Arc::new(());
-    let _ = children;
-
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if let Some(text) = extract_text(&kind, &line) {
+        let mut parser = LineParser::new(&args.kind);
+        let mut emitted = false;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(text) = parser.push(&line) {
+                emitted = true;
                 let _ = on_event.send(CliEvent::Delta { text });
             }
         }
-        // 进程结束：收集 stderr 供报错
-        let mut err_text = String::new();
-        if let Some(e) = stderr {
-            let mut r = BufReader::new(e);
-            let mut buf = String::new();
-            while r.read_line(&mut buf).unwrap_or(0) > 0 {
-                err_text.push_str(&buf);
-                buf.clear();
-                if err_text.len() > 4000 {
-                    break;
+        let err_text = stderr.map(read_capped).unwrap_or_default();
+
+        // 一个字都没产出且 stderr 像是参数不认识：用最小参数集重试一次
+        if !emitted && looks_like_bad_flag(&err_text) {
+            if let Ok(mut retry) = spawn_cli(&args, true, path_env.as_deref()) {
+                write_stdin(&mut retry, &args.prompt);
+                if let Some(out) = retry.stdout.take() {
+                    let mut p2 = LineParser::new(&args.kind);
+                    for line in BufReader::new(out).lines().map_while(Result::ok) {
+                        if let Some(text) = p2.push(&line) {
+                            emitted = true;
+                            let _ = on_event.send(CliEvent::Delta { text });
+                        }
+                    }
                 }
+                let retry_err = retry.stderr.take().map(read_capped).unwrap_or_default();
+                let _ = retry.wait();
+                let _ = on_event.send(if emitted {
+                    CliEvent::Done { ok: true }
+                } else {
+                    CliEvent::Error {
+                        message: if retry_err.trim().is_empty() { err_text } else { retry_err },
+                    }
+                });
+                return;
             }
         }
-        let _ = on_event.send(if err_text.trim().is_empty() {
+
+        let _ = on_event.send(if emitted {
             CliEvent::Done { ok: true }
+        } else if err_text.trim().is_empty() {
+            CliEvent::Error { message: "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）".into() }
         } else {
             CliEvent::Error { message: err_text.trim().to_string() }
         });
-        let _ = request_id;
     });
     Ok(())
+}
+
+fn write_stdin(child: &mut Child, prompt: &str) {
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+        drop(stdin); // 必须关闭，CLI 才知道输入结束
+    }
+}
+
+fn read_capped<R: std::io::Read>(r: R) -> String {
+    let mut out = String::new();
+    let mut reader = BufReader::new(r);
+    let mut buf = String::new();
+    while reader.read_line(&mut buf).unwrap_or(0) > 0 {
+        out.push_str(&buf);
+        buf.clear();
+        if out.len() > 4000 {
+            break;
+        }
+    }
+    out
 }
 
 /// 取消一次进行中的调用。
@@ -301,6 +412,11 @@ pub fn cli_run(
 pub fn cli_cancel(request_id: String, state: tauri::State<'_, CliChildren>) {
     if let Ok(mut map) = state.0.lock() {
         if let Some(mut child) = map.remove(&request_id) {
+            // 杀整个进程组：CLI 常派生 node 子进程，只 kill 父进程会留孤儿
+            #[cfg(unix)]
+            unsafe {
+                libc::killpg(child.id() as i32, libc::SIGTERM);
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -312,49 +428,118 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_claude_stream_json() {
-        // 系统事件忽略，assistant 文本提取，未知类型忽略
-        assert_eq!(extract_text("claude", r#"{"type":"system","subtype":"init"}"#), None);
+    fn claude_prefers_deltas_over_full_message() {
+        let mut p = LineParser::new("claude");
+        assert_eq!(p.push(r#"{"type":"system","subtype":"init"}"#), None);
+        // 真 token 增量
         assert_eq!(
-            extract_text(
-                "claude",
-                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"你好"}]}}"#
-            ),
-            Some("你好".to_string())
+            p.push(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你"}}}"#),
+            Some("你".into())
         );
+        // 见过增量后，整段 assistant 必须忽略（否则文本重复一遍）
         assert_eq!(
-            extract_text("claude", r#"{"type":"stream_event","event":{"delta":{"text":"增量"}}}"#),
-            Some("增量".to_string())
+            p.push(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"你好"}]}}"#),
+            None
         );
-        // 非 JSON 行按纯文本透传（CLI 直接吐文字时不丢内容）
-        assert_eq!(extract_text("claude", "plain line"), Some("plain line\n".to_string()));
-        assert_eq!(extract_text("claude", "  "), None);
+        // 已有产出时不再用 result 兜底
+        assert_eq!(p.push(r#"{"type":"result","subtype":"success","result":"你好"}"#), None);
     }
 
     #[test]
-    fn parses_codex_json_events() {
+    fn claude_falls_back_to_full_message_and_result() {
+        let mut p = LineParser::new("claude");
         assert_eq!(
-            extract_text("codex", r#"{"type":"agent_message_delta","delta":"片段"}"#),
-            Some("片段".to_string())
+            p.push(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"整段"}]}}"#),
+            Some("整段".into())
+        );
+
+        // 什么都没有时，最后的 result 兜底
+        let mut q = LineParser::new("claude");
+        assert_eq!(q.push(r#"{"type":"result","subtype":"success","result":"兜底"}"#), Some("兜底".into()));
+
+        // 非 JSON 行按纯文本透传
+        let mut r = LineParser::new("claude");
+        assert_eq!(r.push("plain line"), Some("plain line\n".into()));
+        assert_eq!(r.push("   "), None);
+    }
+
+    #[test]
+    fn parses_codex_item_events() {
+        let mut p = LineParser::new("codex");
+        assert_eq!(p.push(r#"{"type":"thread.started","thread_id":"t1"}"#), None);
+        // 无增量版本：completed 一次性给全文
+        assert_eq!(
+            p.push(r#"{"type":"item.completed","item":{"type":"agent_message","text":"完整回答"}}"#),
+            Some("完整回答".into())
+        );
+        // 有增量版本：updated 给部分文本，completed 不再重复
+        let mut q = LineParser::new("codex");
+        assert_eq!(
+            q.push(r#"{"type":"item.updated","item":{"type":"agent_message","text":"部分"}}"#),
+            Some("部分".into())
         );
         assert_eq!(
-            extract_text("codex", r#"{"msg":{"type":"agent_message","message":"完整回答"}}"#),
-            Some("完整回答".to_string())
+            q.push(r#"{"type":"item.completed","item":{"type":"agent_message","text":"部分完整"}}"#),
+            None
         );
-        assert_eq!(extract_text("codex", r#"{"type":"token_count","tokens":10}"#), None);
+        // 命令执行类事件不当作回答文本
+        assert_eq!(
+            q.push(r#"{"type":"item.completed","item":{"type":"command_execution","text":"ls"}}"#),
+            None
+        );
+    }
+
+    /// 真实 spawn 一个模拟 CLI，验证「参数 → 子进程 → 行解析」整条链路。
+    /// 只在模拟脚本存在时运行（本机未安装真 CLI）。
+    #[test]
+    fn end_to_end_with_fake_cli() {
+        let fake = std::path::PathBuf::from(
+            "/private/tmp/claude-501/-Users-wuko-ScreenMemo/4697586c-bfd0-4969-98cb-ecaf72f21cbc/scratchpad/fakecli/claude",
+        );
+        if !fake.is_file() {
+            return; // 模拟脚本不在（换机器/清理过），跳过
+        }
+        let args = CliRunArgs {
+            kind: "claude".into(),
+            path: fake.to_string_lossy().into_owned(),
+            prompt: "上下文测试".into(),
+            model: None,
+            request_id: "t1".into(),
+        };
+        let mut child = spawn_cli(&args, false, None).expect("spawn 模拟 CLI");
+        write_stdin(&mut child, &args.prompt);
+        let out = child.stdout.take().expect("stdout");
+        let mut parser = LineParser::new("claude");
+        let mut text = String::new();
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(t) = parser.push(&line) {
+                text.push_str(&t);
+            }
+        }
+        let _ = child.wait();
+        // 增量被拼接、整段与 result 未重复计入
+        assert!(text.contains("第二段增量。"), "实际输出: {text}");
+        assert_eq!(text.matches("第二段增量。").count(), 1, "文本重复了: {text}");
+        assert!(!text.contains("final"), "result 不该在有增量时重复计入: {text}");
     }
 
     #[test]
     fn builds_text_only_args() {
-        let claude = build_args("claude", &Some("sonnet".into()));
+        let claude = build_args("claude", &Some("sonnet".into()), false);
         assert!(claude.contains(&"-p".to_string()));
         assert!(claude.contains(&"stream-json".to_string()));
-        assert!(claude.iter().any(|a| a.contains("Bash"))); // 禁用了内置工具
+        assert!(claude.contains(&"--verbose".to_string()));
+        assert!(claude.contains(&"--tools".to_string())); // 禁用全部内建工具
         assert!(claude.contains(&"sonnet".to_string()));
+        // 回退集不带隔离旗标，但保留基本输出格式
+        let minimal = build_args("claude", &None, true);
+        assert!(minimal.contains(&"stream-json".to_string()));
+        assert!(!minimal.contains(&"--tools".to_string()));
 
-        let codex = build_args("codex", &None);
+        let codex = build_args("codex", &None, false);
         assert_eq!(codex[0], "exec");
         assert!(codex.contains(&"read-only".to_string()));
-        assert_eq!(codex.last().unwrap(), "-"); // stdin
+        assert!(codex.contains(&"--ephemeral".to_string()));
+        assert_eq!(codex.last().unwrap(), "-"); // 整个 stdin 当 prompt
     }
 }

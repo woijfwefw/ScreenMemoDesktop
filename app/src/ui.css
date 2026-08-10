@@ -1943,3 +1943,4 @@ body.ob-noselect, body.ob-noselect * {
   flex-wrap: wrap;
 }
 .ai-cli-ok { color: var(--success); width: 100%; }
+.ai-cli-note { width: 100%; font-size: 11.5px; line-height: 1.6; color: var(--text-muted); }
