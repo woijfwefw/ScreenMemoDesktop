@@ -15,7 +15,7 @@ import {
   originalPartsOf,
   splitMergedParts,
 } from "./merge";
-import { withTimeout } from "./segments";
+import { shouldYieldToManual, withAiLock, withTimeout } from "./segments";
 import type { SegmentRow } from "./segments";
 import type { FrameRow } from "../types";
 
@@ -254,5 +254,44 @@ describe("withTimeout", () => {
     t.done();
     await new Promise((r) => setTimeout(r, 60));
     expect(t.signal.aborted).toBe(false);
+  });
+});
+
+describe("让路机制（手动操作抢占后台自动归纳）", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("持锁方看到有人举手就收工，等锁方随即拿到锁", async () => {
+    const order: string[] = [];
+    // 模拟自动归纳：跑到看见 shouldYieldToManual() 为真就退出
+    const holder = withAiLock(async () => {
+      for (let i = 0; i < 200; i++) {
+        if (shouldYieldToManual()) {
+          order.push("自动归纳让路");
+          return;
+        }
+        await sleep(5);
+      }
+      order.push("自动归纳跑完了（没让路）");
+    });
+    await sleep(30);
+    const waiter = withAiLock(async () => {
+      order.push("手动操作拿到锁");
+    });
+    await Promise.all([holder, waiter]);
+    expect(order).toEqual(["自动归纳让路", "手动操作拿到锁"]);
+  });
+
+  it("持锁方赖着不放时，等锁方超时报错而不是永久卡住", async () => {
+    const holder = withAiLock(async () => {
+      await sleep(300); // 不看让路标志
+    });
+    await sleep(20);
+    await expect(withAiLock(async () => {}, 100)).rejects.toThrow(/没有让出/);
+    await holder;
+  });
+
+  it("锁释放后标志清零，不会一直卡在「有人在等」", async () => {
+    await withAiLock(async () => {});
+    expect(shouldYieldToManual()).toBe(false);
   });
 });

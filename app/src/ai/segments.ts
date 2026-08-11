@@ -206,6 +206,18 @@ let autoBusy = false;
 export const isAutoRunning = () => autoBusy;
 
 /**
+ * 有手动操作在等锁。
+ *
+ * 自动归纳是后台行为，必须给手动操作让路——对齐安卓：常规动态链路上有
+ * 十几处 shouldPauseRegularDynamicGeneration，一旦重建任务激活就地退出。
+ * 合并上线后每段要跑「归纳 + 判定 + 合并总结」三次模型调用，一轮自动归纳
+ * 动辄好几分钟；没有让路机制的话，用户点补全/重建只会一直等到超时报错。
+ */
+let manualWanted = false;
+/** 自动路径在每个可中断点查它，为 true 就地收工把锁让出来 */
+export const shouldYieldToManual = () => manualWanted;
+
+/**
  * 抢占这把互斥锁跑一段 AI 工作，跑完释放。
  *
  * 合并会**删除另一条段落**，所以任何能触发合并的入口都必须串行：
@@ -213,16 +225,30 @@ export const isAutoRunning = () => autoBusy;
  * 过期的内容覆盖先提交的结果，被删段的摘要就永久没了。
  * 强制合并是用户点出来的、不走 runDays，必须显式加锁。
  */
-export async function withAiLock<T>(fn: () => Promise<T>, waitMs = 30_000): Promise<T> {
-  for (let waited = 0; autoBusy && waited < waitMs; waited += 500) {
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  if (autoBusy) throw new Error("自动归纳正在进行，请稍后重试");
-  autoBusy = true;
+export async function withAiLock<T>(fn: () => Promise<T>, waitMs = 90_000): Promise<T> {
+  await acquireLock(waitMs);
   try {
     return await fn();
   } finally {
     autoBusy = false;
+  }
+}
+
+/** 抢锁：先举手让自动归纳收工，再等它把锁放开 */
+async function acquireLock(waitMs: number): Promise<void> {
+  manualWanted = true;
+  try {
+    for (let waited = 0; autoBusy && waited < waitMs; waited += 250) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (autoBusy) {
+      throw new Error(
+        `自动归纳超过 ${Math.round(waitMs / 1000)} 秒没有让出（可能正卡在一次很慢的模型调用上），请稍后重试`,
+      );
+    }
+    autoBusy = true;
+  } finally {
+    manualWanted = false;
   }
 }
 
@@ -235,7 +261,7 @@ export async function autoRunDay(
   appName: (id: string | null) => string,
   onProgress?: (done: number, total: number) => void,
 ): Promise<void> {
-  if (autoBusy) return;
+  if (autoBusy || manualWanted) return;
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
   if (!settings || !isContextConfigured(settings, "segments")) return;
   autoBusy = true;
@@ -250,13 +276,16 @@ export async function autoRunDay(
       .slice(0, AUTO_MAX_PER_TICK);
     let done = 0;
     for (const seg of pending) {
+      // 让路点：手动操作在等锁就立刻收工，剩下的下一轮再补
+      if (manualWanted) break;
       try {
-        await runSegment(settings, seg, appName);
+        await runSegment(settings, seg, appName, undefined, undefined, { autoYield: true });
       } catch {
         /* 已被 mark_segment_failed 记录 */
       }
       done += 1;
       onProgress?.(done, pending.length);
+      if (manualWanted) break;
       await new Promise((r) => setTimeout(r, 1000));
     }
   } finally {
@@ -314,18 +343,15 @@ export async function runDays(
     onDelta?: (segId: number, partial: string) => void;
   },
 ): Promise<void> {
-  // 手动操作优先：自动归纳正在跑时等它让出（而不是静默什么都不做）
-  for (let waited = 0; autoBusy && waited < 30_000; waited += 500) {
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  if (autoBusy) throw new Error("自动归纳正在进行，请稍后重试");
+  // 手动操作优先：举手让自动归纳收工，再接管这把锁
+  await acquireLock(90_000);
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
   // 手动触发的批量必须报错而不是静默返回：没配 AI 时点重建什么都不发生，
   // 用户只会以为按钮坏了（自动归纳那条路径静默是对的，它是后台行为）
   if (!settings || !isContextConfigured(settings, "segments")) {
+    autoBusy = false;
     throw new Error("尚未配置动态归纳的提供商，请先到设置里配置");
   }
-  autoBusy = true;
   batchCancel = false;
   batchAbort = new AbortController();
   // 因等待提供商恢复而续跑过的段：每段只给一次机会
@@ -426,7 +452,12 @@ export async function runSegment(
   /** 中止信号：用户点停止时立即断流，而不是等当前段跑完 */
   signal?: AbortSignal,
   /** merge=false 用于「只重跑这一段」的场景，避免顺手改动相邻事件 */
-  opts?: { merge?: boolean; onMergeProgress?: (stage: string, detail: string, segId: number) => void },
+  opts?: {
+    merge?: boolean;
+    /** 自动路径专用：手动操作在等锁时跳过合并，尽快把锁让出去 */
+    autoYield?: boolean;
+    onMergeProgress?: (stage: string, detail: string, segId: number) => void;
+  },
 ): Promise<void> {
   let timeout: { signal: AbortSignal; done: () => void } | null = null;
   try {
@@ -511,7 +542,7 @@ export async function runSegment(
 
     // 归纳完成后立刻尝试向前合并（对齐安卓：合并是归纳链路的一步，不是独立任务）。
     // 合并失败不影响本段——摘要已经落库了，合并只是锦上添花。
-    if (opts?.merge !== false) {
+    if (opts?.merge !== false && !(opts?.autoYield && manualWanted)) {
       const fresh: SegmentRow = {
         ...seg,
         status: "completed",

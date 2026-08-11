@@ -2155,3 +2155,14 @@ body.ob-noselect, body.ob-noselect * {
   animation: dy-tick 1.1s ease-in-out infinite;
 }
 @keyframes dy-tick { 50% { opacity: 0.2; } }
+
+/* 报错横幅：正文与「知道了」之间要有距离，否则挤成「请稍后重试知道了」 */
+.dy-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+.dy-banner > span { flex: 1 1 auto; min-width: 0; }
+.dy-banner > .link-quiet { flex: none; }

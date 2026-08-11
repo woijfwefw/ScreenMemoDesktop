@@ -660,8 +660,8 @@ export default function Dynamics({
       </div>
 
       {batchError && (
-        <div className="st-error" style={{ marginBottom: 12 }}>
-          {batchError}
+        <div className="st-error dy-banner">
+          <span>{batchError}</span>
           <button className="link-quiet" onClick={() => setBatchError(null)}>
             知道了
           </button>
