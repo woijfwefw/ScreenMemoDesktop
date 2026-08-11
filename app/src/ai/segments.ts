@@ -217,6 +217,14 @@ let manualWanted = false;
 /** 自动路径在每个可中断点查它，为 true 就地收工把锁让出来 */
 export const shouldYieldToManual = () => manualWanted;
 
+/** 自动归纳当前这次请求的中止器：手动操作一举手就把它掐掉 */
+let autoAbort: AbortController | null = null;
+/** 中止原因的哨兵：据此区分「被手动操作抢占」和「真的失败了」 */
+const YIELD_REASON = "__yield_to_manual__";
+const isYieldAbort = (e: unknown) =>
+  (e instanceof Error ? e.message : String(e)).includes(YIELD_REASON) ||
+  String((e as { reason?: unknown })?.reason ?? "").includes(YIELD_REASON);
+
 /**
  * 抢占这把互斥锁跑一段 AI 工作，跑完释放。
  *
@@ -225,7 +233,7 @@ export const shouldYieldToManual = () => manualWanted;
  * 过期的内容覆盖先提交的结果，被删段的摘要就永久没了。
  * 强制合并是用户点出来的、不走 runDays，必须显式加锁。
  */
-export async function withAiLock<T>(fn: () => Promise<T>, waitMs = 90_000): Promise<T> {
+export async function withAiLock<T>(fn: () => Promise<T>, waitMs = LOCK_WAIT_MS): Promise<T> {
   await acquireLock(waitMs);
   try {
     return await fn();
@@ -234,11 +242,26 @@ export async function withAiLock<T>(fn: () => Promise<T>, waitMs = 90_000): Prom
   }
 }
 
-/** 抢锁：先举手让自动归纳收工，再等它把锁放开 */
-async function acquireLock(waitMs: number): Promise<void> {
+/**
+ * 抢锁：先举手让自动归纳收工，再等它把锁放开。
+ *
+ * 等多久取决于「自动路径最长要多久才能到下一个让路点」。让路点已经铺到
+ * 合并链路内部，剩下唯一不可打断的就是一次进行中的模型调用——实测一段
+ * 7 图 + 结构化输出要 34 秒，最坏到 REQUEST_TIMEOUT_MS（3 分钟）。
+ * 窗口取 200 秒盖住这个最坏值；正常情况下几十秒就拿到了，
+ * 所以 onWait 要把等待过程显示出来，别让按钮看着像没反应。
+ */
+const LOCK_WAIT_MS = 200_000;
+
+async function acquireLock(waitMs: number, onWait?: (waitedMs: number) => void): Promise<void> {
   manualWanted = true;
+  // 掐掉自动归纳正在跑的那次请求：它是后台工作，没理由让用户为它等半分钟。
+  // 被掐的那一段保持 pending，下一轮自动归纳或补全会重跑
+  autoAbort?.abort(new Error(YIELD_REASON));
   try {
-    for (let waited = 0; autoBusy && waited < waitMs; waited += 250) {
+    const started = Date.now();
+    while (autoBusy && Date.now() - started < waitMs) {
+      onWait?.(Date.now() - started);
       await new Promise((r) => setTimeout(r, 250));
     }
     if (autoBusy) {
@@ -265,6 +288,7 @@ export async function autoRunDay(
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
   if (!settings || !isContextConfigured(settings, "segments")) return;
   autoBusy = true;
+  autoAbort = new AbortController();
   try {
     await invoke("plan_segments", { day }).catch(() => {});
     const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
@@ -279,9 +303,9 @@ export async function autoRunDay(
       // 让路点：手动操作在等锁就立刻收工，剩下的下一轮再补
       if (manualWanted) break;
       try {
-        await runSegment(settings, seg, appName, undefined, undefined, { autoYield: true });
+        await runSegment(settings, seg, appName, undefined, autoAbort.signal, { autoYield: true });
       } catch {
-        /* 已被 mark_segment_failed 记录 */
+        /* 真失败已被 mark_segment_failed 记录；被抢占的那次保持 pending */
       }
       done += 1;
       onProgress?.(done, pending.length);
@@ -289,6 +313,7 @@ export async function autoRunDay(
       await new Promise((r) => setTimeout(r, 1000));
     }
   } finally {
+    autoAbort = null;
     autoBusy = false;
   }
 }
@@ -344,7 +369,16 @@ export async function runDays(
   },
 ): Promise<void> {
   // 手动操作优先：举手让自动归纳收工，再接管这把锁
-  await acquireLock(90_000);
+  await acquireLock(LOCK_WAIT_MS, (ms) =>
+    opts.onProgress?.({
+      dayLabel: days[0] ?? "",
+      dayIndex: 0,
+      dayTotal: days.length,
+      segDone: 0,
+      segTotal: 0,
+      stage: `等自动归纳让出当前这一段… ${Math.round(ms / 1000)}s`,
+    }),
+  );
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
   // 手动触发的批量必须报错而不是静默返回：没配 AI 时点重建什么都不发生，
   // 用户只会以为按钮坏了（自动归纳那条路径静默是对的，它是后台行为）
@@ -559,9 +593,14 @@ export async function runSegment(
       await tryMergeBackward(settings, fresh, appName, {
         onProgress: opts?.onMergeProgress,
         signal,
+        // 自动路径：合并链路内部也要能让路，否则递归几轮就把锁攥住好几分钟
+        shouldYield: opts?.autoYield ? () => manualWanted : undefined,
       }).catch(() => {});
     }
   } catch (e) {
+    // 被手动操作抢占：这一段保持 pending 等下次重跑，不能记成失败——
+    // 否则用户每点一次补全都白白多出一条失败卡片
+    if (isYieldAbort(e)) throw e;
     const msg = e instanceof Error ? e.message : String(e);
     // 卡片上直接显示原始 SDK 文案的话，用户没法判断是自己配错了还是对方挂了
     const shown = isUpstreamError(e) ? `提供商暂时不可用，稍后重试即可：${msg}` : msg;

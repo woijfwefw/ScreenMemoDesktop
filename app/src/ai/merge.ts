@@ -361,7 +361,18 @@ export async function tryMergeBackward(
   settings: AiSettings,
   seg: SegmentRow,
   appName: (id: string | null) => string,
-  opts: { forced?: boolean; onProgress?: MergeProgress; signal?: AbortSignal } = {},
+  opts: {
+    forced?: boolean;
+    onProgress?: MergeProgress;
+    signal?: AbortSignal;
+    /**
+     * 让路检查（自动路径传）。合并一轮是两次模型调用、实测一次就要 30 秒以上，
+     * 成功后还会递归再来一轮——不在链路内部查这个标志的话，后台合并能把锁
+     * 攥住好几分钟，用户点补全只会等到超时。对齐安卓在常规链路上遍布的
+     * shouldPauseRegularDynamicGeneration。
+     */
+    shouldYield?: () => boolean;
+  } = {},
 ): Promise<MergeOutcome> {
   if (merging.has(seg.id)) return { kind: "skipped", reason: "该时间段正在合并中" };
   merging.add(seg.id);
@@ -376,7 +387,12 @@ async function mergeLoop(
   settings: AiSettings,
   startSeg: SegmentRow,
   appName: (id: string | null) => string,
-  opts: { forced?: boolean; onProgress?: MergeProgress; signal?: AbortSignal },
+  opts: {
+    forced?: boolean;
+    onProgress?: MergeProgress;
+    signal?: AbortSignal;
+    shouldYield?: () => boolean;
+  },
 ): Promise<MergeOutcome> {
   const limits = await invoke<MergeLimits>("dynamics_settings").catch(() => ({}) as MergeLimits);
   let forced = opts.forced === true;
@@ -402,6 +418,8 @@ async function mergeLoop(
 
   for (; rounds < MAX_MERGE_ROUNDS; rounds++) {
     if (opts.signal?.aborted) break;
+    // 让路：手动操作在等锁，别再开新一轮（merge_attempted 保持不动，下次还能判）
+    if (opts.shouldYield?.()) break;
     opts.onProgress?.("merge_find_previous", "检查是否需要合并", cur.id);
     // 两段都现读：day_segments 给的 samples 是渲染用的截断版，
     // 拿它算图片上限和抽样会算错（合并后的段可能有几百帧）
@@ -430,6 +448,7 @@ async function mergeLoop(
     if (aiSamples.length === 0) return stop(prev.id, "两段都没有采样帧，无法判定");
 
     if (!forced) {
+      if (opts.shouldYield?.()) break;
       opts.onProgress?.("merge_decision", "判定是否同一事件", cur.id);
       let decision: Decision;
       try {
@@ -453,6 +472,8 @@ async function mergeLoop(
     // 判定这一步可能跑了几十秒（CLI 更久且中途打不断），期间用户可能已经点了停止。
     // 这里必须再查一次：否则「停止」之后还会再发一次请求，并且真的把上一段删掉。
     if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
+    // 判定那一次调用本身就是几十秒，期间很可能有人举手
+    if (opts.shouldYield?.()) return stop(prev.id, "已让位给手动操作，未执行合并");
     opts.onProgress?.("merge_summary", "生成合并后的总结", cur.id);
     let merged: SegmentStructured;
     try {

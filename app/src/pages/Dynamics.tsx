@@ -613,7 +613,7 @@ export default function Dynamics({
                 title={`${batch.kind === "rebuild" ? "重建" : "补全"} ${batch.dayLabel} · 模型 ${segCtx?.model ?? ""}`}
               >
                 {batch.segTotal === 0
-                  ? `${batch.kind === "rebuild" ? "重建" : "补全"}排队中（等自动归纳让出）…`
+                  ? `${batch.kind === "rebuild" ? "重建" : "补全"}排队中 · ${batch.stage ?? "等自动归纳让出…"}`
                   : `${batch.kind === "rebuild" ? "重建中" : "补全中"} ${batch.dayIndex}/${batch.dayTotal} 天 · ${batch.segDone + 1}/${batch.segTotal} 段${batch.stage ? ` · ${batch.stage}` : ""}`}
               </span>
               <span className="dy-progress">
