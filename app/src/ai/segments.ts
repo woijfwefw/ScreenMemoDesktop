@@ -331,6 +331,60 @@ export type BatchProgress = {
   stage?: string;
 };
 
+/* ---------------- 批量运行时状态（模块级，不随页面卸载消失） ---------------- */
+
+/**
+ * 批量补全/重建的进度住在模块里，而不是 Dynamics 组件的 state 里。
+ *
+ * 批量本身就是一个模块级的异步循环：切到别的页面时组件被卸载，
+ * 状态跟着没了——回来看到的是「补全/重建」两个按钮，用户完全不知道
+ * 后台还在跑，再点一次还会把正在跑的那次抢占掉。
+ */
+export type BatchRuntime = {
+  kind: "backfill" | "rebuild";
+  progress: BatchProgress;
+  /** 最近一条流式响应（工具栏流水条） */
+  ticker: string;
+  /** 各窗口的流式文本（卡片里的流式区） */
+  streamText: Record<number, string>;
+};
+
+type DynamicsRuntime = {
+  batch: BatchRuntime | null;
+  error: string | null;
+  /** 段落数据发生变化的计数：页面据此刷新列表，不用再往下传回调 */
+  revision: number;
+};
+
+let runtime: DynamicsRuntime = { batch: null, error: null, revision: 0 };
+const runtimeListeners = new Set<() => void>();
+
+export const subscribeDynamicsRuntime = (fn: () => void) => {
+  runtimeListeners.add(fn);
+  return () => {
+    runtimeListeners.delete(fn);
+  };
+};
+/** useSyncExternalStore 要求未变化时引用稳定：只在 patch 时换新对象 */
+export const getDynamicsRuntime = () => runtime;
+
+function patchRuntime(patch: Partial<DynamicsRuntime>) {
+  runtime = { ...runtime, ...patch };
+  runtimeListeners.forEach((fn) => fn());
+}
+export const clearDynamicsError = () => patchRuntime({ error: null });
+
+function patchBatch(patch: Partial<BatchRuntime>) {
+  if (!runtime.batch) return;
+  patchRuntime({ batch: { ...runtime.batch, ...patch } });
+}
+
+/** 取流式文本的尾巴：折掉换行只留最新一小段，工具栏流水条是单行 */
+const tailOf = (t: string, n = 200) => {
+  const flat = t.replace(/\s+/g, " ").trim();
+  return flat.length > n ? `…${flat.slice(-n)}` : flat;
+};
+
 /** 同一次应用运行内，单个窗口的失败重试上限（对齐安卓端的重试计数语义） */
 const MAX_RETRY = 2;
 const failCount = new Map<number, number>();
@@ -358,33 +412,46 @@ export async function listAllDays(): Promise<string[]> {
  */
 export async function runDays(
   days: string[],
-  opts: {
-    rebuild: boolean;
-    appName: (id: string | null) => string;
-    onProgress?: (p: BatchProgress) => void;
-    onDayDone?: (day: string) => void;
-    /** 单个窗口跑完（含合并）时触发：合并可能删掉别的卡片，列表要跟上 */
-    onSegDone?: (day: string) => void;
-    onDelta?: (segId: number, partial: string) => void;
-  },
+  opts: { rebuild: boolean; appName: (id: string | null) => string },
 ): Promise<void> {
-  // 手动操作优先：举手让自动归纳收工，再接管这把锁
-  await acquireLock(LOCK_WAIT_MS, (ms) =>
-    opts.onProgress?.({
-      dayLabel: days[0] ?? "",
-      dayIndex: 0,
-      dayTotal: days.length,
-      segDone: 0,
-      segTotal: 0,
-      stage: `等自动归纳让出当前这一段… ${Math.round(ms / 1000)}s`,
-    }),
-  );
+  const kind = opts.rebuild ? "rebuild" : "backfill";
+  const setProgress = (p: BatchProgress) => {
+    if (runtime.batch) patchBatch({ progress: p });
+    else patchRuntime({ batch: { kind, progress: p, ticker: "", streamText: {} } });
+  };
+  // 一进来就建立运行时状态：用户可能立刻切走，切回来要能看到「在跑」
+  patchRuntime({
+    error: null,
+    batch: {
+      kind,
+      progress: { dayLabel: days[0] ?? "", dayIndex: 0, dayTotal: days.length, segDone: 0, segTotal: 0 },
+      ticker: "",
+      streamText: {},
+    },
+  });
+  try {
+    // 手动操作优先：举手让自动归纳收工，再接管这把锁
+    await acquireLock(LOCK_WAIT_MS, (ms) =>
+      setProgress({
+        dayLabel: days[0] ?? "",
+        dayIndex: 0,
+        dayTotal: days.length,
+        segDone: 0,
+        segTotal: 0,
+        stage: `等自动归纳让出当前这一段… ${Math.round(ms / 1000)}s`,
+      }),
+    );
+  } catch (e) {
+    patchRuntime({ batch: null, error: e instanceof Error ? e.message : String(e) });
+    return;
+  }
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
   // 手动触发的批量必须报错而不是静默返回：没配 AI 时点重建什么都不发生，
   // 用户只会以为按钮坏了（自动归纳那条路径静默是对的，它是后台行为）
   if (!settings || !isContextConfigured(settings, "segments")) {
     autoBusy = false;
-    throw new Error("尚未配置动态归纳的提供商，请先到设置里配置");
+    patchRuntime({ batch: null, error: "尚未配置动态归纳的提供商，请先到设置里配置" });
+    return;
   }
   batchCancel = false;
   batchAbort = new AbortController();
@@ -413,7 +480,7 @@ export async function runDays(
       for (let j = 0; j < targets.length; j++) {
         if (batchCancel) break;
         const emit = (stage?: string) =>
-          opts.onProgress?.({
+          setProgress({
             dayLabel: day,
             dayIndex: i + 1,
             dayTotal: days.length,
@@ -428,9 +495,16 @@ export async function runDays(
             settings,
             targets[j],
             opts.appName,
-            (partial) => opts.onDelta?.(targets[j].id, partial),
+            (partial) => {
+              const id = targets[j].id;
+              patchBatch({
+                ticker: tailOf(partial),
+                streamText: { ...(runtime.batch?.streamText ?? {}), [id]: partial },
+              });
+            },
             batchAbort?.signal,
-            { onMergeProgress: (_s, detail) => emit(detail) },
+            // 合并的阶段文案也进流水条（它的 token 流走的是上面那条 onDelta）
+            { onMergeProgress: (_s, detail) => { emit(detail); patchBatch({ ticker: detail }); } },
           );
           resumeTried.delete(targets[j].id);
         } catch (e) {
@@ -440,6 +514,7 @@ export async function runDays(
           // 移植安卓 handleDayFailure 的失败探活：探活通过就继续往下跑，
           // 探活不通过说明是提供商，继续跑只会把剩下几十段全标成失败
           emit("失败，正在测试提供商是否可用…");
+          patchBatch({ ticker: "失败，正在测试提供商是否可用…" });
           const probe = await probeProvider(settings, batchAbort?.signal);
           if (probe.ok) {
             failCount.set(seg.id, (failCount.get(seg.id) ?? 0) + 1);
@@ -448,7 +523,11 @@ export async function runDays(
             // 每段只续跑一次，避免恢复→再挂时原地打转
             const recovered = await waitForProvider(
               settings,
-              (waited) => emit(`提供商无响应，等待恢复… ${Math.round(waited / 1000)}s`),
+              (waited) => {
+                const t = `提供商无响应，等待恢复… ${Math.round(waited / 1000)}s`;
+                emit(t);
+                patchBatch({ ticker: t });
+              },
               batchAbort?.signal,
             );
             if (recovered && !resumeTried.has(seg.id)) {
@@ -465,14 +544,19 @@ export async function runDays(
             }
           }
         }
-        opts.onSegDone?.(day);
+        // 段落数据变了（合并还可能删掉别的卡片），让订阅方刷新列表
+        patchRuntime({ revision: runtime.revision + 1 });
         await new Promise((r) => setTimeout(r, 1000));
       }
-      opts.onDayDone?.(day);
+      patchRuntime({ revision: runtime.revision + 1 });
     }
+  } catch (e) {
+    // 页面可能已经被切走，没人接得住这个 reject——错误必须留在 store 里
+    patchRuntime({ error: e instanceof Error ? e.message : String(e) });
   } finally {
     autoBusy = false;
     batchAbort = null;
+    patchRuntime({ batch: null, revision: runtime.revision + 1 });
   }
 }
 

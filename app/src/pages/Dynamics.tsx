@@ -4,12 +4,12 @@
  * 窗口规划（5 分钟贪心窗 + 20 秒采样）由 Rust 侧幂等完成；
  * 归纳在前端逐窗调用视觉模型（间隔限速），完成一张刷新一张。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
-import { cancelBatch, clearFailCount, isAutoRunning, listAllDays, runDays, runSegment, withAiLock, type BatchProgress, type SegmentRow, type SegmentStructured } from "../ai/segments";
+import { cancelBatch, clearDynamicsError, clearFailCount, getDynamicsRuntime, listAllDays, runDays, runSegment, subscribeDynamicsRuntime, withAiLock, type SegmentRow, type SegmentStructured } from "../ai/segments";
 import { splitMergedParts, tryMergeBackward } from "../ai/merge";
 import { isContextConfigured, resolveContext, type AiSettings } from "../ai/provider";
 import { ModelSelect } from "./Ai";
@@ -319,15 +319,28 @@ export default function Dynamics({
   const [dialog, setDialog] = useState<null | "backfill" | "rebuild">(null);
   const [scope, setScope] = useState<"day" | "all">("day");
   const [allDays, setAllDays] = useState<string[]>([]);
-  const [batch, setBatch] = useState<(BatchProgress & { kind: "backfill" | "rebuild" }) | null>(null);
-  // 正在归纳的窗口的流式文本（segId → 部分摘要）
-  const [streamText, setStreamText] = useState<Record<number, string>>({});
-  const [batchError, setBatchError] = useState<string | null>(null);
+  // 批量进度住在模块里：切到别的页面再回来还得看得见（组件卸载不该丢状态）
+  const rt = useSyncExternalStore(subscribeDynamicsRuntime, getDynamicsRuntime);
+  // memo 化：这是个派生对象，每次渲染换引用的话，把它放进 effect 依赖
+  // 会让 20 秒轮询定时器不停重建、永远不触发
+  const batch = useMemo(
+    () => (rt.batch ? { ...rt.batch.progress, kind: rt.batch.kind } : null),
+    [rt.batch],
+  );
+  const batchError = rt.error;
+  // 本地错误：强制合并等不走 runDays 的操作产生的，只在本页有意义
+  const [localError, setLocalError] = useState<string | null>(null);
+  // 单卡重跑用的流式文本；批量的那份在 store 里
+  const [localStream, setLocalStream] = useState<Record<number, string>>({});
+  const streamText = rt.batch ? rt.batch.streamText : localStream;
+  const setStreamText = setLocalStream;
   // 正在合并的段落与阶段文案（合并会跨两张卡片，单独于归纳进度之外展示）
   const [mergeStage, setMergeStage] = useState<{ id: number; text: string } | null>(null);
   // 工具栏上的实时流水：最近一条流式响应/阶段文案。
   // 批量跑起来后卡片可能滚出视野，用户在工具栏这一行就要能确认「还在动」
-  const [ticker, setTicker] = useState("");
+  const [localTicker, setLocalTicker] = useState("");
+  const ticker = rt.batch ? rt.batch.ticker : localTicker;
+  const setTicker = setLocalTicker;
 
   useEffect(() => {
     invoke<typeof dynSettings>("dynamics_settings").then(setDynSettings).catch(() => {});
@@ -387,52 +400,23 @@ export default function Dynamics({
   const startBatch = useCallback(async () => {
     const kind = dialog!;
     setDialog(null);
-    setBatchError(null);
+    setLocalError(null);
+    clearDynamicsError();
     const days = scope === "day" ? [day] : allDays;
-    // 自动归纳可能正在跑：runDays 内部会等它让出（最多 30 秒），
-    // 这里先给一个「排队中」的可见状态，避免点了像没反应
-    if (isAutoRunning()) {
-      setBatch({
-        kind,
-        dayLabel: days[0] ?? day,
-        dayIndex: 0,
-        dayTotal: days.length,
-        segDone: 0,
-        segTotal: 0,
-      });
-    }
-    try {
-      await runDays(days, {
-        rebuild: kind === "rebuild",
-        appName,
-        onProgress: (p) => {
-          setBatch({ ...p, kind });
-          if (p.segId != null) setRunningId(p.segId);
-          // 合并没有 token 流（走的是非流式），阶段文案就是它唯一的活动证据
-          if (p.stage) setTicker(p.stage);
-        },
-        onDelta: (segId, partial) => {
-          setStreamText((m) => ({ ...m, [segId]: partial }));
-          setTicker(tailOf(partial));
-        },
-        // 合并会删掉上一张卡片，每段跑完都刷一次，否则屏幕上留着已不存在的卡片
-        onSegDone: (d) => {
-          if (d === day) void refreshOnly(day);
-        },
-        onDayDone: (d) => {
-          if (d === day) void reload(day);
-        },
-      });
-    } catch (e) {
-      setBatchError(String(e instanceof Error ? e.message : e));
-    } finally {
-      setBatch(null);
-      setRunningId(null);
-      setStreamText({});
-      setTicker("");
-      void reload(day);
-    }
-  }, [dialog, scope, day, allDays, appName, reload, refreshOnly]);
+    // runDays 自己把进度、流式文本与错误写进模块 store，这里不再接回调：
+    // 组件随时可能被卸载（切页面），回调链没人接得住
+    await runDays(days, { rebuild: kind === "rebuild", appName });
+  }, [dialog, scope, day, allDays, appName]);
+
+  // 批量在跑时把「当前段」同步给卡片高亮
+  useEffect(() => {
+    setRunningId(rt.batch?.progress.segId ?? null);
+  }, [rt.batch?.progress.segId]);
+
+  // 段落数据变了就刷新列表（合并会删卡片，不刷新会留着已不存在的卡片）
+  useEffect(() => {
+    if (rt.revision > 0) void refreshOnly(day);
+  }, [rt.revision, day, refreshOnly]);
 
   const aiReady = settings != null && isContextConfigured(settings, "segments");
   const segCtx = settings ? resolveContext(settings, "segments") : null;
@@ -500,10 +484,10 @@ export default function Dynamics({
   const forceMerge = useCallback(
     async (seg: SegmentRow) => {
       if (!settings || !isContextConfigured(settings, "segments")) {
-        setBatchError("尚未配置动态归纳的提供商，请先到设置里配置");
+        setLocalError("尚未配置动态归纳的提供商，请先到设置里配置");
         return;
       }
-      setBatchError(null);
+      setLocalError(null);
       setMergeStage({ id: seg.id, text: "准备合并…" });
       try {
         // 与自动归纳/批量补全共用同一把锁：合并会删段，两条链并行会互相
@@ -518,9 +502,9 @@ export default function Dynamics({
           }),
         );
         // 合并要么改了两条卡片、要么什么都没改，两种都要让用户看到结果
-        if (r.kind !== "merged") setBatchError(`未合并：${r.reason}`);
+        if (r.kind !== "merged") setLocalError(`未合并：${r.reason}`);
       } catch (e) {
-        setBatchError(String(e instanceof Error ? e.message : e));
+        setLocalError(String(e instanceof Error ? e.message : e));
       } finally {
         setMergeStage(null);
         setTicker("");
@@ -659,10 +643,16 @@ export default function Dynamics({
         )}
       </div>
 
-      {batchError && (
+      {(batchError || localError) && (
         <div className="st-error dy-banner">
-          <span>{batchError}</span>
-          <button className="link-quiet" onClick={() => setBatchError(null)}>
+          <span>{batchError || localError}</span>
+          <button
+            className="link-quiet"
+            onClick={() => {
+              clearDynamicsError();
+              setLocalError(null);
+            }}
+          >
             知道了
           </button>
         </div>

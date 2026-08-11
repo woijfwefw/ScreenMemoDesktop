@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import Onboarding from "./onboarding/Onboarding";
 import Settings, { type EngineStatus, type EngineSettings } from "./pages/Settings";
@@ -8,7 +8,7 @@ import Ai from "./pages/Ai";
 import Dynamics from "./pages/Dynamics";
 import type { AppInfo, FrameRow, HomeStats } from "./types";
 import { useIncrementalGrid } from "./hooks";
-import { autoRunDay } from "./ai/segments";
+import { autoRunDay, getDynamicsRuntime, subscribeDynamicsRuntime } from "./ai/segments";
 import { fmtSize, parseRegions } from "./format";
 import StorageViz from "./pages/StorageViz";
 import { initTheme } from "./theme";
@@ -379,6 +379,8 @@ function MainApp() {
     };
   }, [appName]);
 
+  const dynRt = useSyncExternalStore(subscribeDynamicsRuntime, getDynamicsRuntime);
+
   // 导航栏录制开关（与设置页的启停共用引擎命令）
   const [engineBusy, setEngineBusy] = useState(false);
   const toggleRecording = useCallback(async () => {
@@ -654,6 +656,22 @@ function MainApp() {
             </div>
           ))}
           <div className="nav-bottom">
+            {/* 批量补全/重建在模块里跑，跟页面无关——放这里，切到哪一页都知道后台在动 */}
+            {dynRt.batch && (
+              <button
+                className="nav-running"
+                title={dynRt.batch.ticker || "正在处理动态"}
+                onClick={() => setPage("dynamics")}
+              >
+                <span className="ai-tool-spin" />
+                <span className="nav-label">
+                  {dynRt.batch.kind === "rebuild" ? "重建中" : "补全中"}{" "}
+                  {dynRt.batch.progress.segTotal > 0
+                    ? `${dynRt.batch.progress.segDone + 1}/${dynRt.batch.progress.segTotal}`
+                    : ""}
+                </span>
+              </button>
+            )}
             <div className="nav-rec" title={recording ? "点击停止录制" : "点击开始录制"}>
               <span className={`st-dot${recording ? " on" : ""}`} />
               <span className="nav-label">{engineBusy ? t("处理中…") : recording ? t("录制中") : t("未录制")}</span>

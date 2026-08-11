@@ -15,7 +15,14 @@ import {
   originalPartsOf,
   splitMergedParts,
 } from "./merge";
-import { shouldYieldToManual, withAiLock, withTimeout } from "./segments";
+import {
+  clearDynamicsError,
+  getDynamicsRuntime,
+  shouldYieldToManual,
+  subscribeDynamicsRuntime,
+  withAiLock,
+  withTimeout,
+} from "./segments";
 import type { SegmentRow } from "./segments";
 import type { FrameRow } from "../types";
 
@@ -295,3 +302,29 @@ describe("让路机制（手动操作抢占后台自动归纳）", () => {
     expect(shouldYieldToManual()).toBe(false);
   });
 });
+
+describe("批量运行时 store（切页面不丢状态）", () => {
+  it("未变化时快照引用稳定（useSyncExternalStore 的硬性要求，否则无限重渲染）", () => {
+    const a = getDynamicsRuntime();
+    const b = getDynamicsRuntime();
+    expect(a).toBe(b);
+  });
+
+  it("patch 后换新引用并通知订阅者", () => {
+    const before = getDynamicsRuntime();
+    let notified = 0;
+    const off = subscribeDynamicsRuntime(() => notified++);
+    clearDynamicsError();
+    expect(notified).toBe(1);
+    expect(getDynamicsRuntime()).not.toBe(before);
+    off();
+  });
+
+  it("退订之后不再收到通知", () => {
+    let notified = 0;
+    const off = subscribeDynamicsRuntime(() => notified++);
+    off();
+    clearDynamicsError();
+    expect(notified).toBe(0);
+  });
+})
