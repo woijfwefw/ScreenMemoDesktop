@@ -11,7 +11,7 @@
  *    「为什么这两条没合并」时没有任何答案。
  */
 import { invoke } from "@tauri-apps/api/core";
-import { generateObject } from "ai";
+import { streamObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, resolveContext, type AiSettings } from "./provider";
@@ -288,17 +288,31 @@ function normalizeRefs(structured: SegmentStructured, samples: FrameRow[]): Segm
   };
 }
 
+/** 从流式的部分对象里挑出适合展示的那段文本（合并总结取正文，判定取理由） */
+function previewOf(partial: unknown): string {
+  const o = partial as { overall_summary?: unknown; reason?: unknown } | null;
+  const t = typeof o?.overall_summary === "string" ? o.overall_summary : o?.reason;
+  return typeof t === "string" ? t : "";
+}
+
+/**
+ * 合并链路的模型调用。**必须流式**——对齐安卓：它每一次动态 AI 调用
+ * （含 merge_decision / merge_summary）都走 SSE，并把 delta 推给 UI。
+ * 用非流式的话，合并这几十秒里界面上只有一句静止的阶段文案，
+ * 用户没法判断是在跑还是卡住了。
+ */
 async function callVision<T extends z.ZodType>(
   settings: AiSettings,
   prompt: string,
   samples: FrameRow[],
   schema: T,
   signal?: AbortSignal,
+  onStream?: (text: string) => void,
 ): Promise<z.infer<T>> {
   const ctx = resolveContext(settings, "segments");
   if (!ctx) throw new Error("尚未配置动态归纳的提供商");
   if (isCliProviderType(ctx.entry.provider)) {
-    return runViaCli(ctx.entry, ctx.model, prompt, samples, schema);
+    return runViaCli(ctx.entry, ctx.model, prompt, samples, schema, onStream);
   }
   if (!ctx.model) throw new Error("尚未配置动态归纳的模型");
   const images = await Promise.all(
@@ -306,23 +320,38 @@ async function callVision<T extends z.ZodType>(
   );
   const t = withTimeout(signal, REQUEST_TIMEOUT_MS);
   try {
-  const res = await generateObject({
-    model: buildModel(ctx.entry, ctx.model),
-    schema: schema as z.ZodType,
-    abortSignal: t.signal,
-    maxRetries: MAX_REQUEST_RETRIES,
-    messages: [
-      {
-        role: "user",
-        content: [
-          { type: "text", text: prompt },
-          ...images.map((b64) => ({ type: "image" as const, image: b64, mediaType: "image/jpeg" })),
-        ],
+    // 流内错误（401/429/中断）不会让 partialObjectStream 抛出，只能靠 onError 捕获
+    let streamErr: unknown = null;
+    const res = streamObject({
+      model: buildModel(ctx.entry, ctx.model),
+      schema: schema as z.ZodType,
+      abortSignal: t.signal,
+      maxRetries: MAX_REQUEST_RETRIES,
+      onError: ({ error }) => {
+        streamErr = error;
       },
-    ],
-  });
-  // 再过一次 schema：generateObject 的返回类型跟不上泛型，顺手也挡住提供商的畸形输出
-  return schema.parse(res.object) as z.infer<T>;
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: prompt },
+            ...images.map((b64) => ({ type: "image" as const, image: b64, mediaType: "image/jpeg" })),
+          ],
+        },
+      ],
+    });
+    // 必须无条件消费：没有消费者时 TransformStream 不推进，await res.object 会永久挂起
+    let last = "";
+    for await (const partial of res.partialObjectStream) {
+      const text = previewOf(partial);
+      if (text && text !== last) {
+        last = text;
+        onStream?.(text);
+      }
+    }
+    if (streamErr) throw streamErr instanceof Error ? streamErr : new Error(String(streamErr));
+    // 再过一次 schema：streamObject 的返回类型跟不上泛型，顺手也挡住提供商的畸形输出
+    return schema.parse(await res.object) as z.infer<T>;
   } finally {
     t.done();
   }
@@ -372,6 +401,8 @@ export async function tryMergeBackward(
      * shouldPauseRegularDynamicGeneration。
      */
     shouldYield?: () => boolean;
+    /** 流式增量：与归纳共用同一条通道，卡片和工具栏流水都吃它 */
+    onStream?: (text: string) => void;
   } = {},
 ): Promise<MergeOutcome> {
   if (merging.has(seg.id)) return { kind: "skipped", reason: "该时间段正在合并中" };
@@ -392,6 +423,7 @@ async function mergeLoop(
     onProgress?: MergeProgress;
     signal?: AbortSignal;
     shouldYield?: () => boolean;
+    onStream?: (text: string) => void;
   },
 ): Promise<MergeOutcome> {
   const limits = await invoke<MergeLimits>("dynamics_settings").catch(() => ({}) as MergeLimits);
@@ -458,6 +490,7 @@ async function mergeLoop(
           aiSamples,
           decisionSchema,
           opts.signal,
+          opts.onStream,
         );
       } catch (e) {
         return stop(prev.id, `合并判定失败：${e instanceof Error ? e.message : String(e)}`, "failed");
@@ -491,6 +524,7 @@ async function mergeLoop(
         aiSamples,
         segmentSchema,
         opts.signal,
+        opts.onStream,
       );
     } catch (e) {
       return stop(prev.id, `合并失败：${e instanceof Error ? e.message : String(e)}`, "failed");

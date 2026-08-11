@@ -592,6 +592,8 @@ export async function runSegment(
       const { tryMergeBackward } = await import("./merge");
       await tryMergeBackward(settings, fresh, appName, {
         onProgress: opts?.onMergeProgress,
+        // 合并的流和归纳共用一条通道：卡片里的流式区与工具栏流水都能吃到
+        onStream: onDelta,
         signal,
         // 自动路径：合并链路内部也要能让路，否则递归几轮就把锁攥住好几分钟
         shouldYield: opts?.autoYield ? () => manualWanted : undefined,
