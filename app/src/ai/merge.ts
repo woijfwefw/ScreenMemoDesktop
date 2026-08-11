@@ -16,7 +16,14 @@ import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, resolveContext, type AiSettings } from "./provider";
 import { runViaCli } from "./cliSegments";
-import { MAX_REQUEST_RETRIES, segmentSchema, type SegmentRow, type SegmentStructured } from "./segments";
+import {
+  MAX_REQUEST_RETRIES,
+  REQUEST_TIMEOUT_MS,
+  segmentSchema,
+  withTimeout,
+  type SegmentRow,
+  type SegmentStructured,
+} from "./segments";
 
 /** 单次请求送模型的图片硬上限（与归纳一致，对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
@@ -297,10 +304,12 @@ async function callVision<T extends z.ZodType>(
   const images = await Promise.all(
     samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })),
   );
+  const t = withTimeout(signal, REQUEST_TIMEOUT_MS);
+  try {
   const res = await generateObject({
     model: buildModel(ctx.entry, ctx.model),
     schema: schema as z.ZodType,
-    abortSignal: signal,
+    abortSignal: t.signal,
     maxRetries: MAX_REQUEST_RETRIES,
     messages: [
       {
@@ -314,6 +323,9 @@ async function callVision<T extends z.ZodType>(
   });
   // 再过一次 schema：generateObject 的返回类型跟不上泛型，顺手也挡住提供商的畸形输出
   return schema.parse(res.object) as z.infer<T>;
+  } finally {
+    t.done();
+  }
 }
 
 /* ---------------- 主流程 ---------------- */

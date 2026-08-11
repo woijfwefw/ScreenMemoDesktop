@@ -7,7 +7,7 @@
  * 3. overall_summary 固定「## 关键操作 / ## 主要活动 / ## 重点内容」三小节。
  */
 import { invoke } from "@tauri-apps/api/core";
-import { streamObject } from "ai";
+import { generateText, streamObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, isContextConfigured, resolveContext, type AiSettings } from "./provider";
@@ -19,19 +19,97 @@ const IMAGE_HARD_LIMIT = 16;
 /**
  * 单次请求的重试次数（总尝试 = MAX_REQUEST_RETRIES + 1）。
  *
- * SDK 默认 2（3 次尝试、退避 2s+4s ≈ 6 秒就放弃）。中转网关抖一下动辄几十秒，
- * 6 秒熬不过去，结果是一整批段落被连续判失败。4 次重试 ≈ 2+4+8+16 = 30 秒。
+ * 安卓 SegmentSummaryAiCall 是 maxAttempts=3、退避 1s+2s（上限 5s），
+ * 比这里还短——它扛住中转抖动靠的不是把重试拉长，而是下面两层：
+ * 失败后用真实问答探活（probeProvider），确认是提供商挂了就整批等它回来。
  */
 export const MAX_REQUEST_RETRIES = 4;
+export { withTimeout };
 
-/** 连续失败到这个数就掐断整批：中转挂了就别再往下烧掉几十段 */
-const CONSECUTIVE_FAIL_LIMIT = 3;
+/** 单次请求超时（对齐安卓 DYNAMIC_AI_REQUEST_TIMEOUT_MS = 3 分钟） */
+export const REQUEST_TIMEOUT_MS = 3 * 60_000;
+/** 探活单次超时与次数（对齐安卓 probeDynamicRebuildAiAfterFailure 的 20s × 3） */
+const PROBE_TIMEOUT_MS = 20_000;
+const PROBE_ATTEMPTS = 3;
+/** 探活失败后，整批最多等提供商恢复多久 */
+const PROVIDER_WAIT_MS = 10 * 60_000;
+const PROBE_INTERVAL_MS = 20_000;
 
-/** 上游/网关类错误——重试与熔断都针对它 */
+/** 上游/网关类错误 */
 export const isUpstreamError = (e: unknown) => {
   const m = e instanceof Error ? e.message : String(e);
-  return /upstream|temporarily unavailable|502|503|504|bad gateway|timeout/i.test(m);
+  return /upstream|temporarily unavailable|502|503|504|bad gateway|timeout|fetch failed|network/i.test(m);
 };
+
+/** 给请求套一个超时（不依赖 AbortSignal.any，老 WebView 也能用） */
+function withTimeout(signal: AbortSignal | undefined, ms: number): { signal: AbortSignal; done: () => void } {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error(`请求超时（${Math.round(ms / 1000)} 秒）`)), ms);
+  const onAbort = () => ac.abort(signal?.reason);
+  signal?.addEventListener("abort", onAbort);
+  if (signal?.aborted) ac.abort(signal.reason);
+  return {
+    signal: ac.signal,
+    done: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+/**
+ * 用一次最小的真实问答探活（移植安卓 probeDynamicRebuildAiAfterFailure）。
+ *
+ * 这是整套容错的关键：一段失败之后，先分清「这一段的偶发问题」和
+ * 「提供商整个挂了」。前者继续跑下一段，后者继续跑只会把剩下几十段
+ * 全标成失败、还白烧一遍额度。
+ */
+export async function probeProvider(
+  settings: AiSettings,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; error?: string }> {
+  const ctx = resolveContext(settings, "segments");
+  if (!ctx) return { ok: false, error: "尚未配置提供商" };
+  // CLI 提供商没有便宜的探活手段（起一次进程比重跑一段还贵），跳过
+  if (isCliProviderType(ctx.entry.provider) || !ctx.model) return { ok: true };
+  let last = "";
+  for (let i = 0; i < PROBE_ATTEMPTS; i++) {
+    if (signal?.aborted) return { ok: false, error: "已取消" };
+    const t = withTimeout(signal, PROBE_TIMEOUT_MS);
+    try {
+      const r = await generateText({
+        model: buildModel(ctx.entry, ctx.model),
+        prompt: "ping",
+        maxRetries: 0,
+        abortSignal: t.signal,
+      });
+      if (r.text.trim() || r.finishReason) return { ok: true };
+      last = "探活响应为空";
+    } catch (e) {
+      last = e instanceof Error ? e.message : String(e);
+    } finally {
+      t.done();
+    }
+  }
+  return { ok: false, error: last };
+}
+
+/** 等提供商恢复：每 20 秒探一次，最多等 PROVIDER_WAIT_MS。恢复了返回 true。 */
+async function waitForProvider(
+  settings: AiSettings,
+  onWait: (waitedMs: number) => void,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < PROVIDER_WAIT_MS) {
+    if (signal?.aborted) return false;
+    onWait(Date.now() - started);
+    await new Promise((r) => setTimeout(r, PROBE_INTERVAL_MS));
+    if (signal?.aborted) return false;
+    if ((await probeProvider(settings, signal)).ok) return true;
+  }
+  return false;
+}
 
 export type SegmentResultRow = {
   aiProvider: string | null;
@@ -250,7 +328,8 @@ export async function runDays(
   autoBusy = true;
   batchCancel = false;
   batchAbort = new AbortController();
-  let consecutiveFails = 0;
+  // 因等待提供商恢复而续跑过的段：每段只给一次机会
+  const resumeTried = new Set<number>();
   try {
     for (let i = 0; i < days.length; i++) {
       if (batchCancel) break;
@@ -293,21 +372,37 @@ export async function runDays(
             batchAbort?.signal,
             { onMergeProgress: (_s, detail) => emit(detail) },
           );
-          consecutiveFails = 0;
+          resumeTried.delete(targets[j].id);
         } catch (e) {
-          // 记失败次数：连续失败的段不再无限重试
-          const id = targets[j].id;
-          failCount.set(id, (failCount.get(id) ?? 0) + 1);
-          consecutiveFails += 1;
-          // 提供商挂了的时候，继续往下跑只会把剩下几十段全标成失败，
-          // 还白烧一遍额度。连着几段都失败就认定不是单段的问题
-          if (consecutiveFails >= CONSECUTIVE_FAIL_LIMIT) {
-            const why = e instanceof Error ? e.message : String(e);
-            throw new Error(
-              isUpstreamError(e)
-                ? `连续 ${consecutiveFails} 段失败，已停止。提供商暂时不可用（${why}），稍后再试即可，已完成的不受影响。`
-                : `连续 ${consecutiveFails} 段失败，已停止：${why}`,
+          const seg = targets[j];
+          const why = e instanceof Error ? e.message : String(e);
+          // 失败后先分清是「这一段的偶发问题」还是「提供商整个挂了」——
+          // 移植安卓 handleDayFailure 的失败探活：探活通过就继续往下跑，
+          // 探活不通过说明是提供商，继续跑只会把剩下几十段全标成失败
+          emit("失败，正在测试提供商是否可用…");
+          const probe = await probeProvider(settings, batchAbort?.signal);
+          if (probe.ok) {
+            failCount.set(seg.id, (failCount.get(seg.id) ?? 0) + 1);
+          } else {
+            // 提供商挂了：等它回来（每 20 秒探一次），恢复后从失败这一段续跑。
+            // 每段只续跑一次，避免恢复→再挂时原地打转
+            const recovered = await waitForProvider(
+              settings,
+              (waited) => emit(`提供商无响应，等待恢复… ${Math.round(waited / 1000)}s`),
+              batchAbort?.signal,
             );
+            if (recovered && !resumeTried.has(seg.id)) {
+              resumeTried.add(seg.id);
+              j -= 1; // 重跑这一段
+              continue;
+            }
+            failCount.set(seg.id, (failCount.get(seg.id) ?? 0) + 1);
+            if (!batchCancel) {
+              throw new Error(
+                `提供商持续不可用，已停止（最后一次：${probe.error ?? why}）。` +
+                  `已完成的部分不受影响，稍后点「补全」可以接着跑。`,
+              );
+            }
           }
         }
         opts.onSegDone?.(day);
@@ -333,6 +428,7 @@ export async function runSegment(
   /** merge=false 用于「只重跑这一段」的场景，避免顺手改动相邻事件 */
   opts?: { merge?: boolean; onMergeProgress?: (stage: string, detail: string, segId: number) => void },
 ): Promise<void> {
+  let timeout: { signal: AbortSignal; done: () => void } | null = null;
   try {
     // 采样超上限时均匀抽稀
     let samples = seg.samples;
@@ -362,10 +458,12 @@ export async function runSegment(
       const model = buildModel(ctx.entry, ctx.model);
       // 流内错误（401/429/中断）不会让 partialObjectStream 抛出，只能靠 onError 捕获
       let streamErr: unknown = null;
+      // 请求超时：没有超时的话网关半开着连接能把这一段永久挂住
+      timeout = withTimeout(signal, REQUEST_TIMEOUT_MS);
       const res = streamObject({
         model,
         schema: segmentSchema,
-        abortSignal: signal,
+        abortSignal: timeout.signal,
         maxRetries: MAX_REQUEST_RETRIES,
         onError: ({ error }) => {
           streamErr = error;
@@ -388,6 +486,8 @@ export async function runSegment(
       }
       if (streamErr) throw streamErr instanceof Error ? streamErr : new Error(String(streamErr));
       object = await res.object;
+      timeout.done();
+      timeout = null;
     }
 
     const normalized = normalizeRefs(object, samples);
@@ -436,5 +536,7 @@ export async function runSegment(
     const shown = isUpstreamError(e) ? `提供商暂时不可用，稍后重试即可：${msg}` : msg;
     await invoke("mark_segment_failed", { segmentId: seg.id, error: shown.slice(0, 500) }).catch(() => {});
     throw e;
+  } finally {
+    timeout?.done();
   }
 }

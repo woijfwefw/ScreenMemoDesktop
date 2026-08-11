@@ -15,6 +15,7 @@ import {
   originalPartsOf,
   splitMergedParts,
 } from "./merge";
+import { withTimeout } from "./segments";
 import type { SegmentRow } from "./segments";
 import type { FrameRow } from "../types";
 
@@ -218,5 +219,40 @@ describe("mergeSamples", () => {
   it("图片数预检看的是去重之后的数量", () => {
     const a = [frame(1, 1), frame(2, 2)];
     expect(mergeSamples(a, a)).toHaveLength(2);
+  });
+});
+
+describe("withTimeout", () => {
+  it("到点自己 abort，理由说明是超时", async () => {
+    const t = withTimeout(undefined, 20);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(t.signal.aborted).toBe(true);
+    expect(String((t.signal as AbortSignal).reason)).toContain("超时");
+    t.done();
+  });
+
+  it("外层信号 abort 时跟着 abort（用户点停止要能立刻断流）", () => {
+    const outer = new AbortController();
+    const t = withTimeout(outer.signal, 60_000);
+    expect(t.signal.aborted).toBe(false);
+    outer.abort(new Error("用户已取消"));
+    expect(t.signal.aborted).toBe(true);
+    t.done();
+  });
+
+  it("外层已经 abort 时立即生效，不会漏掉", () => {
+    const outer = new AbortController();
+    outer.abort(new Error("早就取消了"));
+    const t = withTimeout(outer.signal, 60_000);
+    expect(t.signal.aborted).toBe(true);
+    t.done();
+  });
+
+  it("done() 之后计时器不再触发（请求正常结束不该留下悬挂的 abort）", async () => {
+    const outer = new AbortController();
+    const t = withTimeout(outer.signal, 20);
+    t.done();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(t.signal.aborted).toBe(false);
   });
 });
