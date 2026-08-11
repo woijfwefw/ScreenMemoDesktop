@@ -533,6 +533,9 @@ export default function Dynamics({
           )}
         </div>
 
+        {/* 批量跑起来后这三组设置改不了，也没地方放——让位给进度条 */}
+        {!batch && !progress && (
+          <>
         <div className="dy-setting">
           <span className="dy-setting-label">时间窗</span>
           <NumInput
@@ -568,6 +571,8 @@ export default function Dynamics({
               placeholder="选择模型"
             />
           </div>
+        )}
+          </>
         )}
         <span className="dy-flex" />
         {batch ? (

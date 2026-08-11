@@ -16,6 +16,23 @@ import { runSegmentViaCli } from "./cliSegments";
 /** 单事件送模型的图片硬上限（对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
 
+/**
+ * 单次请求的重试次数（总尝试 = MAX_REQUEST_RETRIES + 1）。
+ *
+ * SDK 默认 2（3 次尝试、退避 2s+4s ≈ 6 秒就放弃）。中转网关抖一下动辄几十秒，
+ * 6 秒熬不过去，结果是一整批段落被连续判失败。4 次重试 ≈ 2+4+8+16 = 30 秒。
+ */
+export const MAX_REQUEST_RETRIES = 4;
+
+/** 连续失败到这个数就掐断整批：中转挂了就别再往下烧掉几十段 */
+const CONSECUTIVE_FAIL_LIMIT = 3;
+
+/** 上游/网关类错误——重试与熔断都针对它 */
+export const isUpstreamError = (e: unknown) => {
+  const m = e instanceof Error ? e.message : String(e);
+  return /upstream|temporarily unavailable|502|503|504|bad gateway|timeout/i.test(m);
+};
+
 export type SegmentResultRow = {
   aiProvider: string | null;
   aiModel: string | null;
@@ -233,6 +250,7 @@ export async function runDays(
   autoBusy = true;
   batchCancel = false;
   batchAbort = new AbortController();
+  let consecutiveFails = 0;
   try {
     for (let i = 0; i < days.length; i++) {
       if (batchCancel) break;
@@ -275,10 +293,22 @@ export async function runDays(
             batchAbort?.signal,
             { onMergeProgress: (_s, detail) => emit(detail) },
           );
-        } catch {
+          consecutiveFails = 0;
+        } catch (e) {
           // 记失败次数：连续失败的段不再无限重试
           const id = targets[j].id;
           failCount.set(id, (failCount.get(id) ?? 0) + 1);
+          consecutiveFails += 1;
+          // 提供商挂了的时候，继续往下跑只会把剩下几十段全标成失败，
+          // 还白烧一遍额度。连着几段都失败就认定不是单段的问题
+          if (consecutiveFails >= CONSECUTIVE_FAIL_LIMIT) {
+            const why = e instanceof Error ? e.message : String(e);
+            throw new Error(
+              isUpstreamError(e)
+                ? `连续 ${consecutiveFails} 段失败，已停止。提供商暂时不可用（${why}），稍后再试即可，已完成的不受影响。`
+                : `连续 ${consecutiveFails} 段失败，已停止：${why}`,
+            );
+          }
         }
         opts.onSegDone?.(day);
         await new Promise((r) => setTimeout(r, 1000));
@@ -336,6 +366,7 @@ export async function runSegment(
         model,
         schema: segmentSchema,
         abortSignal: signal,
+        maxRetries: MAX_REQUEST_RETRIES,
         onError: ({ error }) => {
           streamErr = error;
         },
@@ -401,7 +432,9 @@ export async function runSegment(
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    await invoke("mark_segment_failed", { segmentId: seg.id, error: msg.slice(0, 500) }).catch(() => {});
+    // 卡片上直接显示原始 SDK 文案的话，用户没法判断是自己配错了还是对方挂了
+    const shown = isUpstreamError(e) ? `提供商暂时不可用，稍后重试即可：${msg}` : msg;
+    await invoke("mark_segment_failed", { segmentId: seg.id, error: shown.slice(0, 500) }).catch(() => {});
     throw e;
   }
 }

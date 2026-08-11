@@ -1741,7 +1741,16 @@ body.ob-noselect, body.ob-noselect * {
 /* 动态设置（与日期同一行内联） */
 .dy-setting { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
 .dy-setting-label { color: var(--text-secondary); }
-.dy-toolbar { flex-wrap: nowrap; }
+/* 工具栏可换行，且任何一项都不许被压缩：
+   批量跑起来后多出进度条与「停止」，nowrap + 默认 flex-shrink:1 会把
+   「时间窗」「采样」「停止」挤成一列竖排的单字 */
+.dy-toolbar { flex-wrap: wrap; row-gap: 10px; }
+.dy-toolbar > * { flex: 0 0 auto; }
+.dy-toolbar .dy-flex { flex: 1 1 0; min-width: 0; }
+.dy-setting-label,
+.dy-unit,
+.dy-toolbar .btn,
+.dy-toolbar .hm-pill { white-space: nowrap; }
 
 /* 顶栏总览统计（对齐安卓首页统计条） */
 .hm-overview { font-size: 12px; color: var(--text-muted); margin-left: 4px; white-space: nowrap; }

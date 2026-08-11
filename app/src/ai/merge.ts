@@ -16,7 +16,7 @@ import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, resolveContext, type AiSettings } from "./provider";
 import { runViaCli } from "./cliSegments";
-import { segmentSchema, type SegmentRow, type SegmentStructured } from "./segments";
+import { MAX_REQUEST_RETRIES, segmentSchema, type SegmentRow, type SegmentStructured } from "./segments";
 
 /** 单次请求送模型的图片硬上限（与归纳一致，对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
@@ -301,6 +301,7 @@ async function callVision<T extends z.ZodType>(
     model: buildModel(ctx.entry, ctx.model),
     schema: schema as z.ZodType,
     abortSignal: signal,
+    maxRetries: MAX_REQUEST_RETRIES,
     messages: [
       {
         role: "user",
