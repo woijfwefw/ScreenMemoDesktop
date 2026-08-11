@@ -2125,3 +2125,33 @@ body.ob-noselect, body.ob-noselect * {
   gap: 12px;
 }
 .dy-original .hm-sub { margin-bottom: 4px; }
+
+/* 工具栏实时流水：批量跑起来后卡片可能滚出视野，这一行是「还在动」的凭证 */
+.dy-ticker {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.dy-ticker-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  /* 尾巴已经在 tailOf 里截好了（前面带省略号），这里只兜底超宽的情况。
+     不用 direction:rtl 那套：它会把中文标点甩到行首 */
+  text-overflow: ellipsis;
+}
+.dy-ticker-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--accent-fill);
+  animation: dy-tick 1.1s ease-in-out infinite;
+}
+@keyframes dy-tick { 50% { opacity: 0.2; } }

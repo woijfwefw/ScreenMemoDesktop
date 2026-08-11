@@ -33,6 +33,12 @@ const fmtDayLabel = (day: string) => {
   return `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
 };
 
+/** 取流式文本的尾巴：折掉换行只留最新的一小段，工具栏是单行 */
+const tailOf = (t: string, n = 200) => {
+  const flat = t.replace(/\s+/g, " ").trim();
+  return flat.length > n ? `…${flat.slice(-n)}` : flat;
+};
+
 function parseStructured(json: string | null): SegmentStructured | null {
   if (!json) return null;
   try {
@@ -319,6 +325,9 @@ export default function Dynamics({
   const [batchError, setBatchError] = useState<string | null>(null);
   // 正在合并的段落与阶段文案（合并会跨两张卡片，单独于归纳进度之外展示）
   const [mergeStage, setMergeStage] = useState<{ id: number; text: string } | null>(null);
+  // 工具栏上的实时流水：最近一条流式响应/阶段文案。
+  // 批量跑起来后卡片可能滚出视野，用户在工具栏这一行就要能确认「还在动」
+  const [ticker, setTicker] = useState("");
 
   useEffect(() => {
     invoke<typeof dynSettings>("dynamics_settings").then(setDynSettings).catch(() => {});
@@ -399,8 +408,13 @@ export default function Dynamics({
         onProgress: (p) => {
           setBatch({ ...p, kind });
           if (p.segId != null) setRunningId(p.segId);
+          // 合并没有 token 流（走的是非流式），阶段文案就是它唯一的活动证据
+          if (p.stage) setTicker(p.stage);
         },
-        onDelta: (segId, partial) => setStreamText((m) => ({ ...m, [segId]: partial })),
+        onDelta: (segId, partial) => {
+          setStreamText((m) => ({ ...m, [segId]: partial }));
+          setTicker(tailOf(partial));
+        },
         // 合并会删掉上一张卡片，每段跑完都刷一次，否则屏幕上留着已不存在的卡片
         onSegDone: (d) => {
           if (d === day) void refreshOnly(day);
@@ -415,6 +429,7 @@ export default function Dynamics({
       setBatch(null);
       setRunningId(null);
       setStreamText({});
+      setTicker("");
       void reload(day);
     }
   }, [dialog, scope, day, allDays, appName, reload, refreshOnly]);
@@ -446,7 +461,10 @@ export default function Dynamics({
             settings,
             seg,
             appName,
-            (partial) => setStreamText((m) => ({ ...m, [seg.id]: partial })),
+            (partial) => {
+              setStreamText((m) => ({ ...m, [seg.id]: partial }));
+              setTicker(tailOf(partial));
+            },
             undefined,
             // 单卡重试不顺带合并：用户点的是「把这一张修好」，
             // 结果却让旁边一张完好的卡片消失，没人会预期
@@ -464,6 +482,7 @@ export default function Dynamics({
       setRunningId(null);
       setProgress(null);
       setStreamText({});
+      setTicker("");
     },
     [settings, appName, day],
   );
@@ -492,7 +511,10 @@ export default function Dynamics({
         const r = await withAiLock(() =>
           tryMergeBackward(settings, seg, appName, {
             forced: true,
-            onProgress: (_stage, detail, segId) => setMergeStage({ id: segId, text: detail }),
+            onProgress: (_stage, detail, segId) => {
+              setMergeStage({ id: segId, text: detail });
+              setTicker(detail);
+            },
           }),
         );
         // 合并要么改了两条卡片、要么什么都没改，两种都要让用户看到结果
@@ -501,6 +523,7 @@ export default function Dynamics({
         setBatchError(String(e instanceof Error ? e.message : e));
       } finally {
         setMergeStage(null);
+        setTicker("");
         void reload(day);
       }
     },
@@ -574,7 +597,14 @@ export default function Dynamics({
         )}
           </>
         )}
-        <span className="dy-flex" />
+        {batch || progress || mergeStage ? (
+          <span className="dy-ticker" title={ticker || undefined}>
+            <span className="dy-ticker-dot" />
+            <span className="dy-ticker-text">{ticker || "等待模型响应…"}</span>
+          </span>
+        ) : (
+          <span className="dy-flex" />
+        )}
         {batch ? (
           <>
             <span className="dy-progress-wrap">
