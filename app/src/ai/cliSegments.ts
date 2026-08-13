@@ -11,6 +11,7 @@ import { z } from "zod";
 import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";
 import { segmentSchema, type SegmentStructured } from "./segments";
+import type { AiCallResult, AiUsage } from "./usage";
 
 /** 采样帧的公共父目录：--add-dir 只放开这一处 */
 function commonDir(paths: string[]): string {
@@ -24,7 +25,146 @@ function commonDir(paths: string[]): string {
   return first.slice(0, i).join("/") || "/";
 }
 
-type CliEvent = { type: "delta"; text: string } | { type: "done"; ok: boolean } | { type: "error"; message: string };
+type CliEvent =
+  | { type: "delta"; text: string }
+  | { type: "progress"; text: string }
+  | { type: "done"; ok: boolean }
+  | { type: "error"; message: string };
+
+type JsonObject = Record<string, unknown>;
+
+const isJsonObject = (value: unknown): value is JsonObject =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Codex 的原生 structured outputs 使用 OpenAI strict JSON Schema 规则：
+ * 每个 object 的 properties 都必须完整出现在 required 中；业务上的可选字段
+ * 要通过 nullable 表达。Zod 默认把 optional 字段从 required 中删掉，因此需要
+ * 在发给 app-server 前递归转换。
+ */
+export function codexStrictJsonSchema(input: unknown): unknown {
+  const allowNull = (schema: unknown): unknown => {
+    if (!isJsonObject(schema)) return { anyOf: [schema, { type: "null" }] };
+    if (typeof schema.type === "string") {
+      if (schema.type === "null") return schema;
+      return { ...schema, type: [schema.type, "null"] };
+    }
+    if (Array.isArray(schema.type)) {
+      return schema.type.includes("null") ? schema : { ...schema, type: [...schema.type, "null"] };
+    }
+    const choices = Array.isArray(schema.anyOf) ? schema.anyOf : null;
+    if (choices?.some((choice) => isJsonObject(choice) && choice.type === "null")) return schema;
+    return { anyOf: [schema, { type: "null" }] };
+  };
+
+  const visit = (value: unknown): unknown => {
+    if (!isJsonObject(value)) return value;
+    const out: JsonObject = { ...value };
+
+    for (const keyword of ["anyOf", "oneOf", "allOf"] as const) {
+      if (Array.isArray(value[keyword])) out[keyword] = value[keyword].map(visit);
+    }
+    if (value.items !== undefined) out.items = visit(value.items);
+    for (const keyword of ["$defs", "definitions"] as const) {
+      const defs = value[keyword];
+      if (isJsonObject(defs)) {
+        out[keyword] = Object.fromEntries(Object.entries(defs).map(([key, schema]) => [key, visit(schema)]));
+      }
+    }
+
+    if (isJsonObject(value.properties)) {
+      const originallyRequired = new Set(
+        Array.isArray(value.required) ? value.required.filter((key): key is string => typeof key === "string") : [],
+      );
+      const properties = Object.fromEntries(
+        Object.entries(value.properties).map(([key, schema]) => {
+          const strict = visit(schema);
+          return [key, originallyRequired.has(key) ? strict : allowNull(strict)];
+        }),
+      );
+      out.properties = properties;
+      out.required = Object.keys(properties);
+      if (out.additionalProperties === undefined) out.additionalProperties = false;
+    }
+    return out;
+  };
+
+  return visit(input);
+}
+
+/** 把 strict schema 为 optional 字段生成的 null 恢复成 Zod optional 的缺省值。 */
+export function restoreOptionalNulls(value: unknown, schema: unknown): unknown {
+  if (Array.isArray(value)) {
+    const itemSchema = isJsonObject(schema) ? schema.items : undefined;
+    return value.map((item) => restoreOptionalNulls(item, itemSchema));
+  }
+  if (!isJsonObject(value) || !isJsonObject(schema) || !isJsonObject(schema.properties)) return value;
+
+  const required = new Set(
+    Array.isArray(schema.required) ? schema.required.filter((key): key is string => typeof key === "string") : [],
+  );
+  const restored: JsonObject = { ...value };
+  for (const [key, childSchema] of Object.entries(schema.properties)) {
+    if (!(key in restored)) continue;
+    if (restored[key] === null && !required.has(key)) {
+      delete restored[key];
+    } else {
+      restored[key] = restoreOptionalNulls(restored[key], childSchema);
+    }
+  }
+  return restored;
+}
+
+/**
+ * 从尚未闭合的结构化 JSON 流里取 UI 真正要展示的文本。
+ *
+ * Codex app-server 会逐 token 推送整个 JSON 对象；直接把它塞进工具栏会看到
+ * `{"overall_summary":"...` 这一层协议噪声。这里允许字符串尚未闭合，边到边
+ * 解码 JSON 转义，只展示 overall_summary（归纳/合并）或 reason（合并判定）。
+ */
+export function previewStructuredOutput(raw: string): string {
+  for (const key of ["overall_summary", "reason"]) {
+    const match = new RegExp(`"${key}"\\s*:\\s*"`).exec(raw);
+    if (!match) continue;
+    const start = match.index + match[0].length;
+    let out = "";
+    for (let i = start; i < raw.length; i++) {
+      const c = raw[i];
+      if (c === '"') return out;
+      if (c !== "\\") {
+        out += c;
+        continue;
+      }
+      if (i + 1 >= raw.length) return out;
+      const esc = raw[++i];
+      const simple: Record<string, string> = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        b: "\b",
+        f: "\f",
+        n: "\n",
+        r: "\r",
+        t: "\t",
+      };
+      if (esc in simple) {
+        out += simple[esc];
+        continue;
+      }
+      if (esc === "u") {
+        const hex = raw.slice(i + 1, i + 5);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return out;
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 4;
+      }
+    }
+    return out;
+  }
+  return "";
+}
+
+const abortReason = (signal: AbortSignal): Error =>
+  signal.reason instanceof Error ? signal.reason : new DOMException("已取消", "AbortError");
 
 export async function runSegmentViaCli(
   entry: ProviderEntry,
@@ -32,8 +172,9 @@ export async function runSegmentViaCli(
   head: string,
   samples: FrameRow[],
   onDelta?: (partial: string) => void,
-): Promise<SegmentStructured> {
-  return runViaCli(entry, model, head, samples, segmentSchema, onDelta);
+  signal?: AbortSignal,
+): Promise<AiCallResult<SegmentStructured>> {
+  return runViaCli(entry, model, head, samples, segmentSchema, onDelta, signal);
 }
 
 /**
@@ -47,7 +188,9 @@ export async function runViaCli<T extends z.ZodType>(
   samples: FrameRow[],
   outSchema: T,
   onDelta?: (partial: string) => void,
-): Promise<z.infer<T>> {
+  signal?: AbortSignal,
+): Promise<AiCallResult<z.infer<T>>> {
+  if (signal?.aborted) throw abortReason(signal);
   const paths = samples.map((f) => f.absPath);
   const isCodex = entry.provider === "codex-cli";
   // codex 用 -i 直接附图（实测支持多图）；claude 没有该旗标，只能给路径让它用 Read 读
@@ -62,35 +205,68 @@ export async function runViaCli<T extends z.ZodType>(
         "读完全部图片后，只输出符合给定 JSON Schema 的结果。",
       ].join("\n");
 
-  const schema = JSON.stringify(z.toJSONSchema(outSchema, { target: "draft-7" }));
-  // CLI 没有 token 级增量，但每读一张图会有事件；累积起来当"正在做什么"的进度文本
+  const jsonSchema = z.toJSONSchema(outSchema, { target: "draft-7" });
+  const schema = JSON.stringify(isCodex ? codexStrictJsonSchema(jsonSchema) : jsonSchema);
+  // Codex 的 exec --json 只有 item.completed，没有 token 增量。Rust 侧对结构化
+  // 生成改走 app-server，它会发 item/agentMessage/delta；这里累积原始 JSON，
+  // 再只抽取摘要/判定理由给 UI。
   const channel = new Channel<CliEvent>();
-  let acc = "";
+  let rawStream = "";
+  let lastPreview = "";
   channel.onmessage = (msg) => {
     if (msg.type === "delta") {
-      acc += msg.text;
-      onDelta?.(acc.slice(-800));
+      rawStream += msg.text;
+      const preview = previewStructuredOutput(rawStream);
+      if (preview && preview !== lastPreview) {
+        lastPreview = preview;
+        onDelta?.(preview);
+      }
+    } else if (msg.type === "progress" && !lastPreview) {
+      // Claude CLI 读图时没有正文 token，但至少保留一条真实活动文案；Codex
+      // app-server 一旦开始生成 JSON，就会立刻被上面的实际响应替换。
+      onDelta?.(msg.text);
     }
   };
-  const raw = await invoke<string>("cli_generate_json", {
-    onEvent: channel,
-    args: {
-      kind: isCodex ? "codex" : "claude",
-      path: entry.baseUrl.trim(),
-      prompt,
-      model: model || null,
-      schema,
-      addDir: commonDir(paths),
-      images: isCodex ? paths : [],
-      // 每张图一次 Read 轮次，再留几轮给思考与产出
-      maxTurns: paths.length + 6,
-      effort: entry.effort ?? "",
-    },
-  });
+  const requestId = `cli_json_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e9).toString(36)}`;
+  const onAbort = () => void invoke("cli_cancel", { requestId }).catch(() => {});
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let result: { output: string; usage: AiUsage | null };
+  try {
+    result = await invoke<{ output: string; usage: AiUsage | null }>("cli_generate_json", {
+      onEvent: channel,
+      args: {
+        kind: isCodex ? "codex" : "claude",
+        path: entry.baseUrl.trim(),
+        prompt,
+        model: model || null,
+        schema,
+        addDir: commonDir(paths),
+        images: isCodex ? paths : [],
+        // 每张图一次 Read 轮次，再留几轮给思考与产出
+        maxTurns: paths.length + 6,
+        effort: entry.effort ?? "",
+        requestId,
+      },
+    });
+  } catch (e) {
+    if (signal?.aborted) throw abortReason(signal);
+    throw e;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
 
-  const parsed = outSchema.safeParse(JSON.parse(raw));
+  if (signal?.aborted) throw abortReason(signal);
+
+  const raw = result.output;
+  const json = restoreOptionalNulls(JSON.parse(raw), jsonSchema);
+  const finalPreview = previewStructuredOutput(raw);
+  if (finalPreview && finalPreview !== lastPreview) onDelta?.(finalPreview);
+  const parsed = outSchema.safeParse(json);
   if (!parsed.success) {
     throw new Error(`CLI 返回的结构不符合预期：${parsed.error.issues[0]?.message ?? "校验失败"}`);
   }
-  return parsed.data;
+  return {
+    value: parsed.data,
+    usage: result.usage ?? {},
+  };
 }

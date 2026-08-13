@@ -19,7 +19,11 @@ const EMPTY_USAGE: LanguageModelV4Usage = {
 };
 
 export type CliAgentInfo = { kind: string; name: string; path: string; version: string };
-type CliEvent = { type: "delta"; text: string } | { type: "done"; ok: boolean } | { type: "error"; message: string };
+type CliEvent =
+  | { type: "delta"; text: string }
+  | { type: "progress"; text: string }
+  | { type: "done"; ok: boolean }
+  | { type: "error"; message: string };
 
 export const detectCliAgents = () => invoke<CliAgentInfo[]>("detect_cli_agents");
 export const verifyCliAgent = (kind: string, path: string) =>
@@ -140,21 +144,49 @@ export function buildCliModel(
           }
         };
         controller.enqueue({ type: "stream-start", warnings: [] });
-        controller.enqueue({ type: "text-start", id: "0" });
 
         const channel = new Channel<CliEvent>();
         let errored = false;
+        let textStarted = false;
+        let reasoningStarted = false;
+        let reasoningEnded = false;
+        const endReasoning = () => {
+          if (reasoningStarted && !reasoningEnded) {
+            reasoningEnded = true;
+            push?.({ type: "reasoning-end", id: "progress" });
+          }
+        };
+        const startText = () => {
+          if (!textStarted) {
+            textStarted = true;
+            push?.({ type: "text-start", id: "0" });
+          }
+        };
         channel.onmessage = (msg) => {
           if (msg.type === "delta") {
+            endReasoning();
+            startText();
             push?.({ type: "text-delta", id: "0", delta: msg.text });
+          } else if (msg.type === "progress") {
+            if (!reasoningStarted) {
+              reasoningStarted = true;
+              push?.({ type: "reasoning-start", id: "progress" });
+            }
+            if (!reasoningEnded && msg.text.trim()) {
+              push?.({ type: "reasoning-delta", id: "progress", delta: `${msg.text.trim()}\n` });
+            }
           } else if (msg.type === "error") {
             errored = true;
+            endReasoning();
+            startText();
             push?.({ type: "error", error: new Error(msg.message) });
             push?.({ type: "text-end", id: "0" });
             push?.({ type: "finish", finishReason: { unified: "error", raw: undefined }, usage: EMPTY_USAGE });
             close?.();
-          } else {
+          } else if (msg.type === "done") {
             if (!errored) {
+              endReasoning();
+              startText();
               push?.({ type: "text-end", id: "0" });
               push?.({ type: "finish", finishReason: { unified: "stop", raw: undefined }, usage: EMPTY_USAGE });
             }

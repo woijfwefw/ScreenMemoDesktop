@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
+use tauri::{ipc::Channel, AppHandle, Manager};
 
 /// 已探测到的 CLI。
 #[derive(Serialize, Clone)]
@@ -32,13 +32,95 @@ pub struct CliAgent {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum CliEvent {
     Delta { text: String },
+    Progress { text: String },
     Done { ok: bool },
     Error { message: String },
+}
+
+/// CLI 各自的 usage 归一化结果。input_tokens 表示总输入（包含缓存命中/写入），
+/// reasoning_tokens 是 output_tokens 的子集，不重复计入 total_tokens。
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CliUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cost_usd: Option<f64>,
+    cost_kind: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliJsonResult {
+    output: String,
+    usage: Option<CliUsage>,
 }
 
 /// 运行中的 CLI 子进程（按请求 id 索引，供取消）。
 #[derive(Default)]
 pub struct CliChildren(pub Mutex<std::collections::HashMap<String, Child>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliJsonChildState {
+    Pending,
+    Running(u32),
+    Cancelled,
+}
+
+/// 结构化归纳的进程登记表。与 `CliChildren` 分开，是因为归纳命令要在当前
+/// 阻塞线程里持有 Child 读取结果；取消侧只需要进程组 id 就能终止整棵进程树。
+#[derive(Default)]
+pub struct CliJsonChildren(Mutex<std::collections::HashMap<String, CliJsonChildState>>);
+
+impl CliJsonChildren {
+    fn begin(&self, request_id: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(request_id.to_string(), CliJsonChildState::Pending);
+        }
+    }
+
+    /// 登记刚启动的 pid；若取消早于 spawn 到达，则返回 false，让调用方立刻回收。
+    fn attach(&self, request_id: &str, pid: u32) -> bool {
+        let Ok(mut map) = self.0.lock() else { return false };
+        match map.get(request_id) {
+            Some(CliJsonChildState::Cancelled) | None => false,
+            _ => {
+                map.insert(request_id.to_string(), CliJsonChildState::Running(pid));
+                true
+            }
+        }
+    }
+
+    fn detach(&self, request_id: &str, pid: u32) {
+        if let Ok(mut map) = self.0.lock() {
+            if matches!(map.get(request_id), Some(CliJsonChildState::Running(p)) if *p == pid) {
+                map.insert(request_id.to_string(), CliJsonChildState::Pending);
+            }
+        }
+    }
+
+    fn cancel(&self, request_id: &str) -> Option<u32> {
+        let Ok(mut map) = self.0.lock() else { return None };
+        let pid = match map.get(request_id) {
+            Some(CliJsonChildState::Running(pid)) => Some(*pid),
+            _ => None,
+        };
+        // Pending 也要留下取消墓碑，堵住“点停止比 spawn 快一步”的竞态。
+        if map.contains_key(request_id) {
+            map.insert(request_id.to_string(), CliJsonChildState::Cancelled);
+        }
+        pid
+    }
+
+    fn finish(&self, request_id: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(request_id);
+        }
+    }
+}
 
 /// 登录 shell 的 PATH（GUI 应用继承的 PATH 太窄，必须问一次用户 shell）。
 fn login_shell_path() -> Option<String> {
@@ -194,6 +276,8 @@ pub struct CliJsonArgs {
     /// 推理档位；空 = 由调用方决定默认值
     #[serde(default)]
     effort: String,
+    /// 前端生成的请求 id；结构化归纳也必须能被“停止”精确取消。
+    request_id: String,
 }
 
 
@@ -207,12 +291,11 @@ fn codex_effort_args(model_override: bool, effort: &str) -> Vec<String> {
     vec!["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]
 }
 
-/// 从错误文本里判断是不是推理档位不被支持，并挑一个它列出的受支持值。
+/// 从服务端错误里挑一个该模型明确列出的可用档位。
 fn unsupported_effort_fallback(err: &str) -> Option<String> {
     if !err.contains("reasoning.effort") && !err.contains("model_reasoning_effort") {
         return None;
     }
-    // 报错会列出 Supported values: 'none', 'low', 'medium', 'high', 'xhigh'
     for candidate in ["high", "medium", "low"] {
         if err.contains(&format!("'{candidate}'")) {
             return Some(candidate.to_string());
@@ -518,6 +601,74 @@ fn read_capped<R: std::io::Read>(r: R) -> String {
     out
 }
 
+fn terminate_process_group(pid: u32) {
+    // CLI / app-server 会派生 node 与网络工作进程，只杀父进程会继续耗算力。
+    #[cfg(unix)]
+    unsafe {
+        libc::killpg(pid as i32, libc::SIGTERM);
+    }
+}
+
+fn force_kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::killpg(pid as i32, libc::SIGKILL);
+    }
+}
+
+struct CliJsonChildGuard {
+    app: AppHandle,
+    request_id: String,
+    pid: u32,
+}
+
+impl Drop for CliJsonChildGuard {
+    fn drop(&mut self) {
+        self.app
+            .state::<CliJsonChildren>()
+            .detach(&self.request_id, self.pid);
+    }
+}
+
+struct ManagedCliJsonChild {
+    child: Child,
+    _registration: CliJsonChildGuard,
+}
+
+impl Drop for ManagedCliJsonChild {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            terminate_process_group(self.child.id());
+            force_kill_process_group(self.child.id());
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+fn register_json_child(
+    app: &AppHandle,
+    request_id: &str,
+    mut child: Child,
+) -> Result<ManagedCliJsonChild, String> {
+    let pid = child.id();
+    if !app.state::<CliJsonChildren>().attach(request_id, pid) {
+        terminate_process_group(pid);
+        force_kill_process_group(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("已取消".into());
+    }
+    Ok(ManagedCliJsonChild {
+        child,
+        _registration: CliJsonChildGuard {
+            app: app.clone(),
+            request_id: request_id.to_string(),
+            pid,
+        },
+    })
+}
+
 /// 结构化生成：一次性调用，返回符合 schema 的 JSON 字符串。
 ///
 /// 与对话模式的关键差异：**开放 Read 工具并 --add-dir 截图目录**，让 CLI 自己
@@ -527,15 +678,23 @@ fn read_capped<R: std::io::Read>(r: R) -> String {
 pub async fn cli_generate_json(
     args: CliJsonArgs,
     on_event: Channel<CliEvent>,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || run_json_blocking(args, on_event))
-        .await
-        .map_err(|e| e.to_string())?
+    app: AppHandle,
+    state: tauri::State<'_, CliJsonChildren>,
+) -> Result<CliJsonResult, String> {
+    let request_id = args.request_id.clone();
+    state.begin(&request_id);
+    let joined = tauri::async_runtime::spawn_blocking(move || run_json_blocking(args, on_event, app)).await;
+    state.finish(&request_id);
+    joined.map_err(|e| e.to_string())?
 }
 
-fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<String, String> {
+fn run_json_blocking(
+    args: CliJsonArgs,
+    on_event: Channel<CliEvent>,
+    app: AppHandle,
+) -> Result<CliJsonResult, String> {
     if args.kind == "codex" {
-        return run_codex_json(args, on_event);
+        return run_codex_app_server(args, on_event, app);
     }
     let mut cmd = Command::new(&args.path);
     cmd.arg("-p")
@@ -568,13 +727,14 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
         cmd.process_group(0);
     }
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
-    write_stdin(&mut child, &args.prompt);
+    let child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
+    let mut process = register_json_child(&app, &args.request_id, child)?;
+    write_stdin(&mut process.child, &args.prompt);
     // stderr 必须并发排空（见 drain_stderr_async 的死锁说明）
-    let stderr_rx = drain_stderr_async(child.stderr.take());
+    let stderr_rx = drain_stderr_async(process.child.stderr.take());
     // 边读边把工具活动推给前端当进度（CLI 一次性产出结果，没有 token 级增量，
     // 但每读一张图会有一条 assistant/tool 事件，足以让用户看到"在动"）
-    let stdout = child.stdout.take().ok_or("无法读取 CLI 输出")?;
+    let stdout = process.child.stdout.take().ok_or("无法读取 CLI 输出")?;
     let mut raw = String::new();
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         raw.push_str(&line);
@@ -584,7 +744,7 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
                 if let Some(parts) = v["message"]["content"].as_array() {
                     for p in parts {
                         if p["type"] == "tool_use" {
-                            let _ = on_event.send(CliEvent::Delta { text: "·".into() });
+                            let _ = on_event.send(CliEvent::Progress { text: "正在读取截图…".into() });
                         } else if let Some(t) = p["text"].as_str() {
                             let _ = on_event.send(CliEvent::Delta { text: t.to_string() });
                         }
@@ -593,7 +753,7 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
             }
         }
     }
-    let _ = child.wait();
+    let _ = process.child.wait();
     let stderr_text = stderr_rx.recv().unwrap_or_default();
 
     // stream-json：取最后一条 type=="result" 的行（单对象格式时它就是唯一一行）
@@ -608,25 +768,83 @@ fn run_json_blocking(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<S
     if let Some(msg) = result_error(&v) {
         return Err(msg);
     }
-    if let Some(obj) = v.get("structured_output").filter(|o| !o.is_null()) {
-        return serde_json::to_string(obj).map_err(|e| e.to_string());
-    }
-    // 没有 structured_output（老版本 CLI 不支持 --json-schema）：从正文里抠 JSON
-    let text = v["result"].as_str().unwrap_or_default();
-    extract_json_block(text)
-        .ok_or_else(|| format!("CLI 未产出结构化结果：{}", first_chars(text, &stderr_text)))
+    let output = if let Some(obj) = v.get("structured_output").filter(|o| !o.is_null()) {
+        serde_json::to_string(obj).map_err(|e| e.to_string())?
+    } else {
+        // 没有 structured_output（老版本 CLI 不支持 --json-schema）：从正文里抠 JSON
+        let text = v["result"].as_str().unwrap_or_default();
+        extract_json_block(text)
+            .ok_or_else(|| format!("CLI 未产出结构化结果：{}", first_chars(text, &stderr_text)))?
+    };
+    Ok(CliJsonResult {
+        output,
+        usage: claude_result_usage(&v),
+    })
 }
 
-/// Codex 的结构化生成：`codex exec -i <图> ... -` 直接附图（实测支持多图），
-/// 没有 --json-schema，改用提示词约定 JSON，再从答复里抠出 JSON 块。
-fn run_codex_json(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<String, String> {
-    let want = if args.effort.is_empty() { "medium" } else { args.effort.as_str() };
-    match run_codex_once(&args, &on_event, want) {
+fn json_u64(v: &serde_json::Value, key: &str) -> Option<u64> {
+    v.get(key)
+        .and_then(|n| n.as_u64().or_else(|| n.as_str().and_then(|s| s.parse().ok())))
+}
+
+fn claude_result_usage(v: &serde_json::Value) -> Option<CliUsage> {
+    let raw = v.get("usage")?;
+    let base_input = json_u64(raw, "input_tokens").unwrap_or(0);
+    let cache_read = json_u64(raw, "cache_read_input_tokens").unwrap_or(0);
+    let cache_write = json_u64(raw, "cache_creation_input_tokens").unwrap_or(0);
+    let output = json_u64(raw, "output_tokens");
+    let input = base_input + cache_read + cache_write;
+    let cost = v.get("total_cost_usd").and_then(|n| n.as_f64()).filter(|n| *n >= 0.0);
+    let has_tokens = input > 0 || output.is_some();
+    (has_tokens || cost.is_some()).then(|| CliUsage {
+        input_tokens: has_tokens.then_some(input),
+        output_tokens: output,
+        reasoning_tokens: None,
+        cache_read_tokens: (cache_read > 0).then_some(cache_read),
+        cache_write_tokens: (cache_write > 0).then_some(cache_write),
+        total_tokens: output.map(|out| input + out),
+        cost_usd: cost,
+        cost_kind: cost.map(|_| "reported".to_string()),
+    })
+}
+
+fn write_json_line(stdin: &mut std::process::ChildStdin, value: &serde_json::Value) -> Result<(), String> {
+    serde_json::to_writer(&mut *stdin, value).map_err(|e| e.to_string())?;
+    stdin.write_all(b"\n").map_err(|e| e.to_string())?;
+    stdin.flush().map_err(|e| e.to_string())
+}
+
+fn rpc_error(v: &serde_json::Value) -> Option<String> {
+    let err = v.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    Some(
+        err.get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or_else(|| err.as_str().unwrap_or("Codex app-server 返回错误"))
+            .to_string(),
+    )
+}
+
+/// Codex `exec --json` 只在 item.completed 时一次性给最终答复，所以旧实现
+/// 看不到 token 流。app-server 暴露 item/agentMessage/delta，并且 turn/start
+/// 原生支持 localImage + outputSchema，正好覆盖动态归纳所需的三件事。
+fn run_codex_app_server(
+    args: CliJsonArgs,
+    on_event: Channel<CliEvent>,
+    app: AppHandle,
+) -> Result<CliJsonResult, String> {
+    let want = if args.effort.trim().is_empty() {
+        "medium"
+    } else {
+        args.effort.trim()
+    };
+    match run_codex_app_server_once(&args, on_event.clone(), app.clone(), want) {
         Err(e) => {
-            // 推理档位不被该模型支持时，按报错里列出的受支持值重试一次
-            if let Some(effort) = unsupported_effort_fallback(&e) {
-                if effort != want {
-                    return run_codex_once(&args, &on_event, &effort);
+            if let Some(fallback) = unsupported_effort_fallback(&e) {
+                if fallback != want {
+                    return run_codex_app_server_once(&args, on_event, app, &fallback);
                 }
             }
             Err(e)
@@ -635,85 +853,225 @@ fn run_codex_json(args: CliJsonArgs, on_event: Channel<CliEvent>) -> Result<Stri
     }
 }
 
-fn run_codex_once(
+fn run_codex_app_server_once(
     args: &CliJsonArgs,
-    on_event: &Channel<CliEvent>,
+    on_event: Channel<CliEvent>,
+    app: AppHandle,
     effort: &str,
-) -> Result<String, String> {
+) -> Result<CliJsonResult, String> {
     let mut cmd = Command::new(&args.path);
-    cmd.arg("exec")
-        .arg("--json")
-        .args(["--sandbox", "read-only"])
-        .arg("--skip-git-repo-check")
-        .arg("--ephemeral")
-        .args(["--color", "never"]);
-    let has_model = args.model.as_deref().map(str::trim).is_some_and(|m| !m.is_empty());
-    if has_model {
-        cmd.args(["--model", args.model.as_deref().unwrap().trim()]);
-    }
-    // 无论是否指定模型都显式给档位：用户 config 里的 max 常与所选模型不兼容
-    cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
-    for img in &args.images {
-        cmd.args(["-i", img]);
-    }
-    cmd.arg("-") // 整个 stdin 当 prompt
+    cmd.args([
+        "app-server",
+        "--stdio",
+        // 结构化归纳只需要模型与图片输入；关掉个人插件/浏览器/多代理，避免
+        // 每个 5 分钟窗口都启动无关 MCP，并显著缩短发送给模型的工具说明。
+        "--disable",
+        "plugins",
+        "--disable",
+        "apps",
+        "--disable",
+        "browser_use",
+        "--disable",
+        "computer_use",
+        "--disable",
+        "hooks",
+        "--disable",
+        "multi_agent",
+    ])
+        // app-server 会在 thread/start 前按用户默认配置预热一次；用户配置里的
+        // max 常与动态所选模型不兼容。预热固定 medium，正式 turn 再用 effort。
+        .args(["-c", "model_reasoning_effort=\"medium\""])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(p) = login_shell_path() {
         cmd.env("PATH", p);
     }
-    if let Ok(dir) = cli_sandbox_dir() {
-        cmd.current_dir(dir);
-    }
+    let cwd = cli_sandbox_dir()?;
+    cmd.current_dir(&cwd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
 
-    // schema 无法强约束，改为写进提示词
-    let prompt = format!(
-        "{}\n\n只输出一个 JSON 对象，严格符合以下 JSON Schema，不要任何解释或代码块围栏：\n{}",
-        args.prompt, args.schema
-    );
-    let mut child = cmd.spawn().map_err(|e| format!("启动 CLI 失败: {e}"))?;
-    write_stdin(&mut child, &prompt);
-    let stderr_rx = drain_stderr_async(child.stderr.take());
-    let stdout = child.stdout.take().ok_or("无法读取 CLI 输出")?;
+    let child = cmd.spawn().map_err(|e| format!("启动 Codex app-server 失败: {e}"))?;
+    let mut process = register_json_child(&app, &args.request_id, child)?;
+    let mut stdin = process.child.stdin.take().ok_or("无法写入 Codex app-server")?;
+    let stdout = process.child.stdout.take().ok_or("无法读取 Codex app-server")?;
+    let stderr_rx = drain_stderr_async(process.child.stderr.take());
 
-    let mut answer = String::new();
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
-        match v["type"].as_str().unwrap_or("") {
-            "item.started" | "item.updated" => {
-                // 有进度就推一点，让 UI 看得见在动
-                let _ = on_event.send(CliEvent::Delta { text: "·".into() });
+    write_json_line(
+        &mut stdin,
+        &serde_json::json!({
+            "method": "initialize",
+            "id": 1,
+            "params": {
+                "clientInfo": { "name": "screenmemo", "title": "ScreenMemo", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true, "requestAttestation": false }
             }
-            "item.completed" => {
-                if v["item"]["type"] == "agent_message" {
-                    if let Some(t) = v["item"]["text"].as_str() {
-                        answer = t.to_string();
+        }),
+    )?;
+
+    let schema: serde_json::Value =
+        serde_json::from_str(&args.schema).map_err(|e| format!("JSON Schema 无效: {e}"))?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut streamed = String::new();
+    let mut answer = String::new();
+    let mut completion: Option<Result<(), String>> = None;
+    let mut last_error = String::new();
+    let mut usage: Option<CliUsage> = None;
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                last_error = format!("读取 Codex app-server 失败: {e}");
+                break;
+            }
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+
+        if let Some(id) = v.get("id").and_then(|id| id.as_i64()) {
+            if let Some(err) = rpc_error(&v) {
+                completion = Some(Err(err));
+                break;
+            }
+            if id == 1 {
+                write_json_line(&mut stdin, &serde_json::json!({ "method": "initialized" }))?;
+                write_json_line(
+                    &mut stdin,
+                    &serde_json::json!({
+                        "method": "thread/start",
+                        "id": 2,
+                        "params": {
+                            "model": args.model.clone(),
+                            "cwd": cwd.to_string_lossy(),
+                            "approvalPolicy": "never",
+                            "sandbox": "read-only",
+                            "ephemeral": true,
+                            "baseInstructions": "你是 ScreenMemo 的本地视觉归纳执行器。只完成当前结构化任务，不调用工具。",
+                            "developerInstructions": "严格遵守 outputSchema；只依据输入文本与所附图片；不要调用工具或访问其他文件。"
+                        }
+                    }),
+                )?;
+            } else if id == 2 {
+                let thread_id = v["result"]["thread"]["id"]
+                    .as_str()
+                    .ok_or("Codex app-server 未返回 thread id")?
+                    .to_string();
+                let mut input = vec![serde_json::json!({
+                    "type": "text",
+                    "text": args.prompt.clone(),
+                    "text_elements": []
+                })];
+                input.extend(
+                    args.images
+                        .iter()
+                        .map(|path| serde_json::json!({ "type": "localImage", "path": path })),
+                );
+                write_json_line(
+                    &mut stdin,
+                    &serde_json::json!({
+                        "method": "turn/start",
+                        "id": 3,
+                        "params": {
+                            "threadId": thread_id,
+                            "input": input,
+                            "effort": effort,
+                            "summary": "none",
+                            "outputSchema": schema.clone()
+                        }
+                    }),
+                )?;
+            }
+            continue;
+        }
+
+        match v.get("method").and_then(|m| m.as_str()).unwrap_or("") {
+            "thread/tokenUsage/updated" => {
+                let last = &v["params"]["tokenUsage"]["last"];
+                let parsed = CliUsage {
+                    input_tokens: json_u64(last, "inputTokens"),
+                    output_tokens: json_u64(last, "outputTokens"),
+                    reasoning_tokens: json_u64(last, "reasoningOutputTokens"),
+                    cache_read_tokens: json_u64(last, "cachedInputTokens"),
+                    cache_write_tokens: json_u64(last, "cacheWriteInputTokens"),
+                    total_tokens: json_u64(last, "totalTokens"),
+                    cost_usd: None,
+                    cost_kind: None,
+                };
+                if parsed.total_tokens.is_some()
+                    || parsed.input_tokens.is_some()
+                    || parsed.output_tokens.is_some()
+                {
+                    usage = Some(parsed);
+                }
+            }
+            "item/agentMessage/delta" => {
+                if let Some(delta) = v["params"]["delta"].as_str() {
+                    streamed.push_str(delta);
+                    let _ = on_event.send(CliEvent::Delta { text: delta.to_string() });
+                }
+            }
+            "item/completed" => {
+                let item = &v["params"]["item"];
+                if item["type"] == "agentMessage" {
+                    if let Some(text) = item["text"].as_str() {
+                        answer = text.to_string();
                     }
                 }
             }
-            "turn.failed" => {
-                let msg = v["error"]["message"].as_str().unwrap_or("未知错误");
-                return Err(format!("Codex 失败：{msg}"));
+            "error" => {
+                let params = &v["params"];
+                let message = params["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Codex 生成失败")
+                    .to_string();
+                last_error = message.clone();
+                if !params["willRetry"].as_bool().unwrap_or(false) {
+                    completion = Some(Err(message));
+                    break;
+                }
+            }
+            "turn/completed" => {
+                let turn = &v["params"]["turn"];
+                completion = Some(match turn["status"].as_str().unwrap_or("failed") {
+                    "completed" => Ok(()),
+                    "interrupted" => Err("已取消".into()),
+                    _ => Err(turn["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Codex 生成失败")
+                        .to_string()),
+                });
+                break;
             }
             _ => {}
         }
     }
-    let _ = child.wait();
+
+    // app-server 是常驻进程；一轮结束后主动回收整组，否则每段都会留下一个后台进程。
+    drop(reader);
+    drop(stdin);
+    terminate_process_group(process.child.id());
+    let _ = process.child.kill();
+    let _ = process.child.wait();
     let stderr_text = stderr_rx.recv().unwrap_or_default();
 
-    extract_json_block(&answer).ok_or_else(|| {
-        if answer.trim().is_empty() {
-            format!("Codex 没有返回内容：{}", first_chars("", &stderr_text))
-        } else {
-            format!("Codex 未产出 JSON：{}", first_chars(&answer, &stderr_text))
+    match completion {
+        Some(Ok(())) => {
+            let raw = if answer.trim().is_empty() { streamed } else { answer };
+            let output = extract_json_block(&raw)
+                .ok_or_else(|| format!("Codex 未产出 JSON：{}", first_chars(&raw, &stderr_text)))?;
+            Ok(CliJsonResult { output, usage })
         }
-    })
+        Some(Err(e)) => Err(e),
+        None if !last_error.is_empty() => Err(last_error),
+        None => Err(format!("Codex app-server 提前退出：{}", first_chars("", &stderr_text))),
+    }
 }
 
 /// 从 result 行判断是否失败；失败时给可操作的中文提示。
@@ -777,9 +1135,13 @@ fn first_chars(a: &str, b: &str) -> String {
     s.trim().chars().take(300).collect()
 }
 
-/// 取消一次进行中的调用。
+/// 取消一次进行中的调用（对话 CLI 与结构化归纳共用 request id 入口）。
 #[tauri::command]
-pub fn cli_cancel(request_id: String, state: tauri::State<'_, CliChildren>) {
+pub fn cli_cancel(
+    request_id: String,
+    state: tauri::State<'_, CliChildren>,
+    json_state: tauri::State<'_, CliJsonChildren>,
+) {
     if let Ok(mut map) = state.0.lock() {
         if let Some(mut child) = map.remove(&request_id) {
             // 杀整个进程组：CLI 常派生 node 子进程，只 kill 父进程会留孤儿
@@ -790,6 +1152,11 @@ pub fn cli_cancel(request_id: String, state: tauri::State<'_, CliChildren>) {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+    if let Some(pid) = json_state.cancel(&request_id) {
+        terminate_process_group(pid);
+        // “停止”必须是确定性的：结构化 CLI 可能在网络/插件线程里忽略 TERM。
+        force_kill_process_group(pid);
     }
 }
 
@@ -925,6 +1292,39 @@ mod tests {
         assert!(result_error(&ok).is_none());
     }
 
+    #[test]
+    fn normalizes_claude_usage_and_reported_cost() {
+        let v = serde_json::json!({
+            "type": "result",
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 10,
+                "output_tokens": 25
+            },
+            "total_cost_usd": 0.0123
+        });
+        let usage = claude_result_usage(&v).expect("应提取 usage");
+        assert_eq!(usage.input_tokens, Some(150));
+        assert_eq!(usage.output_tokens, Some(25));
+        assert_eq!(usage.cache_read_tokens, Some(40));
+        assert_eq!(usage.cache_write_tokens, Some(10));
+        assert_eq!(usage.total_tokens, Some(175));
+        assert_eq!(usage.cost_usd, Some(0.0123));
+        assert_eq!(usage.cost_kind.as_deref(), Some("reported"));
+    }
+
+    #[test]
+    fn accepts_claude_usage_numbers_encoded_as_strings() {
+        let v = serde_json::json!({
+            "usage": { "input_tokens": "7", "output_tokens": "3" }
+        });
+        let usage = claude_result_usage(&v).expect("应提取字符串 token");
+        assert_eq!(usage.input_tokens, Some(7));
+        assert_eq!(usage.output_tokens, Some(3));
+        assert_eq!(usage.total_tokens, Some(10));
+    }
+
     /// 回归测试：stderr 写满管道缓冲区（>64KiB）时不能死锁。
     /// 串行「先读 stdout 到 EOF 再读 stderr」会互锁，必须并发排空。
     #[test]
@@ -987,5 +1387,26 @@ mod tests {
         assert!(codex.contains(&"read-only".to_string()));
         assert!(codex.contains(&"--ephemeral".to_string()));
         assert_eq!(codex.last().unwrap(), "-"); // 整个 stdin 当 prompt
+    }
+
+    #[test]
+    fn structured_cancel_tombstone_closes_spawn_race() {
+        let calls = CliJsonChildren::default();
+        calls.begin("early");
+        assert_eq!(calls.cancel("early"), None);
+        // 用户先点停止、进程后 spawn 时，attach 必须拒绝，不能留下失控子进程。
+        assert!(!calls.attach("early", 123));
+        calls.finish("early");
+    }
+
+    #[test]
+    fn structured_cancel_returns_running_process_group() {
+        let calls = CliJsonChildren::default();
+        calls.begin("running");
+        assert!(calls.attach("running", 456));
+        assert_eq!(calls.cancel("running"), Some(456));
+        // 取消后同一请求不能偷偷登记第二个进程（例如重试竞态）。
+        assert!(!calls.attach("running", 789));
+        calls.finish("running");
     }
 }

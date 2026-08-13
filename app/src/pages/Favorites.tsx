@@ -1,8 +1,8 @@
 import { useMemo } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import type { FrameRow } from "../types";
 import { useIncrementalGrid } from "../hooks";
 import { fmtSize } from "../format";
+import { FrameThumbnail } from "../ui/FrameThumbnail";
 
 const fmtTime = (ms: number) =>
   new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -67,7 +67,7 @@ export default function Favorites({
           <div className="hm-grid">
             {list.map((f) => (
               <div className="hm-card fav-card" key={f.id} onClick={() => onOpen(f)} role="button" tabIndex={0}>
-                <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
+                <FrameThumbnail frame={f} maxDim={480} />
                 <button
                   className="hm-star on"
                   title="取消收藏"

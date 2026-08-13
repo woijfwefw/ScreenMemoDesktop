@@ -11,6 +11,10 @@ export type FrameRow = {
   note: string | null;
   ocrRegions: string | null;
   fileSize: number;
+  /** 仅用于从动态卡片打开大图时携带对应的 AI 图片描述，不落库到 screenshots。 */
+  aiDescription?: string | null;
+  aiProvider?: string | null;
+  aiModel?: string | null;
 };
 
 export type HomeStats = {

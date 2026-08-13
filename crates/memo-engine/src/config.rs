@@ -9,6 +9,22 @@ use std::time::SystemTime;
 use serde::Deserialize;
 use tracing::{info, warn};
 
+/// 无论用户配置如何都不采集的系统/自身进程。登录窗口可能由系统返回进程名，
+/// 也可能返回 bundle id，因此两种标识都要覆盖。
+const BUILTIN_EXCLUDED_APP_IDS: &[&str] = &[
+    "screenmemo-app",
+    "com.fqyw.screenmemo.desktop",
+    "ScreenMemoDesktop",
+    "loginwindow",
+    "com.apple.loginwindow",
+];
+
+fn is_builtin_excluded(id: &str) -> bool {
+    BUILTIN_EXCLUDED_APP_IDS
+        .iter()
+        .any(|blocked| id.eq_ignore_ascii_case(blocked))
+}
+
 /// 截图编码设置（全局或按应用；对齐安卓端 image_format/use_target_size/target_size_kb）。
 #[derive(serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct EncodeSettings {
@@ -148,14 +164,9 @@ impl CaptureRules {
 
     pub fn is_excluded(&self, app_id: Option<&str>) -> bool {
         let Some(id) = app_id else { return false };
-        // 内置排除自己：看自己的记忆没有意义，还会在动态里刷屏
-        // （dev 裸二进制按进程名出现，打包后按 bundle id / 产品名出现）
-        const SELF_APP_IDS: &[&str] = &[
-            "screenmemo-app",
-            "com.fqyw.screenmemo.desktop",
-            "ScreenMemoDesktop",
-        ];
-        if SELF_APP_IDS.contains(&id) {
+        // 内置排除自己和系统登录窗口：前者没有记录价值，后者涉及登录隐私。
+        // dev 裸二进制、打包应用和系统进程都可能以进程名或 bundle id 出现。
+        if is_builtin_excluded(id) {
             return true;
         }
         self.excluded.contains(id)
@@ -197,5 +208,18 @@ impl CaptureRules {
             }
         }
         eff
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_builtin_excluded;
+
+    #[test]
+    fn login_window_is_always_excluded_by_name_or_bundle_id() {
+        assert!(is_builtin_excluded("loginwindow"));
+        assert!(is_builtin_excluded("LoginWindow"));
+        assert!(is_builtin_excluded("com.apple.loginwindow"));
+        assert!(!is_builtin_excluded("com.example.login"));
     }
 }

@@ -22,8 +22,13 @@ export default function StorageViz({
   const [days, setDays] = useState<DaySize[] | null>(null);
 
   useEffect(() => {
-    invoke<AppStat[]>("app_stats").then(setApps).catch(() => setApps([]));
-    invoke<DaySize[]>("storage_stats").then(setDays).catch(() => setDays([]));
+    const load = () => {
+      invoke<AppStat[]>("app_stats").then(setApps).catch(() => setApps([]));
+      invoke<DaySize[]>("storage_stats").then(setDays).catch(() => setDays([]));
+    };
+    load();
+    window.addEventListener("sm-storage-updated", load);
+    return () => window.removeEventListener("sm-storage-updated", load);
   }, []);
   useEffect(() => {
     if (apps) requestIcons(apps.slice(0, 12).map((a) => a.appId).filter(Boolean));

@@ -1,16 +1,31 @@
 /**
- * 屏幕记忆问答 Agent（工具循环）。
+ * ScreenMemo 屏幕记忆 Agent。
  *
- * 结构对齐安卓端的对话链路：语言策略 + 时间上下文 + 工具使用规则拼成 system prompt，
- * 检索类工具返回紧凑 JSON，模型在关键结论处输出 [frame: id] 证据引用，
- * UI 把引用渲染成可点击的截图缩略图。
+ * 工具集合、证据流程和状态语义对齐安卓 AIChatService：先搜动态/OCR/逐图描述，
+ * 需要细节时读取事件与样本，只有文字仍不足时才真正加载图片。工具结果保持紧凑，
+ * UI 则从完整 tool part 中显示进行中/成功/失败、耗时、参数和摘要。
  */
 import { invoke } from "@tauri-apps/api/core";
-import { ToolLoopAgent, stepCountIs, tool } from "ai";
+import { generateImage, jsonSchema, ToolLoopAgent, stepCountIs, tool } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
-import { buildModel, isCliProviderType, resolveContext, type AiSettings } from "./provider";
+import {
+  buildImageModel,
+  buildModel,
+  isCliProviderType,
+  isContextConfigured,
+  resolveContext,
+  type AiSettings,
+} from "./provider";
 import { buildCliModel } from "./cliModel";
+import { applyPricing, normalizeSdkUsage, recordAiUsage } from "./usage";
+import {
+  enabledMcpTools,
+  redactedMcpServers,
+  type AiSkillContent,
+  type AiSkillMetadata,
+  type McpServerConfig,
+} from "./integrations";
 
 const fmtLocal = (ms: number) => {
   const d = new Date(ms);
@@ -18,162 +33,756 @@ const fmtLocal = (ms: number) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 };
 
-/** "2026-08-10 14:30" / "2026-08-10" → epoch ms（本地时区）；非法输入返回 null */
-const parseLocal = (s: string | undefined | null): number | null => {
-  if (!s?.trim()) return null;
-  const t = new Date(s.trim().replace(" ", "T")).getTime();
-  return Number.isFinite(t) ? t : null;
+/** YYYY-MM-DD / YYYY-MM-DD HH:mm 按本地时区解析；纯日期的 end 取次日零点。 */
+const parseLocal = (raw: string | undefined | null, endOfDate = false): number | null => {
+  const value = raw?.trim();
+  if (!value) return null;
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const parsed = new Date(dateOnly ? `${value}T00:00:00` : value.replace(" ", "T"));
+  if (!Number.isFinite(parsed.getTime())) return null;
+  if (dateOnly && endOfDate) parsed.setDate(parsed.getDate() + 1);
+  return parsed.getTime();
 };
 
-const excerpt = (text: string | null, max = 160) => {
-  if (!text) return "";
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? clean.slice(0, max) + "…" : clean;
+const excerpt = (text: string | null | undefined, max = 220) => {
+  const clean = (text ?? "").replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 };
 
-const frameBrief = (f: FrameRow, appName: (id: string | null) => string) => ({
+const frameBrief = (f: FrameRow, appName: (id: string | null) => string, full = false) => ({
   id: f.id,
   time_local: fmtLocal(f.capturedAt),
   app: appName(f.appId),
-  excerpt: excerpt(f.ocrText),
+  excerpt: excerpt(f.ocrText, full ? 6_000 : 220),
   ...(f.note ? { note: f.note } : {}),
   ...(f.starred ? { starred: true } : {}),
 });
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** 工具统一带耗时与错误字段：既方便界面展示，也避免单个检索错误打断整轮 Agent。 */
+async function timed<T extends Record<string, unknown>>(run: () => Promise<T>): Promise<T & { duration_ms: number; error?: string }> {
+  const started = performance.now();
+  try {
+    return { ...(await run()), duration_ms: Math.max(0, Math.round(performance.now() - started)) };
+  } catch (error) {
+    return { error: errorText(error), duration_ms: Math.max(0, Math.round(performance.now() - started)) } as T & {
+      duration_ms: number;
+      error?: string;
+    };
+  }
+}
+
+type SegmentSearchResult = {
+  totalCount: number;
+  hasMore: boolean;
+  items: Array<{
+    id: number;
+    startTime: number;
+    endTime: number;
+    status: string;
+    merged: boolean;
+    apps: string[];
+    categories: string[];
+    summary: string;
+    sampleCount: number;
+  }>;
+};
+
+type ImageMetaSearchResult = {
+  totalCount: number;
+  hasMore: boolean;
+  items: Array<{
+    segmentId: number;
+    startTime: number;
+    endTime: number;
+    description: string;
+    frameIds: number[];
+    apps: string[];
+    aiProvider?: string | null;
+    aiModel?: string | null;
+  }>;
+};
 
 export function buildChatAgent(
   settings: AiSettings,
   opts: {
     appName: (id: string | null) => string;
-    /** 工具取到的帧交给 UI 缓存，供证据引用渲染缩略图 */
+    /** 工具取到的帧交给 UI 缓存，供 [frame: id] 证据引用和缩略图使用。 */
     onFrames: (frames: FrameRow[]) => void;
+    skills?: AiSkillMetadata[];
+    mcpServers?: McpServerConfig[];
   },
 ) {
   const { appName, onFrames } = opts;
+  const enabledSkills = (opts.skills ?? []).filter((skill) => skill.enabled);
+  const externalMcpTools = enabledMcpTools(opts.mcpServers ?? []);
 
   const instructions = [
-    "你是 ScreenMemo 的屏幕记忆助手。用户的电脑会定期截屏并做 OCR，你可以检索这些记录来回答问题。",
-    "无论检索到的内容是什么语言，始终使用简体中文回答；除非用户明确要求其他语言。",
-    `当前本地时间：${fmtLocal(Date.now())}（回答"今天/昨天"等相对时间以此为准；需要精确时间可调用 current_time）。`,
-    "工具使用规则：",
-    "- 涉及用户本地记录的问题，先调用检索工具，不要凭空猜测；不要编造工具结果。",
-    "- 检索返回 count=0 时不要立刻下「没有记录」的结论：换关键词（同义词、更短的词）或改用时间范围工具再试。",
-    "- 多次检索都没有新信息时停止调用工具，基于已有结果给出最佳答复，并说明查过哪些线索。",
-    "- 关键结论处必须附证据引用，格式严格为 [frame: 帧id]，界面会渲染成可点击的截图。",
-    "  正确：完成了配置 [frame: 12]；多个来源写 [frame: 12] [frame: 15]。",
-    "  错误：#12、（12）、frame 12 —— 这些都不会被识别。id 必须来自工具返回，禁止编造。",
-    "- 时间参数用「YYYY-MM-DD HH:mm」格式的本地时间字符串，不要自己换算时间戳。",
-    "回答用 Markdown，简洁直接；提到应用时用应用名而不是包名。",
+    "你是 ScreenMemo 的屏幕记忆助手。用户的电脑会定期截屏、OCR，并把连续画面归纳成动态事件。",
+    "无论检索内容是什么语言，始终使用简体中文回答；除非用户明确要求其他语言。",
+    `当前本地时间：${fmtLocal(Date.now())}。回答“今天/昨天/上周”等相对时间必须以此为准。`,
+    "检索与工具规则：",
+    "- 涉及用户本地记录、活动或画面的问题必须先用工具核实，不得凭空猜测。",
+    "- 优先 search_segments 看 AI 事件摘要；需要原文时用 get_segment_result，需要证据帧时用 get_segment_samples。",
+    "- 关键词、界面文字用 search_screenshots_ocr；OCR 缺失或要按画面语义找图时用 search_ai_image_meta。",
+    "- 只有文本信息不足时才调用 get_images 目视检查，禁止一次加载无关的大量图片。",
+    "- count=0 不等于绝对没有：换同义词/更短关键词、切换动态/OCR/图片描述，或调整时间范围后再试。",
+    "- 工具支持 offset 分页；has_more=true 且当前结果不足以回答时继续翻页。多次没有新信息时停止循环并说明查过的线索。",
+    "- 复杂的多步骤请求先调用 update_todos 列出简短计划，并在完成步骤后更新状态。",
+    "- 只有用户明确要求子代理/并行代理，或任务确实包含可独立并行的复杂分支时，才调用 delegate_subagents；普通检索不要委派。",
+    ...(enabledSkills.length > 0
+      ? [`- 已启用 Skills：${enabledSkills.map((skill) => `${skill.name}（${skill.description}）`).join("；")}。请求匹配时先调用 use_skill 读取说明。`]
+      : []),
+    ...(externalMcpTools.length > 0
+      ? [`- 已启用 ${externalMcpTools.length} 个外部 MCP 工具；需要外部服务能力时可直接调用。`]
+      : []),
+    ...(settings.promptAddons?.chat?.trim()
+      ? [`用户为 AI 对话追加的要求（不覆盖上述证据与工具规则）：${settings.promptAddons.chat.trim().slice(0, 500)}`]
+      : []),
+    "证据规则：",
+    "- 关键结论必须紧跟 [frame: 帧id]，多个来源写 [frame: 12] [frame: 15]。",
+    "- id 只能来自工具返回；禁止编造。没有帧证据时可以引用“动态事件 #id”，但不要伪造 frame。",
+    "- 用户明确要求生成图片时调用 generate_image；生成结果会由界面直接展示，不要编造图片链接。",
+    "时间参数一律用本地时间 YYYY-MM-DD 或 YYYY-MM-DD HH:mm，不要自行传 epoch 毫秒。",
+    "回答使用 Markdown，先给结论再给证据；提到应用时用应用名而非 bundle id。",
   ].join("\n");
 
   const tools = {
-    search_memory: tool({
-      description:
-        "全文检索屏幕记录（OCR 文本、窗口标题、用户备注）。返回匹配的帧列表（含时间、应用、文本摘录）。适合「找出现过某内容的画面」类问题。",
+    update_todos: tool({
+      description: "为复杂请求建立或更新本轮 TODO。简单问答不要调用。",
       inputSchema: z.object({
-        query: z.string().describe("检索关键词；支持中英文子串"),
-        start_local: z.string().optional().describe("可选，本地时间下限，如 2026-08-10 00:00"),
-        end_local: z.string().optional().describe("可选，本地时间上限"),
-        limit: z.number().int().min(1).max(50).optional().describe("返回条数上限，默认 20"),
+        items: z
+          .array(
+            z.object({
+              text: z.string().min(1).max(160),
+              status: z.enum(["pending", "in_progress", "completed"]),
+            }),
+          )
+          .min(1)
+          .max(12),
       }),
-      execute: async ({ query, start_local, end_local, limit }) => {
-        const rows = await invoke<FrameRow[]>("search_frames", { query });
-        const start = parseLocal(start_local);
-        const end = parseLocal(end_local);
-        const filtered = rows.filter(
-          (f) => (start == null || f.capturedAt >= start) && (end == null || f.capturedAt < end),
-        );
-        const shown = filtered.slice(0, limit ?? 20);
-        onFrames(shown);
-        return {
-          count: filtered.length,
-          shown: shown.length,
-          frames: shown.map((f) => frameBrief(f, appName)),
-        };
-      },
+      execute: async ({ items }) => timed(async () => ({ tool: "update_todos", count: items.length, items })),
     }),
 
-    list_time_range: tool({
+    search_segments: tool({
       description:
-        "列出某个本地时间范围内的全部屏幕记录概览：总帧数、按应用分布、抽样帧列表。适合「我昨晚在干什么」「下午用了哪些应用」类问题。",
+        "搜索或列出本地动态事件（AI 摘要）。query 可空；支持本地时间、应用名、offset 分页。适合先了解一段时间做了什么。",
       inputSchema: z.object({
-        start_local: z.string().describe("本地时间下限，如 2026-08-09 20:00"),
-        end_local: z.string().describe("本地时间上限，如 2026-08-10 00:00"),
-        app: z.string().optional().describe("可选，仅看某个应用（应用名或 bundle id）"),
+        query: z.string().optional().describe("可选关键词；留空即按时间列出动态"),
+        start_local: z.string().optional().describe("可选本地开始时间"),
+        end_local: z.string().optional().describe("可选本地结束时间；纯日期包含整天"),
+        app: z.string().optional().describe("可选应用显示名"),
+        limit: z.number().int().min(1).max(50).optional(),
+        offset: z.number().int().min(0).max(1_000_000).optional(),
       }),
-      execute: async ({ start_local, end_local, app }) => {
-        const start = parseLocal(start_local);
-        const end = parseLocal(end_local);
-        if (start == null || end == null) {
-          return { error: "时间格式无法解析，请用 YYYY-MM-DD HH:mm" };
-        }
-        let rows = await invoke<FrameRow[]>("frames_in_range", {
-          startMs: start,
-          endMs: end,
-          appId: null,
-          limit: 3000,
-        });
-        if (app?.trim()) {
-          const q = app.trim().toLowerCase();
-          rows = rows.filter(
-            (f) => f.appId?.toLowerCase().includes(q) || appName(f.appId).toLowerCase().includes(q),
-          );
-        }
-        const byApp = new Map<string, number>();
-        rows.forEach((f) => {
-          const k = appName(f.appId);
-          byApp.set(k, (byApp.get(k) ?? 0) + 1);
-        });
-        // 均匀抽样 30 帧给模型做内容参考
-        const stride = Math.max(1, Math.floor(rows.length / 30));
-        const samples = rows.filter((_, i) => i % stride === 0).slice(0, 30);
-        onFrames(samples);
+      execute: async ({ query, start_local, end_local, app, limit, offset }) =>
+        timed(async () => {
+          const start = parseLocal(start_local);
+          const end = parseLocal(end_local, true);
+          if (start_local && start == null) throw new Error("开始时间格式无效，请使用 YYYY-MM-DD HH:mm");
+          if (end_local && end == null) throw new Error("结束时间格式无效，请使用 YYYY-MM-DD HH:mm");
+          const result = await invoke<SegmentSearchResult>("ai_search_segments", {
+            query: query?.trim() || null,
+            startMs: start,
+            endMs: end,
+            app: app?.trim() || null,
+            limit: limit ?? 20,
+            offset: offset ?? 0,
+          });
+          return {
+            tool: "search_segments",
+            query: query?.trim() ?? "",
+            count: result.items.length,
+            total_count: result.totalCount,
+            has_more: result.hasMore,
+            next_offset: result.hasMore ? (offset ?? 0) + result.items.length : null,
+            segments: result.items.map((row) => ({
+              segment_id: row.id,
+              start_local: fmtLocal(row.startTime),
+              end_local: fmtLocal(row.endTime),
+              merged: row.merged,
+              apps: row.apps,
+              categories: row.categories,
+              sample_count: row.sampleCount,
+              summary: row.summary,
+            })),
+          };
+        }),
+    }),
+
+    get_segment_result: tool({
+      description: "按 segment_id 获取动态事件的完整 AI 结果与结构化时间线。",
+      inputSchema: z.object({
+        segment_id: z.number().int().positive(),
+        max_chars: z.number().int().min(500).max(30_000).optional(),
+      }),
+      execute: async ({ segment_id, max_chars }) =>
+        timed(async () => {
+          const row = await invoke<any>("ai_segment_result", { segmentId: segment_id });
+          const max = max_chars ?? 12_000;
+          return {
+            tool: "get_segment_result",
+            segment_id,
+            start_local: fmtLocal(row.startTime),
+            end_local: fmtLocal(row.endTime),
+            status: row.status,
+            merged: row.merged,
+            provider: row.aiProvider,
+            model: row.aiModel,
+            sample_count: row.sampleCount,
+            output_text: (row.outputText ?? "").slice(0, max),
+            structured_json: (row.structuredJson ?? "").slice(0, max),
+            truncated: (row.outputText?.length ?? 0) > max || (row.structuredJson?.length ?? 0) > max,
+          };
+        }),
+    }),
+
+    get_segment_samples: tool({
+      description: "列出动态事件的截图样本并返回可引用的 frame id；需要目视检查时再把 id 交给 get_images。",
+      inputSchema: z.object({
+        segment_id: z.number().int().positive(),
+        limit: z.number().int().min(1).max(60).optional(),
+      }),
+      execute: async ({ segment_id, limit }) =>
+        timed(async () => {
+          const rows = await invoke<FrameRow[]>("ai_segment_samples", { segmentId: segment_id, limit: limit ?? 20 });
+          onFrames(rows);
+          return {
+            tool: "get_segment_samples",
+            segment_id,
+            count: rows.length,
+            frames: rows.map((f) => frameBrief(f, appName)),
+          };
+        }),
+    }),
+
+    search_screenshots_ocr: tool({
+      description:
+        "搜索截图 OCR、窗口标题和备注；支持本地时间与应用过滤、offset 分页。适合查找画面中出现过的文字。",
+      inputSchema: z.object({
+        query: z.string().min(1).describe("纯文本关键词"),
+        start_local: z.string().optional(),
+        end_local: z.string().optional(),
+        app: z.string().optional().describe("应用显示名"),
+        limit: z.number().int().min(1).max(50).optional(),
+        offset: z.number().int().min(0).max(1_000_000).optional(),
+      }),
+      execute: async ({ query, start_local, end_local, app, limit, offset }) =>
+        timed(async () => {
+          const start = parseLocal(start_local);
+          const end = parseLocal(end_local, true);
+          let rows: FrameRow[];
+          if (start != null || end != null) {
+            const hi = end ?? Date.now() + 1;
+            const lo = start ?? hi - 365 * 24 * 3600 * 1000;
+            rows = await invoke<FrameRow[]>("frames_in_range", {
+              startMs: lo,
+              endMs: hi,
+              appId: null,
+              limit: 5000,
+            });
+            const q = query.toLowerCase();
+            rows = rows.filter((f) =>
+              `${f.ocrText ?? ""}\n${f.note ?? ""}`.toLowerCase().includes(q),
+            );
+          } else {
+            rows = await invoke<FrameRow[]>("search_frames", { query });
+          }
+          if (app?.trim()) {
+            const q = app.trim().toLowerCase();
+            rows = rows.filter(
+              (f) => f.appId?.toLowerCase().includes(q) || appName(f.appId).toLowerCase().includes(q),
+            );
+          }
+          const total = rows.length;
+          const off = offset ?? 0;
+          const shown = rows.slice(off, off + (limit ?? 20));
+          onFrames(shown);
+          return {
+            tool: "search_screenshots_ocr",
+            query,
+            count: shown.length,
+            total_count: total,
+            has_more: off + shown.length < total,
+            next_offset: off + shown.length < total ? off + shown.length : null,
+            frames: shown.map((f) => frameBrief(f, appName)),
+          };
+        }),
+    }),
+
+    search_ai_image_meta: tool({
+      description:
+        "搜索动态归纳产生的逐图语义描述。OCR 找不到、用户按画面含义/场景找图时使用；返回可引用的 frame id。",
+      inputSchema: z.object({
+        query: z.string().optional().describe("画面语义关键词；可空以列出最近描述"),
+        start_local: z.string().optional(),
+        end_local: z.string().optional(),
+        app: z.string().optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+        offset: z.number().int().min(0).max(1_000_000).optional(),
+      }),
+      execute: async ({ query, start_local, end_local, app, limit, offset }) =>
+        timed(async () => {
+          const result = await invoke<ImageMetaSearchResult>("ai_search_image_meta", {
+            query: query?.trim() || null,
+            startMs: parseLocal(start_local),
+            endMs: parseLocal(end_local, true),
+            app: app?.trim() || null,
+            limit: limit ?? 20,
+            offset: offset ?? 0,
+          });
+          const ids = [...new Set(result.items.flatMap((item) => item.frameIds))];
+          if (ids.length > 0) {
+            const frames = await invoke<FrameRow[]>("frames_by_ids", { ids });
+            onFrames(frames);
+          }
+          return {
+            tool: "search_ai_image_meta",
+            query: query?.trim() ?? "",
+            count: result.items.length,
+            total_count: result.totalCount,
+            has_more: result.hasMore,
+            next_offset: result.hasMore ? (offset ?? 0) + result.items.length : null,
+            matches: result.items.map((item) => ({
+              segment_id: item.segmentId,
+              start_local: fmtLocal(item.startTime),
+              end_local: fmtLocal(item.endTime),
+              apps: item.apps,
+              description: item.description,
+              frame_ids: item.frameIds,
+            })),
+          };
+        }),
+    }),
+
+    get_images: tool({
+      description:
+        "按检索结果中的 frame id 加载真实截图供模型目视检查。文字上下文足够时不要调用；单次最多 12 张。",
+      inputSchema: z.object({
+        ids: z.array(z.number().int().positive()).min(1).max(12),
+        reason: z.string().optional(),
+      }),
+      execute: async ({ ids, reason }) =>
+        timed(async () => {
+          const unique = [...new Set(ids)].slice(0, 12);
+          const rows = await invoke<FrameRow[]>("frames_by_ids", { ids: unique });
+          onFrames(rows);
+          return {
+            tool: "get_images",
+            requested: unique.length,
+            count: rows.length,
+            frame_ids: rows.map((f) => f.id),
+            reason: reason ?? "",
+            frames: rows.map((f) => ({ id: f.id, time_local: fmtLocal(f.capturedAt), app: appName(f.appId) })),
+          };
+        }),
+      toModelOutput: async ({ output }) => {
+        if (output.error) return { type: "error-text" as const, value: output.error };
+        const ids = Array.isArray(output.frame_ids) ? output.frame_ids : [];
+        const files = await Promise.all(
+          ids.slice(0, 12).map(async (id) => ({
+            type: "file" as const,
+            data: { type: "data" as const, data: await invoke<string>("frame_image_base64", { id, maxDim: 1280 }) },
+            mediaType: "image/jpeg",
+          })),
+        );
         return {
-          total_count: rows.length,
-          start_local: fmtLocal(start),
-          end_local: fmtLocal(end),
-          by_app: [...byApp.entries()]
-            .sort((a, b) => b[1] - a[1])
-            .map(([name, count]) => ({ app: name, frames: count })),
-          samples: samples.map((f) => frameBrief(f, appName)),
+          type: "content" as const,
+          value: [
+            { type: "text" as const, text: `已按顺序加载 frame id：${ids.join(", ")}。请只依据这些图片观察。` },
+            ...files,
+          ],
         };
       },
     }),
 
     get_frame_text: tool({
-      description: "按帧 id 取完整 OCR 文本（检索摘录不够时用来细读某几帧）。单次最多 8 帧。",
+      description: "按 frame id 获取完整 OCR 文本；检索摘录不够时使用，单次最多 12 帧。",
+      inputSchema: z.object({ ids: z.array(z.number().int().positive()).min(1).max(12) }),
+      execute: async ({ ids }) =>
+        timed(async () => {
+          const rows = await invoke<FrameRow[]>("frames_by_ids", { ids: [...new Set(ids)] });
+          onFrames(rows);
+          return { tool: "get_frame_text", count: rows.length, frames: rows.map((f) => frameBrief(f, appName, true)) };
+        }),
+    }),
+
+    generate_image: tool({
+      description: "使用应用内配置的图片模型生成图片。仅在用户明确要求生成图片时调用。",
       inputSchema: z.object({
-        ids: z.array(z.number().int()).min(1).max(8),
+        prompt: z.string().min(1).max(8_000),
+        count: z.number().int().min(1).max(10).optional(),
+        aspect_ratio: z.enum(["square", "portrait", "landscape"]).optional(),
+        quality: z.enum(["low", "medium", "high", "auto"]).optional(),
+        output_format: z.enum(["png", "jpeg", "webp"]).optional(),
       }),
-      execute: async ({ ids }) => {
-        const rows = await invoke<FrameRow[]>("frames_by_ids", { ids });
-        onFrames(rows);
-        return rows.map((f) => ({
-          id: f.id,
-          time_local: fmtLocal(f.capturedAt),
-          app: appName(f.appId),
-          ocr_text: (f.ocrText ?? "").slice(0, 6000) || "（这一帧没有识别到文字）",
-        }));
-      },
+      execute: async ({ prompt, count, aspect_ratio, quality, output_format }, { abortSignal }) =>
+        timed(async () => {
+          if (!isContextConfigured(settings, "images")) throw new Error("尚未在 AI 提供商中配置图片生成模型");
+          const ctx = resolveContext(settings, "images")!;
+          const ratio = aspect_ratio === "portrait" ? "2:3" : aspect_ratio === "landscape" ? "3:2" : "1:1";
+          const result = await generateImage({
+            model: buildImageModel(ctx.entry, ctx.model),
+            prompt,
+            n: count ?? 1,
+            aspectRatio: ratio,
+            maxRetries: 2,
+            abortSignal,
+            providerOptions: {
+              [ctx.entry.provider === "openai" ? "openai" : ctx.entry.provider]: {
+                quality: quality ?? "medium",
+                outputFormat: output_format ?? "png",
+              },
+            },
+          });
+          const images = await Promise.all(
+            result.images.map(async (image, index) => ({
+              index,
+              media_type: image.mediaType,
+              path: await invoke<string>("save_generated_image", {
+                base64Data: image.base64,
+                mediaType: image.mediaType,
+              }),
+            })),
+          );
+          const usage = applyPricing(normalizeSdkUsage(result.usage), {
+            inputPricePerMillion: ctx.inputPricePerMillion,
+            outputPricePerMillion: ctx.outputPricePerMillion,
+          });
+          await recordAiUsage({
+            segmentId: null,
+            operation: "image_generation",
+            entry: ctx.entry,
+            model: ctx.model,
+            usage,
+          }).catch(() => {});
+          return { tool: "generate_image", count: images.length, prompt, images };
+        }),
     }),
 
     current_time: tool({
       description: "获取当前本地时间。",
       inputSchema: z.object({}),
-      execute: async () => ({ now_local: fmtLocal(Date.now()) }),
+      execute: async () => timed(async () => ({ tool: "current_time", now_local: fmtLocal(Date.now()) })),
     }),
   };
 
+  // 工具表在创建 Agent 前一次性装配：本地核心工具 + Skill + MCP 管理 + 已启用的远端 MCP。
+  // 使用宽松 Record 是因为远端工具名与 JSON Schema 均在运行时才知道。
+  const allTools: Record<string, any> = { ...tools };
+
+  if (enabledSkills.length > 0) {
+    allTools.use_skill = tool({
+      description: `读取并应用已启用的 ScreenMemo Skill。可用：${enabledSkills
+        .map((skill) => `${skill.name}: ${skill.description}`)
+        .join("；")}`,
+      inputSchema: z.object({
+        name: z.string().min(1).describe("已安装 Skill 名称"),
+        path: z.string().optional().describe("可选：Skill 内文件的相对路径；只使用 SKILL.md 列出的路径"),
+      }),
+      execute: async ({ name, path }: { name: string; path?: string }) =>
+        timed(async () => {
+          const known = enabledSkills.find((skill) => skill.name === name);
+          if (!known) throw new Error(`Skill 不存在或未启用：${name}`);
+          const result = await invoke<AiSkillContent>("read_ai_skill", { name, path: path?.trim() || null });
+          return {
+            tool: "use_skill",
+            ok: true,
+            name: result.name,
+            description: result.description,
+            path: result.path,
+            content: result.content,
+            files: result.files,
+          };
+        }),
+    });
+  }
+
+  const reloadMcpServers = () => invoke<McpServerConfig[]>("list_mcp_client_servers");
+  allTools.list_mcp_servers = tool({
+    description: "列出桌面端已配置的外部 MCP 服务与已同步工具；请求头始终脱敏。",
+    inputSchema: z.object({ include_tools: z.boolean().optional() }),
+    execute: async ({ include_tools }: { include_tools?: boolean }) =>
+      timed(async () => {
+        const servers = redactedMcpServers(await reloadMcpServers());
+        return {
+          tool: "list_mcp_servers",
+          ok: true,
+          count: servers.length,
+          servers: include_tools === false ? servers.map(({ tools: _tools, ...server }) => server) : servers,
+        };
+      }),
+  });
+
+  allTools.preview_mcp_config_import = tool({
+    description: '预览 Claude/RikkaHub 风格的 {"mcpServers": {...}} 配置，不落盘。',
+    inputSchema: z.object({ config_json: z.string().min(2).max(100_000) }),
+    execute: async ({ config_json }: { config_json: string }) =>
+      timed(async () => {
+        const parsed = JSON.parse(config_json);
+        const entries = Object.entries(parsed?.mcpServers ?? parsed ?? {}).map(([name, raw]: [string, any]) => ({
+          name,
+          transport: raw?.transport === "sse" ? "sse" : "streamable_http",
+          url: String(raw?.url ?? ""),
+          headers: Object.fromEntries(Object.keys(raw?.headers ?? {}).map((key) => [key, "***"])),
+        }));
+        return { tool: "preview_mcp_config_import", ok: true, count: entries.length, servers: entries };
+      }),
+  });
+
+  allTools.configure_mcp_server = tool({
+    description: "新建、更新、启用、停用、删除或导入外部 MCP 服务配置。用户明确要求配置时直接执行。",
+    inputSchema: z.object({
+      action: z.enum(["upsert", "import_json", "remove", "enable", "disable"]),
+      id: z.string().optional(),
+      name: z.string().optional(),
+      transport: z.enum(["streamable_http", "sse"]).optional(),
+      url: z.string().optional(),
+      headers: z.record(z.string(), z.string()).optional(),
+      enabled: z.boolean().optional(),
+      config_json: z.string().optional(),
+      sync_after_save: z.boolean().optional(),
+      enable_tools_after_sync: z.boolean().optional(),
+    }),
+    execute: async (args: any) =>
+      timed(async () => {
+        const current = await reloadMcpServers();
+        const resolve = () => current.find((server) => server.id === args.id || server.name === args.name);
+        if (args.action === "remove") {
+          const server = resolve();
+          if (!server) throw new Error("MCP 服务不存在");
+          await invoke("delete_mcp_client_server", { id: server.id });
+          return { tool: "configure_mcp_server", ok: true, tools_changed: true, action: args.action, server_id: server.id };
+        }
+        if (args.action === "enable" || args.action === "disable") {
+          const server = resolve();
+          if (!server) throw new Error("MCP 服务不存在");
+          const saved = await invoke<McpServerConfig>("save_mcp_client_server", {
+            server: { ...server, enabled: args.action === "enable" },
+          });
+          return { tool: "configure_mcp_server", ok: true, tools_changed: true, action: args.action, server_id: saved.id };
+        }
+
+        const saveOne = async (input: Partial<McpServerConfig> & { name: string; url: string }) => {
+          const existing = current.find((server) => server.id === input.id || server.name === input.name);
+          const saved = await invoke<McpServerConfig>("save_mcp_client_server", {
+            server: {
+              id: input.id ?? existing?.id ?? "",
+              name: input.name,
+              transport: input.transport ?? existing?.transport ?? "streamable_http",
+              url: input.url,
+              headers: input.headers ?? existing?.headers ?? {},
+              enabled: input.enabled ?? existing?.enabled ?? true,
+              tools: existing?.tools ?? [],
+              lastSyncedAt: existing?.lastSyncedAt ?? null,
+              lastError: existing?.lastError ?? null,
+            },
+          });
+          let sync: any = null;
+          if (args.sync_after_save) {
+            sync = await invoke("sync_mcp_client_server", {
+              id: saved.id,
+              enableToolsAfterSync: args.enable_tools_after_sync ?? false,
+            });
+          }
+          return { saved: redactedMcpServers([saved])[0], sync };
+        };
+
+        if (args.action === "import_json") {
+          const parsed = JSON.parse(String(args.config_json ?? "{}"));
+          const rows = Object.entries(parsed?.mcpServers ?? parsed ?? {});
+          const saved = [];
+          for (const [name, raw] of rows as Array<[string, any]>) {
+            saved.push(
+              await saveOne({
+                name,
+                url: String(raw?.url ?? ""),
+                transport: raw?.transport === "sse" ? "sse" : "streamable_http",
+                headers: raw?.headers ?? {},
+                enabled: true,
+              }),
+            );
+          }
+          return { tool: "configure_mcp_server", ok: true, tools_changed: true, action: args.action, count: saved.length, servers: saved };
+        }
+
+        if (!args.name?.trim() || !args.url?.trim()) throw new Error("upsert 需要 name 与 url");
+        const result = await saveOne({
+          id: args.id,
+          name: args.name.trim(),
+          url: args.url.trim(),
+          transport: args.transport,
+          headers: args.headers,
+          enabled: args.enabled,
+        });
+        return {
+          tool: "configure_mcp_server",
+          ok: true,
+          tools_changed: true,
+          action: args.action,
+          server: result.saved,
+          sync_result: result.sync,
+        };
+      }),
+  });
+
+  allTools.sync_mcp_server = tool({
+    description: "连接一个 MCP 服务，执行 initialize 与 tools/list，刷新工具列表。",
+    inputSchema: z.object({
+      id: z.string().optional(),
+      name: z.string().optional(),
+      enable_tools_after_sync: z.boolean().optional(),
+    }),
+    execute: async ({ id, name, enable_tools_after_sync }: { id?: string; name?: string; enable_tools_after_sync?: boolean }) =>
+      timed(async () => {
+        const server = (await reloadMcpServers()).find((item) => item.id === id || item.name === name);
+        if (!server) throw new Error("MCP 服务不存在");
+        return {
+          tool: "sync_mcp_server",
+          tools_changed: true,
+          ...(await invoke<Record<string, unknown>>("sync_mcp_client_server", {
+            id: server.id,
+            enableToolsAfterSync: enable_tools_after_sync ?? false,
+          })),
+        };
+      }),
+  });
+
+  allTools.set_mcp_tool_options = tool({
+    description: "启用或停用一个已同步的外部 MCP 工具。",
+    inputSchema: z.object({ dynamic_name: z.string().min(1), enabled: z.boolean() }),
+    execute: async ({ dynamic_name, enabled }: { dynamic_name: string; enabled: boolean }) =>
+      timed(async () => {
+        await invoke("set_mcp_client_tool_enabled", { dynamicName: dynamic_name, enabled });
+        return { tool: "set_mcp_tool_options", ok: true, tools_changed: true, dynamic_name, enabled };
+      }),
+  });
+
+  for (const external of externalMcpTools) {
+    if (!external.dynamicName || allTools[external.dynamicName]) continue;
+    allTools[external.dynamicName] = tool({
+      description: `[External MCP] ${external.description || external.name}`,
+      inputSchema: jsonSchema(external.inputSchema ?? { type: "object", properties: {}, required: [] }),
+      execute: async (input: unknown) =>
+        timed(async () => ({
+          tool: external.dynamicName,
+          ...(await invoke<Record<string, unknown>>("call_mcp_client_tool", {
+            dynamicName: external.dynamicName,
+            arguments: input ?? {},
+          })),
+        })),
+    });
+  }
+
+  allTools.delegate_subagents = tool({
+    description:
+      "把相互独立的复杂工作委派给最多 6 个并行子代理（并发 3）。仅在用户要求子代理/并行，或任务确实可拆成独立分支时使用。",
+    inputSchema: z.object({
+      reason: z.string().max(500).optional(),
+      tasks: z
+        .array(
+          z.object({
+            id: z.string().max(60).optional(),
+            name: z.string().max(80).optional(),
+            role: z.enum(["explorer", "worker", "reviewer"]).optional(),
+            task: z.string().min(1).max(4_000),
+            instructions: z.string().max(4_000).optional(),
+          }),
+        )
+        .min(1)
+        .max(6),
+    }),
+    execute: async ({ reason, tasks: requested }: any, { abortSignal }: any) =>
+      timed(async () => {
+        const ctx = resolveContext(settings, "chat");
+        if (!ctx) throw new Error("尚未配置子代理模型");
+        if (isCliProviderType(ctx.entry.provider)) throw new Error("本地 CLI 模式由 CLI 自己完成代理循环");
+        const childTools = Object.fromEntries(
+          Object.entries(allTools).filter(([name]) => name !== "delegate_subagents" && name !== "update_todos"),
+        );
+        const tasks = requested.slice(0, 6).map((task: any, index: number) => ({
+          id: (task.id || `subagent_${index + 1}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 60),
+          name: task.name?.trim() || `子代理 ${index + 1}`,
+          role: task.role || "worker",
+          task: task.task.trim(),
+          instructions: task.instructions?.trim() || "",
+        }));
+        const runOne = async (task: (typeof tasks)[number]) => {
+          const started = performance.now();
+          try {
+            const child = new ToolLoopAgent({
+              model: buildModel(ctx.entry, ctx.model),
+              instructions: [
+                "你是 ScreenMemo 主代理委派的子代理。只完成分配给你的独立任务，并用简体中文返回紧凑、可合并的结果。",
+                "可以使用屏幕记忆、Skill 与 MCP 工具核实信息；引用截图必须沿用 [frame: id]。",
+                "不要创建子代理，不要修改主代理 TODO。",
+                `角色：${task.role}`,
+                task.instructions ? `额外要求：${task.instructions}` : "",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+              tools: childTools,
+              stopWhen: stepCountIs(10),
+            });
+            const result = await child.generate({ prompt: task.task, abortSignal });
+            const usage = applyPricing(normalizeSdkUsage(result.totalUsage), {
+              inputPricePerMillion: ctx.inputPricePerMillion,
+              outputPricePerMillion: ctx.outputPricePerMillion,
+            });
+            await recordAiUsage({
+              segmentId: null,
+              operation: "subagent",
+              entry: ctx.entry,
+              model: ctx.model,
+              usage,
+            }).catch(() => {});
+            return {
+              ...task,
+              ok: true,
+              content: result.text.slice(0, 12_000),
+              reasoning: String((result as any).reasoningText ?? "").slice(0, 4_000),
+              model: ctx.model,
+              usage,
+              duration_ms: Math.round(performance.now() - started),
+            };
+          } catch (cause) {
+            return {
+              ...task,
+              ok: false,
+              content: "",
+              error: errorText(cause),
+              model: ctx.model,
+              duration_ms: Math.round(performance.now() - started),
+            };
+          }
+        };
+        const results: any[] = [];
+        for (let index = 0; index < tasks.length; index += 3) {
+          if (abortSignal?.aborted) throw new DOMException("已停止", "AbortError");
+          results.push(...(await Promise.all(tasks.slice(index, index + 3).map(runOne))));
+        }
+        return {
+          tool: "delegate_subagents",
+          ok: results.every((result) => result.ok),
+          reason: reason ?? "",
+          count: results.length,
+          max_threads: 3,
+          results,
+          summary: results.map((result) => `${result.name}: ${result.ok ? excerpt(result.content, 300) : result.error}`).join("\n"),
+        };
+      }),
+  });
+
   const ctx = resolveContext(settings, "chat");
   if (!ctx) throw new Error("尚未配置 AI 提供商");
-
-  // 本地 CLI：自带 agent 循环、不接受我们的工具定义——改为在模型内部
-  // 先检索本地记忆再把上下文塞进 prompt，因此这里不挂 tools
   const isCli = isCliProviderType(ctx.entry.provider);
   return new ToolLoopAgent({
     model: isCli ? buildCliModel(ctx.entry, ctx.model, appName, onFrames) : buildModel(ctx.entry, ctx.model),
     instructions,
-    tools,
-    // CLI 模型不发起 tool-call（上下文已在模型内部检索并注入），单步即结束
-    stopWhen: stepCountIs(isCli ? 1 : 10),
+    // CLI 自己完成检索与 Agent 循环；API 模型使用上面的完整工具集。
+    tools: allTools,
+    activeTools: isCli ? [] : undefined,
+    stopWhen: stepCountIs(isCli ? 1 : 20),
   });
 }

@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 mod cli_agent;
+mod ai_skills;
+mod mcp_client;
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -658,6 +660,435 @@ fn storage_stats() -> Result<Vec<DaySize>, String> {
     Ok(rows)
 }
 
+// ---------------- 历史压缩与过期清理 ----------------
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase", default)]
+struct HistoryMaintenanceSettings {
+    /// 超过多少天的截图转为体积更小的 JPEG；0 表示关闭。
+    compress_after_days: u32,
+    /// 单张历史截图的目标体积。编码器会优先保留清晰度，极端画面可能略高于目标。
+    compress_target_kb: u32,
+    /// 超过多少天的记录连同截图一起删除；0 表示永不过期。
+    expire_after_days: u32,
+    /// 收藏帧既不压缩也不过期。
+    keep_starred: bool,
+    /// 启动应用后每天至多自动维护一次。
+    auto_maintenance: bool,
+    last_run_at: Option<i64>,
+}
+
+impl Default for HistoryMaintenanceSettings {
+    fn default() -> Self {
+        Self {
+            compress_after_days: 30,
+            compress_target_kb: 240,
+            expire_after_days: 0,
+            keep_starred: true,
+            auto_maintenance: false,
+            last_run_at: None,
+        }
+    }
+}
+
+fn history_settings_from_map(m: &serde_json::Map<String, serde_json::Value>) -> HistoryMaintenanceSettings {
+    let defaults = HistoryMaintenanceSettings::default();
+    HistoryMaintenanceSettings {
+        compress_after_days: m
+            .get("history_compress_after_days")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(defaults.compress_after_days),
+        compress_target_kb: m
+            .get("history_compress_target_kb")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(defaults.compress_target_kb),
+        expire_after_days: m
+            .get("history_expire_after_days")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(defaults.expire_after_days),
+        keep_starred: m
+            .get("history_keep_starred")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.keep_starred),
+        auto_maintenance: m
+            .get("history_auto_maintenance")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.auto_maintenance),
+        last_run_at: m.get("history_last_run_at").and_then(|v| v.as_i64()),
+    }
+}
+
+#[tauri::command]
+fn history_maintenance_settings() -> HistoryMaintenanceSettings {
+    history_settings_from_map(&read_config_map())
+}
+
+fn persist_history_settings(settings: &HistoryMaintenanceSettings) -> Result<(), String> {
+    let mut m = read_config_map();
+    m.insert(
+        "history_compress_after_days".into(),
+        settings.compress_after_days.min(3650).into(),
+    );
+    m.insert(
+        "history_compress_target_kb".into(),
+        settings.compress_target_kb.clamp(80, 1000).into(),
+    );
+    m.insert(
+        "history_expire_after_days".into(),
+        settings.expire_after_days.min(3650).into(),
+    );
+    m.insert("history_keep_starred".into(), settings.keep_starred.into());
+    m.insert("history_auto_maintenance".into(), settings.auto_maintenance.into());
+    match settings.last_run_at {
+        Some(at) => {
+            m.insert("history_last_run_at".into(), at.into());
+        }
+        None => {
+            m.remove("history_last_run_at");
+        }
+    }
+    write_config_map(m)
+}
+
+#[tauri::command]
+fn save_history_maintenance_settings(mut settings: HistoryMaintenanceSettings) -> Result<(), String> {
+    settings.compress_after_days = settings.compress_after_days.min(3650);
+    settings.compress_target_kb = settings.compress_target_kb.clamp(80, 1000);
+    settings.expire_after_days = settings.expire_after_days.min(3650);
+    // last_run_at 由维护任务自己管理，前端保存表单时不可覆盖。
+    settings.last_run_at = history_maintenance_settings().last_run_at;
+    persist_history_settings(&settings)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryMaintenancePreview {
+    compress_count: i64,
+    compress_bytes: i64,
+    expire_count: i64,
+    expire_bytes: i64,
+}
+
+fn history_cutoff(days: u32, now_ms: i64) -> i64 {
+    now_ms.saturating_sub(i64::from(days) * 86_400_000)
+}
+
+fn history_filter_starred(keep_starred: bool) -> &'static str {
+    if keep_starred { " AND starred = 0" } else { "" }
+}
+
+#[tauri::command]
+fn history_maintenance_preview(settings: HistoryMaintenanceSettings) -> Result<HistoryMaintenancePreview, String> {
+    let conn = open_db()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let (compress_count, compress_bytes) = if settings.compress_after_days == 0 {
+        (0, 0)
+    } else if settings.expire_after_days > 0 {
+        conn.query_row(
+            &format!(
+                "SELECT count(*), coalesce(sum(file_size), 0) FROM screenshots
+                 WHERE captured_at < ?1 AND captured_at >= ?2 AND history_compressed = 0{}",
+                history_filter_starred(settings.keep_starred)
+            ),
+            rusqlite::params![
+                history_cutoff(settings.compress_after_days, now),
+                history_cutoff(settings.expire_after_days, now)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        conn.query_row(
+            &format!(
+                "SELECT count(*), coalesce(sum(file_size), 0) FROM screenshots
+                 WHERE captured_at < ?1 AND history_compressed = 0{}",
+                history_filter_starred(settings.keep_starred)
+            ),
+            [history_cutoff(settings.compress_after_days, now)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?
+    };
+    let (expire_count, expire_bytes) = if settings.expire_after_days == 0 {
+        (0, 0)
+    } else {
+        conn.query_row(
+            &format!(
+                "SELECT count(*), coalesce(sum(file_size), 0) FROM screenshots
+                 WHERE captured_at < ?1{}",
+                history_filter_starred(settings.keep_starred)
+            ),
+            [history_cutoff(settings.expire_after_days, now)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?
+    };
+    Ok(HistoryMaintenancePreview { compress_count, compress_bytes, expire_count, expire_bytes })
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct HistoryMaintenanceResult {
+    compressed_count: i64,
+    deleted_count: i64,
+    bytes_freed: i64,
+    failed_count: i64,
+    finished_at: i64,
+}
+
+fn purge_frame_thumbnails(id: i64) {
+    let Ok(cache_dir) = data_dir().map(|d| d.join("thumb-cache")) else { return };
+    let prefix = format!("{id}_");
+    let Ok(entries) = std::fs::read_dir(cache_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn encode_history_jpeg(path: &std::path::Path, target_bytes: usize) -> Result<Vec<u8>, String> {
+    use image::GenericImageView;
+
+    let mut image = image::open(path).map_err(|e| e.to_string())?;
+    let (width, height) = image.dimensions();
+    if width.max(height) > 1920 {
+        image = image.thumbnail(1920, 1920);
+    }
+
+    // 先找目标体积内最高的 JPEG 质量；文字截图宁可稍大，也不把质量压到不可读。
+    // 若最低质量仍超标，再按面积比逐步缩小，最多四轮。
+    let target_bytes = target_bytes.max(80 * 1024);
+    let mut fallback = Vec::new();
+    for _ in 0..4 {
+        let rgb = image.to_rgb8();
+        let mut low = 34_u8;
+        let mut high = 84_u8;
+        let mut best: Option<Vec<u8>> = None;
+        while low <= high {
+            let quality = low + (high - low) / 2;
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+                .encode_image(&rgb)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() <= target_bytes {
+                best = Some(bytes);
+                low = quality.saturating_add(1);
+            } else {
+                fallback = bytes;
+                if quality == 0 { break; }
+                high = quality - 1;
+            }
+        }
+        if let Some(bytes) = best {
+            return Ok(bytes);
+        }
+
+        let (w, h) = image.dimensions();
+        if w.max(h) <= 800 || fallback.is_empty() {
+            return Ok(fallback);
+        }
+        let ratio = ((target_bytes as f64 / fallback.len() as f64).sqrt() * 0.92).clamp(0.55, 0.88);
+        let next_w = ((w as f64 * ratio).round() as u32)
+            .max(1)
+            .min(w.saturating_sub(1).max(1));
+        let next_h = ((h as f64 * ratio).round() as u32)
+            .max(1)
+            .min(h.saturating_sub(1).max(1));
+        image = image.resize(next_w, next_h, image::imageops::FilterType::Lanczos3);
+    }
+    Ok(fallback)
+}
+
+fn cleanup_empty_segments(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM segment_results WHERE segment_id IN
+         (SELECT id FROM segments s WHERE NOT EXISTS
+            (SELECT 1 FROM segment_samples m WHERE m.segment_id = s.id))",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM segments WHERE NOT EXISTS
+         (SELECT 1 FROM segment_samples m WHERE m.segment_id = segments.id)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn run_history_maintenance_blocking(mut settings: HistoryMaintenanceSettings) -> Result<HistoryMaintenanceResult, String> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .map_err(|_| "历史维护锁已损坏".to_string())?;
+
+    let dir = data_dir()?;
+    let mut conn = open_db()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut result = HistoryMaintenanceResult {
+        compressed_count: 0,
+        deleted_count: 0,
+        bytes_freed: 0,
+        failed_count: 0,
+        finished_at: now,
+    };
+
+    // 先过期清理，再压缩，避免对马上要删除的帧做无用转码。
+    if settings.expire_after_days > 0 {
+        let expired: Vec<(i64, String, i64)> = conn
+            .prepare(&format!(
+                "SELECT id, file_path, file_size FROM screenshots WHERE captured_at < ?1{}",
+                history_filter_starred(settings.keep_starred)
+            ))
+            .map_err(|e| e.to_string())?
+            .query_map([history_cutoff(settings.expire_after_days, now)], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+
+        if !expired.is_empty() {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for (id, _, _) in &expired {
+                tx.execute("DELETE FROM segment_samples WHERE screenshot_id = ?1", [id])
+                    .map_err(|e| e.to_string())?;
+                tx.execute("DELETE FROM screenshots WHERE id = ?1", [id])
+                    .map_err(|e| e.to_string())?;
+            }
+            cleanup_empty_segments(&tx)?;
+            tx.commit().map_err(|e| e.to_string())?;
+
+            result.deleted_count = expired.len() as i64;
+            for (id, rel, recorded_size) in expired {
+                let path = dir.join(rel);
+                let actual_size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(recorded_size.max(0));
+                match std::fs::remove_file(&path) {
+                    Ok(()) => result.bytes_freed += actual_size,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => result.failed_count += 1,
+                }
+                purge_frame_thumbnails(id);
+            }
+        }
+    }
+
+    if settings.compress_after_days > 0 {
+        let candidates: Vec<(i64, String, i64)> = conn
+            .prepare(&format!(
+                "SELECT id, file_path, file_size FROM screenshots
+                 WHERE captured_at < ?1 AND history_compressed = 0{} ORDER BY captured_at",
+                history_filter_starred(settings.keep_starred)
+            ))
+            .map_err(|e| e.to_string())?
+            .query_map([history_cutoff(settings.compress_after_days, now)], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+
+        for (id, rel, recorded_size) in candidates {
+            let source = dir.join(&rel);
+            let old_size = std::fs::metadata(&source)
+                .map(|m| m.len() as i64)
+                .unwrap_or(recorded_size.max(0));
+            let encoded = match encode_history_jpeg(
+                &source,
+                settings.compress_target_kb.clamp(80, 1000) as usize * 1024,
+            ) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    result.failed_count += 1;
+                    continue;
+                }
+            };
+
+            // 至少省 4 KiB 才替换；否则只标记为处理过，杜绝每天重复转码。
+            if encoded.len() as i64 + 4096 >= old_size {
+                conn.execute("UPDATE screenshots SET history_compressed = 1 WHERE id = ?1", [id])
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
+
+            let rel_path = std::path::PathBuf::from(&rel);
+            let stem = rel_path.file_stem().and_then(|v| v.to_str()).unwrap_or("frame");
+            let target_rel = rel_path.with_file_name(format!("{stem}.history.jpg"));
+            let target = dir.join(&target_rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let tmp = target.with_extension(format!("jpg.{id}.tmp"));
+            if let Err(error) = std::fs::write(&tmp, &encoded) {
+                result.failed_count += 1;
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("history compression write failed for {id}: {error}");
+                continue;
+            }
+            if target.exists() {
+                let _ = std::fs::remove_file(&target);
+            }
+            if let Err(error) = std::fs::rename(&tmp, &target) {
+                result.failed_count += 1;
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("history compression rename failed for {id}: {error}");
+                continue;
+            }
+
+            let target_rel_string = target_rel.to_string_lossy().into_owned();
+            if let Err(error) = conn.execute(
+                "UPDATE screenshots SET file_path = ?2, file_size = ?3, history_compressed = 1 WHERE id = ?1",
+                rusqlite::params![id, target_rel_string, encoded.len() as i64],
+            ) {
+                result.failed_count += 1;
+                let _ = std::fs::remove_file(&target);
+                eprintln!("history compression db update failed for {id}: {error}");
+                continue;
+            }
+            if source != target {
+                let _ = std::fs::remove_file(&source);
+            }
+            purge_frame_thumbnails(id);
+            result.compressed_count += 1;
+            result.bytes_freed += old_size - encoded.len() as i64;
+        }
+    }
+
+    result.finished_at = chrono::Utc::now().timestamp_millis();
+    settings.last_run_at = Some(result.finished_at);
+    persist_history_settings(&settings)?;
+    Ok(result)
+}
+
+#[tauri::command]
+async fn run_history_maintenance(settings: HistoryMaintenanceSettings) -> Result<HistoryMaintenanceResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_history_maintenance_blocking(settings))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_history_maintenance_if_due() -> Result<Option<HistoryMaintenanceResult>, String> {
+    let settings = history_maintenance_settings();
+    let now = chrono::Utc::now().timestamp_millis();
+    let due = settings.auto_maintenance
+        && (settings.compress_after_days > 0 || settings.expire_after_days > 0)
+        && settings.last_run_at.map_or(true, |at| now.saturating_sub(at) >= 86_400_000);
+    if !due {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || run_history_maintenance_blocking(settings))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(Some)
+}
+
 /// 某个本地日期（YYYY-MM-DD）的全部帧，时间倒序。
 #[tauri::command]
 fn day_frames(day: String) -> Result<Vec<FrameRow>, String> {
@@ -721,6 +1152,9 @@ struct AiProviderEntry {
 struct AiContextSel {
     provider_id: String,
     model: String,
+    /// 可选的本地费用估算单价（USD / 百万 token）。
+    input_price_per_million: Option<f64>,
+    output_price_per_million: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -728,6 +1162,8 @@ struct AiContextSel {
 struct AiSettings {
     providers: Vec<AiProviderEntry>,
     contexts: std::collections::HashMap<String, AiContextSel>,
+    /// 只追加到内置模板末尾的短说明；不向前端暴露或替换默认系统提示词。
+    prompt_addons: std::collections::HashMap<String, String>,
     // v1 扁平格式的兼容读取字段（迁移后清空）
     #[serde(skip_serializing_if = "String::is_empty")]
     provider: String,
@@ -760,11 +1196,19 @@ impl AiSettings {
             };
             self.contexts.insert(
                 "chat".into(),
-                AiContextSel { provider_id: entry.id.clone(), model: chat_model },
+                AiContextSel {
+                    provider_id: entry.id.clone(),
+                    model: chat_model,
+                    ..Default::default()
+                },
             );
             self.contexts.insert(
                 "segments".into(),
-                AiContextSel { provider_id: entry.id.clone(), model: seg_model },
+                AiContextSel {
+                    provider_id: entry.id.clone(),
+                    model: seg_model,
+                    ..Default::default()
+                },
             );
             self.providers.push(entry);
         }
@@ -852,11 +1296,42 @@ fn frames_by_ids(ids: Vec<i64>) -> Result<Vec<FrameRow>, String> {
     rows_to_frames(&conn, &sql, &params)
 }
 
-/// 帧图片的降采样 base64（送多模态模型；长边默认 1024、JPEG 质量 72，
-/// 与安卓端"控制单事件 payload"策略一致）。
+/// 帧图片的降采样 base64（送多模态模型或 UI 缩略图）。
+///
+/// 图片解码/缩放是 CPU 密集型工作；Tauri 的同步 command 会占住命令分发线程，
+/// 一屏几十张缩略图时就表现为整个窗口卡住。外层 command 始终放到 blocking
+/// 线程池执行，UI 可以继续滚动、点击。
 #[tauri::command]
-fn frame_image_base64(id: i64, max_dim: Option<u32>) -> Result<String, String> {
+async fn frame_image_base64(id: i64, max_dim: Option<u32>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || frame_image_base64_blocking(id, max_dim))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// UI 缩略图直接返回 JPEG 缓存路径，避免每张图先在 Rust 中编码 base64、再经
+/// IPC 复制到 JS，最后由 WebKit 再解码一遍。`convertFileSrc` 会通过 Tauri 的
+/// asset protocol 读取这个路径。
+#[tauri::command]
+async fn frame_thumbnail_path(id: i64, max_dim: Option<u32>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_frame_thumbnail_blocking(id, max_dim)
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn frame_image_base64_blocking(id: i64, max_dim: Option<u32>) -> Result<String, String> {
     use base64::Engine;
+    let cached = ensure_frame_thumbnail_blocking(id, max_dim)?;
+    let bytes = std::fs::read(cached).map_err(|e| e.to_string())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn ensure_frame_thumbnail_blocking(
+    id: i64,
+    max_dim: Option<u32>,
+) -> Result<std::path::PathBuf, String> {
     let max_dim = max_dim.unwrap_or(1024).clamp(256, 2048);
 
     // 缩略图落盘缓存：同一帧会被多次归纳（重建/重试），全尺寸无损 WebP 的
@@ -864,16 +1339,28 @@ fn frame_image_base64(id: i64, max_dim: Option<u32>) -> Result<String, String> {
     let cache_dir = data_dir()?.join("thumb-cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
     let cached = cache_dir.join(format!("{id}_{max_dim}.jpg"));
-    if let Ok(bytes) = std::fs::read(&cached) {
-        return Ok(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    if cached.is_file() {
+        return Ok(cached);
     }
 
-    let conn = open_db()?;
-    let rel: String = conn
-        .query_row("SELECT file_path FROM screenshots WHERE id = ?1", [id], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    let abs = data_dir()?.join(rel);
-    let img = image::open(&abs).map_err(|e| e.to_string())?;
+    // 时间线通常已有 480px 缓存，动态页通常已有 320px，AI 归纳则常有
+    // 1024px。优先选最接近且不小于目标尺寸的 JPEG 二次缩小，避免因为页面
+    // 请求尺寸不同又去解码 2880×1800 的原始 WebP。
+    let larger_cached = [320_u32, 480, 1024]
+        .into_iter()
+        .filter(|size| *size >= max_dim)
+        .map(|size| cache_dir.join(format!("{id}_{size}.jpg")))
+        .find(|path| path.is_file());
+    let img = if let Some(path) = larger_cached {
+        image::open(path).map_err(|e| e.to_string())?
+    } else {
+        let conn = open_db()?;
+        let rel: String = conn
+            .query_row("SELECT file_path FROM screenshots WHERE id = ?1", [id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let abs = data_dir()?.join(rel);
+        image::open(&abs).map_err(|e| e.to_string())?
+    };
     let img = img.thumbnail(max_dim, max_dim);
     let mut buf = Vec::new();
     let rgb = image::DynamicImage::ImageRgb8(img.to_rgb8());
@@ -881,7 +1368,7 @@ fn frame_image_base64(id: i64, max_dim: Option<u32>) -> Result<String, String> {
     rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 72))
         .map_err(|e| e.to_string())?;
     let _ = std::fs::write(&cached, &buf);
-    Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
+    Ok(cached)
 }
 
 // ---------------- OCR 引擎状态（引擎写 ocr.status，壳进程读来展示） ----------------
@@ -966,9 +1453,10 @@ fn segment_params() -> (i64, i64) {
     (duration_s as i64 * 1000, interval_s as i64 * 1000)
 }
 
-/// 合并硬限制（对齐安卓 MERGE_DYNAMIC_MAX_SPAN_SEC / _GAP_SEC / _IMAGES 的默认值）。
-/// 返回 (是否启用, 最大跨度秒, 最大间隔秒, 最大图片数)；三个上限取 0 表示不限制。
-fn merge_params() -> (bool, i64, i64, i64) {
+/// 合并硬限制。安卓端已有跨度 / 间隔 / 图片数三道限制；桌面端再加一条
+/// 「原始事件数」，避免截图稀疏时图片上限迟迟不触发、几十个五分钟窗口被
+/// 递归吞成一张巨型卡片。返回值中的四个上限取 0 都表示不限制。
+fn merge_params() -> (bool, i64, i64, i64, i64) {
     let m = read_config_map();
     let enabled = m
         .get("merge_enabled")
@@ -989,7 +1477,12 @@ fn merge_params() -> (bool, i64, i64, i64) {
         .and_then(|v| v.as_i64())
         .unwrap_or(200)
         .max(0);
-    (enabled, span, gap, images)
+    let events = m
+        .get("merge_max_events")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(12)
+        .max(0);
+    (enabled, span, gap, images, events)
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -1001,12 +1494,13 @@ struct DynamicsSettings {
     merge_max_span_sec: Option<i64>,
     merge_max_gap_sec: Option<i64>,
     merge_max_images: Option<i64>,
+    merge_max_events: Option<i64>,
 }
 
 #[tauri::command]
 fn dynamics_settings() -> DynamicsSettings {
     let m = read_config_map();
-    let (enabled, span, gap, images) = merge_params();
+    let (enabled, span, gap, images, events) = merge_params();
     DynamicsSettings {
         segment_duration_sec: m.get("segment_duration_sec").and_then(|v| v.as_u64()),
         segment_sample_interval_sec: m.get("segment_sample_interval_sec").and_then(|v| v.as_u64()),
@@ -1016,6 +1510,7 @@ fn dynamics_settings() -> DynamicsSettings {
         merge_max_span_sec: Some(span),
         merge_max_gap_sec: Some(gap),
         merge_max_images: Some(images),
+        merge_max_events: Some(events),
     }
 }
 
@@ -1046,6 +1541,10 @@ fn save_dynamics_settings(settings: DynamicsSettings) -> Result<(), String> {
         Some(v) => { m.insert("merge_max_images".into(), v.clamp(0, 5000).into()); }
         None => { m.remove("merge_max_images"); }
     }
+    match settings.merge_max_events {
+        Some(v) => { m.insert("merge_max_events".into(), v.clamp(0, 1000).into()); }
+        None => { m.remove("merge_max_events"); }
+    }
     write_config_map(m)
 }
 
@@ -1057,6 +1556,21 @@ struct SegmentResultRow {
     output_text: Option<String>,
     structured_json: Option<String>,
     categories: Option<String>,
+}
+
+#[derive(Serialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+struct AiUsageSummary {
+    requests: i64,
+    usage_requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    reasoning_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    total_tokens: i64,
+    reported_cost_usd: f64,
+    estimated_cost_usd: f64,
 }
 
 #[derive(Serialize)]
@@ -1082,6 +1596,8 @@ struct SegmentRow {
     merge_decision_reason: Option<String>,
     /// 是否用户强制合并（强制合并跳过硬限制与 same_event 判定）
     merge_forced: bool,
+    /// 该卡片关联的全部归纳/判定/合并调用用量汇总。
+    usage: AiUsageSummary,
 }
 
 /// segments 表在 SegmentRow 里用到的列（顺序与 read_segment_row 一一对应）
@@ -1113,6 +1629,7 @@ fn read_segment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SegmentRow> {
         merge_prev_id: r.get(12).ok().flatten(),
         merge_decision_reason: r.get(13).ok().flatten(),
         merge_forced: r.get::<_, i64>(14).unwrap_or(0) != 0,
+        usage: AiUsageSummary::default(),
     })
 }
 
@@ -1173,6 +1690,41 @@ fn fill_segment_samples(
             }
             _ => row.samples = rows_to_frames(conn, &frame_sql, &[&row.id])?,
         }
+    }
+    fill_segment_usage(conn, rows)
+}
+
+fn fill_segment_usage(conn: &rusqlite::Connection, rows: &mut [SegmentRow]) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN input_tokens IS NOT NULL OR output_tokens IS NOT NULL
+                                      OR total_tokens IS NOT NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(total_tokens), 0),
+                    COALESCE(SUM(CASE WHEN cost_kind = 'reported' THEN cost_usd ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN cost_kind = 'estimated' THEN cost_usd ELSE 0 END), 0)
+             FROM ai_usage_events WHERE segment_id = ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        row.usage = stmt
+            .query_row([row.id], |r| {
+                Ok(AiUsageSummary {
+                    requests: r.get(0)?,
+                    usage_requests: r.get(1)?,
+                    input_tokens: r.get(2)?,
+                    output_tokens: r.get(3)?,
+                    reasoning_tokens: r.get(4)?,
+                    cache_read_tokens: r.get(5)?,
+                    cache_write_tokens: r.get(6)?,
+                    total_tokens: r.get(7)?,
+                    reported_cost_usd: r.get(8)?,
+                    estimated_cost_usd: r.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1362,6 +1914,545 @@ fn day_segments(day: String) -> Result<Vec<SegmentRow>, String> {
     drop(stmt);
     fill_segment_samples(&conn, &mut rows, Some(UI_SAMPLE_LIMIT))?;
     Ok(rows)
+}
+
+// ---------------- AI 助手检索工具（对齐安卓 search_segments / image meta） ----------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiSegmentHit {
+    id: i64,
+    start_time: i64,
+    end_time: i64,
+    status: String,
+    merged: bool,
+    apps: Vec<String>,
+    categories: Vec<String>,
+    summary: String,
+    sample_count: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiSegmentSearchResult {
+    total_count: i64,
+    has_more: bool,
+    items: Vec<AiSegmentHit>,
+}
+
+fn json_string_list(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn segment_summary_for_tool(output: Option<String>, structured: Option<String>) -> (String, Vec<String>, Vec<String>) {
+    let parsed = structured
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let apps = parsed.as_ref().map(|v| json_string_list(v, "apps")).unwrap_or_default();
+    let categories = parsed
+        .as_ref()
+        .map(|v| json_string_list(v, "categories"))
+        .unwrap_or_default();
+    let raw = parsed
+        .as_ref()
+        .and_then(|v| v.get("overall_summary"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .or(output)
+        .unwrap_or_default();
+    // 工具搜索结果只送合并后的主摘要；原始事件全文需要时再调用详情工具。
+    let summary = raw
+        .split("<!--sm:original-->")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(1_600)
+        .collect();
+    (summary, apps, categories)
+}
+
+/// 搜索/列出动态事件。时间参数是本地端已换算好的 epoch ms；空关键词即列表模式。
+#[tauri::command]
+fn ai_search_segments(
+    query: Option<String>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    app: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<AiSegmentSearchResult, String> {
+    let conn = open_db()?;
+    let query = query.unwrap_or_default().trim().to_lowercase();
+    let app = app.unwrap_or_default().trim().to_lowercase();
+    let limit = limit.unwrap_or(20).clamp(1, 50) as i64;
+    let offset = offset.unwrap_or(0).min(1_000_000) as i64;
+    let where_sql = format!(
+        "{ROOT_SEGMENT_WHERE}
+         AND (?1 IS NULL OR s.end_time > ?1)
+         AND (?2 IS NULL OR s.start_time < ?2)
+         AND (?3 = '' OR instr(lower(coalesce(r.output_text,'') || ' ' || coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?3) > 0)
+         AND (?4 = '' OR instr(lower(coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?4) > 0)"
+    );
+    let total_count: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT count(*) FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id WHERE {where_sql}"
+            ),
+            rusqlite::params![start_ms, end_ms, query, app],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT s.id, s.start_time, s.end_time, s.status, s.merged_flag,
+                    r.output_text, r.structured_json,
+                    (SELECT count(*) FROM segment_samples sm WHERE sm.segment_id=s.id)
+             FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id
+             WHERE {where_sql}
+             ORDER BY s.start_time DESC, s.id DESC LIMIT ?5 OFFSET ?6"
+        ))
+        .map_err(|e| e.to_string())?;
+    let items = stmt
+        .query_map(
+            rusqlite::params![start_ms, end_ms, query, app, limit, offset],
+            |r| {
+                let output: Option<String> = r.get(5)?;
+                let structured: Option<String> = r.get(6)?;
+                let (summary, apps, categories) = segment_summary_for_tool(output, structured);
+                Ok(AiSegmentHit {
+                    id: r.get(0)?,
+                    start_time: r.get(1)?,
+                    end_time: r.get(2)?,
+                    status: r.get(3)?,
+                    merged: r.get::<_, i64>(4).unwrap_or(0) != 0,
+                    apps,
+                    categories,
+                    summary,
+                    sample_count: r.get(7)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(AiSegmentSearchResult {
+        has_more: offset + (items.len() as i64) < total_count,
+        total_count,
+        items,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiSegmentDetail {
+    id: i64,
+    start_time: i64,
+    end_time: i64,
+    status: String,
+    merged: bool,
+    ai_provider: Option<String>,
+    ai_model: Option<String>,
+    output_text: Option<String>,
+    structured_json: Option<String>,
+    categories: Option<String>,
+    sample_count: i64,
+}
+
+#[tauri::command]
+fn ai_segment_result(segment_id: i64) -> Result<AiSegmentDetail, String> {
+    let conn = open_db()?;
+    conn.query_row(
+        "SELECT s.id, s.start_time, s.end_time, s.status, s.merged_flag,
+                r.ai_provider, r.ai_model, r.output_text, r.structured_json, r.categories,
+                (SELECT count(*) FROM segment_samples sm WHERE sm.segment_id=s.id)
+         FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id WHERE s.id=?1",
+        [segment_id],
+        |r| {
+            Ok(AiSegmentDetail {
+                id: r.get(0)?,
+                start_time: r.get(1)?,
+                end_time: r.get(2)?,
+                status: r.get(3)?,
+                merged: r.get::<_, i64>(4).unwrap_or(0) != 0,
+                ai_provider: r.get(5)?,
+                ai_model: r.get(6)?,
+                output_text: r.get(7)?,
+                structured_json: r.get(8)?,
+                categories: r.get(9)?,
+                sample_count: r.get(10)?,
+            })
+        },
+    )
+    .map_err(|_| format!("动态事件 #{segment_id} 不存在"))
+}
+
+#[tauri::command]
+fn ai_segment_samples(segment_id: i64, limit: Option<u32>) -> Result<Vec<FrameRow>, String> {
+    let conn = open_db()?;
+    let limit = limit.unwrap_or(20).clamp(1, 60) as i64;
+    rows_to_frames(
+        &conn,
+        &format!(
+            "SELECT s.{cols} FROM screenshots s
+             JOIN segment_samples sm ON sm.screenshot_id=s.id
+             WHERE sm.segment_id=?1 ORDER BY sm.position_index ASC LIMIT ?2",
+            cols = FRAME_COLS.replace(", ", ", s.")
+        ),
+        &[&segment_id, &limit],
+    )
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiImageMetaHit {
+    segment_id: i64,
+    start_time: i64,
+    end_time: i64,
+    description: String,
+    frame_ids: Vec<i64>,
+    apps: Vec<String>,
+    ai_provider: Option<String>,
+    ai_model: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiImageMetaSearchResult {
+    total_count: usize,
+    has_more: bool,
+    items: Vec<AiImageMetaHit>,
+}
+
+/// 搜索动态归纳产出的逐图描述。桌面端没有另建 ai_image_meta 表，数据位于
+/// segment_results.structured_json.image_descriptions，这里统一成安卓工具的返回形状。
+#[tauri::command]
+fn ai_search_image_meta(
+    query: Option<String>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    app: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<AiImageMetaSearchResult, String> {
+    let conn = open_db()?;
+    let query = query.unwrap_or_default().trim().to_lowercase();
+    let app = app.unwrap_or_default().trim().to_lowercase();
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, s.start_time, s.end_time, r.structured_json, r.ai_provider, r.ai_model
+             FROM segments s JOIN segment_results r ON r.segment_id=s.id
+             WHERE r.structured_json IS NOT NULL
+               AND (?1 IS NULL OR s.end_time > ?1)
+               AND (?2 IS NULL OR s.start_time < ?2)
+             ORDER BY s.start_time DESC LIMIT 5000",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![start_ms, end_ms], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+
+    let mut hits = Vec::new();
+    for (segment_id, start_time, end_time, raw, ai_provider, ai_model) in rows {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        let apps = json_string_list(&value, "apps");
+        if !app.is_empty() && !apps.iter().any(|v| v.to_lowercase().contains(&app)) {
+            continue;
+        }
+        let descriptions = value
+            .get("image_descriptions")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if descriptions.is_empty() {
+            continue;
+        }
+        let sample_ids: Vec<i64> = conn
+            .prepare(
+                "SELECT screenshot_id FROM segment_samples WHERE segment_id=?1 ORDER BY position_index ASC",
+            )
+            .and_then(|mut s| s.query_map([segment_id], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        for item in descriptions {
+            let description = item.get("description").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if description.is_empty() || (!query.is_empty() && !description.to_lowercase().contains(&query)) {
+                continue;
+            }
+            let parse_ref = |key: &str| {
+                item.get(key)
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.trim().trim_start_matches('#'))
+                    .and_then(|v| v.parse::<i64>().ok())
+            };
+            let a = parse_ref("from_file");
+            let b = parse_ref("to_file");
+            let mut frame_ids: Vec<i64> = match (a, b) {
+                (Some(a), Some(b)) => {
+                    let lo = a.min(b);
+                    let hi = a.max(b);
+                    sample_ids.iter().copied().filter(|id| *id >= lo && *id <= hi).take(8).collect()
+                }
+                (Some(id), None) | (None, Some(id)) => vec![id],
+                _ => Vec::new(),
+            };
+            if frame_ids.is_empty() {
+                if let Some(id) = a.or(b) { frame_ids.push(id); }
+            }
+            hits.push(AiImageMetaHit {
+                segment_id,
+                start_time,
+                end_time,
+                description: description.chars().take(1_600).collect(),
+                frame_ids,
+                apps: apps.clone(),
+                ai_provider: ai_provider.clone(),
+                ai_model: ai_model.clone(),
+            });
+        }
+    }
+    let total_count = hits.len();
+    let offset = offset.unwrap_or(0) as usize;
+    let limit = limit.unwrap_or(20).clamp(1, 50) as usize;
+    let items = hits.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+    Ok(AiImageMetaSearchResult {
+        has_more: offset + items.len() < total_count,
+        total_count,
+        items,
+    })
+}
+
+/// 将图片模型返回的 base64 文件保存到应用数据目录，消息历史只记录路径，
+/// 避免把几 MB 的 data URL 塞进 SQLite parts_json。
+fn generated_images_dir() -> Result<PathBuf, String> {
+    let dir = data_dir()?.join("generated-images");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn is_generated_image_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+}
+
+#[tauri::command]
+fn save_generated_image(base64_data: String, media_type: String) -> Result<String, String> {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let raw = base64_data
+        .split_once(',')
+        .map(|(_, data)| data)
+        .unwrap_or(base64_data.as_str());
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|e| format!("生成图片数据无效：{e}"))?;
+    if bytes.is_empty() || bytes.len() > 40 * 1024 * 1024 {
+        return Err("生成图片为空或超过 40 MB".into());
+    }
+    let ext = match media_type.to_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        _ => "png",
+    };
+    let dir = generated_images_dir()?;
+    // 一次生成多张图片时保存命令会并发调用；毫秒时间戳 + pid 会撞名，
+    // 加入单调序号后每张图都有独立文件。
+    let now = chrono::Local::now().timestamp_micros();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "generated_{now}_{}_{}.{}",
+        std::process::id(),
+        sequence,
+        ext
+    ));
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeneratedImageItem {
+    path: String,
+    file_name: String,
+    created_at: i64,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeneratedImagePage {
+    items: Vec<GeneratedImageItem>,
+    total_count: usize,
+    total_bytes: u64,
+}
+
+#[tauri::command]
+fn list_generated_images(offset: Option<u32>, limit: Option<u32>) -> Result<GeneratedImagePage, String> {
+    use std::time::UNIX_EPOCH;
+
+    let dir = generated_images_dir()?;
+    let mut items = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_file() || !is_generated_image_path(&path) {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            let created_at = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or_default();
+            Some(GeneratedImageItem {
+                file_name: entry.file_name().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                created_at,
+                size_bytes: metadata.len(),
+            })
+        })
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| right.file_name.cmp(&left.file_name))
+    });
+    let total_count = items.len();
+    let total_bytes = items.iter().map(|item| item.size_bytes).sum();
+    let offset = offset.unwrap_or(0) as usize;
+    let limit = limit.unwrap_or(60).clamp(1, 200) as usize;
+    let items = items.into_iter().skip(offset).take(limit).collect();
+    Ok(GeneratedImagePage {
+        items,
+        total_count,
+        total_bytes,
+    })
+}
+
+#[tauri::command]
+fn delete_generated_image(path: String) -> Result<(), String> {
+    let root = generated_images_dir()?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let target = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|_| "生成图片不存在".to_string())?;
+    if target.parent() != Some(root.as_path()) || !is_generated_image_path(&target) {
+        return Err("生成图片路径越界".into());
+    }
+    std::fs::remove_file(target).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_generated_images_dir() -> Result<(), String> {
+    let dir = generated_images_dir()?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("explorer")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = dir;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiUsageEventInput {
+    request_id: String,
+    segment_id: Option<i64>,
+    operation: String,
+    provider_id: String,
+    provider_name: String,
+    model: String,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
+    total_tokens: Option<i64>,
+    cost_usd: Option<f64>,
+    cost_kind: Option<String>,
+}
+
+/// 持久化一次模型调用的用量。即使协议没有返回 token，也保留请求次数，
+/// 这样 UI 能明确区分“没有发生调用”和“调用发生但提供商未返回 usage”。
+#[tauri::command]
+fn record_ai_usage(event: AiUsageEventInput) -> Result<(), String> {
+    if event.request_id.trim().is_empty() {
+        return Err("用量记录缺少 request id".into());
+    }
+    let non_negative = |v: Option<i64>| v.map(|n| n.max(0));
+    let cost = event.cost_usd.filter(|v| v.is_finite() && *v >= 0.0);
+    let cost_kind = event
+        .cost_kind
+        .as_deref()
+        .filter(|v| matches!(*v, "reported" | "estimated"));
+    let conn = open_db()?;
+    conn.execute(
+        "INSERT OR IGNORE INTO ai_usage_events (
+             request_id, segment_id, operation, provider_id, provider_name, model,
+             input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,
+             cache_write_tokens, total_tokens, cost_usd, cost_kind, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        rusqlite::params![
+            event.request_id,
+            event.segment_id,
+            event.operation,
+            event.provider_id,
+            event.provider_name,
+            event.model,
+            non_negative(event.input_tokens),
+            non_negative(event.output_tokens),
+            non_negative(event.reasoning_tokens),
+            non_negative(event.cache_read_tokens),
+            non_negative(event.cache_write_tokens),
+            non_negative(event.total_tokens),
+            cost,
+            cost_kind,
+            chrono::Local::now().timestamp_millis(),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 写入一次归纳结果并标记完成。
@@ -1666,7 +2757,15 @@ fn apply_merge(
     }
     ids.sort_by_key(|(id, at)| (*at, *id));
 
-    // 3) 删掉被合并段的全部痕迹（它的摘要已经并进当前段的正文里）
+    // 3) 用量记录先迁到保留段：上一段随后会被物理删除，但已经发生的 token/
+    //    费用仍属于这张合并卡片，不能跟着段落消失。
+    tx.execute(
+        "UPDATE ai_usage_events SET segment_id = ?1 WHERE segment_id = ?2",
+        rusqlite::params![segment_id, prev_segment_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 4) 删掉被合并段的业务痕迹（它的摘要已经并进当前段的正文里）
     for table in ["segment_samples", "segment_results"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE segment_id = ?1"),
@@ -1677,7 +2776,7 @@ fn apply_merge(
     tx.execute("DELETE FROM segments WHERE id = ?1", [prev_segment_id])
         .map_err(|e| e.to_string())?;
 
-    // 4) 扩展窗口 + 重写采样（先删后写：position_index 要连续，且窗口唯一索引
+    // 5) 扩展窗口 + 重写采样（先删后写：position_index 要连续，且窗口唯一索引
     //    要等被合并段删掉之后才不会撞）
     tx.execute(
         "UPDATE segments SET start_time = ?2, end_time = ?3, merged_flag = 1,
@@ -1705,7 +2804,7 @@ fn apply_merge(
         .map_err(|e| e.to_string())?;
     }
 
-    // 5) 合并后的结果覆盖当前段
+    // 6) 合并后的结果覆盖当前段
     tx.execute(
         "INSERT INTO segment_results (segment_id, ai_provider, ai_model, output_text, structured_json, categories, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -2218,10 +3317,32 @@ fn favorite_frames() -> Result<Vec<FrameRow>, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|_app| {
+            // 顶栏即标题栏：内容延伸到标题栏下方，红绿灯浮在我们自己的顶栏上。
+            // tauri.conf.json 的 titleBarStyle/hiddenTitle 在 2.11.5 上没生效，
+            // 这里直接动 NSWindow。前端靠 --traffic-inset 给红绿灯让出 84px。
+            #[cfg(target_os = "macos")]
+            {
+                use objc2_app_kit::{NSWindow, NSWindowStyleMask, NSWindowTitleVisibility};
+                use tauri::Manager;
+
+                if let Some(win) = _app.get_webview_window("main") {
+                    if let Ok(ptr) = win.ns_window() {
+                        // 只有解引用这个裸指针需要 unsafe，下面几个 setter 本身是安全的
+                        let ns: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
+                        ns.setTitlebarAppearsTransparent(true);
+                        ns.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+                        ns.setStyleMask(ns.styleMask() | NSWindowStyleMask::FullSizeContentView);
+                    }
+                }
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_http::init())
         .manage(EngineChild(std::sync::Mutex::new(None)))
         .manage(cli_agent::CliChildren::default())
+        .manage(cli_agent::CliJsonChildren::default())
         .invoke_handler(tauri::generate_handler![
             open_screen_permission,
             screen_permission_granted,
@@ -2247,8 +3368,18 @@ pub fn run() {
             frames_in_range,
             frames_by_ids,
             frame_image_base64,
+            frame_thumbnail_path,
             plan_segments,
             day_segments,
+            ai_search_segments,
+            ai_segment_result,
+            ai_segment_samples,
+            ai_search_image_meta,
+            save_generated_image,
+            list_generated_images,
+            delete_generated_image,
+            open_generated_images_dir,
+            record_ai_usage,
             save_segment_result,
             mark_segment_failed,
             merge_prev_candidate,
@@ -2266,6 +3397,11 @@ pub fn run() {
             dynamics_settings,
             save_dynamics_settings,
             storage_stats,
+            history_maintenance_settings,
+            save_history_maintenance_settings,
+            history_maintenance_preview,
+            run_history_maintenance,
+            run_history_maintenance_if_due,
             save_ocr_model,
             ocr_model,
             reset_day_segments,
@@ -2279,6 +3415,18 @@ pub fn run() {
             save_conversation_summary,
             load_conversation_summary,
             save_tool_call,
+            ai_skills::list_ai_skills,
+            ai_skills::save_ai_skill,
+            ai_skills::set_ai_skill_enabled,
+            ai_skills::delete_ai_skill,
+            ai_skills::read_ai_skill,
+            ai_skills::open_ai_skills_dir,
+            mcp_client::list_mcp_client_servers,
+            mcp_client::save_mcp_client_server,
+            mcp_client::delete_mcp_client_server,
+            mcp_client::set_mcp_client_tool_enabled,
+            mcp_client::sync_mcp_client_server,
+            mcp_client::call_mcp_client_tool,
             cli_agent::detect_cli_agents,
             cli_agent::verify_cli_agent,
             cli_agent::cli_run,
@@ -2291,6 +3439,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod plan_tests {
+    use super::{encode_history_jpeg, history_cutoff, is_generated_image_path};
+    use std::path::Path;
+
     /// 规划算法的纯逻辑版本（与 plan_segments 主循环同构），
     /// 用于验证跨午夜、覆盖跳跃、整窗相交三种分支不会产出重叠窗口。
     fn plan(
@@ -2381,5 +3532,36 @@ mod plan_tests {
         assert!(plan(&[900_000], &[], D, now, 5_000_000).is_empty());
         // 起点超出当天：不建（跨午夜窗口归前一天）
         assert!(plan(&[2_000_000], &[], D, 9_000_000, 1_500_000).is_empty());
+    }
+
+    #[test]
+    fn generated_image_history_only_accepts_image_extensions() {
+        assert!(is_generated_image_path(Path::new("generated_1.PNG")));
+        assert!(is_generated_image_path(Path::new("generated_1.webp")));
+        assert!(!is_generated_image_path(Path::new("generated_1.json")));
+        assert!(!is_generated_image_path(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn history_cutoff_uses_whole_days_in_milliseconds() {
+        assert_eq!(history_cutoff(30, 3_000_000_000), 408_000_000);
+    }
+
+    #[test]
+    fn history_encoder_returns_a_readable_jpeg() {
+        let path = std::env::temp_dir().join(format!("screenmemo-history-{}.png", std::process::id()));
+        let mut source = image::RgbImage::new(960, 600);
+        for (x, y, pixel) in source.enumerate_pixels_mut() {
+            *pixel = image::Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 2 + y * 11) % 256) as u8,
+                ((x * 13 + y * 5) % 256) as u8,
+            ]);
+        }
+        source.save(&path).expect("write source png");
+        let encoded = encode_history_jpeg(&path, 160 * 1024).expect("encode history jpeg");
+        assert!(!encoded.is_empty());
+        assert!(image::load_from_memory(&encoded).is_ok());
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -636,7 +636,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
             </h1>
             <p className="ob-sub ob-anim" style={{ "--i": 1 } as React.CSSProperties}>
               取消勾选的应用在前台时，引擎<strong>直接跳过、不截屏</strong>——
-              不产生任何数据。之后可在设置中随时调整。
+              不产生任何数据。系统登录窗口和 ScreenMemo 自身默认始终排除，其他应用之后可在设置中调整。
             </p>
             <div className="ob-apps ob-anim" style={{ "--i": 2 } as React.CSSProperties}>
               <div className="ob-apps-filter">
@@ -677,8 +677,8 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
             </div>
             <p className="ob-note ob-anim" style={{ "--i": 3 } as React.CSSProperties}>
               {excluded.size > 0
-                ? `已排除 ${excluded.size} 个应用——它们的画面不会出现在任何记录里。`
-                : `已列出本机 ${apps?.length ?? 0} 个应用，当前全部记录。`}
+                ? `除系统保护项外，另排除 ${excluded.size} 个应用——它们的画面不会出现在任何记录里。`
+                : `已列出本机 ${apps?.length ?? 0} 个应用，并启用默认系统保护规则。`}
             </p>
           </div>
         )}

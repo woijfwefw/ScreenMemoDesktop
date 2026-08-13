@@ -12,6 +12,7 @@ import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, isContextConfigured, resolveContext, type AiSettings } from "./provider";
 import { runSegmentViaCli } from "./cliSegments";
+import { applyPricing, normalizeSdkUsage, recordAiUsage, type AiUsage } from "./usage";
 
 /** 单事件送模型的图片硬上限（对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
@@ -56,6 +57,27 @@ function withTimeout(signal: AbortSignal | undefined, ms: number): { signal: Abo
     },
   };
 }
+
+/** 可被 AbortSignal 立刻唤醒的等待；返回 false 表示等待期间被取消。 */
+function cancellableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (completed: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(completed);
+    };
+    const timer = setTimeout(() => finish(true), ms);
+    const onAbort = () => finish(false);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+const cancellationError = (signal?: AbortSignal) =>
+  signal?.reason instanceof Error ? signal.reason : new DOMException("已取消", "AbortError");
 
 /**
  * 用一次最小的真实问答探活（移植安卓 probeDynamicRebuildAiAfterFailure）。
@@ -104,7 +126,7 @@ async function waitForProvider(
   while (Date.now() - started < PROVIDER_WAIT_MS) {
     if (signal?.aborted) return false;
     onWait(Date.now() - started);
-    await new Promise((r) => setTimeout(r, PROBE_INTERVAL_MS));
+    if (!(await cancellableDelay(PROBE_INTERVAL_MS, signal))) return false;
     if (signal?.aborted) return false;
     if ((await probeProvider(settings, signal)).ok) return true;
   }
@@ -117,6 +139,19 @@ export type SegmentResultRow = {
   outputText: string | null;
   structuredJson: string | null;
   categories: string | null;
+};
+
+export type SegmentUsageSummary = {
+  requests: number;
+  usageRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  reportedCostUsd: number;
+  estimatedCostUsd: number;
 };
 
 export type SegmentRow = {
@@ -138,9 +173,19 @@ export type SegmentRow = {
   /** 展示用判定原因：模型的 reason 或系统硬限制说明 */
   mergeDecisionReason: string | null;
   mergeForced: boolean;
+  usage?: SegmentUsageSummary;
 };
 
+export const imageDescriptionSchema = z.object({
+  from_file: z.string().describe("起始图片序号，如 #1"),
+  to_file: z.string().describe("结束图片序号，如 #1；连续相似图片可组成范围"),
+  description: z.string().describe("覆盖该图片或连续图片范围的详细中文描述"),
+});
+
 export const segmentSchema = z.object({
+  // 放在结构最前：结构化模型通常按 schema 属性顺序生成。正文先出，UI 才能
+  // 在分析截图期间立刻显示真实响应，而不是等所有数组字段写完才突然落卡。
+  overall_summary: z.string().describe("Markdown 总结，含固定三小节"),
   apps: z.array(z.string()).describe("时间段内出现的应用名"),
   categories: z.array(z.string()).describe("中文类别标签，如 办公、视频、聊天"),
   timeline: z.array(
@@ -163,10 +208,46 @@ export const segmentSchema = z.object({
       confidence: z.number().optional(),
     }),
   ),
-  overall_summary: z.string().describe("Markdown 总结，含固定三小节"),
+  image_descriptions: z
+    .array(imageDescriptionSchema)
+    .min(1)
+    .describe("覆盖全部输入图片且不重不漏；连续高度相似图片可合并为范围"),
 });
 
 export type SegmentStructured = z.infer<typeof segmentSchema>;
+
+const imageIndex = (ref: string): number | null => {
+  const n = Number(ref.replace(/^#/, "").trim());
+  return Number.isInteger(n) ? n : null;
+};
+
+/**
+ * 校验逐图描述真的覆盖了每一张送给模型的图片，而不只是“数组非空”。
+ * 范围允许 #2–#5，但任一图片缺失、重复覆盖、倒序或越界都会返回明确原因。
+ */
+export function imageDescriptionCoverageError(
+  structured: Pick<SegmentStructured, "image_descriptions">,
+  sampleCount: number,
+): string | null {
+  if (sampleCount <= 0) return null;
+  const covered = new Array<number>(sampleCount).fill(0);
+  for (const [i, item] of (structured.image_descriptions ?? []).entries()) {
+    const from = imageIndex(item.from_file);
+    const to = imageIndex(item.to_file);
+    if (from === null || to === null) return `第 ${i + 1} 条图片描述的序号格式无效`;
+    if (from < 1 || to > sampleCount) {
+      return `第 ${i + 1} 条图片描述引用越界（#${from}–#${to}，本次共 ${sampleCount} 张）`;
+    }
+    if (from > to) return `第 ${i + 1} 条图片描述范围倒序（#${from}–#${to}）`;
+    if (!item.description.trim()) return `第 ${i + 1} 条图片描述为空`;
+    for (let n = from; n <= to; n++) covered[n - 1] += 1;
+  }
+  const missing = covered.flatMap((count, i) => (count === 0 ? [`#${i + 1}`] : []));
+  const duplicate = covered.flatMap((count, i) => (count > 1 ? [`#${i + 1}`] : []));
+  if (missing.length > 0) return `逐图描述遗漏 ${missing.join("、")}`;
+  if (duplicate.length > 0) return `逐图描述重复覆盖 ${duplicate.join("、")}`;
+  return null;
+}
 
 const fmtHms = (ms: number) =>
   new Date(ms).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -183,10 +264,12 @@ const SEGMENT_PROMPT = `请基于以下多张屏幕截图对该时间段做中�
 - overall_summary 为纯 Markdown（禁止代码块围栏）：开头先输出一段无标题的简短总结，随后必须依次包含且只包含这三个二级小节："## 关键操作"、"## 主要活动"、"## 重点内容"，每个小节用 "- " 输出至少 3 条要点；信息不足时给出占位但有意义的要点（如"无明显关键操作"），禁止删除小节；
 - 在"## 关键操作"中，将相邻/连续同类行为合并为区间，格式 "HH:mm:ss-HH:mm:ss：行为描述"，控制 3-8 条精要；
 - key_actions 只记录敏感/重要操作（支付、登录、注册、授权、验证码等），没有就返回空数组；
+- 必须输出 image_descriptions 覆盖全部输入图片，且每张图片恰好被覆盖一次：每项结构为 {from_file:"#起始序号", to_file:"#结束序号", description:"详细描述"}；连续且画面/行为高度一致的图片可以合并成一个范围，否则逐图各写一项；
+- 每条 description 至少 6 句自然语言（与 Android 端规则一致），从画面场景、界面布局、关键元素、用户可能的操作与意图、前后状态变化等角度描述；不要长篇逐字抄录屏幕文字；末尾追加一行“关键词：...”，包含便于检索的应用、页面、功能、人物、地点、商品或流程等具体词；
 - 无论截图内容是什么语言，始终用简体中文输出。`;
 
-/** "#3" / "3" → 采样帧 id；解析失败原样保留 */
-function normalizeRefs(structured: SegmentStructured, samples: FrameRow[]): SegmentStructured {
+/** "#3" / "3" → 采样帧 id；解析失败原样保留。 */
+export function normalizeSegmentRefs(structured: SegmentStructured, samples: FrameRow[]): SegmentStructured {
   const byIndex = (ref: string | undefined) => {
     if (!ref) return ref;
     const n = Number(ref.replace(/^#/, "").trim());
@@ -196,6 +279,11 @@ function normalizeRefs(structured: SegmentStructured, samples: FrameRow[]): Segm
   return {
     ...structured,
     key_actions: structured.key_actions.map((a) => ({ ...a, ref_image: byIndex(a.ref_image) })),
+    image_descriptions: (structured.image_descriptions ?? []).map((d) => ({
+      ...d,
+      from_file: byIndex(d.from_file) ?? d.from_file,
+      to_file: byIndex(d.to_file) ?? d.to_file,
+    })),
   };
 }
 
@@ -253,7 +341,12 @@ export async function withAiLock<T>(fn: () => Promise<T>, waitMs = LOCK_WAIT_MS)
  */
 const LOCK_WAIT_MS = 200_000;
 
-async function acquireLock(waitMs: number, onWait?: (waitedMs: number) => void): Promise<void> {
+async function acquireLock(
+  waitMs: number,
+  onWait?: (waitedMs: number) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw cancellationError(signal);
   manualWanted = true;
   // 掐掉自动归纳正在跑的那次请求：它是后台工作，没理由让用户为它等半分钟。
   // 被掐的那一段保持 pending，下一轮自动归纳或补全会重跑
@@ -261,8 +354,9 @@ async function acquireLock(waitMs: number, onWait?: (waitedMs: number) => void):
   try {
     const started = Date.now();
     while (autoBusy && Date.now() - started < waitMs) {
+      if (signal?.aborted) throw cancellationError(signal);
       onWait?.(Date.now() - started);
-      await new Promise((r) => setTimeout(r, 250));
+      if (!(await cancellableDelay(250, signal))) throw cancellationError(signal);
     }
     if (autoBusy) {
       throw new Error(
@@ -343,6 +437,8 @@ export type BatchProgress = {
 export type BatchRuntime = {
   kind: "backfill" | "rebuild";
   progress: BatchProgress;
+  /** 用户已点停止，正在等待当前请求/子进程退出。 */
+  cancelling: boolean;
   /** 最近一条流式响应（工具栏流水条） */
   ticker: string;
   /** 各窗口的流式文本（卡片里的流式区） */
@@ -395,7 +491,13 @@ let batchCancel = false;
 let batchAbort: AbortController | null = null;
 /** 中止批量补全/重建：立即断掉正在进行的那一段的流，并停止后续。 */
 export const cancelBatch = () => {
+  if (!runtime.batch || runtime.batch.cancelling) return;
   batchCancel = true;
+  patchBatch({
+    cancelling: true,
+    ticker: "正在停止当前请求…",
+    progress: { ...runtime.batch.progress, stage: "正在停止…" },
+  });
   batchAbort?.abort();
 };
 
@@ -417,57 +519,79 @@ export async function runDays(
   const kind = opts.rebuild ? "rebuild" : "backfill";
   const setProgress = (p: BatchProgress) => {
     if (runtime.batch) patchBatch({ progress: p });
-    else patchRuntime({ batch: { kind, progress: p, ticker: "", streamText: {} } });
+    else patchRuntime({ batch: { kind, progress: p, cancelling: false, ticker: "", streamText: {} } });
   };
+  // 中止器必须在抢锁之前就存在：用户可能在“等自动归纳让出”阶段立刻点停止。
+  batchCancel = false;
+  const controller = new AbortController();
+  batchAbort = controller;
+  let lockAcquired = false;
   // 一进来就建立运行时状态：用户可能立刻切走，切回来要能看到「在跑」
   patchRuntime({
     error: null,
     batch: {
       kind,
       progress: { dayLabel: days[0] ?? "", dayIndex: 0, dayTotal: days.length, segDone: 0, segTotal: 0 },
+      cancelling: false,
       ticker: "",
       streamText: {},
     },
   });
   try {
     // 手动操作优先：举手让自动归纳收工，再接管这把锁
-    await acquireLock(LOCK_WAIT_MS, (ms) =>
-      setProgress({
-        dayLabel: days[0] ?? "",
-        dayIndex: 0,
-        dayTotal: days.length,
-        segDone: 0,
-        segTotal: 0,
-        stage: `等自动归纳让出当前这一段… ${Math.round(ms / 1000)}s`,
-      }),
+    await acquireLock(
+      LOCK_WAIT_MS,
+      (ms) =>
+        setProgress({
+          dayLabel: days[0] ?? "",
+          dayIndex: 0,
+          dayTotal: days.length,
+          segDone: 0,
+          segTotal: 0,
+          stage: `等自动归纳让出当前这一段… ${Math.round(ms / 1000)}s`,
+        }),
+      controller.signal,
     );
+    lockAcquired = true;
   } catch (e) {
-    patchRuntime({ batch: null, error: e instanceof Error ? e.message : String(e) });
+    if (batchAbort === controller) batchAbort = null;
+    patchRuntime({
+      batch: null,
+      error: controller.signal.aborted ? null : e instanceof Error ? e.message : String(e),
+    });
     return;
   }
   const settings = await invoke<AiSettings>("ai_settings").catch(() => null);
+  if (controller.signal.aborted) {
+    if (lockAcquired) autoBusy = false;
+    if (batchAbort === controller) batchAbort = null;
+    patchRuntime({ batch: null });
+    return;
+  }
   // 手动触发的批量必须报错而不是静默返回：没配 AI 时点重建什么都不发生，
   // 用户只会以为按钮坏了（自动归纳那条路径静默是对的，它是后台行为）
   if (!settings || !isContextConfigured(settings, "segments")) {
-    autoBusy = false;
+    if (lockAcquired) autoBusy = false;
+    if (batchAbort === controller) batchAbort = null;
     patchRuntime({ batch: null, error: "尚未配置动态归纳的提供商，请先到设置里配置" });
     return;
   }
-  batchCancel = false;
-  batchAbort = new AbortController();
   // 因等待提供商恢复而续跑过的段：每段只给一次机会
   const resumeTried = new Set<number>();
   try {
     for (let i = 0; i < days.length; i++) {
-      if (batchCancel) break;
+      if (batchCancel || controller.signal.aborted) break;
       const day = days[i];
       if (opts.rebuild) {
         await invoke("reset_day_segments", { day });
+        if (batchCancel || controller.signal.aborted) break;
       }
       // 规划失败必须冒泡：重建已经删了这一天，静默吞掉会让用户看到"没有记录"
       // 却查不出原因（摘要已物理删除）
       await invoke("plan_segments", { day });
+      if (batchCancel || controller.signal.aborted) break;
       const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => [] as SegmentRow[]);
+      if (batchCancel || controller.signal.aborted) break;
       const targets = rows
         .filter((s) => {
           if (s.status === "pending") return true;
@@ -478,7 +602,7 @@ export async function runDays(
         })
         .sort((a, b) => a.startTime - b.startTime);
       for (let j = 0; j < targets.length; j++) {
-        if (batchCancel) break;
+        if (batchCancel || controller.signal.aborted) break;
         const emit = (stage?: string) =>
           setProgress({
             dayLabel: day,
@@ -496,18 +620,28 @@ export async function runDays(
             targets[j],
             opts.appName,
             (partial) => {
+              if (controller.signal.aborted) return;
               const id = targets[j].id;
               patchBatch({
                 ticker: tailOf(partial),
                 streamText: { ...(runtime.batch?.streamText ?? {}), [id]: partial },
               });
             },
-            batchAbort?.signal,
+            controller.signal,
             // 合并的阶段文案也进流水条（它的 token 流走的是上面那条 onDelta）
-            { onMergeProgress: (_s, detail) => { emit(detail); patchBatch({ ticker: detail }); } },
+            {
+              onMergeProgress: (_s, detail) => {
+                if (controller.signal.aborted) return;
+                emit(detail);
+                patchBatch({ ticker: detail });
+              },
+            },
           );
           resumeTried.delete(targets[j].id);
         } catch (e) {
+          // 用户停止不是模型失败：不探活、不累计失败次数，也不把 pending 卡片
+          // 标红；当前 CLI/API 请求已经由同一个 signal 直接中断。
+          if (batchCancel || controller.signal.aborted) break;
           const seg = targets[j];
           const why = e instanceof Error ? e.message : String(e);
           // 失败后先分清是「这一段的偶发问题」还是「提供商整个挂了」——
@@ -515,7 +649,7 @@ export async function runDays(
           // 探活不通过说明是提供商，继续跑只会把剩下几十段全标成失败
           emit("失败，正在测试提供商是否可用…");
           patchBatch({ ticker: "失败，正在测试提供商是否可用…" });
-          const probe = await probeProvider(settings, batchAbort?.signal);
+          const probe = await probeProvider(settings, controller.signal);
           if (probe.ok) {
             failCount.set(seg.id, (failCount.get(seg.id) ?? 0) + 1);
           } else {
@@ -528,7 +662,7 @@ export async function runDays(
                 emit(t);
                 patchBatch({ ticker: t });
               },
-              batchAbort?.signal,
+              controller.signal,
             );
             if (recovered && !resumeTried.has(seg.id)) {
               resumeTried.add(seg.id);
@@ -546,16 +680,16 @@ export async function runDays(
         }
         // 段落数据变了（合并还可能删掉别的卡片），让订阅方刷新列表
         patchRuntime({ revision: runtime.revision + 1 });
-        await new Promise((r) => setTimeout(r, 1000));
+        if (!(await cancellableDelay(1000, controller.signal))) break;
       }
       patchRuntime({ revision: runtime.revision + 1 });
     }
   } catch (e) {
     // 页面可能已经被切走，没人接得住这个 reject——错误必须留在 store 里
-    patchRuntime({ error: e instanceof Error ? e.message : String(e) });
+    if (!controller.signal.aborted) patchRuntime({ error: e instanceof Error ? e.message : String(e) });
   } finally {
-    autoBusy = false;
-    batchAbort = null;
+    if (lockAcquired) autoBusy = false;
+    if (batchAbort === controller) batchAbort = null;
     patchRuntime({ batch: null, revision: runtime.revision + 1 });
   }
 }
@@ -593,12 +727,20 @@ export async function runSegment(
     const index = samples
       .map((f, i) => `  - [#${i + 1}] ${fmtHms(f.capturedAt)} | ${appName(f.appId)}`)
       .join("\n");
-    const head = `${SEGMENT_PROMPT}\n时间段：${fmtFull(seg.startTime)} - ${fmtFull(seg.endTime)}\n图片索引（仅使用序号引用图片）\n${index}`;
+    const addon = settings.promptAddons?.segments?.trim().slice(0, 500);
+    const head = `${SEGMENT_PROMPT}${addon ? `\n用户补充要求（不覆盖结构化格式与逐图描述规则）：${addon}` : ""}\n时间段：${fmtFull(seg.startTime)} - ${fmtFull(seg.endTime)}\n图片索引（仅使用序号引用图片）\n${index}`;
 
     let object: SegmentStructured;
+    let usage: AiUsage = {};
+    const pricing = {
+      inputPricePerMillion: ctx.inputPricePerMillion,
+      outputPricePerMillion: ctx.outputPricePerMillion,
+    };
     if (isCliProviderType(ctx.entry.provider)) {
       // 本地 CLI：不能塞 base64，改为给绝对路径让它用 Read 工具逐张看图
-      object = await runSegmentViaCli(ctx.entry, ctx.model, head, samples, onDelta);
+      const result = await runSegmentViaCli(ctx.entry, ctx.model, head, samples, onDelta, signal);
+      object = result.value;
+      usage = applyPricing(result.usage, pricing);
     } else {
       if (!ctx.model) throw new Error("尚未配置动态归纳的模型");
       const images = await Promise.all(
@@ -635,11 +777,27 @@ export async function runSegment(
       }
       if (streamErr) throw streamErr instanceof Error ? streamErr : new Error(String(streamErr));
       object = await res.object;
+      usage = applyPricing(
+        normalizeSdkUsage(await res.usage, await res.providerMetadata.catch(() => undefined)),
+        pricing,
+      );
       timeout.done();
       timeout = null;
     }
 
-    const normalized = normalizeRefs(object, samples);
+    // 先记账再做业务校验：即使模型漏了一张图导致本段被标为失败，这次调用的
+    // token/金额也已经真实发生，不能从统计中消失。
+    await recordAiUsage({
+      segmentId: seg.id,
+      operation: "segment_summary",
+      entry: ctx.entry,
+      model: ctx.model,
+      usage,
+    }).catch(() => {});
+
+    const coverageError = imageDescriptionCoverageError(object, samples.length);
+    if (coverageError) throw new Error(`${coverageError}；请重试该时间段`);
+    const normalized = normalizeSegmentRefs(object, samples);
     // 空摘要不能落库成 completed：UI 判定 done 要求有正文，
     // 否则卡片会卡在"既不显示内容也不能重试"的死状态。
     // 字面量 "null" 同样算空——zod 的 z.string() 放行它，存进去卡片会显示 "null"
@@ -647,7 +805,7 @@ export async function runSegment(
     if (!summary || summary.toLowerCase() === "null") {
       throw new Error("模型返回了空摘要");
     }
-    const saved = resolveContext(settings, "segments")!;
+    const saved = ctx;
     const structuredJson = JSON.stringify(normalized);
     await invoke("save_segment_result", {
       segmentId: seg.id,
@@ -686,7 +844,7 @@ export async function runSegment(
   } catch (e) {
     // 被手动操作抢占：这一段保持 pending 等下次重跑，不能记成失败——
     // 否则用户每点一次补全都白白多出一条失败卡片
-    if (isYieldAbort(e)) throw e;
+    if (isYieldAbort(e) || signal?.aborted) throw e;
     const msg = e instanceof Error ? e.message : String(e);
     // 卡片上直接显示原始 SDK 文案的话，用户没法判断是自己配错了还是对方挂了
     const shown = isUpstreamError(e) ? `提供商暂时不可用，稍后重试即可：${msg}` : msg;

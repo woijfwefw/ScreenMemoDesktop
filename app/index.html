@@ -5,6 +5,24 @@
     <link rel="icon" type="image/png" href="/logo.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ScreenMemo</title>
+    <script>
+      /* 首帧同步写入，避免 React 挂载前闪白。initTheme() 之后会再写一次（同值）。 */
+      (function () {
+        try {
+          var p = localStorage.getItem("sm_theme");
+          var dark =
+            p === "dark" ||
+            (p !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+          var r = document.documentElement;
+          r.dataset.theme = dark ? "dark" : "light";
+          r.dataset.platform = /Mac/i.test(navigator.userAgent)
+            ? "macos"
+            : /Win/i.test(navigator.userAgent)
+              ? "windows"
+              : "linux";
+        } catch (e) {}
+      })();
+    </script>
   </head>
 
   <body>

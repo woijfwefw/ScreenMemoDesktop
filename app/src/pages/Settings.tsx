@@ -5,6 +5,7 @@ import { langPref, setLangPref, useT, type LangPref } from "../i18n";
 import { Select } from "../ui/Select";
 import { AiConfigCards } from "./Ai";
 import { emptySettings, type AiSettings } from "../ai/provider";
+import { updateMediaProtection, useMediaProtection } from "../mediaPrivacy";
 
 export type EngineStatus = { running: boolean; pid: number | null; lastHeartbeatMs: number | null };
 export type EngineSettings = { captureIntervalMs: number; phashThreshold: number; autoStart: boolean };
@@ -23,6 +24,7 @@ type DynamicsSettings = {
   mergeMaxSpanSec?: number | null;
   mergeMaxGapSec?: number | null;
   mergeMaxImages?: number | null;
+  mergeMaxEvents?: number | null;
 };
 
 const INTERVALS = [1000, 2000, 3000, 5000, 10000, 15000, 30000, 60000];
@@ -149,6 +151,7 @@ export default function Settings({
   const t = useT();
   const [theme, setTheme] = useState<ThemePref>(themePref());
   const [lang, setLang] = useState<LangPref>(langPref());
+  const mediaProtection = useMediaProtection();
   const [aiSettings, setAiSettings] = useState<AiSettings | null>(null);
   useEffect(() => {
     invoke<AiSettings>("ai_settings").then(setAiSettings).catch(() => setAiSettings(emptySettings()));
@@ -193,6 +196,52 @@ export default function Settings({
               { value: "en", label: "English" },
             ]}
           />
+        </div>
+      </section>
+
+      <section className="card st-card">
+        <div className="st-card-head">隐私与截图显示</div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">深色模式降低截图亮度</div>
+            <div className="st-row-desc">给缩略图和大图增加本地灰暗处理，减少明亮画面在深色界面中的刺眼感</div>
+          </div>
+          <label className="sw">
+            <input
+              type="checkbox"
+              checked={mediaProtection.dimScreenshotsInDark}
+              onChange={(event) => updateMediaProtection({ dimScreenshotsInDark: event.target.checked })}
+            />
+            <i />
+          </label>
+        </div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">NSFW 内容保护</div>
+            <div className="st-row-desc">用本地 OCR 粗筛可能的成人内容并默认模糊；原图不上传、不修改，打开大图后可手动显示</div>
+          </div>
+          <label className="sw">
+            <input
+              type="checkbox"
+              checked={mediaProtection.nsfwProtection}
+              onChange={(event) => updateMediaProtection({ nsfwProtection: event.target.checked })}
+            />
+            <i />
+          </label>
+        </div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">隐私模式</div>
+            <div className="st-row-desc">模糊可能包含密码、验证码、令牌、卡号、证件号、私钥或助记词的截图，查看大图时再主动显示</div>
+          </div>
+          <label className="sw">
+            <input
+              type="checkbox"
+              checked={mediaProtection.privacyMode}
+              onChange={(event) => updateMediaProtection({ privacyMode: event.target.checked })}
+            />
+            <i />
+          </label>
         </div>
       </section>
 
@@ -463,6 +512,25 @@ export default function Settings({
             </div>
             <div className="st-row">
               <div className="st-row-main">
+                <div className="st-row-title">最多原始事件数</div>
+                <div className="st-row-desc">
+                  合并后最多包含多少个五分钟原始事件；默认 12，填 0 表示不限制
+                </div>
+              </div>
+              <input
+                className="ap-kb"
+                type="number"
+                min={0}
+                defaultValue={dyn?.mergeMaxEvents ?? 12}
+                onBlur={(e) => {
+                  const n = Math.max(0, Math.round(Number(e.target.value) || 0));
+                  e.target.value = String(n);
+                  saveDyn({ mergeMaxEvents: n });
+                }}
+              />
+            </div>
+            <div className="st-row">
+              <div className="st-row-main">
                 <div className="st-row-title">最大图片数</div>
                 <div className="st-row-desc">合并后采样帧超过这个数就不合并；填 0 表示不限制</div>
               </div>
@@ -486,11 +554,12 @@ export default function Settings({
         <div className="st-card-head">
           记录范围
           <span className="hm-sub" style={{ fontWeight: 400 }}>
-            {excluded.size > 0 ? `已排除 ${excluded.size} 个应用` : "记录所有应用"}
+            {excluded.size > 0 ? `另排除 ${excluded.size} 个应用` : "使用默认保护规则"}
           </span>
         </div>
         <p className="st-note">
           取消勾选的应用在前台时，引擎<strong>根本不截屏</strong>——不产生任何数据。修改即时生效。
+          系统登录窗口和 ScreenMemo 自身始终排除。
         </p>
         <div className="st-apps">
           <div className="st-apps-filter">

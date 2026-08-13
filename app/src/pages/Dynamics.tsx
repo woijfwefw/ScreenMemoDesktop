@@ -4,16 +4,19 @@
  * 窗口规划（5 分钟贪心窗 + 20 秒采样）由 Rust 侧幂等完成；
  * 归纳在前端逐窗调用视觉模型（间隔限速），完成一张刷新一张。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";
 import { cancelBatch, clearDynamicsError, clearFailCount, getDynamicsRuntime, listAllDays, runDays, runSegment, subscribeDynamicsRuntime, withAiLock, type SegmentRow, type SegmentStructured } from "../ai/segments";
 import { splitMergedParts, tryMergeBackward } from "../ai/merge";
 import { isContextConfigured, resolveContext, type AiSettings } from "../ai/provider";
+import type { ContextSel } from "../ai/provider";
 import { ModelSelect } from "./Ai";
 import { Select } from "../ui/Select";
+import { AiProviderLogo } from "../ui/AiProviderLogo";
+import { FrameThumbnail } from "../ui/FrameThumbnail";
 
 const todayStr = () => {
   const d = new Date();
@@ -26,12 +29,17 @@ const shiftDay = (day: string, delta: number) => {
 };
 const fmtHm = (ms: number) =>
   new Date(ms).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+const fmtTokens = (n: number) =>
+  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
+const fmtUsd = (n: number) => (n >= 0.01 ? n.toFixed(4) : n.toFixed(6));
 const fmtDayLabel = (day: string) => {
   if (day === todayStr()) return "今天";
   if (day === shiftDay(todayStr(), -1)) return "昨天";
   const d = new Date(day + "T00:00:00");
   return `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
 };
+const INITIAL_SEGMENT_COUNT = 8;
+const SEGMENT_PAGE_SIZE = 8;
 
 /** 取流式文本的尾巴：折掉换行只留最新的一小段，工具栏是单行 */
 const tailOf = (t: string, n = 200) => {
@@ -99,6 +107,7 @@ function SegmentCard({
   onDelete,
   onForceMerge,
   merging,
+  forceDisabled,
 }: {
   seg: SegmentRow;
   running: boolean;
@@ -112,17 +121,24 @@ function SegmentCard({
   onForceMerge: (seg: SegmentRow) => void;
   /** 正在跑合并时的阶段文案 */
   merging?: string;
+  /** 批量任务占用 AI 锁时，其他卡片暂时不能强制合并。 */
+  forceDisabled?: boolean;
 }) {
   const [confirmDel, setConfirmDel] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [showOriginals, setShowOriginals] = useState(false);
+  const [activeOriginal, setActiveOriginal] = useState(0);
   const structured = useMemo(() => parseStructured(seg.result?.structuredJson ?? null), [seg.result]);
+  const descriptions = structured?.image_descriptions ?? [];
   // 合并后的正文里，`---` 之后是被合并掉的原始事件摘要——那几段是它们
   // 仅剩的痕迹（原段落已随合并物理删除），必须能展开看到
   const originals = useMemo(
     () => splitMergedParts(structured?.overall_summary ?? seg.result?.outputText ?? "").slice(1),
     [structured, seg.result],
   );
+  useEffect(() => {
+    setActiveOriginal((current) => Math.min(current, Math.max(0, originals.length - 1)));
+  }, [originals.length]);
   const appIds = useMemo(() => {
     const seen = new Set<string>();
     seg.samples.forEach((f) => f.appId && seen.add(f.appId));
@@ -131,6 +147,77 @@ function SegmentCard({
   const done = seg.status === "completed" && !!seg.result?.outputText?.trim();
   // 已完成却没有正文（历史坏数据）：当作失败处理，让用户能重试
   const emptyDone = seg.status === "completed" && !seg.result?.outputText?.trim();
+  // 收起状态只需要渲染总览。完整 Markdown（尤其历史异常结果）可能很长，
+  // 即使被 CSS 截断仍会让 ReactMarkdown 建出成千上万个离屏节点。
+  const bodyMarkdown = useMemo(() => {
+    const full = seg.result?.outputText?.trim() ?? "";
+    if (expanded) return full;
+    const overview = structured?.overall_summary?.trim() || full;
+    return overview.length > 1_600 ? `${overview.slice(0, 1_600)}…` : overview;
+  }, [expanded, seg.result?.outputText, structured?.overall_summary]);
+  // image_descriptions 允许把连续图片写成一个范围。卡片不单独渲染描述；
+  // 用户点击范围内任一缩略图时，把对应描述带进全局大图查看器。
+  const descriptionByFrameId = useMemo(() => {
+    const result = new Map<string, string>();
+    const ordered = [...seg.samples].sort((a, b) => a.capturedAt - b.capturedAt);
+    for (const item of descriptions) {
+      const from = ordered.findIndex((frame) => String(frame.id) === String(item.from_file));
+      const to = ordered.findIndex((frame) => String(frame.id) === String(item.to_file));
+      if (from >= 0 && to >= 0) {
+        const [start, end] = from <= to ? [from, to] : [to, from];
+        for (const frame of ordered.slice(start, end + 1)) result.set(String(frame.id), item.description);
+        continue;
+      }
+      // 合并事件在列表接口中可能被均匀截断，范围端点未必都在这 24 张渲染帧里。
+      // screenshot id 随采集递增，用数值范围仍可把描述挂到当前可见的中间帧。
+      const a = Number(item.from_file);
+      const b = Number(item.to_file);
+      if (Number.isFinite(a) && Number.isFinite(b)) {
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        for (const frame of ordered) {
+          if (frame.id >= lo && frame.id <= hi) result.set(String(frame.id), item.description);
+        }
+      }
+    }
+    return result;
+  }, [descriptions, seg.samples]);
+  const openFrame = (frame: FrameRow) =>
+    onOpenFrame({
+      ...frame,
+      aiDescription: descriptionByFrameId.get(String(frame.id)) ?? null,
+      aiProvider: seg.result?.aiProvider ?? null,
+      aiModel: seg.result?.aiModel ?? null,
+    });
+  const mergeReason = merging || seg.mergeDecisionReason?.trim() || "尚未记录判断原因";
+  const mergeState = merging
+    ? "正在合并"
+    : seg.merged
+      ? seg.mergeForced
+        ? "已强制合并"
+        : "已合并"
+      : seg.mergeForced
+        ? "强制合并未完成"
+        : seg.mergeAttempted
+          ? "判断为不合并"
+          : "等待合并判断";
+  const showMergeStatus = !!merging || (done && (seg.mergeAttempted || seg.mergeForced || seg.merged));
+  const canForceMerge =
+    done && !running && !merging && !forceDisabled && !seg.merged && seg.mergeAttempted && seg.mergePrevId != null;
+  const usage = seg.usage;
+  const usageLabel = usage?.requests
+    ? usage.usageRequests > 0
+      ? `${usage.requests} 次 · 输入 ${fmtTokens(usage.inputTokens)} · 输出 ${fmtTokens(usage.outputTokens)}`
+      : `${usage.requests} 次 · 协议未返回 token`
+    : "";
+  const usageCost = usage
+    ? [
+        usage.reportedCostUsd > 0 ? `$${fmtUsd(usage.reportedCostUsd)}` : "",
+        usage.estimatedCostUsd > 0 ? `约 $${fmtUsd(usage.estimatedCostUsd)}` : "",
+      ]
+        .filter(Boolean)
+        .join(" + ")
+    : "";
 
   return (
     <article className={`dy-card${done ? "" : " dy-card-pending"}`}>
@@ -169,19 +256,6 @@ function SegmentCard({
           </span>
         )}
         {!running && !merging && seg.status === "pending" && <span className="dy-status">待归纳</span>}
-        {!running && !merging && done && (
-          <button
-            className="dy-del dy-mergebtn"
-            title={
-              seg.mergeAttempted && seg.mergeDecisionReason
-                ? `并入上一条事件（跳过判定）\n上次判定：${seg.mergeDecisionReason}`
-                : "并入上一条事件（跳过判定，直接生成合并后的总结）"
-            }
-            onClick={() => onForceMerge(seg)}
-          >
-            ⌃合并
-          </button>
-        )}
         {!running &&
           (confirmDel ? (
             <span className="dy-del-confirm">
@@ -209,8 +283,13 @@ function SegmentCard({
 
       <div className="dy-samples">
         {seg.samples.slice(0, 10).map((f) => (
-          <button className="dy-thumb" key={f.id} onClick={() => onOpenFrame(f)} title={fmtHm(f.capturedAt)}>
-            <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
+          <button
+            className="dy-thumb"
+            key={f.id}
+            onClick={() => openFrame(f)}
+            title={`${fmtHm(f.capturedAt)}${descriptionByFrameId.has(String(f.id)) ? " · 点击查看大图与 AI 描述" : ""}`}
+          >
+            <FrameThumbnail frame={f} maxDim={320} />
           </button>
         ))}
         {seg.samplesTotal > 10 && <span className="dy-thumb-more">+{seg.samplesTotal - 10}</span>}
@@ -238,7 +317,7 @@ function SegmentCard({
           )}
           <div className={`dy-body${expanded ? " open" : ""}`}>
             <div className="ai-md">
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>{seg.result!.outputText!}</ReactMarkdown>
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{bodyMarkdown}</ReactMarkdown>
             </div>
             {expanded && structured && structured.key_actions.length > 0 && (
               <div className="dy-keys">
@@ -266,25 +345,93 @@ function SegmentCard({
                 {showOriginals ? "收起原始事件" : `原始事件（${originals.length}）`}
               </button>
             )}
+            {(usageLabel || seg.result?.aiModel || seg.result?.aiProvider) && (
+              <span
+                className="dy-usage dy-ai-usage"
+                title={`${[seg.result?.aiProvider, seg.result?.aiModel].filter(Boolean).join(" · ")}${
+                  usageLabel ? `\n输入 ${usage?.inputTokens ?? 0} · 输出 ${usage?.outputTokens ?? 0} · 推理 ${usage?.reasoningTokens ?? 0} · 缓存读取 ${usage?.cacheReadTokens ?? 0} · 缓存写入 ${usage?.cacheWriteTokens ?? 0}` : ""
+                }`}
+              >
+                <AiProviderLogo provider={seg.result?.aiProvider} model={seg.result?.aiModel} size={16} />
+                <span className="dy-ai-usage-model">{seg.result?.aiModel || seg.result?.aiProvider || "AI"}</span>
+                {usageLabel && <span className="dy-ai-usage-detail">· {usageLabel}</span>}
+                {usageCost && <span className="dy-ai-usage-detail">· {usageCost}</span>}
+              </span>
+            )}
           </div>
-          {showOriginals && (
-            <div className="dy-originals">
-              {originals.map((text, i) => (
-                <div className="dy-original" key={i}>
-                  <div className="hm-sub">合并前事件 {i + 1}</div>
-                  <div className="ai-md">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
-                  </div>
+          {showOriginals && originals.length > 0 && (
+            <section className="dy-originals">
+              <div className="dy-original-tabs" role="tablist" aria-label="合并前原始事件">
+                {originals.map((_, i) => (
+                  <button
+                    className={`dy-original-tab${activeOriginal === i ? " active" : ""}`}
+                    id={`dy-original-tab-${seg.id}-${i}`}
+                    key={i}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeOriginal === i}
+                    aria-controls={`dy-original-panel-${seg.id}`}
+                    tabIndex={activeOriginal === i ? 0 : -1}
+                    onClick={() => setActiveOriginal(i)}
+                    onKeyDown={(event) => {
+                      let next = i;
+                      if (event.key === "ArrowLeft") next = (i - 1 + originals.length) % originals.length;
+                      else if (event.key === "ArrowRight") next = (i + 1) % originals.length;
+                      else if (event.key === "Home") next = 0;
+                      else if (event.key === "End") next = originals.length - 1;
+                      else return;
+                      event.preventDefault();
+                      setActiveOriginal(next);
+                      event.currentTarget.parentElement
+                        ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                        [next]?.focus();
+                    }}
+                  >
+                    原始事件 {i + 1}
+                  </button>
+                ))}
+              </div>
+              <div
+                className="dy-original"
+                id={`dy-original-panel-${seg.id}`}
+                role="tabpanel"
+                aria-labelledby={`dy-original-tab-${seg.id}-${activeOriginal}`}
+              >
+                <div className="ai-md">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{originals[activeOriginal] ?? ""}</ReactMarkdown>
                 </div>
-              ))}
-            </div>
+              </div>
+            </section>
           )}
         </>
+      )}
+      {showMergeStatus && (
+        <div className={`dy-merge-status${seg.merged ? " merged" : ""}`}>
+          <span className="dy-merge-icon">⌁</span>
+          <div className="dy-merge-copy">
+            <strong>{mergeState}</strong>
+            <span>{mergeReason}</span>
+          </div>
+          {canForceMerge && (
+            <button
+              className="btn dy-force-merge"
+              onClick={() => {
+                if (window.confirm(`当前判断原因：${mergeReason}\n\n仍要跳过判断并与上一条事件强制合并吗？`)) {
+                  onForceMerge(seg);
+                }
+              }}
+            >
+              强制合并
+            </button>
+          )}
+        </div>
       )}
       {seg.status === "failed" && seg.error && <div className="st-error">{seg.error}</div>}
     </article>
   );
 }
+
+const MemoSegmentCard = memo(SegmentCard);
 
 export default function Dynamics({
   appName,
@@ -301,10 +448,13 @@ export default function Dynamics({
 }) {
   const [day, setDay] = useState(todayStr());
   const [segments, setSegments] = useState<SegmentRow[] | null>(null);
+  const [visibleCount, setVisibleCount] = useState(INITIAL_SEGMENT_COUNT);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const [settings, setSettings] = useState<AiSettings | null>(null);
   const [runningId, setRunningId] = useState<number | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
-  const cancelRef = useRef(false);
+  const localAbortRef = useRef<AbortController | null>(null);
+  const [localCancelling, setLocalCancelling] = useState(false);
   // 合并参数在设置页改，这里不展示；但类型必须完整——saveDyn 是整体覆写，
   // 少声明一个字段就会在保存时把它从 config 里删掉
   const [dynSettings, setDynSettings] = useState<{
@@ -314,6 +464,7 @@ export default function Dynamics({
     mergeMaxSpanSec?: number | null;
     mergeMaxGapSec?: number | null;
     mergeMaxImages?: number | null;
+    mergeMaxEvents?: number | null;
   }>({});
   // 弹窗：选择 补全/重建 × 当天/全部
   const [dialog, setDialog] = useState<null | "backfill" | "rebuild">(null);
@@ -324,7 +475,7 @@ export default function Dynamics({
   // memo 化：这是个派生对象，每次渲染换引用的话，把它放进 effect 依赖
   // 会让 20 秒轮询定时器不停重建、永远不触发
   const batch = useMemo(
-    () => (rt.batch ? { ...rt.batch.progress, kind: rt.batch.kind } : null),
+    () => (rt.batch ? { ...rt.batch.progress, kind: rt.batch.kind, cancelling: rt.batch.cancelling } : null),
     [rt.batch],
   );
   const batchError = rt.error;
@@ -344,6 +495,7 @@ export default function Dynamics({
 
   useEffect(() => {
     invoke<typeof dynSettings>("dynamics_settings").then(setDynSettings).catch(() => {});
+    return () => localAbortRef.current?.abort();
   }, []);
   const saveDyn = (patch: Partial<typeof dynSettings>) => {
     const next = { ...dynSettings, ...patch };
@@ -379,15 +531,39 @@ export default function Dynamics({
 
   useEffect(() => {
     setSegments(null);
+    setVisibleCount(INITIAL_SEGMENT_COUNT);
     void reload(day);
   }, [day, reload]);
+
+  const visibleSegments = useMemo(
+    () => (segments ?? []).slice(0, visibleCount),
+    [segments, visibleCount],
+  );
+
+  // 事件卡片本身也分批挂载。只给即将进入视口的下一批建 DOM；卡片内部的
+  // FrameThumbnail 仍使用严格的 0px rootMargin，因此离屏卡片不会请求图片。
+  useEffect(() => {
+    if (!segments || visibleCount >= segments.length) return;
+    const node = loadMoreRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleCount((count) => Math.min(segments.length, count + SEGMENT_PAGE_SIZE));
+        }
+      },
+      { rootMargin: "180px 0px", threshold: 0.01 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [segments, visibleCount]);
 
   useEffect(() => {
     if (!segments) return;
     const ids = new Set<string>();
-    segments.forEach((s) => s.samples.forEach((f) => f.appId && ids.add(f.appId)));
+    visibleSegments.forEach((s) => s.samples.forEach((f) => f.appId && ids.add(f.appId)));
     requestIcons([...ids].slice(0, 40));
-  }, [segments, requestIcons]);
+  }, [segments, visibleSegments, requestIcons]);
 
   // 打开弹窗时拉取全部日期（供「全部」范围显示天数）
   const openDialog = useCallback((kind: "backfill" | "rebuild") => {
@@ -420,55 +596,107 @@ export default function Dynamics({
 
   const aiReady = settings != null && isContextConfigured(settings, "segments");
   const segCtx = settings ? resolveContext(settings, "segments") : null;
-  const saveCtx = (patch: Partial<{ providerId: string; model: string }>) => {
+  const saveCtx = (patch: Partial<ContextSel>) => {
     if (!settings) return;
     const cur = settings.contexts["segments"] ?? { providerId: settings.providers[0]?.id ?? "", model: "" };
     const next = { ...cur, ...patch };
-    if (patch.providerId && patch.providerId !== cur.providerId) next.model = "";
+    if (patch.providerId && patch.providerId !== cur.providerId) {
+      next.model = "";
+      next.inputPricePerMillion = undefined;
+      next.outputPricePerMillion = undefined;
+    }
+    if (patch.model !== undefined && patch.model !== cur.model) {
+      next.inputPricePerMillion = undefined;
+      next.outputPricePerMillion = undefined;
+    }
     const s2 = { ...settings, contexts: { ...settings.contexts, segments: next } };
     setSettings(s2);
     invoke("save_ai_settings", { settings: s2 }).catch(() => {});
   };
+  const dayUsage = useMemo(
+    () =>
+      (segments ?? []).reduce(
+        (sum, seg) => {
+          const usage = seg.usage;
+          if (!usage) return sum;
+          sum.requests += usage.requests;
+          sum.usageRequests += usage.usageRequests;
+          sum.inputTokens += usage.inputTokens;
+          sum.outputTokens += usage.outputTokens;
+          sum.reported += usage.reportedCostUsd;
+          sum.estimated += usage.estimatedCostUsd;
+          return sum;
+        },
+        { requests: 0, usageRequests: 0, inputTokens: 0, outputTokens: 0, reported: 0, estimated: 0 },
+      ),
+    [segments],
+  );
+  const compactDaySummary = segments
+    ? `${segments.length} 段${dayUsage.requests > 0 ? ` · ${dayUsage.requests} 次 AI` : ""}`
+    : "读取中…";
+  const dayUsageTitle = segments
+    ? [
+        `${segments.length} 个时间段`,
+        dayUsage.requests > 0 ? `AI ${dayUsage.requests} 次` : "",
+        dayUsage.requests > 0 && dayUsage.usageRequests === 0 ? "协议未返回 token" : "",
+        dayUsage.usageRequests > 0 ? `输入 ${fmtTokens(dayUsage.inputTokens)}` : "",
+        dayUsage.usageRequests > 0 ? `输出 ${fmtTokens(dayUsage.outputTokens)}` : "",
+        dayUsage.reported > 0 ? `$${fmtUsd(dayUsage.reported)}` : "",
+        dayUsage.estimated > 0 ? `约 $${fmtUsd(dayUsage.estimated)}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "正在读取当天动态";
 
   const generate = useCallback(
     async (targets: SegmentRow[]) => {
-      if (!settings || !isContextConfigured(settings, "segments") || targets.length === 0) return;
-      cancelRef.current = false;
+      if (!settings || !isContextConfigured(settings, "segments") || targets.length === 0 || localAbortRef.current) return;
+      const controller = new AbortController();
+      localAbortRef.current = controller;
+      setLocalCancelling(false);
       setProgress({ done: 0, total: targets.length });
       let done = 0;
-      // 时间正序逐窗归纳（限速 1s，对齐安卓 ai_min_request_interval 思路）
-      for (const seg of [...targets].sort((a, b) => a.startTime - b.startTime)) {
-        if (cancelRef.current) break;
-        setRunningId(seg.id);
-        try {
-          await runSegment(
-            settings,
-            seg,
-            appName,
-            (partial) => {
-              setStreamText((m) => ({ ...m, [seg.id]: partial }));
-              setTicker(tailOf(partial));
-            },
-            undefined,
-            // 单卡重试不顺带合并：用户点的是「把这一张修好」，
-            // 结果却让旁边一张完好的卡片消失，没人会预期
-            { merge: false },
-          );
-        } catch {
-          /* 失败已被 mark_segment_failed 记录，卡片上可重试 */
+      try {
+        // 时间正序逐窗归纳（限速 1s，对齐安卓 ai_min_request_interval 思路）
+        for (const seg of [...targets].sort((a, b) => a.startTime - b.startTime)) {
+          if (controller.signal.aborted) break;
+          setRunningId(seg.id);
+          try {
+            await runSegment(
+              settings,
+              seg,
+              appName,
+              (partial) => {
+                if (controller.signal.aborted) return;
+                setStreamText((m) => ({ ...m, [seg.id]: partial }));
+                setTicker(tailOf(partial));
+              },
+              controller.signal,
+              // 单卡重跑不顺带合并：用户点的是「把这一张修好」，
+              // 结果却让旁边一张完好的卡片消失，没人会预期
+              { merge: false },
+            );
+          } catch {
+            /* 失败已落库；用户取消则保持原状态 */
+          }
+          if (controller.signal.aborted) break;
+          done += 1;
+          setProgress({ done, total: targets.length });
+          const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => null);
+          if (rows) setSegments(rows);
+          await new Promise((r) => setTimeout(r, 1000));
         }
-        done += 1;
-        setProgress({ done, total: targets.length });
-        const rows = await invoke<SegmentRow[]>("day_segments", { day }).catch(() => null);
-        if (rows) setSegments(rows);
-        await new Promise((r) => setTimeout(r, 1000));
+      } finally {
+        if (localAbortRef.current === controller) localAbortRef.current = null;
+        setLocalCancelling(false);
+        setRunningId(null);
+        setProgress(null);
+        setStreamText({});
+        setTicker("");
+        void refreshOnly(day);
       }
-      setRunningId(null);
-      setProgress(null);
-      setStreamText({});
-      setTicker("");
     },
-    [settings, appName, day],
+    [settings, appName, day, refreshOnly],
   );
 
   // 删除单个时间段
@@ -478,6 +706,14 @@ export default function Dynamics({
       setSegments((rows) => (rows ? rows.filter((r) => r.id !== seg.id) : rows));
     },
     [],
+  );
+
+  const retrySegment = useCallback(
+    (seg: SegmentRow) => {
+      clearFailCount(seg.id);
+      void generate([seg]);
+    },
+    [generate],
   );
 
   // 强制合并：跳过硬限制与同一事件判定，直接把本段与上一条并成一条
@@ -517,130 +753,150 @@ export default function Dynamics({
   return (
     <div className="dy-page">
       <div className="dy-toolbar">
-        <div className="hm-dategroup">
-          <button className="hm-nav-btn" onClick={() => setDay(shiftDay(day, -1))} aria-label="前一天">
-            ‹
-          </button>
-          <span className="hm-pill">
-            <strong>{fmtDayLabel(day)}</strong>
-            <span className="hm-sub">{segments ? `${segments.length} 个时间段` : "…"}</span>
-          </span>
-          <button
-            className="hm-nav-btn"
-            disabled={day >= todayStr()}
-            onClick={() => setDay(shiftDay(day, 1))}
-            aria-label="后一天"
-          >
-            ›
-          </button>
-          {day !== todayStr() && (
-            <button className="hm-pill" onClick={() => setDay(todayStr())}>
-              回到今天
+        <div className="dy-toolbar-main">
+          <div className="dy-daynav">
+            <button
+              className="btn btn-sm dy-icon-btn"
+              disabled={!segments || segments.length === 0}
+              onClick={() => setDay(shiftDay(day, -1))}
+              aria-label="前一天"
+            >
+              ‹
             </button>
+            <div className="dy-day-info" title={dayUsageTitle}>
+              <strong>{fmtDayLabel(day)}</strong>
+              <span>{compactDaySummary}</span>
+            </div>
+            <button
+              className="btn btn-sm dy-icon-btn"
+              disabled={day >= todayStr()}
+              onClick={() => setDay(shiftDay(day, 1))}
+              aria-label="后一天"
+            >
+              ›
+            </button>
+            {day !== todayStr() && (
+              <button className="btn btn-sm" onClick={() => setDay(todayStr())}>
+                回到今天
+              </button>
+            )}
+          </div>
+
+          {batch || progress || mergeStage ? (
+            <span className="dy-ticker" title={ticker || undefined}>
+              <span className="dy-ticker-dot" />
+              <span className="dy-ticker-text">{ticker || "等待模型响应…"}</span>
+            </span>
+          ) : (
+            <span className="dy-flex" />
+          )}
+
+          {!batch && !progress && (
+            <div className="dy-toolbar-controls" aria-label="归纳设置">
+              <div className="dy-setting">
+                <span className="dy-setting-label">时间窗</span>
+                <NumInput
+                  value={Math.round((dynSettings.segmentDurationSec ?? 300) / 60)}
+                  unit="分钟"
+                  min={1}
+                  max={60}
+                  onCommit={(n) => saveDyn({ segmentDurationSec: n * 60 })}
+                />
+              </div>
+              <div className="dy-setting">
+                <span className="dy-setting-label">采样</span>
+                <NumInput
+                  value={dynSettings.segmentSampleIntervalSec ?? 20}
+                  unit="秒"
+                  min={5}
+                  max={120}
+                  onCommit={(n) => saveDyn({ segmentSampleIntervalSec: n })}
+                />
+              </div>
+              {settings && settings.providers.length > 0 && (
+                <div className="dy-setting dy-ctx">
+                  <span className="dy-setting-label">归纳用</span>
+                  <Select
+                    value={segCtx?.entry.id ?? ""}
+                    onChange={(v) => saveCtx({ providerId: v })}
+                    options={settings.providers.map((p) => ({ value: p.id, label: p.name }))}
+                  />
+                  <ModelSelect
+                    entry={segCtx?.entry ?? null}
+                    value={settings.contexts["segments"]?.model ?? ""}
+                    onChange={(m) => saveCtx({ model: m })}
+                    placeholder="选择模型"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {batch ? (
+            <div className="dy-toolbar-actions">
+              <span className="dy-progress-wrap">
+                <span
+                  className="hm-sub dy-batch-label"
+                  title={`${batch.kind === "rebuild" ? "重建" : "补全"} ${batch.dayLabel} · 模型 ${segCtx?.model ?? ""}`}
+                >
+                  {batch.segTotal === 0
+                    ? `${batch.kind === "rebuild" ? "重建" : "补全"}排队中 · ${batch.stage ?? "等自动归纳让出…"}`
+                    : `${batch.kind === "rebuild" ? "重建中" : "补全中"} ${batch.dayIndex}/${batch.dayTotal} 天 · ${batch.segDone + 1}/${batch.segTotal} 段${batch.stage ? ` · ${batch.stage}` : ""}`}
+                </span>
+                <span className="dy-progress">
+                  <i
+                    className={batch.segTotal === 0 ? "cv-indeterminate" : undefined}
+                    style={{
+                      width: `${batch.segTotal > 0 ? Math.round(((batch.segDone + 1) / batch.segTotal) * 100) : 100}%`,
+                    }}
+                  />
+                </span>
+              </span>
+              <button className="btn btn-sm" disabled={batch.cancelling} onClick={() => cancelBatch()}>
+                {batch.cancelling ? "停止中…" : "停止"}
+              </button>
+            </div>
+          ) : progress ? (
+            <div className="dy-toolbar-actions">
+              <span className="dy-progress-wrap">
+                <span className="hm-sub dy-batch-label" title={`模型 ${segCtx?.model ?? ""}`}>
+                  归纳中 {progress.done + 1}/{progress.total} 段
+                </span>
+                <span className="dy-progress">
+                  <i style={{ width: `${Math.round(((progress.done + 1) / progress.total) * 100)}%` }} />
+                </span>
+              </span>
+              <button
+                className="btn btn-sm"
+                disabled={localCancelling}
+                onClick={() => {
+                  setLocalCancelling(true);
+                  setTicker("正在停止当前请求…");
+                  localAbortRef.current?.abort();
+                }}
+              >
+                {localCancelling ? "停止中…" : "停止"}
+              </button>
+            </div>
+          ) : (
+            <div className="dy-toolbar-actions">
+              {aiReady ? (
+                <>
+                  <button className="btn btn-sm btn-primary" title="规划并归纳缺失的时间窗（不动已完成的）" onClick={() => openDialog("backfill")}>
+                    补全
+                  </button>
+                  <button className="btn btn-sm" title="删除后重新归纳（会重新消耗 AI 调用）" onClick={() => openDialog("rebuild")}>
+                    重建
+                  </button>
+                </>
+              ) : (
+                <button className="btn btn-sm" onClick={onGoAi}>
+                  配置 AI
+                </button>
+              )}
+            </div>
           )}
         </div>
-
-        {/* 批量跑起来后这三组设置改不了，也没地方放——让位给进度条 */}
-        {!batch && !progress && (
-          <>
-        <div className="dy-setting">
-          <span className="dy-setting-label">时间窗</span>
-          <NumInput
-            value={Math.round((dynSettings.segmentDurationSec ?? 300) / 60)}
-            unit="分钟"
-            min={1}
-            max={60}
-            onCommit={(n) => saveDyn({ segmentDurationSec: n * 60 })}
-          />
-        </div>
-        <div className="dy-setting">
-          <span className="dy-setting-label">采样</span>
-          <NumInput
-            value={dynSettings.segmentSampleIntervalSec ?? 20}
-            unit="秒"
-            min={5}
-            max={120}
-            onCommit={(n) => saveDyn({ segmentSampleIntervalSec: n })}
-          />
-        </div>
-        {settings && settings.providers.length > 0 && (
-          <div className="dy-setting dy-ctx">
-            <span className="dy-setting-label">归纳用</span>
-            <Select
-              value={segCtx?.entry.id ?? ""}
-              onChange={(v) => saveCtx({ providerId: v })}
-              options={settings.providers.map((p) => ({ value: p.id, label: p.name }))}
-            />
-            <ModelSelect
-              entry={segCtx?.entry ?? null}
-              value={settings.contexts["segments"]?.model ?? ""}
-              onChange={(m) => saveCtx({ model: m })}
-              placeholder="选择模型"
-            />
-          </div>
-        )}
-          </>
-        )}
-        {batch || progress || mergeStage ? (
-          <span className="dy-ticker" title={ticker || undefined}>
-            <span className="dy-ticker-dot" />
-            <span className="dy-ticker-text">{ticker || "等待模型响应…"}</span>
-          </span>
-        ) : (
-          <span className="dy-flex" />
-        )}
-        {batch ? (
-          <>
-            <span className="dy-progress-wrap">
-              <span
-                className="hm-sub dy-batch-label"
-                title={`${batch.kind === "rebuild" ? "重建" : "补全"} ${batch.dayLabel} · 模型 ${segCtx?.model ?? ""}`}
-              >
-                {batch.segTotal === 0
-                  ? `${batch.kind === "rebuild" ? "重建" : "补全"}排队中 · ${batch.stage ?? "等自动归纳让出…"}`
-                  : `${batch.kind === "rebuild" ? "重建中" : "补全中"} ${batch.dayIndex}/${batch.dayTotal} 天 · ${batch.segDone + 1}/${batch.segTotal} 段${batch.stage ? ` · ${batch.stage}` : ""}`}
-              </span>
-              <span className="dy-progress">
-                <i
-                  className={batch.segTotal === 0 ? "cv-indeterminate" : undefined}
-                  style={{
-                    width: `${batch.segTotal > 0 ? Math.round(((batch.segDone + 1) / batch.segTotal) * 100) : 100}%`,
-                  }}
-                />
-              </span>
-            </span>
-            <button className="btn" onClick={() => cancelBatch()}>
-              停止
-            </button>
-          </>
-        ) : progress ? (
-          <>
-            <span className="dy-progress-wrap">
-              <span className="hm-sub dy-batch-label" title={`模型 ${segCtx?.model ?? ""}`}>
-                归纳中 {progress.done + 1}/{progress.total} 段
-              </span>
-              <span className="dy-progress">
-                <i style={{ width: `${Math.round(((progress.done + 1) / progress.total) * 100)}%` }} />
-              </span>
-            </span>
-            <button className="btn" onClick={() => (cancelRef.current = true)}>
-              停止
-            </button>
-          </>
-        ) : aiReady ? (
-          <>
-            <button className="hm-pill" title="规划并归纳缺失的时间窗（不动已完成的）" onClick={() => openDialog("backfill")}>
-              补全
-            </button>
-            <button className="hm-pill" title="删除后重新归纳（会重新消耗 AI 调用）" onClick={() => openDialog("rebuild")}>
-              重建
-            </button>
-          </>
-        ) : (
-          <button className="btn" onClick={onGoAi}>
-            先去配置 AI 提供商
-          </button>
-        )}
       </div>
 
       {(batchError || localError) && (
@@ -666,8 +922,8 @@ export default function Dynamics({
       )}
 
       <div className="dy-list">
-        {(segments ?? []).map((seg) => (
-          <SegmentCard
+        {visibleSegments.map((seg) => (
+          <MemoSegmentCard
             key={seg.id}
             seg={seg}
             running={runningId === seg.id}
@@ -675,15 +931,24 @@ export default function Dynamics({
             appName={appName}
             icons={icons}
             onOpenFrame={onOpenFrame}
-            onRetry={(s) => {
-              clearFailCount(s.id);
-              void generate([s]);
-            }}
-            onDelete={(s) => void deleteSegment(s)}
-            onForceMerge={(s) => void forceMerge(s)}
+            onRetry={retrySegment}
+            onDelete={deleteSegment}
+            onForceMerge={forceMerge}
             merging={mergeStage?.id === seg.id ? mergeStage.text : undefined}
+            forceDisabled={!!batch || !!progress || !!mergeStage}
           />
         ))}
+        {segments && visibleCount < segments.length && (
+          <div className="dy-load-more" ref={loadMoreRef}>
+            <span>继续滚动加载 · 已显示 {visibleSegments.length} / {segments.length} 个时间段</span>
+            <button
+              className="link-quiet"
+              onClick={() => setVisibleCount((count) => Math.min(segments.length, count + SEGMENT_PAGE_SIZE))}
+            >
+              立即加载
+            </button>
+          </div>
+        )}
       </div>
 
       {dialog && (

@@ -20,8 +20,17 @@ export type ChartSpec = {
 export function parseChart(json: string): ChartSpec | null {
   try {
     const v = JSON.parse(json);
-    if (!v || typeof v !== "object" || !v.type) return null;
-    return v as ChartSpec;
+    if (!v || typeof v !== "object" || !["line", "bar", "area", "pie", "scatter"].includes(v.type)) return null;
+    if (!Array.isArray(v.series) || v.series.length === 0) return null;
+    const series = v.series
+      .filter((s: any) => s && Array.isArray(s.data))
+      .map((s: any) => ({
+        ...(typeof s.name === "string" ? { name: s.name } : {}),
+        data: s.data.map(Number).filter(Number.isFinite),
+      }))
+      .filter((s: any) => s.data.length > 0);
+    if (series.length === 0) return null;
+    return { ...v, series } as ChartSpec;
   } catch {
     return null;
   }
@@ -62,7 +71,96 @@ export function Chart({ spec }: { spec: ChartSpec }) {
     );
   }
 
-  // line/area/scatter 统一按柱状呈现（小图表里差别不大，避免引图表库）
+  if (spec.type === "line" || spec.type === "area" || spec.type === "scatter") {
+    const width = 640;
+    const height = 230;
+    const pad = { left: 42, right: 16, top: 12, bottom: 34 };
+    const plotW = width - pad.left - pad.right;
+    const plotH = height - pad.top - pad.bottom;
+    const values = series.flatMap((s) => s.data).filter(Number.isFinite);
+    const rawMin = Math.min(...values);
+    const rawMax = Math.max(...values);
+    const min = Math.min(0, rawMin);
+    const max = Math.max(0, rawMax);
+    const span = max - min || 1;
+    const cols = Math.max(spec.x?.length ?? 0, ...series.map((s) => s.data.length));
+    const xOf = (index: number) => pad.left + (cols <= 1 ? plotW / 2 : (index / (cols - 1)) * plotW);
+    const yOf = (value: number) => pad.top + ((max - value) / span) * plotH;
+    const baseline = yOf(Math.max(min, Math.min(max, 0)));
+    const points = (data: number[]) => data.map((value, i) => `${xOf(i)},${yOf(value)}`).join(" ");
+    const tickIndices = Array.from(new Set([0, Math.floor((cols - 1) / 2), cols - 1])).filter((i) => i >= 0);
+    return (
+      <figure className="cv">
+        {spec.title && <figcaption className="cv-title">{spec.title}</figcaption>}
+        <div className="cv-svg-wrap">
+          <svg className="cv-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={spec.title || `${spec.type} 图表`}>
+            {[0, 0.5, 1].map((ratio) => {
+              const y = pad.top + ratio * plotH;
+              const value = max - ratio * span;
+              return (
+                <g key={ratio}>
+                  <line className="cv-grid" x1={pad.left} x2={width - pad.right} y1={y} y2={y} />
+                  <text className="cv-axis-label" x={pad.left - 7} y={y + 4} textAnchor="end">{Number(value.toFixed(2))}</text>
+                </g>
+              );
+            })}
+            <line className="cv-axis" x1={pad.left} x2={width - pad.right} y1={baseline} y2={baseline} />
+            {series.map((s, si) => {
+              const pathPoints = points(s.data);
+              if (spec.type === "scatter") {
+                return (
+                  <g key={si}>
+                    {s.data.map((value, i) => (
+                      <circle key={i} cx={xOf(i)} cy={yOf(value)} r="4.5" fill={colorOf(si)}>
+                        <title>{`${s.name ?? `系列 ${si + 1}`} · ${spec.x?.[i] ?? i + 1}: ${value}`}</title>
+                      </circle>
+                    ))}
+                  </g>
+                );
+              }
+              return (
+                <g key={si}>
+                  {spec.type === "area" && (
+                    <polygon
+                      points={`${xOf(0)},${baseline} ${pathPoints} ${xOf(s.data.length - 1)},${baseline}`}
+                      fill={colorOf(si)}
+                      opacity="0.16"
+                    />
+                  )}
+                  <polyline points={pathPoints} fill="none" stroke={colorOf(si)} strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+                  {s.data.map((value, i) => (
+                    <circle key={i} cx={xOf(i)} cy={yOf(value)} r="3" fill={colorOf(si)}>
+                      <title>{`${s.name ?? `系列 ${si + 1}`} · ${spec.x?.[i] ?? i + 1}: ${value}`}</title>
+                    </circle>
+                  ))}
+                </g>
+              );
+            })}
+            {tickIndices.map((i) => (
+              <text className="cv-x-axis-label" key={i} x={xOf(i)} y={height - 10} textAnchor={i === 0 ? "start" : i === cols - 1 ? "end" : "middle"}>
+                {spec.x?.[i] ?? i + 1}
+              </text>
+            ))}
+            {spec.y?.label && (
+              <text className="cv-y-title" transform={`translate(12 ${pad.top + plotH / 2}) rotate(-90)`} textAnchor="middle">
+                {spec.y.label}
+              </text>
+            )}
+          </svg>
+        </div>
+        {series.length > 1 && (
+          <ul className="cv-legend">
+            {series.map((s, i) => (
+              <li key={i}><i style={{ background: colorOf(i) }} />{s.name ?? `系列 ${i + 1}`}</li>
+            ))}
+          </ul>
+        )}
+        {spec.note && <p className="cv-note">{spec.note}</p>}
+      </figure>
+    );
+  }
+
+  // 柱状图保留轻量的 CSS 布局。
   const max = Math.max(1, ...series.flatMap((s) => s.data));
   const cols = spec.x?.length ?? series[0]?.data.length ?? 0;
   return (

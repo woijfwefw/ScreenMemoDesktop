@@ -10,6 +10,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { generateText } from "ai";
 import { buildModel, resolveContext, type AiSettings } from "./provider";
 import { buildCliModel, isCliProvider } from "./cliModel";
+import { catalogPromptCap } from "./catalog";
+import type { ProviderEntry } from "./provider";
 
 /** 常见模型的上下文上限（token）；匹配不到走 FALLBACK_CAP */
 const MODEL_CAPS: [RegExp, number][] = [
@@ -34,7 +36,9 @@ export function estimateTokens(text: string): number {
   return Math.ceil(new TextEncoder().encode(text).length / 4);
 }
 
-export function capForModel(model: string): number {
+export function capForModel(model: string, entry?: Pick<ProviderEntry, "provider" | "baseUrl" | "name"> | null): number {
+  const catalogCap = catalogPromptCap(model, entry);
+  if (catalogCap && catalogCap > 0) return Math.floor(catalogCap / CJK_SAFETY);
   const hit = MODEL_CAPS.find(([re]) => re.test(model));
   return Math.floor((hit?.[1] ?? FALLBACK_CAP) / CJK_SAFETY);
 }
@@ -45,13 +49,41 @@ const messageText = (m: any): string =>
     .map((p: any) => p.text)
     .join("");
 
+/** 对话历史进入下一轮时不只有正文：工具参数/结果与 reasoning 同样占上下文。 */
+export function messageTokens(message: any): number {
+  let total = 8;
+  for (const part of message.parts ?? []) {
+    if (part.type === "text" || part.type === "reasoning") {
+      total += estimateTokens(String(part.text ?? ""));
+      continue;
+    }
+    if (part.type === "file") {
+      // 不按 base64 字符串长度误算视觉 token；按一张压缩后的输入图保守预留。
+      total += typeof part.mediaType === "string" && part.mediaType.startsWith("image/") ? 1_000 : 24;
+      continue;
+    }
+    if (typeof part.type === "string" && part.type.startsWith("tool-")) {
+      const serialized = JSON.stringify({ input: part.input ?? null, output: part.output ?? null }).replace(
+        /data:[^;]+;base64,[A-Za-z0-9+/=]+/g,
+        "[image-data]",
+      );
+      total += estimateTokens(serialized);
+    }
+  }
+  return total;
+}
+
 export function messagesTokens(messages: any[]): number {
-  return messages.reduce((sum, m) => sum + estimateTokens(messageText(m)) + 8, 0);
+  return messages.reduce((sum, message) => sum + messageTokens(message), 0);
 }
 
 /** 是否需要压缩 */
-export function needsCompaction(messages: any[], model: string): boolean {
-  return messagesTokens(messages) > capForModel(model) * COMPACT_RATIO;
+export function needsCompaction(
+  messages: any[],
+  model: string,
+  entry?: Pick<ProviderEntry, "provider" | "baseUrl" | "name"> | null,
+): boolean {
+  return messagesTokens(messages) > capForModel(model, entry) * COMPACT_RATIO;
 }
 
 const COMPACT_SYSTEM = [
@@ -78,7 +110,7 @@ export async function compactMessages(
   let tail = 0;
   let keepFrom = messages.length;
   while (keepFrom > 0) {
-    const t = estimateTokens(messageText(messages[keepFrom - 1])) + 8;
+    const t = messageTokens(messages[keepFrom - 1]);
     if (tail + t > KEEP_TAIL_TOKENS) break;
     tail += t;
     keepFrom -= 1;

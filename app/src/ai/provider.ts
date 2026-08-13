@@ -10,7 +10,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import type { LanguageModel } from "ai";
+import type { ImageModel, LanguageModel } from "ai";
 
 /** 命名的提供商配置（对齐安卓 ai_providers） */
 export type ProviderEntry = {
@@ -33,27 +33,46 @@ export const EFFORT_OPTIONS = [
   { value: "max", label: "最高（部分模型不支持）" },
 ];
 
-/** 某个用途绑定的提供商与模型（对齐安卓 ai_contexts；key: "chat" | "segments"） */
-export type ContextSel = { providerId: string; model: string };
+/** 某个用途绑定的提供商与模型（对齐安卓 ai_contexts）。 */
+export type ContextSel = {
+  providerId: string;
+  model: string;
+  /** 可选的本地费用估算单价；API/CLI 返回真实金额时优先使用真实值。 */
+  inputPricePerMillion?: number;
+  outputPricePerMillion?: number;
+};
 
 export type AiSettings = {
   providers: ProviderEntry[];
   contexts: Record<string, ContextSel>;
+  /** 追加到内置模板后的短说明（与安卓 Prompt Manager 的 addon 语义一致）。 */
+  promptAddons?: Record<string, string>;
 };
 
-export const emptySettings = (): AiSettings => ({ providers: [], contexts: {} });
+export const emptySettings = (): AiSettings => ({ providers: [], contexts: {}, promptAddons: {} });
 
 /** 解析某用途生效的（提供商, 模型）；providerId 失配时回退第一个提供商。 */
 export function resolveContext(
   s: AiSettings,
-  ctx: "chat" | "segments",
-): { entry: ProviderEntry; model: string } | null {
+  ctx: "chat" | "segments" | "images",
+): {
+  entry: ProviderEntry;
+  model: string;
+  inputPricePerMillion?: number;
+  outputPricePerMillion?: number;
+} | null {
   const sel = s.contexts[ctx];
   const entry = s.providers.find((p) => p.id === sel?.providerId) ?? s.providers[0];
   if (!entry) return null;
   // segments 未单独选模型时跟随 chat
-  const model = sel?.model?.trim() || (ctx === "segments" ? s.contexts["chat"]?.model?.trim() : "") || "";
-  return { entry, model };
+  const inherited = ctx === "segments" && !sel?.model?.trim() ? s.contexts["chat"] : undefined;
+  const model = sel?.model?.trim() || inherited?.model?.trim() || "";
+  return {
+    entry,
+    model,
+    inputPricePerMillion: sel?.inputPricePerMillion ?? inherited?.inputPricePerMillion,
+    outputPricePerMillion: sel?.outputPricePerMillion ?? inherited?.outputPricePerMillion,
+  };
 }
 
 export function entryReady(entry: ProviderEntry): boolean {
@@ -64,7 +83,7 @@ export function entryReady(entry: ProviderEntry): boolean {
   return !!(entry.baseUrl.trim() || preset.baseUrl);
 }
 
-export function isContextConfigured(s: AiSettings, ctx: "chat" | "segments"): boolean {
+export function isContextConfigured(s: AiSettings, ctx: "chat" | "segments" | "images"): boolean {
   const r = resolveContext(s, ctx);
   if (!r || !entryReady(r.entry)) return false;
   // CLI 可不指定模型（用其默认）；API 提供商必须选模型
@@ -190,4 +209,26 @@ export function buildModel(entry: ProviderEntry, modelId: string): LanguageModel
         includeUsage: true,
       })(modelId);
   }
+}
+
+/** 图片生成模型。OpenAI 与 OpenAI-compatible 走 AI SDK 的 imageModel 接口。 */
+export function buildImageModel(entry: ProviderEntry, modelId: string): ImageModel {
+  const baseURL = (entry.baseUrl.trim() || presetOf(entry.provider).baseUrl) || undefined;
+  const apiKey = entry.apiKey.trim() || undefined;
+  const fetch = tauriFetch as typeof globalThis.fetch;
+  if (!modelId.trim()) throw new Error("尚未配置图片生成模型");
+
+  if (entry.provider === "openai") {
+    return createOpenAI({ apiKey, baseURL, fetch }).imageModel(modelId as any);
+  }
+  if (entry.provider === "claude" || entry.provider === "gemini" || isCliProviderType(entry.provider)) {
+    throw new Error(`${presetOf(entry.provider).label} 当前配置不支持图片生成接口`);
+  }
+  return createOpenAICompatible({
+    name: entry.provider,
+    apiKey,
+    baseURL: baseURL ?? "http://localhost:11434/v1",
+    fetch,
+    includeUsage: true,
+  }).imageModel(modelId);
 }

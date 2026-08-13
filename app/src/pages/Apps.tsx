@@ -5,9 +5,11 @@
  * （use_custom 总闸：关闭时下方设置半透明不可点，能看到全局默认长什么样）。
  */
 import { useCallback, useEffect, useState } from "react";
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import type { FrameRow } from "../types";
 import { Select } from "../ui/Select";
+import { FrameThumbnail } from "../ui/FrameThumbnail";
+import { useIncrementalGrid } from "../hooks";
 
 type AppStat = { appId: string; count: number; totalSize: number; lastCapturedAt: number };
 type DayStat = { day: string; count: number };
@@ -42,6 +44,18 @@ const fmtDayLabel = (day: string) => {
   if (d.toDateString() === yest.toDateString()) return "昨天";
   return `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日`;
 };
+
+const BUILTIN_EXCLUDED_APP_IDS = new Set([
+  "screenmemo-app",
+  "com.fqyw.screenmemo.desktop",
+  "screenmemodesktop",
+  "loginwindow",
+  "com.apple.loginwindow",
+]);
+
+const isBuiltinExcludedApp = (id: string) => BUILTIN_EXCLUDED_APP_IDS.has(id.toLowerCase());
+const isSystemLoginApp = (id: string) =>
+  id.toLowerCase() === "loginwindow" || id.toLowerCase() === "com.apple.loginwindow";
 
 const INTERVALS: [number | null, string][] = [
   [null, "跟随全局"],
@@ -78,6 +92,11 @@ function DaySection({
       .then((rows) => setFrames(rows.reverse())) // 倒序：一天内新帧在前
       .catch(() => setFrames([]));
   }, [appId, day]);
+  const { count: visibleCount, hasMore, sentinelRef } = useIncrementalGrid(
+    frames?.length ?? 0,
+    `${appId}:${day}`,
+    48,
+  );
 
   return (
     <section>
@@ -86,9 +105,9 @@ function DaySection({
         <span className="hm-sub">{count} 帧</span>
       </div>
       <div className="hm-grid">
-        {(frames ?? []).map((f) => (
+        {(frames ?? []).slice(0, visibleCount).map((f) => (
           <div className="hm-card" key={f.id} onClick={() => onOpenFrame(f)} role="button" tabIndex={0}>
-            <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
+            <FrameThumbnail frame={f} maxDim={480} />
             <span className="hm-card-meta">
               <span className="hm-card-app" title={appName(f.appId)}>
                 {f.appId && icons[f.appId] ? (
@@ -104,6 +123,11 @@ function DaySection({
           </div>
         ))}
       </div>
+      {hasMore && (
+        <div className="hm-more" ref={sentinelRef}>
+          已显示 {visibleCount} / {frames?.length ?? 0} 帧，继续滚动加载…
+        </div>
+      )}
     </section>
   );
 }
@@ -252,12 +276,58 @@ export default function Apps({
   const [days, setDays] = useState<DayStat[] | null>(null);
   const [visibleDays, setVisibleDays] = useState(5);
   const [showPanel, setShowPanel] = useState(false);
+  const [excluded, setExcluded] = useState<Set<string>>(new Set());
+  const [updatingCaptureApp, setUpdatingCaptureApp] = useState<string | null>(null);
+  const [confirmDeleteApp, setConfirmDeleteApp] = useState<string | null>(null);
+  const [deletingApp, setDeletingApp] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const reloadStats = useCallback(() => {
     invoke<AppStat[]>("app_stats").then(setStats).catch(() => setStats([]));
     invoke<Record<string, AppSettings>>("list_app_settings").then(setSettingsMap).catch(() => {});
+    invoke<string[]>("load_capture_rules")
+      .then((list) => setExcluded(new Set(list)))
+      .catch(() => {});
   }, []);
   useEffect(reloadStats, [reloadStats]);
+
+  const toggleCapture = async (appId: string) => {
+    if (!appId || isBuiltinExcludedApp(appId) || updatingCaptureApp) return;
+    const wasExcluded = excluded.has(appId);
+    const next = new Set(excluded);
+    wasExcluded ? next.delete(appId) : next.add(appId);
+    setExcluded(next);
+    setUpdatingCaptureApp(appId);
+    setActionError(null);
+    try {
+      await invoke("save_capture_rules", { excluded: [...next] });
+    } catch (error) {
+      setExcluded((current) => {
+        const rollback = new Set(current);
+        wasExcluded ? rollback.add(appId) : rollback.delete(appId);
+        return rollback;
+      });
+      setActionError(`截屏范围更新失败：${String(error)}`);
+    } finally {
+      setUpdatingCaptureApp(null);
+    }
+  };
+
+  const deleteScreenshots = async (appId: string) => {
+    if (!appId || deletingApp) return;
+    setDeletingApp(appId);
+    setActionError(null);
+    try {
+      await invoke<number>("delete_app_frames", { appId });
+      setStats((current) => current?.filter((item) => item.appId !== appId) ?? current);
+      setConfirmDeleteApp(null);
+      reloadStats();
+    } catch (error) {
+      setActionError(`截图删除失败：${String(error)}`);
+    } finally {
+      setDeletingApp(null);
+    }
+  };
 
   useEffect(() => {
     if (stats) requestIcons(stats.map((s) => s.appId).filter(Boolean).slice(0, 60));
@@ -285,7 +355,14 @@ export default function Apps({
             {icons[selected] ? <img src={`data:image/png;base64,${icons[selected]}`} alt="" /> : appName(selected).charAt(0)}
           </span>
           <div className="ap-head-main">
-            <div className="ap-head-name">{appName(selected)}</div>
+            <div className="ap-head-name">
+              {appName(selected)}
+              {isSystemLoginApp(selected) && (
+                <span className="tag ap-system-excluded" title="系统登录窗口已默认排除；这里保留的是此前的历史记录">
+                  已排除
+                </span>
+              )}
+            </div>
             <div className="hm-sub">
               {stat ? `${stat.count} 帧 · ${fmtSize(stat.totalSize)} · 最近 ${fmtRel(stat.lastCapturedAt)}` : "…"}
               {settings.useCustom && <span className="tag" style={{ marginLeft: 8 }}>已自定义</span>}
@@ -362,26 +439,110 @@ export default function Apps({
           {sortDesc ? "↓" : "↑"}
         </button>
       </div>
+      {actionError && (
+        <div className="st-error ap-action-error" role="status">
+          {actionError}
+        </div>
+      )}
       <div className="ap-list">
-        {sorted.map((s) => (
-          <button className="ap-row" key={s.appId || "unknown"} onClick={() => s.appId && setSelected(s.appId)}>
-            <span className="hm-appicon ap-row-icon">
-              {s.appId && icons[s.appId] ? (
-                <img src={`data:image/png;base64,${icons[s.appId]}`} alt="" />
-              ) : (
-                appName(s.appId || null).charAt(0)
-              )}
-              {settingsMap[s.appId]?.useCustom && <i className="ap-badge" title="已自定义" />}
-            </span>
-            <span className="ap-row-main">
-              <span className="ap-row-name">{appName(s.appId || null)}</span>
-              <span className="hm-sub">
-                {s.count} 帧 · {fmtSize(s.totalSize)} · {fmtRel(s.lastCapturedAt)}
-              </span>
-            </span>
-            <span className="hm-caret">›</span>
-          </button>
-        ))}
+        {sorted.map((s) => {
+          const builtInExcluded = isBuiltinExcludedApp(s.appId);
+          const captureCancelled = builtInExcluded || excluded.has(s.appId);
+          const confirmingDelete = confirmDeleteApp === s.appId;
+          const deleting = deletingApp === s.appId;
+          return (
+            <div
+              className={`ap-row${confirmingDelete ? " confirming" : ""}`}
+              key={s.appId || "unknown"}
+            >
+              <button
+                className="ap-row-open"
+                type="button"
+                onClick={() => s.appId && setSelected(s.appId)}
+                disabled={!s.appId}
+                aria-label={`打开 ${appName(s.appId || null)} 的截图`}
+              >
+                <span className="hm-appicon ap-row-icon">
+                  {s.appId && icons[s.appId] ? (
+                    <img src={`data:image/png;base64,${icons[s.appId]}`} alt="" />
+                  ) : (
+                    appName(s.appId || null).charAt(0)
+                  )}
+                  {settingsMap[s.appId]?.useCustom && <i className="ap-badge" title="已自定义" />}
+                </span>
+                <span className="ap-row-main">
+                  <span className="ap-row-name">
+                    {appName(s.appId || null)}
+                    {isSystemLoginApp(s.appId) ? (
+                      <span className="tag ap-system-excluded" title="系统登录窗口已默认排除；这里保留的是此前的历史记录">
+                        已排除
+                      </span>
+                    ) : captureCancelled ? (
+                      <span className="tag ap-capture-cancelled">已取消截屏</span>
+                    ) : null}
+                  </span>
+                  <span className="hm-sub">
+                    {s.count} 帧 · {fmtSize(s.totalSize)} · {fmtRel(s.lastCapturedAt)}
+                  </span>
+                </span>
+                <span className="hm-caret">›</span>
+              </button>
+
+              <div className="ap-row-actions" aria-label={`${appName(s.appId || null)} 的操作`}>
+                {confirmingDelete ? (
+                  <>
+                    <span className="ap-row-confirm-label">删除全部截图？</span>
+                    <button
+                      className="btn btn-sm ap-row-action"
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => setConfirmDeleteApp(null)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      className="btn btn-sm btn-danger ap-row-action"
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => void deleteScreenshots(s.appId)}
+                    >
+                      {deleting ? "删除中…" : "确认删除"}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      className="btn btn-sm ap-row-action"
+                      type="button"
+                      disabled={!s.appId || builtInExcluded || updatingCaptureApp !== null}
+                      title={builtInExcluded ? "该应用由系统规则默认排除" : undefined}
+                      onClick={() => void toggleCapture(s.appId)}
+                    >
+                      {updatingCaptureApp === s.appId
+                        ? "保存中…"
+                        : builtInExcluded
+                          ? "已取消截屏"
+                          : captureCancelled
+                            ? "恢复截屏"
+                            : "取消截屏"}
+                    </button>
+                    <button
+                      className="btn btn-sm ap-row-action ap-row-delete"
+                      type="button"
+                      disabled={!s.appId || deletingApp !== null}
+                      onClick={() => {
+                        setActionError(null);
+                        setConfirmDeleteApp(s.appId);
+                      }}
+                    >
+                      删除截图
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })}
         {stats && stats.length === 0 && (
           <div className="hm-empty">
             <p style={{ fontWeight: 500 }}>还没有任何记录</p>

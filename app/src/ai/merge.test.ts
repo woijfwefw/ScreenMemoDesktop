@@ -11,13 +11,17 @@ import {
   buildTextFirstMerged,
   checkLimits,
   evenPick,
+  inheritedImageDescriptions,
   mergeSamples,
   originalPartsOf,
+  sourceEventCount,
   splitMergedParts,
 } from "./merge";
 import {
   clearDynamicsError,
   getDynamicsRuntime,
+  imageDescriptionCoverageError,
+  normalizeSegmentRefs,
   shouldYieldToManual,
   subscribeDynamicsRuntime,
   withAiLock,
@@ -142,9 +146,86 @@ describe("buildTextFirstMerged", () => {
     expect(splitMergedParts(r.outputText)).toEqual(["A 摘要\n\nB 摘要"]);
   });
 
+  it("模型兜底合并时继承两边的逐图描述", () => {
+    const prev = {
+      outputText: "A",
+      structuredJson: JSON.stringify({
+        overall_summary: "A",
+        image_descriptions: [{ from_file: "101", to_file: "101", description: "图 A" }],
+      }),
+    };
+    const cur = {
+      outputText: "B",
+      structuredJson: JSON.stringify({
+        overall_summary: "B",
+        image_descriptions: [{ from_file: "202", to_file: "203", description: "图 B" }],
+      }),
+    };
+    expect(buildTextFirstMerged(prev, cur).structured.image_descriptions).toEqual([
+      { from_file: "101", to_file: "101", description: "图 A" },
+      { from_file: "202", to_file: "203", description: "图 B" },
+    ]);
+  });
+
   it("一边完全为空时不产生多余分隔线", () => {
     const r = buildTextFirstMerged({ outputText: null, structuredJson: null }, { outputText: "B", structuredJson: null });
     expect(r.outputText).toBe("B");
+  });
+});
+
+describe("逐图描述", () => {
+  it("合并继承原描述并去掉完全重复项", () => {
+    const same = { from_file: "10", to_file: "11", description: "连续画面" };
+    const got = inheritedImageDescriptions(
+      JSON.stringify({ image_descriptions: [same] }),
+      JSON.stringify({ image_descriptions: [same, { from_file: "12", to_file: "12", description: "下一张" }] }),
+    );
+    expect(got).toEqual([same, { from_file: "12", to_file: "12", description: "下一张" }]);
+  });
+
+  it("覆盖校验接受连续范围，并指出遗漏与重复", () => {
+    expect(
+      imageDescriptionCoverageError(
+        {
+          image_descriptions: [
+            { from_file: "#1", to_file: "#2", description: "前两张" },
+            { from_file: "#3", to_file: "#4", description: "后两张" },
+          ],
+        },
+        4,
+      ),
+    ).toBeNull();
+    expect(
+      imageDescriptionCoverageError(
+        { image_descriptions: [{ from_file: "#1", to_file: "#2", description: "只写了前两张" }] },
+        3,
+      ),
+    ).toContain("遗漏 #3");
+    expect(
+      imageDescriptionCoverageError(
+        {
+          image_descriptions: [
+            { from_file: "#1", to_file: "#2", description: "范围一" },
+            { from_file: "#2", to_file: "#3", description: "范围二" },
+          ],
+        },
+        3,
+      ),
+    ).toContain("重复覆盖 #2");
+  });
+
+  it("落库前把图片序号映射成真实帧 id", () => {
+    const input = {
+      overall_summary: "总结",
+      apps: [],
+      categories: [],
+      timeline: [],
+      key_actions: [{ type: "other", app: "A", ref_image: "#2", detail: "操作" }],
+      image_descriptions: [{ from_file: "#1", to_file: "#2", description: "两张图" }],
+    };
+    const got = normalizeSegmentRefs(input, [frame(101, 1), frame(202, 2)]);
+    expect(got.key_actions[0].ref_image).toBe("202");
+    expect(got.image_descriptions[0]).toMatchObject({ from_file: "101", to_file: "202" });
   });
 });
 
@@ -195,6 +276,32 @@ describe("checkLimits", () => {
   it("默认值对齐安卓：跨度 3 小时 / 间隔 1 小时", () => {
     expect(checkLimits(prev, at(181), {})).toContain("整体跨度限制");
     expect(checkLimits(prev, at(66), {})).toContain("时间间隔限制");
+  });
+
+  it("普通事件与合并事件都按原始事件数量计数", () => {
+    const merged = seg({
+      id: 3,
+      startTime: 5 * MIN,
+      endTime: 20 * MIN,
+      merged: true,
+      result: {
+        aiProvider: "test",
+        aiModel: "test",
+        outputText: "合并总结",
+        structuredJson: JSON.stringify({ overall_summary: `合并总结${SEP}原A${SEP}原B${SEP}原C` }),
+        categories: "[]",
+      },
+    });
+    expect(sourceEventCount(prev)).toBe(1);
+    expect(sourceEventCount(merged)).toBe(3);
+    expect(checkLimits(prev, merged, { mergeMaxEvents: 4 })).toBeNull();
+    expect(checkLimits(prev, merged, { mergeMaxEvents: 3 })).toContain("原始事件数量限制：4 个 > 3 个");
+  });
+
+  it("原始事件数量为 0 或负数时不限制", () => {
+    expect(checkLimits(prev, at(5), { mergeMaxEvents: 1 })).toContain("原始事件数量限制");
+    expect(checkLimits(prev, at(5), { mergeMaxEvents: 0 })).toBeNull();
+    expect(checkLimits(prev, at(5), { mergeMaxEvents: -1 })).toBeNull();
   });
 });
 

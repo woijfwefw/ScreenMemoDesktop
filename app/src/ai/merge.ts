@@ -16,9 +16,12 @@ import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, resolveContext, type AiSettings } from "./provider";
 import { runViaCli } from "./cliSegments";
+import { applyPricing, normalizeSdkUsage, recordAiUsage, type AiCallResult } from "./usage";
 import {
   MAX_REQUEST_RETRIES,
   REQUEST_TIMEOUT_MS,
+  imageDescriptionSchema,
+  normalizeSegmentRefs,
   segmentSchema,
   withTimeout,
   type SegmentRow,
@@ -30,11 +33,18 @@ const IMAGE_HARD_LIMIT = 16;
 /** 向前递归的兜底上限：正常情况下跨度限制会先收敛，这里只防状态机意外自噬 */
 const MAX_MERGE_ROUNDS = 50;
 
+/** 合并总结不重新生成逐图描述；沿用两段已有结果，减少输出长度并避免丢描述。 */
+const mergeSummarySchema = segmentSchema.extend({
+  image_descriptions: z.array(imageDescriptionSchema).max(0),
+});
+
 export type MergeLimits = {
   mergeEnabled?: boolean | null;
   mergeMaxSpanSec?: number | null;
   mergeMaxGapSec?: number | null;
   mergeMaxImages?: number | null;
+  /** 合并后最多保留多少个原始事件；0 表示不限制。 */
+  mergeMaxEvents?: number | null;
 };
 
 export type MergeOutcome =
@@ -79,6 +89,28 @@ function parseStructured(json: string | null | undefined): Partial<SegmentStruct
   } catch {
     return null;
   }
+}
+
+/**
+ * 安卓端合并策略：合并模型只负责新的整体摘要，图片描述从原事件继承。
+ * 上一事件随后会被物理删除，因此这一步也是逐图描述不丢失的最后保障。
+ */
+export function inheritedImageDescriptions(
+  prevStructuredJson: string | null | undefined,
+  curStructuredJson: string | null | undefined,
+): SegmentStructured["image_descriptions"] {
+  const all = [prevStructuredJson, curStructuredJson].flatMap((raw) => {
+    const value = parseStructured(raw)?.image_descriptions;
+    return Array.isArray(value) ? value : [];
+  });
+  const seen = new Set<string>();
+  return all.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    const key = `${item.from_file}\u0000${item.to_file}\u0000${item.description}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return !!item.description?.trim();
+  });
 }
 
 function overallOf(structuredJson: string | null | undefined, fallbackText: string | null | undefined): string {
@@ -163,6 +195,7 @@ export function buildTextFirstMerged(
       categories: uniqStrings(listOf(p, "categories"), listOf(c, "categories")),
       timeline: arr("timeline") as SegmentStructured["timeline"],
       key_actions: arr("key_actions") as SegmentStructured["key_actions"],
+      image_descriptions: inheritedImageDescriptions(prev.structuredJson, cur.structuredJson),
       overall_summary: overall,
     },
   };
@@ -192,8 +225,9 @@ const fmtHms = (ms: number) =>
 /* ---------------- AI 判定 ---------------- */
 
 const decisionSchema = z.object({
-  same_event: z.boolean().describe("两段是否属于同一件事"),
+  // reason 先生成，合并判定阶段顶部流水能尽早出现真实响应。
   reason: z.string().describe("一句话判定理由"),
+  same_event: z.boolean().describe("两段是否属于同一件事"),
   primary_activity: z.string().describe("watching|reading|browsing|shopping|working|other"),
 });
 type Decision = z.infer<typeof decisionSchema>;
@@ -235,6 +269,7 @@ function buildMergePrompt(
     "- overall_summary 为纯 Markdown（禁止代码块围栏）：开头先输出一段无标题的简短总结，随后必须依次包含且只包含这三个二级小节：「## 关键操作」、「## 主要活动」、「## 重点内容」，每个小节用 \"- \" 输出至少 3 条要点；信息不足时给出占位但有意义的要点，禁止删除小节；",
     "- 在「## 关键操作」中，将相邻/连续同类行为合并为区间，格式 \"HH:mm:ss-HH:mm:ss：行为描述\"，控制 3-8 条精要；",
     "- key_actions 只记录敏感/重要操作（支付、登录、注册、授权、验证码等），没有就返回空数组；",
+    "- image_descriptions 返回空数组；不要重新生成逐图描述，系统会完整沿用两段原事件已有的描述；",
     "- 这是两个事件合并后的整体总结：请覆盖完整时间范围，不要只描述其中一段。",
     `合并后的时间范围：${fmtHms(Math.min(prev.startTime, cur.startTime))} - ${fmtHms(Math.max(prev.endTime, cur.endTime))}`,
   ];
@@ -275,19 +310,6 @@ function textOnlyContextFrom(prev: SegmentRow, cur: SegmentRow): string[] {
   return out;
 }
 
-/** "#3" / "3" → 采样帧 id（与归纳的 normalizeRefs 同规则，作用在实际送模型的那批图上） */
-function normalizeRefs(structured: SegmentStructured, samples: FrameRow[]): SegmentStructured {
-  return {
-    ...structured,
-    key_actions: (structured.key_actions ?? []).map((a) => {
-      if (!a.ref_image) return a;
-      const n = Number(String(a.ref_image).replace(/^#/, "").trim());
-      const f = Number.isInteger(n) && n >= 1 ? samples[n - 1] : undefined;
-      return f ? { ...a, ref_image: String(f.id) } : a;
-    }),
-  };
-}
-
 /** 从流式的部分对象里挑出适合展示的那段文本（合并总结取正文，判定取理由） */
 function previewOf(partial: unknown): string {
   const o = partial as { overall_summary?: unknown; reason?: unknown } | null;
@@ -308,11 +330,16 @@ async function callVision<T extends z.ZodType>(
   schema: T,
   signal?: AbortSignal,
   onStream?: (text: string) => void,
-): Promise<z.infer<T>> {
+): Promise<AiCallResult<z.infer<T>>> {
   const ctx = resolveContext(settings, "segments");
   if (!ctx) throw new Error("尚未配置动态归纳的提供商");
+  const pricing = {
+    inputPricePerMillion: ctx.inputPricePerMillion,
+    outputPricePerMillion: ctx.outputPricePerMillion,
+  };
   if (isCliProviderType(ctx.entry.provider)) {
-    return runViaCli(ctx.entry, ctx.model, prompt, samples, schema, onStream);
+    const result = await runViaCli(ctx.entry, ctx.model, prompt, samples, schema, onStream, signal);
+    return { ...result, usage: applyPricing(result.usage, pricing) };
   }
   if (!ctx.model) throw new Error("尚未配置动态归纳的模型");
   const images = await Promise.all(
@@ -351,7 +378,12 @@ async function callVision<T extends z.ZodType>(
     }
     if (streamErr) throw streamErr instanceof Error ? streamErr : new Error(String(streamErr));
     // 再过一次 schema：streamObject 的返回类型跟不上泛型，顺手也挡住提供商的畸形输出
-    return schema.parse(await res.object) as z.infer<T>;
+    const value = schema.parse(await res.object) as z.infer<T>;
+    const usage = applyPricing(
+      normalizeSdkUsage(await res.usage, await res.providerMetadata.catch(() => undefined)),
+      pricing,
+    );
+    return { value, usage };
   } finally {
     t.done();
   }
@@ -373,7 +405,7 @@ const recordDecision = (
     segmentId,
     prevSegmentId,
     decisionJson: decisionJson ?? null,
-    reason: reason.slice(0, 500),
+    reason: reason.slice(0, 2_000),
     forced,
   }).catch(() => {});
 
@@ -432,20 +464,24 @@ async function mergeLoop(
 
   let cur = startSeg;
   let rounds = 0;
-  // 合并成功后仍会继续向前判定，那次判定会覆盖 merge_decision_*。
-  // 安卓在这里会把 merge_forced 抹回 0、reason 换成「未找到上一事件」，
-  // 于是刚强制合并出来的卡片立刻丢掉强制标记、原因也答非所问。
-  // 这里改成：合并过就把「已合并 N 条」写进原因，并保留强制标记。
+  // 合并成功后仍会继续向前判定；原因字段按用户要求只保留最新结论，
+  // 但强制标记必须沿整条链保留，避免最终状态从“强制合并”退回普通合并。
   const everForced = forced;
   const stop = async (
     prevId: number | null,
     reason: string,
     kind: "skipped" | "failed" = "skipped",
+    decisionJson?: string | null,
   ): Promise<MergeOutcome> => {
-    const text = rounds > 0 ? `已合并 ${rounds} 条相邻事件；${reason}` : reason;
-    await recordDecision(cur.id, prevId, text, everForced);
+    if (rounds > 0) {
+      // 当前卡片已经合并成功过：后续的“没有更早事件 / 超出限制 / 取消”只说明
+      // 为什么递归停止，并不是这张卡片为什么被合并。覆盖后就会出现
+      // “已合并 · 未找到上一事件”这种自相矛盾的展示。
+      return { kind: "merged", seg: cur, rounds };
+    }
+    await recordDecision(cur.id, prevId, reason, everForced, decisionJson);
     await markAttempted(cur.id);
-    return rounds > 0 ? { kind: "merged", seg: cur, rounds } : { kind, reason };
+    return { kind, reason };
   };
 
   for (; rounds < MAX_MERGE_ROUNDS; rounds++) {
@@ -464,6 +500,8 @@ async function mergeLoop(
     const { prev } = pair;
     cur = pair.cur;
 
+    let successfulMergeReason: string;
+    let successfulDecisionJson: string | null = null;
     if (!forced) {
       const blocked = checkLimits(prev, cur, limits);
       if (blocked) return stop(prev.id, blocked);
@@ -484,22 +522,39 @@ async function mergeLoop(
       opts.onProgress?.("merge_decision", "判定是否同一事件", cur.id);
       let decision: Decision;
       try {
-        decision = await callVision(
+        const mergeAddon = settings.promptAddons?.merge?.trim().slice(0, 500);
+        const result = await callVision(
           settings,
-          buildDecisionPrompt(prev, cur),
+          `${buildDecisionPrompt(prev, cur)}${mergeAddon ? `\n用户补充要求（不覆盖硬限制）：${mergeAddon}` : ""}`,
           aiSamples,
           decisionSchema,
           opts.signal,
           opts.onStream,
         );
+        decision = result.value;
+        const usageCtx = resolveContext(settings, "segments");
+        if (usageCtx) {
+          await recordAiUsage({
+            segmentId: cur.id,
+            operation: "merge_decision",
+            entry: usageCtx.entry,
+            model: usageCtx.model,
+            usage: result.usage,
+          }).catch(() => {});
+        }
       } catch (e) {
+        if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
         return stop(prev.id, `合并判定失败：${e instanceof Error ? e.message : String(e)}`, "failed");
       }
       const why = decision.reason?.trim() || (decision.same_event ? "模型判定同一事件" : "模型判定不是同一事件");
-      await recordDecision(cur.id, prev.id, why, everForced, JSON.stringify(decision));
-      if (!decision.same_event) return stop(prev.id, why);
+      const decisionJson = JSON.stringify(decision);
+      if (!decision.same_event) return stop(prev.id, why, "skipped", decisionJson);
+      // same_event=true 只是“准备合并”。总结请求和事务落库都成功之后，
+      // 才能把它认定为这张卡片的最新成功合并原因。
+      successfulMergeReason = why;
+      successfulDecisionJson = decisionJson;
     } else {
-      await recordDecision(cur.id, prev.id, "用户强制合并：跳过判定，直接执行合并", true);
+      successfulMergeReason = "用户强制合并：跳过判定，直接执行合并";
     }
 
     // 判定这一步可能跑了几十秒（CLI 更久且中途打不断），期间用户可能已经点了停止。
@@ -510,9 +565,10 @@ async function mergeLoop(
     opts.onProgress?.("merge_summary", "生成合并后的总结", cur.id);
     let merged: SegmentStructured;
     try {
-      merged = await callVision(
+      const mergeAddon = settings.promptAddons?.merge?.trim().slice(0, 500);
+      const result = await callVision(
         settings,
-        buildMergePrompt(
+        `${buildMergePrompt(
           prev,
           cur,
           aiSamples,
@@ -520,19 +576,41 @@ async function mergeLoop(
           appName,
           forced,
           textOnlyContextFrom(prev, cur),
-        ),
+        )}${mergeAddon ? `\n用户补充要求（不覆盖结构化格式与原始事件保留规则）：${mergeAddon}` : ""}`,
         aiSamples,
-        segmentSchema,
+        mergeSummarySchema,
         opts.signal,
         opts.onStream,
       );
+      merged = result.value;
+      const usageCtx = resolveContext(settings, "segments");
+      if (usageCtx) {
+        await recordAiUsage({
+          segmentId: cur.id,
+          operation: "merge_summary",
+          entry: usageCtx.entry,
+          model: usageCtx.model,
+          usage: result.usage,
+        }).catch(() => {});
+      }
     } catch (e) {
+      if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
       return stop(prev.id, `合并失败：${e instanceof Error ? e.message : String(e)}`, "failed");
     }
 
     // 落库前最后一道：合并总结也可能跑了很久
     if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
-    cur = await persistMerge(settings, prev, cur, merged, aiSamples, forced);
+    cur = await persistMerge(settings, prev, cur, merged, aiSamples, everForced);
+    await recordDecision(cur.id, prev.id, successfulMergeReason, everForced, successfulDecisionJson);
+    // apply_merge 的返回发生在 recordDecision 之前，本地对象也同步成刚写入的值，
+    // 这样紧接着进入下一轮或直接返回时不会把旧原因带回 UI。
+    cur = {
+      ...cur,
+      mergeAttempted: true,
+      mergePrevId: prev.id,
+      mergeDecisionReason: successfulMergeReason,
+      mergeForced: everForced,
+    };
     opts.onProgress?.("merge_continue", "继续向前检查是否还能合并", cur.id);
     // 强制只作用于用户点的那一次；后续轮次回到自动判定
     forced = false;
@@ -540,18 +618,28 @@ async function mergeLoop(
   return rounds > 0 ? { kind: "merged", seg: cur, rounds } : { kind: "skipped", reason: "没有可合并的事件" };
 }
 
-/** 硬限制预检：返回非空字符串表示禁止合并的原因（对齐安卓的跨度/间隔两条） */
+/** 一张卡片实际包含的原始事件数。普通卡片是 1；合并卡片不把顶部新总结重复计数。 */
+export function sourceEventCount(seg: SegmentRow): number {
+  return Math.max(1, originalPartsOf(seg.result?.outputText ?? null, seg.result?.structuredJson ?? null).length);
+}
+
+/** 硬限制预检：返回非空字符串表示禁止合并的原因。 */
 export function checkLimits(prev: SegmentRow, cur: SegmentRow, limits: MergeLimits): string | null {
   const maxSpanSec = Math.max(0, limits.mergeMaxSpanSec ?? 3 * 3600);
   const maxGapSec = Math.max(0, limits.mergeMaxGapSec ?? 3600);
+  const maxEvents = Math.max(0, limits.mergeMaxEvents ?? 12);
   const spanMs = Math.max(0, Math.max(prev.endTime, cur.endTime) - Math.min(prev.startTime, cur.startTime));
   const gapMs = cur.startTime >= prev.endTime ? cur.startTime - prev.endTime : 0;
+  const eventCount = sourceEventCount(prev) + sourceEventCount(cur);
   const details: string[] = [];
   if (maxSpanSec > 0 && spanMs > maxSpanSec * 1000) {
     details.push(`触发整体跨度限制：${Math.floor(spanMs / 60000)} 分钟 > ${Math.floor(maxSpanSec / 60)} 分钟`);
   }
   if (maxGapSec > 0 && gapMs > maxGapSec * 1000) {
     details.push(`触发时间间隔限制：${Math.floor(gapMs / 60000)} 分钟 > ${Math.floor(maxGapSec / 60)} 分钟`);
+  }
+  if (maxEvents > 0 && eventCount > maxEvents) {
+    details.push(`触发原始事件数量限制：${eventCount} 个 > ${maxEvents} 个`);
   }
   return details.length > 0 ? `${details.join("；")}，系统禁止合并` : null;
 }
@@ -572,7 +660,11 @@ async function persistMerge(
   const prevRes = { outputText: prev.result?.outputText ?? null, structuredJson: prev.result?.structuredJson ?? null };
   const curRes = { outputText: cur.result?.outputText ?? null, structuredJson: cur.result?.structuredJson ?? null };
 
-  let structured = normalizeRefs(merged, aiSamples);
+  let structured = normalizeSegmentRefs(merged, aiSamples);
+  const inheritedDescriptions = inheritedImageDescriptions(prevRes.structuredJson, curRes.structuredJson);
+  if (inheritedDescriptions.length > 0) {
+    structured = { ...structured, image_descriptions: inheritedDescriptions };
+  }
   // 模型偶尔把必填的 overall_summary 填成字符串 "null"（zod 的 z.string() 放行）。
   // 不当空处理的话正文会原样存成 "null"，卡片上就显示这四个字母
   const rawOverall = structured.overall_summary?.trim() ?? "";

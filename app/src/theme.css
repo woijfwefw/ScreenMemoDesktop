@@ -1,106 +1,297 @@
 /*
- * ScreenMemo 桌面端设计 token
- * 配色：与 ScreenMemo Android 端一致的 Claude 系（lib/core/theme/app_theme.dart 逐值对齐）
- *  - 主色 珊瑚橙 #D97757，奶油底 #FAF9F5，墨色 #141413
- * 使用原则（见 docs/设计规范.md）：
- *  - 截图网格区用最深底色（暗色 #0E0E0D），让截图自己发光；
- *  - 强调色使用面积 < 5%：选中框、播放头、录制指示、检索命中；
- *  - 标题可用衬线字体（--font-display）呼应 Claude 质感。
+ * ScreenMemo 桌面端设计 token ——「原生档案馆」
+ * 品牌锚点不变：珊瑚橙 #D97757 / 奶油 #FAF9F5 / 墨色 #141413
+ *
+ * 主题实现：primitive 翻转（--ink / --paper）+ semantic 单次派生，
+ * 只有两个主题块需要成对维护，其余全部自动成立。
+ * 不用 light-dark()：它要 Safari 17.5+（macOS 14.5+），而 tauri.conf.json
+ * 没有 minimumSystemVersion（v2 默认 10.13），项目也没有 PostCSS 可降级
+ * （vite 只有 esbuild），一旦跑在 macOS 13 上整份配色会静默落空。
+ *
+ * 珊瑚橙有两种身份，不能混用：
+ *   --accent-fill  只做指示（圆点/进度条/光标/开关轨），不承载文字
+ *   --accent-solid 承载文字的实心（主按钮/侧栏选中/菜单高亮/日历选中）
+ *   --accent       当文字或描边用（亮色 #B4552F = 4.65:1）
+ * 白字压 #D97757 只有 3.12:1，不过 WCAG AA —— 这是拆成三个 token 的原因。
  */
 
+/* ---------- A · 与主题无关的尺度 ---------- */
 :root {
-  /* 标题字体：MiSans（小米，免费商用，需显著声明），Demibold 做大标题 */
-  --font-display: "MiSans", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  /* 字体 */
+  --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+               "Microsoft YaHei", sans-serif;
+  --font-display: "MiSans", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 
-  /* -- 语义层：亮色（Android light palette） -- */
-  --bg-page: #FAF9F5;        /* background */
-  --bg-canvas: #F0EFEA;      /* 截图网格区（input/popover 级） */
-  --bg-surface: #F0EFEA;     /* 卡片/面板（popover） */
-  --bg-raised: #E8E6DC;      /* 悬停/输入框（card/muted） */
-  --text-primary: #141413;   /* foreground */
-  --text-secondary: #828179; /* mutedForeground */
-  --text-muted: #B0AFA6;
-  --border: #E3DED2;         /* outlineVariant */
-  --border-strong: #D8D4C9;  /* border */
-  --accent: #D97757;         /* primary */
-  --accent-fill: #D97757;
-  --accent-soft: #F2E0D7;    /* lightPrimaryContainer */
-  --on-accent: #FFFFFF;
-  --accent-text-on-soft: #5D372D;
-  --info: #6A9BCC;           /* secondary */
-  --success: #788C5D;
-  --danger: #D32F2F;
+  /* 字号 9 档 · 全整数（原先 22 个值、含 6 个半像素档，全部并入这里） */
+  --fs-1: 10px;  /* 角标、图表轴 */
+  --fs-2: 11px;  /* 计数、模型名、刻度 —— 仅数字与拉丁 */
+  --fs-3: 12px;  /* 卡片 meta、pill、次级说明（中文小字下限） */
+  --fs-4: 13px;  /* UI 默认：正文、列表项、按钮、菜单 */
+  --fs-5: 15px;  /* AI 长文正文、查看层主标题 */
+  --fs-6: 17px;  /* 模态标题 */
+  --fs-7: 22px;  /* 页面标题 */
+  --fs-8: 28px;  /* 大数字 */
+  --fs-9: 34px;  /* 仅引导页 display */
+
+  /* 行高 4 档 · 不与字号一一绑定（中文方块字吃不下 SF 的紧行高） */
+  --lh-tight: 1.2;   /* 单行控件、数字、按钮、菜单项 */
+  --lh-ui: 1.45;     /* 会换行的 UI 文本、卡片 meta */
+  --lh-text: 1.65;   /* 说明段落 */
+  --lh-read: 1.8;    /* AI 长文阅读区 */
+
+  /* 字距 3 档 · 中文界面不套 SF 的 trak 曲线 */
+  --tr-tight: -0.01em;  /* 仅 ≥22px 标题 */
+  --tr-0: 0;
+  --tr-wide: 0.04em;    /* 仅全大写拉丁缩写：GPT / OCR / MCP */
+
+  /* 字重 · 上限 600（MiSans 只装了 Regular 与 Demibold，500 会触发合成） */
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+
+  /* 间距 4px 栅格 · --sp-h 是唯一半格，只用于图标光学微调 */
+  --sp-h: 2px;  --sp-1: 4px;  --sp-2: 8px;  --sp-3: 12px; --sp-4: 16px;
+  --sp-5: 20px; --sp-6: 24px; --sp-8: 32px; --sp-10: 40px; --sp-12: 48px;
+
+  /* 圆角 5 档 + 胶囊 */
+  --r-1: 4px;   /* 应用图标底板、tag、进度条 */
+  --r-2: 6px;   /* 侧栏行、菜单项、pill、搜索槽、日历格 */
+  --r-3: 8px;   /* 按钮、输入框、卡内浮标 */
+  --r-4: 12px;  /* 卡片、弹层、设置卡 */
+  --r-5: 16px;  /* 查看层、模态 */
+  --r-full: 999px;
+
+  /* 高度 · 控件 4 档 + 行 2 档（"控件高"与"行高"分开，别再拿间距当高度） */
+  --ctl-sm: 24px; --ctl-md: 28px; --ctl-lg: 32px; --ctl-xl: 36px;
+  --row-md: 40px; --row-lg: 48px;
+  --icon-sm: 14px; --icon-md: 16px; --icon-lg: 20px;
+  --icon-stroke: 1.6;
+  /* 原生固定尺寸豁免（不进栅格，照抄 AppKit）：开关 38×22 / 旋钮 18 ·
+     复选框 14 · 交通灯 12 */
+
+  /* 外壳几何 */
+  --titlebar-h: 52px;
+  --traffic-inset: 12px;   /* 非 macOS 默认；macOS 由 data-platform 覆写 */
+  --sidebar-w: 176px;
+  --hairline-w: 1px;
+
+  /* 焦点 · 动效 · 层级 */
+  --ring-w: 1px;
+  --ring-offset: 1px;
+  --ease: cubic-bezier(.25,.46,.45,.94);
+  --ease-emphasis: cubic-bezier(.32,.72,0,1);
+  --dur-0: 0ms;   /* 实色高亮进入：瞬时 */
+  --dur-1: 100ms; /* hover / press */
+  --dur-2: 160ms; /* 状态切换、弹层出场 */
+  --dur-3: 220ms; /* 弹层入场、查看层 */
+  --dur-4: 300ms; /* 抽屉 */
+  /* 顶栏必须高于内容区吸顶标题；弹层再高于顶栏。 */
+  --z-sticky: 100; --z-header: 200; --z-popover: 600;
+  --z-overlay: 700; --z-dialog: 800; --z-tooltip: 1000;
 }
+/* macOS：20 左内缩 + 52 按钮组宽(12×3 + 8×2) + 12 余量 = 84 */
+:root[data-platform="macos"] { --traffic-inset: 84px; }
+@media (min-resolution: 192dpi) { :root { --hairline-w: 0.5px; } }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg-page: #141413;        /* darkBackground */
-    --bg-canvas: #0E0E0D;      /* darkSurfaceContainerLowest，近黑画布 */
-    --bg-surface: #1F1E1B;     /* darkPopover/darkInput */
-    --bg-raised: #2A2926;      /* darkCard/darkMuted */
-    --text-primary: #FAF9F5;   /* darkForeground */
-    --text-secondary: #D8D1C4; /* darkMutedForeground */
-    --text-muted: #82807A;
-    --border: #3D3D3A;         /* darkBorder */
-    --border-strong: #4A4844;  /* darkOutlineVariant */
-    --accent: #D97757;
-    --accent-fill: #D97757;
-    --accent-soft: #5D372D;    /* darkPrimaryContainer */
-    --on-accent: #FFFFFF;
-    --accent-text-on-soft: #F2C4B0;
-    --info: #86ADD3;           /* darkSecondary */
-    --success: #788C5D;
-    --danger: #D32F2F;
-  }
-}
-
-/* 手动主题覆盖（设置页切换时挂到 <html data-theme="..."> 上） */
+/* ---------- B · 主题 primitive（全站唯一需要成对维护的部分） ---------- */
+:root,
 :root[data-theme="light"] {
-  --bg-page: #FAF9F5;
-  --bg-canvas: #F0EFEA;
-  --bg-surface: #F0EFEA;
-  --bg-raised: #E8E6DC;
-  --text-primary: #141413;
-  --text-secondary: #828179;
-  --text-muted: #B0AFA6;
-  --border: #E3DED2;
-  --border-strong: #D8D4C9;
-  --accent: #D97757;
-  --accent-fill: #D97757;
-  --accent-soft: #F2E0D7;
+  color-scheme: light;
+  --ink: 20 20 19;        /* 前景墨，随主题翻转 */
+  --paper: 250 249 245;   /* 背景纸，随主题翻转 */
+  /* 文字 alpha 按实测对比度反解，不是对称的整数 */
+  --a-primary: .92;   /* 14.3:1 on window */
+  --a-secondary: .70; /*  6.9:1 on surface */
+  /* .60 而不是规格里的 .58：那个数是按窗口底 #FAF9F5 算的，
+     但 --text-muted 最常落在更深的画布 #EFECE3 上，.58 在那儿只有 4.27。
+     .60 = 画布 4.55 / 卡片 4.81 / 窗口 4.73，三张面都过 AA。 */
+  --a-muted: .60;
+  --a-faint: .37;     /* ≈2.4:1，仅装饰与禁用，禁止承载信息 */
+  --a-hover: .055; --a-active: .10; --a-line: .075; --a-line-strong: .14;
+  --bg-window:  #FAF9F5;
+  --bg-sidebar: #FAF9F5;
+  --bg-canvas:  #EFECE3;  /* 档案画布：比窗口深，让卡片浮起来 */
+  --bg-surface: #FAF9F5;  /* 卡片 / 弹层 / 模态：统一奶油纸色，不再使用突兀纯白 */
+  --bg-raised:  #E7E3D8;  /* 缩略图占位、内嵌槽、代码块 */
+  --accent:        #B4552F;       /* 当文字/描边：4.65:1 */
+  --accent-solid:  #BD5530;       /* 承载白字的实心：4.66:1 */
+  --accent-solid-hover: #AC4C2A;  /* 5.50:1 */
+  --accent-solid-press: #99411F;  /* 6.70:1 */
   --on-accent: #FFFFFF;
-  --accent-text-on-soft: #5D372D;
-  --info: #6A9BCC;
-  --success: #788C5D;
-  --danger: #D32F2F;
+  --accent-soft-a: .13; --accent-soft-strong-a: .22;
+  --accent-on-soft: #7C3419;      /* 在 soft 上 7.8:1 */
+  --danger: #BC2E22; --danger-solid: #C3392C; --on-danger: #FFFFFF;
+  --success: #5A7040; --info: #40719E; --warn: #83651C;  /* 均 ≥4.5:1 */
+  --chart-2: #2F7D75; --chart-3: #5F5B9C; --chart-4: #63804A;
+  --shadow-rgb: 20 20 19; --sh-a1: .05; --sh-a2: .07; --sh-a3: .10;
+  --scrim: rgb(20 20 19 / .34);
 }
 :root[data-theme="dark"] {
-  --bg-page: #141413;
-  --bg-canvas: #0E0E0D;
-  --bg-surface: #1F1E1B;
-  --bg-raised: #2A2926;
-  --text-primary: #FAF9F5;
-  --text-secondary: #D8D1C4;
-  --text-muted: #82807A;
-  --border: #3D3D3A;
-  --border-strong: #4A4844;
-  --accent: #D97757;
-  --accent-fill: #D97757;
-  --accent-soft: #5D372D;
-  --on-accent: #FFFFFF;
-  --accent-text-on-soft: #F2C4B0;
-  --info: #86ADD3;
-  --success: #788C5D;
-  --danger: #D32F2F;
+  color-scheme: dark;
+  --ink: 250 249 245;
+  --paper: 20 20 19;
+  --a-primary: .94;   /* ≈14.7:1 */
+  --a-secondary: .62; /* ≈7.0:1  */
+  --a-muted: .47;     /* ≈4.6:1  */
+  --a-faint: .27;     /* ≈2.4:1  */
+  --a-hover: .07; --a-active: .12; --a-line: .08; --a-line-strong: .16;
+  --bg-window:  #141413;
+  --bg-sidebar: #141413;
+  --bg-canvas:  #0A0A09;  /* 近黑画布，让截图自己发光 */
+  --bg-surface: #1C1B19;
+  --bg-raised:  #262523;
+  --accent:        #EC9270;  /* 7.82:1 */
+  --accent-solid:  #D97757;  /* 暗色沿用品牌原色，改配深字 */
+  --accent-solid-hover: #E4886B;
+  --accent-solid-press: #C4633F;
+  --on-accent: #1F0C05;      /* 深字压亮橙：6.05:1 */
+  --accent-soft-a: .20; --accent-soft-strong-a: .30;
+  --accent-on-soft: #F4C3A9;  /* 8.2:1 */
+  --danger: #F08076; --danger-solid: #C0392B; --on-danger: #FFFFFF;
+  --success: #A3BC80; --info: #8FB9DE; --warn: #DCBB63;
+  --chart-2: #6FBDB4; --chart-3: #A19DDD; --chart-4: #9DBF7E;
+  --shadow-rgb: 0 0 0; --sh-a1: .20; --sh-a2: .28; --sh-a3: .36;
+  --scrim: rgb(0 0 0 / .55);
+}
+/* 兜底：首帧内联脚本没跑起来时，至少别在暗色系统上闪白 */
+@media (prefers-color-scheme: dark) { :root:not([data-theme]) { color-scheme: dark; } }
+
+/* ---------- C · semantic 派生（写一次，两个主题自动成立） ---------- */
+:root {
+  --text-primary:   rgb(var(--ink) / var(--a-primary));
+  --text-secondary: rgb(var(--ink) / var(--a-secondary));
+  --text-muted:     rgb(var(--ink) / var(--a-muted));
+  --text-faint:     rgb(var(--ink) / var(--a-faint));
+
+  --bg-hover:  rgb(var(--ink) / var(--a-hover));
+  --bg-active: rgb(var(--ink) / var(--a-active));
+  --bg-field:  rgb(var(--ink) / .05);
+  --bg-selected-blur: rgb(var(--ink) / .12);  /* 窗口失焦时的选中态 */
+  --bg-page: var(--bg-window);                /* 兼容旧引用 */
+
+  --border:         rgb(var(--ink) / var(--a-line));
+  --border-strong:  rgb(var(--ink) / var(--a-line-strong));
+  --border-control: rgb(var(--ink) / .32);    /* 输入框边界，需 ≥3:1 时用 */
+  --separator:      rgb(var(--ink) / .098);
+  --hairline:        0 0 0 var(--hairline-w) var(--border);
+  --hairline-strong: 0 0 0 var(--hairline-w) var(--border-strong);
+
+  --accent-fill: #D97757;   /* 只做指示，不承载文字 */
+  --accent-soft:        rgb(217 119 87 / var(--accent-soft-a));
+  --accent-soft-strong: rgb(217 119 87 / var(--accent-soft-strong-a));
+  --accent-text-on-soft: var(--accent-on-soft);   /* 兼容旧名 */
+  --chart-1: var(--accent-fill);
+
+  --ring: var(--accent);        /* 不透明，对底 ≥4.6:1，满足 WCAG 1.4.11 */
+  --ring-danger: var(--danger);
+
+  /* OCR 命中框：黄色专用，语义与珊瑚橙不同，绝不能混 */
+  --hit-fill: #FFD400;
+  --hit-tint: rgb(255 212 0 / .18);
+  --hit-stroke: rgb(0 0 0 / .55);
+
+  --shadow-1: 0 0 0 0 transparent;
+  --shadow-2: 0 2px 6px -4px rgb(var(--shadow-rgb) / var(--sh-a1));
+  --shadow-3: 0 6px 18px -12px rgb(var(--shadow-rgb) / var(--sh-a2));
+  --shadow-4: 0 12px 28px -18px rgb(var(--shadow-rgb) / var(--sh-a3));
+  --shadow-inset-press: inset 0 1px 1px rgb(var(--shadow-rgb) / var(--sh-a1));
+  --hilite-top: inset 0 1px 0 rgb(255 255 255 / .12); /* 仅实心 accent/danger 用 */
 }
 
+/* ---------- D · 基线 ---------- */
 * { box-sizing: border-box; }
+html, body { height: 100%; }
 
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-    "Microsoft YaHei", sans-serif;
-  background: var(--bg-page);
+  font-family: var(--font-body);
+  font-size: var(--fs-4);
+  line-height: var(--lh-ui);
+  letter-spacing: var(--tr-0);
+  font-weight: var(--fw-regular);
+  background: var(--bg-window);
   color: var(--text-primary);
   -webkit-font-smoothing: antialiased;
+  /* 只用高层属性。不要写 font-feature-settings —— 低层设置会赢，
+     子元素的 font-variant-numeric: normal 就关不掉了。 */
+  font-variant-numeric: tabular-nums;
+  overscroll-behavior: none;
+}
+/* 需要 09:41:23 冒号居中时按元素 opt-in */
+.tnum-time { font-feature-settings: "tnum" 1, "ss03" 1; }
+/* 多行正文关掉等宽数字并放松行高 */
+p, li, .ai-md, .st-row-desc, .st-note, .ph-desc, .dy-modal-desc {
+  font-variant-numeric: normal;
+  line-height: var(--lh-text);
+}
+
+/* chrome 区不可选中；OCR 文本与 AI 回答必须可选，所以不在这条名单里 */
+.shell-header, .nav-side, .hm-menu, .cs-menu, .hm-card-meta, .hm-datehead {
+  user-select: none;
+  -webkit-user-select: none;
+}
+::selection { background: rgb(217 119 87 / .28); color: var(--text-primary); }
+input, textarea { caret-color: var(--accent-fill); }
+
+/* 键盘操作焦点：按钮和链接保留可见焦点环。 */
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+[tabindex]:not(input):not(textarea):not(select):focus-visible {
+  outline: var(--ring-w) solid var(--ring);
+  outline-offset: var(--ring-offset);
+}
+
+/* 表单控件聚焦时只改变自身边框，不再绘制第二层外轮廓。 */
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--accent);
+}
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+}
+[aria-invalid="true"]:focus { border-color: var(--danger); }
+
+/* 滚动条：默认不动系统 overlay 滚动条（自绘会变成常驻占位，
+   还会让主网格宽度少 12px、auto-fill 掉一列）。只给需要的容器加 .scroll-slim */
+.scroll-slim { scrollbar-width: thin; scrollbar-color: rgb(var(--ink) / .22) transparent; }
+.scroll-slim::-webkit-scrollbar { width: 12px; height: 12px; }
+.scroll-slim::-webkit-scrollbar-track { background: transparent; }
+.scroll-slim::-webkit-scrollbar-thumb {
+  background-color: rgb(var(--ink) / .20);
+  border-radius: var(--r-full);
+  background-clip: content-box;
+  border: 3px solid transparent;   /* 12px 轨道 → 6px 视觉 */
+}
+.scroll-slim::-webkit-scrollbar-thumb:hover  { background-color: rgb(var(--ink) / .32); }
+.scroll-slim::-webkit-scrollbar-thumb:active { background-color: rgb(var(--ink) / .45); }
+
+/* 无障碍降级 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    transition-duration: .01ms !important;
+  }
+}
+@media (prefers-contrast: more) {
+  :root { --a-line: .28; --a-line-strong: .45; --a-muted: .70; --a-faint: .50; }
+}
+@media (forced-colors: active) {
+  /* Windows 高对比：alpha 线全部消失，退回系统色 */
+  .hm-card, .st-card, .hm-menu, .cs-menu, .dy-modal {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+  button:focus-visible, [tabindex]:focus-visible { outline: 2px solid Highlight; }
+}
+:root[data-reduce-transparency] .hm-menu,
+:root[data-reduce-transparency] .cs-menu,
+:root[data-reduce-transparency] .ai-context-popover {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--bg-surface);
 }

@@ -1,0 +1,976 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScreenMemo 界面精致化 · 风格提案</title>
+</head>
+<body>
+<style>
+/* ============================================================
+   提案页外壳 —— 冷灰工作台。暖色的界面样张像标本一样摆在上面，
+   两套色温刻意不混，避免样张融进页面背景里看不出边界。
+   ============================================================ */
+:root {
+  --ink:       #14161a;
+  --paper:     #f4f4f6;
+  --panel:     #ffffff;
+  --rule:      #e3e3e7;
+  --rule-soft: #ededf0;
+  --muted:     #6b6e76;
+  --faint:     #9a9da4;
+  --brand:     #d97757;
+
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+          "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink:#e9ebef; --paper:#0d0f12; --panel:#15181c; --rule:#272b31;
+    --rule-soft:#1d2025; --muted:#8e939c; --faint:#5f636b; --brand:#e2895f;
+  }
+}
+:root[data-theme="dark"] {
+  --ink:#e9ebef; --paper:#0d0f12; --panel:#15181c; --rule:#272b31;
+  --rule-soft:#1d2025; --muted:#8e939c; --faint:#5f636b; --brand:#e2895f;
+}
+:root[data-theme="light"] {
+  --ink:#14161a; --paper:#f4f4f6; --panel:#ffffff; --rule:#e3e3e7;
+  --rule-soft:#ededf0; --muted:#6b6e76; --faint:#9a9da4; --brand:#d97757;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+}
+.wrap { max-width: 1180px; margin: 0 auto; padding: 0 24px 100px; }
+
+/* ---- 页首 ---- */
+.masthead { padding: 72px 0 42px; border-bottom: 1px solid var(--rule); }
+.eyebrow {
+  font-family: var(--mono); font-size: 11px; letter-spacing: .14em;
+  text-transform: uppercase; color: var(--faint); margin: 0 0 18px;
+}
+h1 {
+  font-size: clamp(30px, 4.4vw, 46px); line-height: 1.14; font-weight: 700;
+  letter-spacing: -0.025em; margin: 0 0 20px; text-wrap: balance; max-width: 17ch;
+}
+.lede { font-size: 16.5px; color: var(--muted); margin: 0; max-width: 62ch; }
+.lede strong { color: var(--ink); font-weight: 600; }
+
+/* ---- 小节 ---- */
+section { padding-top: 66px; }
+h2 {
+  font-size: 12px; font-family: var(--mono); letter-spacing: .12em;
+  text-transform: uppercase; color: var(--faint); font-weight: 500;
+  margin: 0 0 6px; display: flex; align-items: center; gap: 10px;
+}
+h2::after { content: ""; flex: 1; height: 1px; background: var(--rule); }
+.h2sub { font-size: 22px; font-weight: 650; letter-spacing: -0.015em; margin: 0 0 24px; }
+
+/* ---- 诊断 ---- */
+.diag {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(272px, 1fr)); gap: 1px;
+  background: var(--rule); border: 1px solid var(--rule); border-radius: 12px; overflow: hidden;
+}
+.diag > div { background: var(--panel); padding: 20px 22px 22px; }
+.diag h3 { font-size: 14.5px; font-weight: 620; margin: 0 0 7px; letter-spacing: -0.01em; }
+.diag p { font-size: 13.5px; color: var(--muted); margin: 0; line-height: 1.62; }
+.diag code {
+  font-family: var(--mono); font-size: 11.5px; background: var(--rule-soft);
+  padding: 1px 5px; border-radius: 4px; color: var(--ink);
+}
+.metric {
+  font-family: var(--mono); font-size: 11px; color: var(--brand);
+  letter-spacing: .04em; display: block; margin-bottom: 5px;
+}
+
+/* ---- 风格切换 ---- */
+.switch { display: grid; grid-template-columns: repeat(auto-fit, minmax(252px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.chip {
+  display: flex; gap: 14px; align-items: flex-start; text-align: left;
+  padding: 14px 15px; border: 1px solid var(--rule); border-radius: 12px;
+  background: var(--panel); cursor: pointer; color: inherit; font: inherit;
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.chip:hover { border-color: color-mix(in srgb, var(--brand) 48%, var(--rule)); }
+.chip[aria-pressed="true"] {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 17%, transparent);
+}
+.chip:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.chip-name { font-size: 14px; font-weight: 630; letter-spacing: -0.01em; display: block; }
+.chip-note { font-size: 12px; color: var(--muted); display: block; line-height: 1.5; margin-top: 2px; }
+/* 迷你标本：用该风格自己的面色/圆角/边框/阴影画一小块 */
+.swatch { width: 42px; height: 42px; flex: none; position: relative; }
+.swatch i { position: absolute; display: block; }
+.swatch .s-bg { inset: 0; }
+.swatch .s-card { left: 6px; top: 7px; right: 6px; height: 17px; }
+.swatch .s-pill { left: 6px; bottom: 6px; width: 21px; height: 9px; }
+
+/* ---- 样张工具条 ---- */
+.mkbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+.seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 9px; overflow: hidden; background: var(--panel); }
+.seg button { font: inherit; font-size: 12.5px; padding: 5px 14px; border: 0; background: none; color: var(--muted); cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--rule-soft); color: var(--ink); font-weight: 550; }
+.seg button + button { border-left: 1px solid var(--rule); }
+.seg button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.mkbar .hint { font-size: 12.5px; color: var(--faint); margin-left: auto; }
+
+/* ============================================================
+   界面样张 —— 复刻 ScreenMemo 真实布局
+   组件只读变量；换风格 = 换一组变量
+   ============================================================ */
+.stage { border-radius: 14px; padding: 26px; background: var(--rule-soft); border: 1px solid var(--rule); }
+.mk {
+  --dur: .14s; --ease: cubic-bezier(.4,0,.2,1);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  border-radius: var(--r-win, 11px);
+  overflow: hidden;
+  background: var(--c-page);
+  color: var(--c-text);
+  box-shadow: var(--sh-win);
+  display: flex; flex-direction: column;
+  height: 592px; font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 顶栏（含可选的红绿灯，风格 C 把标题栏并进顶栏） */
+.mk-head {
+  display: flex; align-items: center; gap: 10px; flex: none;
+  height: var(--head-h, 52px); padding: 0 var(--head-px, 14px);
+  background: var(--c-head, var(--c-page));
+  border-bottom: var(--head-rule, 1px) solid var(--c-border);
+  box-shadow: var(--sh-head, none);
+}
+.mk-tl { display: var(--tl-display, none); align-items: center; gap: 8px; flex: none; margin-right: 8px; }
+.mk-tl b { width: 11px; height: 11px; border-radius: 50%; display: block; }
+.mk-tl b:nth-child(1) { background: #ec6a5f; }
+.mk-tl b:nth-child(2) { background: #f4bf50; }
+.mk-tl b:nth-child(3) { background: #61c554; }
+
+.mk-logo {
+  width: 22px; height: 22px; border-radius: var(--r-logo, 6px); flex: none;
+  background: linear-gradient(150deg, #f2e5db, #e5c2af);
+  border: 1px solid rgba(20,20,19,.10); display: grid; place-items: center;
+}
+.mk-logo svg { width: 13px; height: 13px; color: #b4613f; }
+.mk-brand { font-size: var(--fs-brand, 15px); font-weight: var(--fw-brand, 700); letter-spacing: -0.012em; flex: none; }
+.mk-rec { font-size: var(--fs-meta, 11px); color: var(--c-text3); display: flex; align-items: center; gap: 5px; flex: none; }
+.mk-rec i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-fill, var(--accent)); flex: none; box-shadow: var(--rec-glow, none); }
+
+.mk-datenav { display: flex; align-items: center; gap: 3px; margin-left: 12px; flex: none; }
+.mk-iconbtn {
+  width: var(--ctrl-h, 29px); height: var(--ctrl-h, 29px); border-radius: var(--r-nav);
+  border: 0; background: none; color: var(--c-text3); cursor: pointer;
+  display: grid; place-items: center; transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.mk-iconbtn:hover { background: var(--c-hover); color: var(--c-text); }
+.mk-iconbtn svg { width: 13px; height: 13px; }
+
+.mk-pill {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  height: var(--ctrl-h, 29px); padding: 0 var(--pill-px, 11px);
+  border-radius: var(--r-pill); font-size: var(--fs-ctrl, 12.5px);
+  border: var(--pill-border, 1px solid var(--c-border));
+  background: var(--c-ctrl, transparent);
+  color: var(--c-text); cursor: pointer; white-space: nowrap; font-family: inherit;
+  box-shadow: var(--sh-ctrl, none);
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.mk-pill:hover { background: var(--c-hover); }
+.mk-pill.strong { font-weight: var(--fw-strong, 600); }
+.mk-pill .n { color: var(--c-text3); font-variant-numeric: tabular-nums; font-weight: 400; }
+.mk-caret { width: 9px; height: 9px; color: var(--c-text3); flex: none; }
+
+.mk-search {
+  margin-left: auto; display: flex; align-items: center; gap: 7px; flex: none;
+  width: 238px; height: var(--ctrl-h, 29px); padding: 0 10px;
+  border-radius: var(--r-pill); font-size: var(--fs-ctrl, 12.5px);
+  border: var(--search-border, 1px solid var(--c-border));
+  background: var(--c-input, var(--c-raised)); color: var(--c-text3);
+  box-shadow: var(--sh-input, none);
+}
+.mk-search svg { width: 12.5px; height: 12.5px; flex: none; }
+.mk-search span.q { flex: 1; }
+.mk-kbd {
+  font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 4px;
+  background: var(--c-kbd, transparent); border: var(--kbd-border, 1px solid var(--c-border));
+  color: var(--c-text3); flex: none;
+}
+
+.mk-body { flex: 1; display: flex; min-height: 0; }
+
+/* 侧栏 */
+.mk-nav {
+  width: 176px; flex: none; padding: var(--nav-pad, 10px 9px);
+  background: var(--c-nav, var(--c-page));
+  border-right: var(--nav-rule, 1px) solid var(--c-border);
+  display: flex; flex-direction: column; gap: var(--nav-gap, 2px);
+}
+.mk-navsec {
+  font-size: var(--fs-navsec, 10.5px); color: var(--c-text3); font-weight: var(--fw-navsec, 500);
+  letter-spacing: var(--tr-navsec, .04em); padding: var(--navsec-pad, 12px 9px 5px);
+}
+.mk-navsec:first-child { padding-top: 2px; }
+.mk-item {
+  display: flex; align-items: center; gap: 9px; width: 100%; text-align: left;
+  height: var(--item-h, 30px); padding: 0 9px;
+  border-radius: var(--r-nav); border: 1px solid transparent;
+  background: none; color: var(--c-text2, var(--c-text)); font-family: inherit;
+  font-size: var(--fs-nav, 13px); cursor: pointer;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.mk-item svg { width: 15px; height: 15px; flex: none; color: var(--c-text3); }
+.mk-item:hover { background: var(--c-hover); color: var(--c-text); }
+.mk-item.on {
+  background: var(--nav-on-bg); color: var(--nav-on-fg);
+  font-weight: var(--nav-on-fw, 500);
+  box-shadow: var(--nav-on-shadow, none);
+}
+.mk-item.on svg { color: var(--nav-on-icon, currentColor); }
+.mk-item .label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mk-soon {
+  font-size: 9.5px; color: var(--c-text3); border: 1px solid var(--c-border);
+  border-radius: 99px; padding: 0 6px; line-height: 15px; flex: none;
+}
+.mk-navbottom { margin-top: auto; padding-top: 9px; border-top: 1px solid var(--c-border); display: grid; gap: var(--nav-gap, 2px); }
+.mk-sw { width: 30px; height: 18px; border-radius: 99px; background: var(--accent-fill, var(--accent)); position: relative; flex: none; }
+.mk-sw::after { content: ""; position: absolute; top: 2px; left: 14px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.28); }
+
+/* 画布 */
+.mk-canvas {
+  flex: 1; min-width: 0; overflow: hidden; position: relative;
+  background: var(--c-canvas); background-image: var(--canvas-grain, none);
+  padding: var(--canvas-pad, 13px 17px);
+}
+.mk-datehead {
+  display: flex; align-items: baseline; gap: 9px; margin: 3px 0 var(--datehead-mb, 12px);
+  font-size: var(--fs-datehead, 13px); font-weight: var(--fw-datehead, 600); letter-spacing: -0.008em;
+}
+.mk-datehead span { font-size: var(--fs-meta, 11px); font-weight: 400; color: var(--c-text3); font-variant-numeric: tabular-nums; }
+.mk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--card-w, 186px), 1fr)); gap: var(--card-gap, 12px); }
+.mk-card {
+  border: var(--card-border, 1px solid var(--c-border));
+  border-radius: var(--r-card); background: var(--c-surface);
+  padding: 0; overflow: hidden; cursor: pointer; display: flex; flex-direction: column;
+  text-align: left; font-family: inherit; color: inherit;
+  box-shadow: var(--sh-card, none);
+  transition: transform var(--dur) var(--ease), box-shadow var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.mk-card:hover {
+  transform: var(--card-lift, none);
+  box-shadow: var(--sh-card-hover, var(--sh-card, none));
+  border-color: var(--card-border-hover, var(--c-border-strong));
+}
+.mk-card.sel { box-shadow: var(--sh-card-sel); border-color: transparent; }
+.mk-card-meta {
+  display: flex; justify-content: space-between; gap: 8px; align-items: baseline;
+  font-size: var(--fs-cardmeta, 11px); padding: var(--meta-pad, 7px 9px);
+  color: var(--c-text3);
+}
+.mk-card-app { font-weight: 500; color: var(--c-text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mk-card-t { font-variant-numeric: tabular-nums; flex: none; letter-spacing: .01em; }
+
+.mk-foot {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  height: 26px; padding: 0 14px; font-size: 11px; color: var(--c-text3);
+  border-top: var(--foot-rule, 1px) solid var(--c-border); background: var(--c-foot, var(--c-page));
+}
+.mk-foot i { width: 5px; height: 5px; border-radius: 50%; background: #6f9a6f; }
+.mk-foot .r { margin-left: auto; font-variant-numeric: tabular-nums; }
+
+/* ---- 合成截图 ---- */
+.shot { aspect-ratio: 16/10; position: relative; overflow: hidden; display: block; background: var(--sh-bg, #fff); }
+.shot .edge { position: absolute; inset: 0; box-shadow: var(--img-edge, none); pointer-events: none; z-index: 2; }
+.shot .chrome { height: 11%; display: flex; align-items: center; gap: 2.5px; padding: 0 4px; background: var(--sh-chrome, #e8e8ea); }
+.shot .chrome u { width: 3px; height: 3px; border-radius: 50%; background: rgba(0,0,0,.18); display: block; }
+.shot .chrome em { flex: 1; height: 4px; border-radius: 2px; background: rgba(0,0,0,.07); margin-left: 5px; }
+.shot .pane { position: absolute; inset: 11% 0 0 0; display: flex; }
+.shot .rail { flex: none; width: 20%; height: 100%; background: var(--sh-rail, rgba(0,0,0,.05)); padding: 6% 8%; display: grid; gap: 4px; align-content: start; }
+.shot .rail s { height: 3px; border-radius: 2px; background: rgba(128,128,128,.35); display: block; text-decoration: none; }
+.shot .doc { flex: 1; padding: 6%; display: grid; gap: 4px; align-content: start; }
+.shot .doc s { height: 3.5px; border-radius: 2px; display: block; text-decoration: none; background: rgba(0,0,0,.16); }
+.shot .bub { height: 9px; border-radius: 5px; background: rgba(0,0,0,.10); }
+.shot .bub.me { background: rgba(217,119,87,.55); margin-left: auto; }
+
+/* ---- 规格面板 ---- */
+.spec { display: grid; grid-template-columns: 1.08fr .92fr; gap: 28px; margin-top: 30px; }
+@media (max-width: 880px) { .spec { grid-template-columns: 1fr; } }
+.spec h3 { font-size: 21px; font-weight: 650; letter-spacing: -0.018em; margin: 0 0 6px; }
+.spec .why { font-size: 14.5px; color: var(--muted); margin: 0 0 20px; line-height: 1.68; }
+.sigs { list-style: none; margin: 0; padding: 0; display: grid; gap: 11px; }
+.sigs li { display: flex; gap: 11px; font-size: 13.8px; line-height: 1.6; align-items: baseline; }
+.sigs li::before { content: ""; width: 5px; height: 5px; border-radius: 1px; background: var(--brand); flex: none; transform: translateY(-2px); }
+.sigs b { font-weight: 600; }
+.tokens { border: 1px solid var(--rule); border-radius: 12px; overflow: hidden; background: var(--panel); align-self: start; }
+.tokens .th {
+  font-family: var(--mono); font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--faint); padding: 11px 16px; border-bottom: 1px solid var(--rule); background: var(--rule-soft);
+}
+.tokens dl { margin: 0; padding: 8px 16px 15px; display: grid; grid-template-columns: auto 1fr; gap: 0 14px; }
+.tokens dt { font-family: var(--mono); font-size: 11.5px; color: var(--muted); padding: 6px 0 0; white-space: nowrap; }
+.tokens dd { margin: 0; font-family: var(--mono); font-size: 11.5px; padding: 6px 0 0; text-align: right; color: var(--ink); overflow-wrap: anywhere; }
+.tradeoff { margin-top: 18px; font-size: 13px; color: var(--muted); line-height: 1.62; border-left: 2px solid var(--rule); padding-left: 14px; }
+.tradeoff b { color: var(--ink); font-weight: 600; }
+
+/* ---- 先做清单 ---- */
+.steal { border: 1px solid var(--rule); border-radius: 12px; overflow: hidden; background: var(--panel); }
+.steal-row { display: grid; grid-template-columns: 28px 1fr 108px; gap: 14px; align-items: baseline; padding: 15px 20px; border-bottom: 1px solid var(--rule-soft); }
+.steal-row:last-child { border-bottom: 0; }
+.steal-row .no { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.steal-row .what { font-size: 14px; line-height: 1.55; font-weight: 550; }
+.steal-row .what em { font-style: normal; color: var(--muted); display: block; font-size: 12.8px; margin-top: 3px; font-weight: 400; }
+.steal-row .eff { font-size: 11px; font-family: var(--mono); color: var(--muted); text-align: right; }
+@media (max-width: 700px) { .steal-row { grid-template-columns: 22px 1fr; } .steal-row .eff { grid-column: 2; text-align: left; } }
+
+footer.end { margin-top: 74px; padding-top: 22px; border-top: 1px solid var(--rule); font-size: 12.5px; color: var(--faint); }
+
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+
+<div class="wrap">
+
+  <header class="masthead">
+    <p class="eyebrow">ScreenMemo · 桌面端 · 界面提案</p>
+    <h1>配色没问题，缺的是表面的物理感</h1>
+    <p class="lede">
+      现在这套界面把珊瑚橙和奶油底用对了，但<strong>所有元素都躺在同一个平面上</strong>：
+      亮色下卡片和画布是同一个色值，圆角有 16 种，字号有 22 档而字重只有 3 档。
+      下面三个方向<strong>都不改配色</strong>，只重做表面、密度和层级。
+    </p>
+  </header>
+
+  <section id="diagnosis">
+    <h2>诊断</h2>
+    <p class="h2sub">"平"和"糙"的六个实测来源</p>
+    <div class="diag" id="diagGrid"></div>
+  </section>
+
+  <section id="styles">
+    <h2>三个方向</h2>
+    <p class="h2sub">同一套界面，同一套配色，三种表面语言</p>
+
+    <div class="switch" id="switcher"></div>
+
+    <div class="mkbar">
+      <div class="seg" id="modeSeg" role="group" aria-label="明暗">
+        <button type="button" data-mode="light" aria-pressed="true">亮色</button>
+        <button type="button" data-mode="dark" aria-pressed="false">暗色</button>
+      </div>
+      <span class="hint">按真实布局复刻：顶栏 / 176px 侧栏 / 截图网格</span>
+    </div>
+
+    <div class="stage">
+      <div class="mk" id="mk"></div>
+    </div>
+
+    <div class="spec">
+      <div>
+        <h3 id="specName"></h3>
+        <p class="why" id="specWhy"></p>
+        <ul class="sigs" id="specSigs"></ul>
+        <p class="tradeoff" id="specTrade"></p>
+      </div>
+      <div class="tokens">
+        <div class="th">关键 token</div>
+        <dl id="specTokens"></dl>
+      </div>
+    </div>
+  </section>
+
+  <section id="steal">
+    <h2>无论选哪个</h2>
+    <p class="h2sub">先落地这几条，性价比最高</p>
+    <div class="steal" id="stealList"></div>
+  </section>
+
+  <footer class="end">
+    样张为静态复刻，用于评估表面语言；网格里是合成的假截图，不含真实数据。
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ---------------- 诊断 ---------------- */
+
+  var DIAG = [
+    { m: "#F0EFEA = #F0EFEA", t: "卡片和画布同色",
+      d: "亮色下 <code>--bg-canvas</code> 与 <code>--bg-surface</code> 是同一个值。截图卡片、设置卡、动态卡全靠一条对底 1.27:1 的边框存在，等于「贴」在画布上而不是「浮」在上面。暗色有两级面差，所以两个主题观感割裂。" },
+    { m: "16 个值 / 125 处", t: "圆角没有尺度",
+      d: "1/2/3/4/5/6/7/8/9/10/11/12/14px 混用。<code>.hm-nav-btn</code> 和 <code>.hm-star</code> 都是 28px 方块，一个 7px 一个 8px —— 这种 1px 级差人眼分不出来，只制造不一致。" },
+    { m: "22 档字号 / 3 档字重", t: "层级压在灰度上",
+      d: "含 9.5 / 10.5 / 11.5 / 12.5 / 13.5 / 14.5px 六个半像素档。更要命的是 <code>body</code> 既没有 <code>font-size</code> 也没有 <code>line-height</code>，全站跑在 <code>normal</code>（≈1.15），中文字面直接顶到行盒边缘。" },
+    { m: "2.09 : 1", t: "卡片上的字不可读",
+      d: "<code>--text-muted</code> <code>#B0AFA6</code> 压在 <code>#FAF9F5</code> 上只有 2.09:1，在更深的画布上约 2.9:1。它是全库用得最多的颜色 token（91 次），承载的正是截图卡片上唯一那行时间戳。" },
+    { m: "13 处 : 2 处", t: "键盘焦点几乎没有",
+      d: "13 处 <code>outline:none</code> 只对 2 处 <code>:focus-visible</code>。<code>.nav-item</code>、<code>.hm-pill</code>、<code>.hm-card</code>、<code>.hm-cal-d</code> 这些真按钮，Tab 过去完全没有指示。" },
+    { m: "29 条手写阴影", t: "光源不统一，暗色下为零",
+      d: "五个同级弹层五个不同阴影值（.14 / .16 / .18 / .19），blur 与 offset 之比在 2.4–2.75 间漂移，等于每个组件的光源高度都不一样。而且全部写死近黑 —— <code>rgba(20,20,19,.10)</code> 在 <code>#0E0E0D</code> 的暗色画布上完全不可见。" }
+  ];
+
+  /* ---------------- 三个方向 ---------------- */
+
+  var STYLES = {
+    now: {
+      name: "现状",
+      note: "当前 theme.css 的实际取值，作为基准",
+      why: "珊瑚橙与奶油底的关系是对的，问题全部在表面：没有明度分层，圆角不成尺度，阴影单层且光源不一致，层级依赖灰度差。",
+      sigs: [],
+      trade: "",
+      tokens: {
+        "--bg-canvas": "#F0EFEA", "--bg-surface": "#F0EFEA",
+        "--border": "#E3DED2", "--text-muted": "#B0AFA6",
+        "圆角": "10 / 8 / 8 / 7 …", "卡片 hover": "translateY(-2px)",
+        "阴影": "0 8px 20px .10 单层", "焦点环": "13 处 outline:none"
+      },
+      swatch: { bg: "#F0EFEA", card: "#F0EFEA", border: "#E3DED2", r: "10px", pill: "#F2E0D7", sh: "none" },
+      vars: {
+        light: {
+          "--c-page": "#FAF9F5", "--c-canvas": "#F0EFEA", "--c-surface": "#F0EFEA",
+          "--c-raised": "#E8E6DC", "--c-hover": "#E8E6DC",
+          "--c-text": "#141413", "--c-text2": "#828179", "--c-text3": "#B0AFA6",
+          "--c-border": "#E3DED2", "--c-border-strong": "#D8D4C9",
+          "--accent": "#D97757", "--accent-fill": "#D97757",
+          "--nav-on-bg": "#F2E0D7", "--nav-on-fg": "#5D372D", "--nav-on-icon": "#5D372D",
+          "--sh-card-hover": "0 8px 20px rgba(20,20,19,.10)", "--card-lift": "translateY(-2px)",
+          "--sh-card-sel": "0 0 0 2px #D97757",
+          "--r-card": "10px", "--r-pill": "8px", "--r-nav": "8px", "--r-logo": "6px", "--r-win": "11px",
+          "--c-ctrl": "#F0EFEA", "--c-input": "#E8E6DC",
+          "--sh-win": "0 18px 44px rgba(15,17,21,.20), 0 2px 6px rgba(15,17,21,.10)"
+        },
+        dark: {
+          "--c-page": "#141413", "--c-canvas": "#0E0E0D", "--c-surface": "#1F1E1B",
+          "--c-raised": "#2A2926", "--c-hover": "#2A2926",
+          "--c-text": "#FAF9F5", "--c-text2": "#D8D1C4", "--c-text3": "#82807A",
+          "--c-border": "#3D3D3A", "--c-border-strong": "#4A4844",
+          "--accent": "#D97757", "--accent-fill": "#D97757",
+          "--nav-on-bg": "#5D372D", "--nav-on-fg": "#F2C4B0", "--nav-on-icon": "#F2C4B0",
+          "--sh-card-hover": "0 8px 20px rgba(20,20,19,.10)", "--card-lift": "translateY(-2px)",
+          "--sh-card-sel": "0 0 0 2px #D97757",
+          "--r-card": "10px", "--r-pill": "8px", "--r-nav": "8px", "--r-logo": "6px", "--r-win": "11px",
+          "--c-ctrl": "#1F1E1B", "--c-input": "#2A2926",
+          "--sh-win": "0 18px 44px rgba(0,0,0,.55), 0 2px 6px rgba(0,0,0,.35)"
+        }
+      }
+    },
+
+    cream: {
+      name: "奶纸素面",
+      note: "shadcn 骨架：低对比表面 + 线分层，对比预算只花在焦点上",
+      why: "抄 shadcn 的方法而不是它的数值。圆角由单个 --radius 派生出 4/6/8/10/14 五档；分隔全部交给 1px 半透明边框，阴影退到最轻一档只负责「比底下高 1px」；把省下来的对比度预算全部投到焦点环上。所有承文字的颜色按「最差承文面」（亮色是截图画布 #F1EFE8）校准，而不是按页面底色。",
+      sigs: [
+        "<b>卡片终于浮起来了</b>：画布压深到 #F1EFE8、卡片提到 #FFFDF8，先有面差再谈边框。",
+        "<b>圆角只剩三档</b>：卡片 10px、控件 6px、模态 14px，且 10−4(padding)=6 命中同一梯队，容器与内容同心。",
+        "<b>缩略图用双层内发丝线</b>：外墨 .12 + 内纸 .14。因为卡片里是用户的任意截图 —— 单色发丝线在中灰截图上只有 1.03:1，双层在白文档/深色 IDE 上都能保住 1.27–1.53。",
+        "<b>主按钮翻转文字而不是压深品牌色</b>：白字压 #D97757 只有 3.12:1；改成墨字是 5.90:1，珊瑚橙一个像素不动。",
+        "<b>hover 不再位移</b>：只换边框色 + 升一档阴影。位图在非整数像素上重采样会让整片网格一起发虚。"
+      ],
+      trade: "性格最安静：几乎没有阴影、动效 100–140ms，暗色缺少 Linear 那种材质纵深。如果你想要「一眼看上去很有质感」，这个方向要靠内容自己撑。",
+      tokens: {
+        "--radius": "10px → 4/6/8/10/14",
+        "--bg-canvas": "#F1EFE8",
+        "--bg-surface": "#FFFDF8",
+        "--border": "rgb(28 26 20 / .13)",
+        "--text-muted": "#6B6A62（4.72:1）",
+        "--accent": "#A94D28（文字）",
+        "--accent-fill": "#D97757（不变）",
+        "--on-accent": "#141413（5.90:1）",
+        "--focus-ring": "0 0 0 3px accent/.55",
+        "--shadow-xs": "0 1px 1px .06"
+      },
+      swatch: { bg: "#F1EFE8", card: "#FFFDF8", border: "rgba(28,26,20,.13)", r: "10px", pill: "rgba(217,119,87,.16)", sh: "none" },
+      vars: {
+        light: {
+          "--c-page": "#FAF9F5", "--c-canvas": "#F1EFE8", "--c-surface": "#FFFDF8",
+          "--c-raised": "#ECEAE2", "--c-hover": "rgba(28,26,20,.05)",
+          "--c-text": "#141413", "--c-text2": "#57564E", "--c-text3": "#6B6A62",
+          "--c-border": "rgba(28,26,20,.13)", "--c-border-strong": "rgba(28,26,20,.26)",
+          "--accent": "#A94D28", "--accent-fill": "#D97757",
+          "--nav-on-bg": "rgba(217,119,87,.16)", "--nav-on-fg": "#6E3418", "--nav-on-icon": "#A94D28",
+          "--sh-card": "0 1px 1px rgba(28,26,20,.06)",
+          "--sh-card-hover": "0 1px 2px rgba(28,26,20,.06), 0 2px 5px rgba(28,26,20,.09)",
+          "--sh-card-sel": "0 0 0 2px #A94D28",
+          "--card-lift": "none", "--card-border-hover": "rgba(28,26,20,.26)",
+          "--img-edge": "inset 0 0 0 1px rgba(28,26,20,.12), inset 0 0 0 2px rgba(250,249,245,.14)",
+          "--r-card": "10px", "--r-pill": "6px", "--r-nav": "6px", "--r-logo": "4px", "--r-win": "14px",
+          "--c-ctrl": "#FFFDF8", "--c-input": "#FFFDF8",
+          "--sh-ctrl": "0 1px 1px rgba(28,26,20,.06)", "--sh-input": "0 1px 1px rgba(28,26,20,.06)",
+          "--ctrl-h": "28px", "--item-h": "28px", "--nav-pad": "8px", "--nav-gap": "2px",
+          "--fs-nav": "13px", "--fs-ctrl": "13px", "--fs-cardmeta": "12px", "--fs-meta": "11px",
+          "--card-gap": "12px", "--card-w": "190px", "--meta-pad": "6px 8px",
+          "--sh-win": "0 18px 44px rgba(15,17,21,.16), 0 2px 6px rgba(15,17,21,.08)"
+        },
+        dark: {
+          "--c-page": "#151513", "--c-canvas": "#0E0E0D", "--c-surface": "#1C1B19",
+          "--c-raised": "#232220", "--c-hover": "rgba(250,249,245,.06)",
+          "--c-text": "#FAF9F5", "--c-text2": "#B4AFA4", "--c-text3": "#94928A",
+          "--c-border": "rgba(250,249,245,.16)", "--c-border-strong": "rgba(250,249,245,.28)",
+          "--accent": "#E58B6B", "--accent-fill": "#D97757",
+          "--nav-on-bg": "rgba(217,119,87,.22)", "--nav-on-fg": "#F2C4B0", "--nav-on-icon": "#E58B6B",
+          "--sh-card": "0 0 0 1px rgba(250,249,245,.07), 0 1px 1px rgba(0,0,0,.48)",
+          "--sh-card-hover": "0 0 0 1px rgba(250,249,245,.10), 0 1px 2px rgba(0,0,0,.48), 0 3px 8px rgba(0,0,0,.62)",
+          "--sh-card-sel": "0 0 0 2px #E58B6B",
+          "--card-lift": "none", "--card-border-hover": "rgba(250,249,245,.28)",
+          "--img-edge": "inset 0 0 0 1px rgba(28,26,20,.12), inset 0 0 0 2px rgba(250,249,245,.14)",
+          "--r-card": "10px", "--r-pill": "6px", "--r-nav": "6px", "--r-logo": "4px", "--r-win": "14px",
+          "--c-ctrl": "#232220", "--c-input": "#232220",
+          "--ctrl-h": "28px", "--item-h": "28px", "--nav-pad": "8px", "--nav-gap": "2px",
+          "--fs-nav": "13px", "--fs-ctrl": "13px", "--fs-cardmeta": "12px", "--fs-meta": "11px",
+          "--card-gap": "12px", "--card-w": "190px", "--meta-pad": "6px 8px",
+          "--sh-win": "0 18px 44px rgba(0,0,0,.55), 0 2px 6px rgba(0,0,0,.35)"
+        }
+      }
+    },
+
+    ink: {
+      name: "墨纸叠层",
+      note: "Linear 材质：单一 alpha 通道驱动，四层材质做纵深",
+      why: "层次不靠更多颜色，靠同一个墨/纸通道的不同 alpha。所有中性色由 --ink / --paper 两个原语加透明度派生，暗色只需翻转原语。表面用四通道叠出材质 —— 顶部 1px 高光、外缘 1px 暗边、底部落影、缝线，这是 Linear 在暗色下「有厚度」的真正来源。密度收紧一档，动效压到 100ms。",
+      sigs: [
+        "<b>四通道材质</b>：inset 顶部高光(纸 .70/.075) + 1px 外缘 + 双层落影。暗色下不用黑投影而用 alpha 白发丝环 —— 近黑画布上黑影本来就不可见。",
+        "<b>侧栏选中用左侧 2px 珊瑚条</b>，不是整块色底：用 inset box-shadow 实现，不占位、不重排，珊瑚只出现在 2px 宽的地方。",
+        "<b>圆角收到 6/8px</b>，配合 30px 行高和 1px 的 nav gap，整体密度往 Linear 靠一档。",
+        "<b>画布上有极淡颗粒</b>（亮色 multiply .028，暗色 screen .045）—— 暗底上 overlay 会把颗粒吃掉，必须换混合模式。",
+        "<b>--bg-raised 保留为 --tint-hover 的别名</b>：ui.css 里 40 处 hover 一行不用改就自动获得正确的叠加行为。"
+      ],
+      trade: "更像 Linear 而不是 shadcn，和你同时点名的两个参考里 shadcn 那一半契合度低一档。落地工作量最大：四通道要逐组件贴 box-shadow，而且 --accent 与 --accent-fill 分家后有 64 处引用要人工分流，分错不报错、只是对比度悄悄掉回 2.71:1。",
+      tokens: {
+        "原语": "--ink 20 20 19 / --paper 250 249 245",
+        "--text-muted": "ink / .60（4.58:1）",
+        "--border": "ink / .11",
+        "--tint-hover": "ink / .045",
+        "--accent-fill": "#D97757（不变）",
+        "--on-accent": "#1A120C（5.92:1）",
+        "顶部高光": "inset 0 1px 0 纸/.70",
+        "暗色高光": "inset 0 1px 0 纸/.075",
+        "圆角": "6 / 8 / 12",
+        "动效": "100ms · 140ms"
+      },
+      swatch: { bg: "#F1EFE7", card: "#FFFEFA", border: "rgba(20,20,19,.11)", r: "8px", pill: "rgba(217,119,87,.14)", sh: "0 1px 2px rgba(58,53,43,.10)" },
+      vars: {
+        light: {
+          "--c-page": "#FAF9F5", "--c-canvas": "#F1EFE7", "--c-surface": "#FFFEFA",
+          "--c-raised": "rgba(20,20,19,.045)", "--c-hover": "rgba(20,20,19,.045)",
+          "--c-text": "rgba(20,20,19,.92)", "--c-text2": "rgba(20,20,19,.72)", "--c-text3": "rgba(20,20,19,.60)",
+          "--c-border": "rgba(20,20,19,.11)", "--c-border-strong": "rgba(20,20,19,.26)",
+          "--accent": "#A84C2B", "--accent-fill": "#D97757",
+          "--nav-on-bg": "rgba(20,20,19,.075)", "--nav-on-fg": "rgba(20,20,19,.92)", "--nav-on-icon": "#A84C2B",
+          "--nav-on-shadow": "inset 2px 0 0 0 #D97757, inset 0 1px 0 rgba(255,255,255,.70)",
+          "--sh-card": "inset 0 1px 0 rgba(255,255,255,.70), 0 0 0 1px rgba(20,20,19,.055), 0 1px 2px rgba(58,53,43,.10), 0 2px 6px rgba(58,53,43,.08)",
+          "--sh-card-hover": "inset 0 1px 0 rgba(255,255,255,.70), 0 0 0 1px rgba(20,20,19,.09), 0 2px 4px rgba(58,53,43,.10), 0 6px 14px rgba(58,53,43,.10)",
+          "--sh-card-sel": "0 0 0 2px #D97757, 0 2px 6px rgba(58,53,43,.14)",
+          "--card-border": "0 solid transparent", "--card-lift": "none",
+          "--img-edge": "inset 0 0 0 1px rgba(20,20,19,.10)",
+          "--r-card": "8px", "--r-pill": "6px", "--r-nav": "6px", "--r-logo": "6px", "--r-win": "12px",
+          "--c-ctrl": "#FFFEFA", "--c-input": "rgba(20,20,19,.030)",
+          "--sh-ctrl": "inset 0 1px 0 rgba(255,255,255,.70), 0 1px 1px rgba(58,53,43,.08)",
+          "--sh-input": "inset 0 1px 2px rgba(20,20,19,.05)",
+          "--search-border": "1px solid rgba(20,20,19,.11)",
+          "--ctrl-h": "30px", "--item-h": "30px", "--nav-pad": "8px 8px", "--nav-gap": "1px",
+          "--nav-rule": "1px", "--head-h": "50px",
+          "--fs-nav": "13px", "--fs-ctrl": "13px", "--fs-cardmeta": "12px", "--fs-meta": "11px",
+          "--card-gap": "10px", "--card-w": "184px", "--meta-pad": "6px 9px",
+          "--canvas-grain": "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='.028'/%3E%3C/svg%3E\")",
+          "--sh-win": "0 20px 48px rgba(58,53,43,.22), 0 2px 6px rgba(58,53,43,.12)"
+        },
+        dark: {
+          "--c-page": "#141413", "--c-canvas": "#0E0E0D", "--c-surface": "#1B1A18",
+          "--c-raised": "rgba(255,255,255,.055)", "--c-hover": "rgba(255,255,255,.055)",
+          "--c-text": "rgba(255,255,255,.94)", "--c-text2": "rgba(255,255,255,.62)", "--c-text3": "rgba(255,255,255,.47)",
+          "--c-border": "rgba(255,255,255,.11)", "--c-border-strong": "rgba(255,255,255,.26)",
+          "--accent": "#D97757", "--accent-fill": "#D97757",
+          "--nav-on-bg": "rgba(255,255,255,.09)", "--nav-on-fg": "rgba(255,255,255,.94)", "--nav-on-icon": "#D97757",
+          "--nav-on-shadow": "inset 2px 0 0 0 #D97757, inset 0 1px 0 rgba(255,255,255,.075)",
+          "--sh-card": "inset 0 1px 0 rgba(255,255,255,.075), 0 0 0 1px rgba(255,255,255,.055), 0 1px 2px rgba(0,0,0,.44), 0 2px 6px rgba(0,0,0,.34)",
+          "--sh-card-hover": "inset 0 1px 0 rgba(255,255,255,.11), 0 0 0 1px rgba(255,255,255,.09), 0 2px 4px rgba(0,0,0,.44), 0 8px 20px rgba(0,0,0,.42)",
+          "--sh-card-sel": "0 0 0 2px #D97757, 0 4px 12px rgba(0,0,0,.5)",
+          "--card-border": "0 solid transparent", "--card-lift": "none",
+          "--img-edge": "inset 0 0 0 1px rgba(255,255,255,.07)",
+          "--r-card": "8px", "--r-pill": "6px", "--r-nav": "6px", "--r-logo": "6px", "--r-win": "12px",
+          "--c-ctrl": "rgba(255,255,255,.045)", "--c-input": "rgba(0,0,0,.24)",
+          "--sh-ctrl": "inset 0 1px 0 rgba(255,255,255,.075)",
+          "--search-border": "1px solid rgba(255,255,255,.11)",
+          "--rec-glow": "0 0 0 3px rgba(217,119,87,.22)",
+          "--ctrl-h": "30px", "--item-h": "30px", "--nav-pad": "8px 8px", "--nav-gap": "1px",
+          "--nav-rule": "1px", "--head-h": "50px",
+          "--fs-nav": "13px", "--fs-ctrl": "13px", "--fs-cardmeta": "12px", "--fs-meta": "11px",
+          "--card-gap": "10px", "--card-w": "184px", "--meta-pad": "6px 9px",
+          "--canvas-grain": "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='.05'/%3E%3C/svg%3E\")",
+          "--sh-win": "0 20px 48px rgba(0,0,0,.6), 0 2px 6px rgba(0,0,0,.4)"
+        }
+      }
+    },
+
+    native: {
+      name: "原生档案馆",
+      note: "macOS 语汇：顶栏即标题栏，画布比卡片更深，线只在滚动时出现",
+      why: "把窗口当原生 App 做而不是当网页做。红绿灯并进顶栏，顶栏与内容之间默认没有分隔线（滚动才浮出来）。画布压得比卡片更深，让截图自己发光；卡片去掉边框只留阴影。侧栏选中用实心胶囊，是 macOS 侧栏的标准语汇。",
+      sigs: [
+        "<b>顶栏即标题栏</b>：红绿灯并入顶栏，省掉一条 28px 的死高度，窗口一下子像原生应用。",
+        "<b>画布比卡片深</b>：亮色 #EFECE3 衬 #FFFFFF 卡片，暗色 #0A0A09 近黑 —— 截图是这个应用的主角，让它自己发光。",
+        "<b>卡片无边框，只有阴影</b>：三档阴影，第一层永远是 1px 的 spread 边（0 0 0 1px），保证在任何底色上都有硬边界。",
+        "<b>侧栏选中是实心胶囊</b>：填充用 #BD5530 而不是 #D97757 —— 13px 白字压在原色上只有 3.12:1。",
+        "<b>为图片密集网格做了性能取舍</b>：砍掉全屏 backdrop-filter（底下压着数百张不回收的 img）、砍掉卡片 hover 位移（位图重采样）、补 content-visibility。"
+      ],
+      trade: "方向本身偏离你说的 shadcn / Linear，契合度最低。而且珊瑚橙侵入最大 —— 亮色下主按钮、侧栏选中、菜单高亮、日历选中四处都要从 #D97757 换成加深的 #BD5530，等于品牌色在最显眼的位置不再是品牌色。落地还要动 tauri.conf.json、index.html、theme.ts 和 Rust 侧，是跨栈改动。",
+      tokens: {
+        "--bg-window": "#FAF9F5",
+        "--bg-canvas": "#EFECE3 / #0A0A09",
+        "--bg-surface": "#FFFFFF",
+        "--accent-solid": "#BD5530（4.66:1）",
+        "--accent（文字）": "#B4552F",
+        "--on-accent": "#FFFFFF",
+        "--shadow-2": "0 0 0 1px + 双层",
+        "顶栏分隔线": "滚动才出现",
+        "控件高度": "28 / 32 / 36",
+        "圆角": "6 / 8 / 10"
+      },
+      swatch: { bg: "#EFECE3", card: "#FFFFFF", border: "rgba(20,20,19,.10)", r: "8px", pill: "#BD5530", sh: "0 1px 2px rgba(20,20,19,.10)" },
+      vars: {
+        light: {
+          "--c-page": "#FAF9F5", "--c-canvas": "#EFECE3", "--c-surface": "#FFFFFF",
+          "--c-raised": "#E7E3D8", "--c-hover": "rgba(20,20,19,.055)",
+          "--c-text": "#141413", "--c-text2": "#55534C", "--c-text3": "#6E6C64",
+          "--c-border": "rgba(20,20,19,.10)", "--c-border-strong": "rgba(20,20,19,.20)",
+          "--accent": "#B4552F", "--accent-fill": "#BD5530",
+          "--nav-on-bg": "#BD5530", "--nav-on-fg": "#FFFFFF", "--nav-on-icon": "#FFFFFF",
+          "--nav-on-shadow": "inset 0 1px 0 rgba(255,255,255,.18)",
+          "--sh-card": "0 0 0 1px rgba(20,20,19,.07), 0 1px 1.5px rgba(20,20,19,.07)",
+          "--sh-card-hover": "0 0 0 1px rgba(20,20,19,.10), 0 1px 2px rgba(20,20,19,.07), 0 4px 10px rgba(20,20,19,.10)",
+          "--sh-card-sel": "0 0 0 3px #BD5530",
+          "--card-border": "0 solid transparent", "--card-lift": "none",
+          "--img-edge": "inset 0 0 0 1px rgba(20,20,19,.08)",
+          "--r-card": "8px", "--r-pill": "6px", "--r-nav": "6px", "--r-logo": "6px", "--r-win": "10px",
+          "--tl-display": "flex", "--head-h": "46px", "--head-rule": "0", "--head-px": "13px",
+          "--c-ctrl": "transparent", "--pill-border": "1px solid transparent",
+          "--c-input": "rgba(20,20,19,.05)", "--search-border": "1px solid transparent",
+          "--nav-rule": "1px", "--ctrl-h": "28px", "--item-h": "28px", "--nav-pad": "8px",
+          "--nav-gap": "2px", "--foot-rule": "0",
+          "--fs-nav": "13px", "--fs-ctrl": "12px", "--fs-cardmeta": "12px", "--fs-meta": "11px",
+          "--fs-navsec": "12px", "--fw-navsec": "600",
+          "--card-gap": "12px", "--card-w": "188px", "--meta-pad": "6px 9px",
+          "--sh-win": "0 22px 50px rgba(15,17,21,.24), 0 2px 6px rgba(15,17,21,.12)"
+        },
+        dark: {
+          "--c-page": "#141413", "--c-canvas": "#0A0A09", "--c-surface": "#1C1B19",
+          "--c-raised": "#262523", "--c-hover": "rgba(255,255,255,.07)",
+          "--c-text": "#FAF9F5", "--c-text2": "#C2BDB2", "--c-text3": "#96938B",
+          "--c-border": "rgba(255,255,255,.12)", "--c-border-strong": "rgba(255,255,255,.22)",
+          "--accent": "#EC9270", "--accent-fill": "#D97757",
+          "--nav-on-bg": "#D97757", "--nav-on-fg": "#1F0C05", "--nav-on-icon": "#1F0C05",
+          "--nav-on-shadow": "inset 0 1px 0 rgba(255,255,255,.18)",
+          "--sh-card": "0 0 0 1px rgba(255,255,255,.10), 0 1px 1.5px rgba(0,0,0,.5)",
+          "--sh-card-hover": "0 0 0 1px rgba(255,255,255,.16), 0 2px 4px rgba(0,0,0,.5), 0 8px 18px rgba(0,0,0,.55)",
+          "--sh-card-sel": "0 0 0 3px #D97757",
+          "--card-border": "0 solid transparent", "--card-lift": "none",
+          "--img-edge": "inset 0 0 0 1px rgba(255,255,255,.08)",
+          "--r-card": "8px", "--r-pill": "6px", "--r-nav": "6px", "--r-logo": "6px", "--r-win": "10px",
+          "--tl-display": "flex", "--head-h": "46px", "--head-rule": "0", "--head-px": "13px",
+          "--c-ctrl": "transparent", "--pill-border": "1px solid transparent",
+          "--c-input": "rgba(255,255,255,.06)", "--search-border": "1px solid transparent",
+          "--nav-rule": "1px", "--ctrl-h": "28px", "--item-h": "28px", "--nav-pad": "8px",
+          "--nav-gap": "2px", "--foot-rule": "0",
+          "--fs-nav": "13px", "--fs-ctrl": "12px", "--fs-cardmeta": "12px", "--fs-meta": "11px",
+          "--fs-navsec": "12px", "--fw-navsec": "600",
+          "--card-gap": "12px", "--card-w": "188px", "--meta-pad": "6px 9px",
+          "--sh-win": "0 22px 50px rgba(0,0,0,.6), 0 2px 6px rgba(0,0,0,.4)"
+        }
+      }
+    }
+  };
+
+  /* ---------------- 先做清单 ---------------- */
+
+  var STEAL = [
+    { t: "修掉 4 类静默失效的引用", e: "30 分钟",
+      d: "ui.css:2863 的 var(--bg-hover) 和 2767 的 var(--font-body) 全库零定义 —— 动态页那个 tab 的 hover 底色现在根本不出现，图表轴文字回退到浏览器默认衬线体。另有 15 处裸写的 #c0392b / #b3261e，界面上同时流通三个不同的红。" },
+    { t: "拆开亮色下同值的 canvas 与 surface", e: "改 4 行",
+      d: "--bg-canvas 压到 #F1EFE8、--bg-surface 提到 #FFFDF8。这四行改完，截图卡片才是「浮」在画布上；动态卡、应用行、设置卡一并受益，ui.css 一行不用动。" },
+    { t: "--on-accent 从白色改成墨色 #141413", e: "改 5 处",
+      d: "白字压 #D97757 是 3.12:1，主按钮和日历选中日都不过 AA。墨字 5.92:1，而珊瑚橙一个像素不用改。三个方向里有两个独立收敛到了这个解法。" },
+    { t: "焦点环收敛成一条规则", e: "低",
+      d: "删掉 10 处 outline:none 与 3 条内联，统一成 outline: 2px solid var(--ring) + offset 2px（滚动容器内用 -2px）。两个坑必须避开：不要用 :where()（权重 0，会被现存的 outline:none 全盖掉），焦点色用不透明珊瑚而不是半透明（55% 珊瑚在奶油底上只有 1.78:1）。" },
+    { t: "把 --text-muted 提到 4.7:1", e: "改 8 个值",
+      d: "亮色 #B0AFA6 → #6B6A62，暗色 #82807A → #94928A，同时把 --text-secondary 收到 #57564E 给 muted 让出层级空间。顺带修掉亮暗两套 3.3 倍的对比度不对称 —— 那是两个主题看起来不像同一套设计的原因。" },
+    { t: "圆角收敛成 5 档", e: "可脚本化",
+      d: "加 --radius:10px 与 calc 派生（4/6/8/10/14/999），125 处声明按 1-3→xs、4-7→sm、8-9→md、10-12→lg、14→xl 映射。15 处 50% 保持不动，那是圆形不是圆角。" },
+    { t: "字号收敛 + 补 body 基线", e: "中",
+      d: "六个半像素档（11.5 用了 27 次、12.5 用了 26 次）收成整数并与行高成对绑定。body 现在既无 font-size 也无 line-height，中文正文要补到 1.55–1.7，不要照抄拉丁的 1.4。所有 9–10.5px 的位置要逐个确认「这里只有数字和拉丁吗」，含中文的一律抬到 12px。" },
+    { t: "阴影 token 化并按主题分色", e: "中",
+      d: "29 条手写 box-shadow 收成 4 档双层。暗色版把黑投影换成 alpha 白发丝环 —— 现在 rgba(20,20,19,.10) 在 #0E0E0D 画布上完全不可见，卡片悬停在暗色下事实上没有任何反馈。" },
+    { t: "控件高度尺度化", e: "中",
+      d: ".btn 写死 height:40px，而它和 30px 的 .hm-pill 被放进同一条工具栏，中线对齐但上下各露 5px。更糟的是有 4 条想做小按钮的 min-height 是死代码 —— min-height 盖不住固定 height，实际全部仍渲染 40px。" },
+    { t: "动效收敛 + hover 去位移", e: "纯 CSS",
+      d: "6 档时长混用 4 种曲线；同为「缩略图 hover 抬起」的四个组件用了三套速度。删掉 .hm-card / .ob-choice / .ap-row / .btn-primary 的 translateY —— 16:10 位图上移会落在非整数像素上重采样，边缘发虚且整片网格一起抖。" }
+  ];
+
+  /* ---------------- 图标 ---------------- */
+
+  var I = {
+    logo: '<path d="M3 6h18M3 12h18M3 18h12"/>',
+    prev: '<path d="M15 5l-7 7 7 7"/>',
+    next: '<path d="M9 5l7 7-7 7"/>',
+    caret: '<path d="M4 8l4 4 4-4"/>',
+    search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M20 20l-4.7-4.7"/>',
+    timeline: '<path d="M3 5h18M3 12h18M3 19h18M7 2v6M7 9v6M7 16v6"/>',
+    apps: '<path d="M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z"/>',
+    star: '<path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.8 6.6 19.6l1.1-6L3.2 9.4l6.1-.8L12 3z"/>',
+    bolt: '<path d="M13 3L4 14h6l-1 7 9-11h-6l1-7z"/>',
+    ai: '<path d="M8 9h8M8 13h5M21 12a8 8 0 1 1-3.2-6.4L21 4v8z"/>',
+    db: '<path d="M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+    phone: '<path d="M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM12 18h.01"/>',
+    gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'
+  };
+
+  function svg(d, sw) {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + (sw || 1.7) +
+      '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
+  }
+
+  /* ---------------- 合成截图 ---------------- */
+
+  var SHOTS = [
+    { k: "editor",   app: "Visual Studio Code", t: "09:12:04" },
+    { k: "browser",  app: "Safari",             t: "09:26:31" },
+    { k: "chat",     app: "飞书",               t: "09:41:55" },
+    { k: "terminal", app: "Terminal",           t: "10:03:18" },
+    { k: "design",   app: "Figma",              t: "10:19:47" },
+    { k: "sheet",    app: "Numbers",            t: "10:38:02" },
+    { k: "docs",     app: "Notion",             t: "11:05:29" },
+    { k: "editor",   app: "Xcode",              t: "11:22:13" },
+    { k: "browser",  app: "Arc",                t: "11:47:56" },
+    { k: "chat",     app: "微信",               t: "13:08:40" },
+    { k: "terminal", app: "iTerm2",             t: "13:31:24" },
+    { k: "design",   app: "Sketch",             t: "14:02:09" }
+  ];
+
+  function seeded(seed) {
+    var s = seed;
+    return function () { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; };
+  }
+
+  function lines(rnd, n, colors, min, max) {
+    var out = "";
+    for (var i = 0; i < n; i++) {
+      var w = min + rnd() * (max - min);
+      var c = colors ? colors[Math.floor(rnd() * colors.length)] : null;
+      out += '<s style="width:' + w.toFixed(0) + '%' + (c ? ";background:" + c : "") + '"></s>';
+    }
+    return out;
+  }
+
+  function shot(kind, idx) {
+    var rnd = seeded(idx * 7919 + 13);
+    var chrome = '<div class="chrome"><u></u><u></u><u></u><em></em></div>';
+    var edge = '<i class="edge"></i>';
+    var inner;
+
+    if (kind === "editor") {
+      inner = '<div class="shot" style="--sh-bg:#1d2127;--sh-chrome:#252a31;--sh-rail:#181c21">' + edge + chrome +
+        '<div class="pane"><div class="rail">' + lines(rnd, 5, ["rgba(255,255,255,.16)"], 40, 90) +
+        '</div><div class="doc">' + lines(rnd, 9, ["#7aa2d6", "#c98fb8", "#8fbf8f", "#d6a86a", "#6f7885", "#8fa3bd"], 22, 92) +
+        "</div></div></div>";
+    } else if (kind === "terminal") {
+      inner = '<div class="shot" style="--sh-bg:#111417;--sh-chrome:#1a1e22">' + edge + chrome +
+        '<div class="pane"><div class="doc" style="gap:3.5px">' +
+        lines(rnd, 11, ["#7fb37f", "#8b9099", "#8b9099", "#c9a86a"], 18, 96) + "</div></div></div>";
+    } else if (kind === "browser") {
+      inner = '<div class="shot" style="--sh-bg:#fff;--sh-chrome:#ececed">' + edge + chrome +
+        '<div class="pane"><div class="doc">' +
+        '<s style="width:100%;height:26px;border-radius:3px;background:linear-gradient(115deg,#dfe6ee,#eadfd8)"></s>' +
+        lines(rnd, 6, null, 30, 100) + "</div></div></div>";
+    } else if (kind === "chat") {
+      var b = "";
+      for (var i = 0; i < 6; i++) {
+        var me = rnd() > 0.55;
+        b += '<div class="bub' + (me ? " me" : "") + '" style="width:' + (34 + rnd() * 40).toFixed(0) + '%"></div>';
+      }
+      inner = '<div class="shot" style="--sh-bg:#f5f5f6;--sh-chrome:#e9e9ea">' + edge + chrome +
+        '<div class="pane"><div class="rail" style="width:26%;background:#ebebec">' +
+        lines(rnd, 4, ["rgba(0,0,0,.13)"], 50, 95) + '</div><div class="doc" style="gap:5px">' + b + "</div></div></div>";
+    } else if (kind === "design") {
+      inner = '<div class="shot" style="--sh-bg:#f0f0f2;--sh-chrome:#e4e4e6">' + edge + chrome +
+        '<div class="pane"><div class="rail" style="width:14%">' + lines(rnd, 4, null, 60, 100) + "</div>" +
+        '<div class="doc" style="padding:8% 10%">' +
+        '<s style="width:58%;height:22px;border-radius:4px;background:#d97757;opacity:.75"></s>' +
+        '<s style="width:34%;height:12px;border-radius:99px;background:#9fb6cc"></s>' +
+        '<s style="width:46%;height:6px;background:rgba(0,0,0,.14)"></s>' +
+        '</div><div class="rail" style="width:16%">' + lines(rnd, 5, null, 55, 100) + "</div></div></div>";
+    } else {
+      var rows = "";
+      for (var r = 0; r < 8; r++) {
+        rows += '<s style="width:100%;height:4px;background:rgba(0,0,0,' + (r === 0 ? ".16" : ".07") + ')"></s>';
+      }
+      inner = '<div class="shot" style="--sh-bg:#fff;--sh-chrome:#e9e9ea">' + edge + chrome +
+        '<div class="pane"><div class="doc" style="gap:3px">' + rows + "</div></div></div>";
+    }
+    return inner;
+  }
+
+  /* ---------------- 样张 DOM ---------------- */
+
+  var NAV = [
+    { s: "记忆" },
+    { i: "timeline", l: "时间线", on: true },
+    { i: "apps", l: "应用" },
+    { i: "star", l: "收藏" },
+    { i: "bolt", l: "动态" },
+    { i: "ai", l: "AI 助手" },
+    { s: "数据" },
+    { i: "db", l: "存储" },
+    { i: "phone", l: "手机导入", soon: true }
+  ];
+
+  var caretSvg = '<svg class="mk-caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + I.caret + "</svg>";
+
+  function buildMock() {
+    var h = "";
+
+    h += '<div class="mk-head">' +
+      '<div class="mk-tl"><b></b><b></b><b></b></div>' +
+      '<div class="mk-logo">' + svg(I.logo, 2.2) + "</div>" +
+      '<div class="mk-brand">ScreenMemo</div>' +
+      '<div class="mk-rec"><i></i>录制中 · 今日 128 帧</div>' +
+      '<div class="mk-datenav">' +
+        '<button type="button" class="mk-iconbtn" aria-label="前一天">' + svg(I.prev) + "</button>" +
+        '<button type="button" class="mk-pill strong">今天 <span class="n">128 帧</span>' + caretSvg + "</button>" +
+        '<button type="button" class="mk-iconbtn" aria-label="后一天">' + svg(I.next) + "</button>" +
+      "</div>" +
+      '<button type="button" class="mk-pill" style="margin-left:8px">全部应用' + caretSvg + "</button>" +
+      '<div class="mk-search">' + svg(I.search, 2) + '<span class="q">搜索屏幕记忆…</span><span class="mk-kbd">⌘K</span></div>' +
+    "</div>";
+
+    h += '<div class="mk-body"><nav class="mk-nav">';
+    NAV.forEach(function (n) {
+      if (n.s) { h += '<div class="mk-navsec">' + n.s + "</div>"; return; }
+      h += '<button type="button" class="mk-item' + (n.on ? " on" : "") + '">' + svg(I[n.i]) +
+        '<span class="label">' + n.l + "</span>" + (n.soon ? '<span class="mk-soon">规划中</span>' : "") + "</button>";
+    });
+    h += '<div class="mk-navbottom">' +
+      '<button type="button" class="mk-item"><span class="label" style="display:flex;align-items:center;gap:7px">' +
+        '<i style="width:6px;height:6px;border-radius:50%;background:var(--accent-fill,var(--accent));display:block"></i>录制中</span>' +
+        '<span class="mk-sw"></span></button>' +
+      '<button type="button" class="mk-item">' + svg(I.gear) + '<span class="label">设置</span></button>' +
+    "</div></nav>";
+
+    h += '<main class="mk-canvas"><div class="mk-datehead">今天<span>周三 · 8 月 12 日 · 128 帧</span></div><div class="mk-grid">';
+    SHOTS.forEach(function (s, i) {
+      h += '<button type="button" class="mk-card' + (i === 4 ? " sel" : "") + '">' + shot(s.k, i) +
+        '<div class="mk-card-meta"><span class="mk-card-app">' + s.app +
+        '</span><span class="mk-card-t">' + s.t + "</span></div></button>";
+    });
+    h += "</div></main></div>";
+
+    h += '<div class="mk-foot"><i></i>引擎运行中<span class="r">共 1,204 帧 · 3.2 GB</span></div>';
+    return h;
+  }
+
+  /* ---------------- 渲染 ---------------- */
+
+  var mk = document.getElementById("mk");
+  var current = "cream";
+  var mode = "light";
+
+  /* 每个 风格×明暗 编译成一条真正的 CSS 规则。
+     不用内联 style.setProperty —— 改内联自定义属性时部分渲染管线只做局部失效，
+     会出现「圆角换了但选中底色没换」这种半新半旧的状态。换属性触发完整重算。 */
+  (function compileStyles() {
+    var css = "";
+    Object.keys(STYLES).forEach(function (k) {
+      ["light", "dark"].forEach(function (m) {
+        var vars = STYLES[k].vars[m];
+        if (!vars) return;
+        var decls = Object.keys(vars).map(function (v) { return v + ":" + vars[v]; }).join(";");
+        css += '.mk[data-style="' + k + '"][data-mode="' + m + '"]{' + decls + "}\n";
+      });
+    });
+    var tag = document.createElement("style");
+    tag.textContent = css;
+    document.head.appendChild(tag);
+  })();
+
+  function applyStyle() {
+    var st = STYLES[current];
+    mk.setAttribute("data-style", current);
+    mk.setAttribute("data-mode", mode);
+
+    document.getElementById("specName").textContent = st.name;
+    document.getElementById("specWhy").textContent = st.why;
+    document.getElementById("specSigs").innerHTML = st.sigs.map(function (s) { return "<li><span>" + s + "</span></li>"; }).join("");
+    document.getElementById("specTrade").innerHTML = st.trade ? "<b>取舍　</b>" + st.trade : "";
+    document.getElementById("specTokens").innerHTML = Object.keys(st.tokens).map(function (k) {
+      return "<dt>" + k + "</dt><dd>" + st.tokens[k] + "</dd>";
+    }).join("");
+
+    Array.prototype.forEach.call(document.querySelectorAll("#switcher .chip"), function (c) {
+      c.setAttribute("aria-pressed", c.dataset.key === current ? "true" : "false");
+    });
+  }
+
+  function buildSwitcher() {
+    var el = document.getElementById("switcher");
+    el.innerHTML = Object.keys(STYLES).map(function (k) {
+      var s = STYLES[k], w = s.swatch;
+      return '<button type="button" class="chip" data-key="' + k + '" aria-pressed="false">' +
+        '<span class="swatch" aria-hidden="true">' +
+          '<i class="s-bg" style="background:' + w.bg + ";border-radius:" + w.r + ";border:1px solid " + w.border + '"></i>' +
+          '<i class="s-card" style="background:' + w.card + ";border-radius:calc(" + w.r + " - 3px);border:1px solid " + w.border + ";box-shadow:" + (w.sh || "none") + '"></i>' +
+          '<i class="s-pill" style="background:' + w.pill + ';border-radius:99px"></i>' +
+        "</span>" +
+        '<span><span class="chip-name">' + s.name + '</span><span class="chip-note">' + s.note + "</span></span>" +
+      "</button>";
+    }).join("");
+
+    el.addEventListener("click", function (e) {
+      var b = e.target.closest(".chip");
+      if (!b) return;
+      current = b.dataset.key;
+      applyStyle();
+    });
+  }
+
+  function buildDiag() {
+    document.getElementById("diagGrid").innerHTML = DIAG.map(function (d) {
+      return "<div><span class='metric'>" + d.m + "</span><h3>" + d.t + "</h3><p>" + d.d + "</p></div>";
+    }).join("");
+  }
+
+  function buildSteal() {
+    document.getElementById("stealList").innerHTML = STEAL.map(function (s, i) {
+      var n = i + 1 < 10 ? "0" + (i + 1) : String(i + 1);
+      return '<div class="steal-row"><span class="no">' + n + "</span>" +
+        '<span class="what">' + s.t + "<em>" + s.d + "</em></span>" +
+        '<span class="eff">' + s.e + "</span></div>";
+    }).join("");
+  }
+
+  document.getElementById("modeSeg").addEventListener("click", function (e) {
+    var b = e.target.closest("button");
+    if (!b) return;
+    mode = b.dataset.mode;
+    Array.prototype.forEach.call(this.querySelectorAll("button"), function (x) {
+      x.setAttribute("aria-pressed", x.dataset.mode === mode ? "true" : "false");
+    });
+    applyStyle();
+  });
+
+  mk.innerHTML = buildMock();
+  buildDiag();
+  buildSwitcher();
+  buildSteal();
+  applyStyle();
+})();
+</script>
+
+</body>
+</html>

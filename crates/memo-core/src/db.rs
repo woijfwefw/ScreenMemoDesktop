@@ -19,7 +19,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 14;
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -59,7 +59,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             note         TEXT,
             ocr_engine   TEXT,
             file_size    INTEGER NOT NULL DEFAULT 0,
-            ocr_regions  TEXT
+            ocr_regions  TEXT,
+            history_compressed INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_screenshots_time
             ON screenshots(device_id, captured_at);
@@ -167,6 +168,18 @@ fn migrate(conn: &Connection) -> Result<()> {
             }
         }
     }
+
+    // v14：历史压缩只处理一次。标记落在截图行上，避免每天自动维护时重复
+    // JPEG 转码造成画质逐轮下降，也避免对本来就无法进一步缩小的图片反复解码。
+    let has_history_compressed: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('screenshots') WHERE name = 'history_compressed'")?
+        .exists([])?;
+    if !has_history_compressed {
+        conn.execute(
+            "ALTER TABLE screenshots ADD COLUMN history_compressed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     conn.execute_batch(
         r#"
         CREATE INDEX IF NOT EXISTS idx_screenshots_starred
@@ -249,8 +262,53 @@ fn migrate(conn: &Connection) -> Result<()> {
             categories      TEXT,
             created_at      INTEGER
         );
+
+        -- 每次动态模型调用单独记账。segment_id 不设外键：重建/删除卡片后，
+        -- 已经发生的 token 与费用仍是历史支出；语义合并时会把上一段记录迁到当前段。
+        CREATE TABLE IF NOT EXISTS ai_usage_events (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id         TEXT NOT NULL UNIQUE,
+            segment_id         INTEGER,
+            operation          TEXT NOT NULL,
+            provider_id        TEXT,
+            provider_name      TEXT,
+            model              TEXT,
+            input_tokens       INTEGER,
+            output_tokens      INTEGER,
+            reasoning_tokens   INTEGER,
+            cache_read_tokens  INTEGER,
+            cache_write_tokens INTEGER,
+            total_tokens       INTEGER,
+            cost_usd           REAL,
+            cost_kind          TEXT,
+            created_at         INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_segment ON ai_usage_events(segment_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage_events(created_at);
         "#,
     )?;
+
+    // v13：旧版递归合并完成后还会继续找更早事件，并把最后的
+    // “未找到上一事件/触发限制”覆盖到已经合并成功的卡片上。判定 JSON
+    // 仍保留着最后一次成功的 same_event 原因，可安全恢复。取消/失败场景
+    // 不自动猜测，避免把尚未落库的判定误当成成功原因。
+    if version < 13 {
+        conn.execute_batch(
+            r#"
+            UPDATE segments
+               SET merge_decision_reason = trim(json_extract(merge_decision_json, '$.reason'))
+             WHERE merged_flag = 1
+               AND json_valid(merge_decision_json)
+               AND json_extract(merge_decision_json, '$.same_event') = 1
+               AND typeof(json_extract(merge_decision_json, '$.reason')) = 'text'
+               AND trim(json_extract(merge_decision_json, '$.reason')) <> ''
+               AND (
+                    merge_decision_reason LIKE '%未找到上一事件%'
+                    OR merge_decision_reason LIKE '已合并 %；触发%系统禁止合并'
+               );
+            "#,
+        )?;
+    }
 
     // v9：AI 对话持久化（对齐安卓 ai_conversations / ai_messages_full）。
     // 桌面端做简化版：会话元数据 + 全量转写稿 + 压缩摘要，
@@ -442,7 +500,7 @@ mod tests {
         Ok(())
     }
 
-    /// v10 老库升到 v11：补 merged_flag / merge_decision_json 两列，已有动态数据不动。
+    /// v10 老库升到当前版本：补合并列与用量表，已有动态数据不动。
     /// 这条路径只有真实用户的库会走到（新建库直接是 v11 的建表语句），
     /// 补列写错的话表现是「打开就崩」，所以必须有一个只跑迁移的用例。
     #[test]
@@ -506,6 +564,14 @@ mod tests {
             .prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_segments_merged_into'")?
             .exists([])?;
         assert!(has_index);
+        let has_usage_table: bool = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_events'")?
+            .exists([])?;
+        assert!(has_usage_table);
+        let has_history_compressed: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('screenshots') WHERE name = 'history_compressed'")?
+            .exists([])?;
+        assert!(has_history_compressed);
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(version, SCHEMA_VERSION);
 
@@ -515,6 +581,59 @@ mod tests {
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))?;
         assert_eq!(n, 1);
 
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_v12_terminal_merge_reason_to_last_successful_reason() -> Result<()> {
+        let dir = std::env::temp_dir().join("memo-core-test-db");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("mig13-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        {
+            let conn = open(&path)?;
+            conn.execute("INSERT OR IGNORE INTO devices VALUES ('d1', 'test', 'macos')", [])?;
+            conn.execute(
+                "INSERT INTO segments (
+                    device_id, start_time, end_time, status, merged_flag,
+                    merge_attempted, merge_decision_reason, merge_decision_json
+                 ) VALUES ('d1', 1000, 2000, 'completed', 1, 1, ?1, ?2)",
+                rusqlite::params![
+                    "未找到上一事件，跳过合并",
+                    r#"{"reason":"最后一次成功合并的原因","same_event":true,"primary_activity":"working"}"#,
+                ],
+            )?;
+            // 取消发生在后续候选上时，不能拿尚未落库的判定覆盖成功原因。
+            conn.execute(
+                "INSERT INTO segments (
+                    device_id, start_time, end_time, status, merged_flag,
+                    merge_attempted, merge_decision_reason, merge_decision_json
+                 ) VALUES ('d1', 3000, 4000, 'completed', 1, 1, ?1, ?2)",
+                rusqlite::params![
+                    "已取消，未执行合并",
+                    r#"{"reason":"这次判定并未完成合并","same_event":true,"primary_activity":"working"}"#,
+                ],
+            )?;
+            conn.pragma_update(None, "user_version", 12)?;
+        }
+
+        let conn = open(&path)?;
+        let repaired: String = conn.query_row(
+            "SELECT merge_decision_reason FROM segments WHERE start_time = 1000",
+            [],
+            |r| r.get(0),
+        )?;
+        let untouched: String = conn.query_row(
+            "SELECT merge_decision_reason FROM segments WHERE start_time = 3000",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(repaired, "最后一次成功合并的原因");
+        assert_eq!(untouched, "已取消，未执行合并");
+
+        drop(conn);
         std::fs::remove_file(&path)?;
         Ok(())
     }

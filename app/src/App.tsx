@@ -11,10 +11,20 @@ import { useIncrementalGrid } from "./hooks";
 import { autoRunDay, getDynamicsRuntime, subscribeDynamicsRuntime } from "./ai/segments";
 import { fmtSize, parseRegions } from "./format";
 import StorageViz from "./pages/StorageViz";
+import HistoryMaintenance from "./pages/HistoryMaintenance";
 import { initTheme } from "./theme";
 import { useT } from "./i18n";
+import { AiProviderLogo } from "./ui/AiProviderLogo";
+import { FrameThumbnail } from "./ui/FrameThumbnail";
+import {
+  initMediaProtection,
+  isNsfwFrame,
+  isPrivateFrame,
+  useMediaProtection,
+} from "./mediaPrivacy";
 
 initTheme();
+initMediaProtection();
 import logoUrl from "./assets/logo.png";
 
 const ONBOARD_KEY = "sm_onboarded";
@@ -102,6 +112,7 @@ function MainApp() {
   const [viewer, setViewer] = useState<FrameRow | null>(null);
   const [favFrames, setFavFrames] = useState<FrameRow[] | null>(null);
   const [dataDir, setDataDir] = useState("");
+  const [storageRevision, setStorageRevision] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const appMeta = useMemo(() => {
@@ -110,12 +121,60 @@ function MainApp() {
     return m;
   }, [apps]);
 
+  // 顶栏分隔线只在内容滚动后出现；窗口失焦时侧栏选中态降级成中性灰。
+  // 两个状态都挂在 <html> 上，样式在 theme.css / ui.css 里按属性选择器消费。
+  useEffect(() => {
+    const root = document.documentElement;
+    const onScroll = (e: Event) => {
+      const el = e.target as HTMLElement | null;
+      if (!el || typeof el.scrollTop !== "number") return;
+      root.toggleAttribute("data-scrolled", el.scrollTop > 8);
+    };
+    // 用 document.hasFocus() 取真值，不要在 blur/focus 回调里直接写死：
+    // 启动过程中 blur 会先触发一次，而窗口本来就是 key，focus 不会再补一次，
+    // 属性就永久卡在失焦态，侧栏选中项一直是灰的。
+    const syncFocus = () => root.toggleAttribute("data-window-blurred", !document.hasFocus());
+    // scroll 不冒泡，用捕获阶段接住内部滚动容器
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("blur", syncFocus);
+    window.addEventListener("focus", syncFocus);
+    syncFocus();
+    return () => {
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("blur", syncFocus);
+      window.removeEventListener("focus", syncFocus);
+    };
+  }, []);
+
   // 统计，15 秒轻刷新
   useEffect(() => {
     const load = () => invoke<HomeStats>("home_stats").then(setStats).catch(() => {});
     load();
     const t = setInterval(load, 15000);
-    return () => clearInterval(t);
+    window.addEventListener("sm-storage-updated", load);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener("sm-storage-updated", load);
+    };
+  }, []);
+
+  // 用户明确开启后才运行；后端同时检查 24 小时间隔并加互斥锁，StrictMode
+  // 双执行或多个窗口并存都不会让同一批历史截图重复转码。
+  useEffect(() => {
+    invoke<unknown>("run_history_maintenance_if_due")
+      .then((result) => {
+        if (result) window.dispatchEvent(new Event("sm-storage-updated"));
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const refresh = () => {
+      setStorageRevision((value) => value + 1);
+      setFavFrames(null);
+    };
+    window.addEventListener("sm-storage-updated", refresh);
+    return () => window.removeEventListener("sm-storage-updated", refresh);
   }, []);
 
   // 引擎状态，5 秒轮询
@@ -152,7 +211,7 @@ function MainApp() {
   // 当天帧
   useEffect(() => {
     invoke<FrameRow[]>("day_frames", { day: selectedDay }).then(setFrames).catch(() => setFrames([]));
-  }, [selectedDay, stats?.todayCount]);
+  }, [selectedDay, stats?.todayCount, storageRevision]);
 
   // 搜索（防抖；cancelled 防清空后迟到的响应把 UI 拽回搜索态）
   useEffect(() => {
@@ -171,7 +230,7 @@ function MainApp() {
       cancelled = true;
       clearTimeout(t);
     };
-  }, [query]);
+  }, [query, storageRevision]);
 
   // 快捷键：⌘K 聚焦搜索，Esc 关菜单/查看器/清搜索
   useEffect(() => {
@@ -409,7 +468,7 @@ function MainApp() {
     <div className="shell">
       <header className="shell-header">
         <img src={logoUrl} className="shell-logo" alt="" />
-        <span style={{ fontWeight: 600, fontSize: 15 }}>ScreenMemo</span>
+        <span className="shell-brand">ScreenMemo</span>
         <span className={`hm-rec${recording ? " on" : ""}`}>
           ● {recording ? t("录制中") : t("未录制")} · 今日 {stats?.todayCount ?? 0} {t("帧")}
         </span>
@@ -418,6 +477,8 @@ function MainApp() {
             {stats.dayCount} 天 · {stats.appCount} 应用 · {stats.totalCount} 帧 · {fmtSize(stats.totalSize)}
           </span>
         )}
+
+        {page !== "timeline" && <div className="shell-drag" data-tauri-drag-region />}
 
         {page === "timeline" && (
           <>
@@ -527,7 +588,11 @@ function MainApp() {
               </div>
             )}
 
-            <div className="hm-dd" style={{ marginLeft: "auto" }}>
+            {/* 顶栏空白＝窗口拖拽区。Tauri 只认命中元素自身的属性，不冒泡，
+                所以必须是一个真实的撑开元素，不能只靠 margin-left:auto。 */}
+            <div className="shell-drag" data-tauri-drag-region />
+
+            <div className="hm-dd">
               <button
                 className={`hm-pill${menu === "app" ? " open" : ""}${appFilter ? " filter-on" : ""}`}
                 onClick={() => setMenu(menu === "app" ? null : "app")}
@@ -665,8 +730,12 @@ function MainApp() {
               >
                 <span className="ai-tool-spin" />
                 <span className="nav-label">
-                  {dynRt.batch.kind === "rebuild" ? "重建中" : "补全中"}{" "}
-                  {dynRt.batch.progress.segTotal > 0
+                  {dynRt.batch.cancelling
+                    ? "停止中"
+                    : dynRt.batch.kind === "rebuild"
+                      ? "重建中"
+                      : "补全中"}{" "}
+                  {!dynRt.batch.cancelling && dynRt.batch.progress.segTotal > 0
                     ? `${dynRt.batch.progress.segDone + 1}/${dynRt.batch.progress.segTotal}`
                     : ""}
                 </span>
@@ -742,7 +811,7 @@ function MainApp() {
                       tabIndex={0}
                       onKeyDown={(e) => e.key === "Enter" && setViewer(f)}
                     >
-                      <img src={convertFileSrc(f.absPath)} loading="lazy" alt="" />
+                      <FrameThumbnail frame={f} maxDim={480} />
                       <button
                         className={`hm-star${f.starred ? " on" : ""}`}
                         title={f.starred ? "取消收藏" : "收藏"}
@@ -854,7 +923,7 @@ function MainApp() {
                 </div>
               </section>
               <StorageViz appName={appName} icons={icons} requestIcons={requestIcons} />
-              <p className="st-note">历史压缩与过期清理规划中。</p>
+              <HistoryMaintenance />
             </div>
           </main>
         )}
@@ -900,7 +969,7 @@ function MainApp() {
 
       {viewer && (
         <div className="hm-viewer" onClick={() => setViewer(null)}>
-          <div className="hm-viewer-body" onClick={(e) => e.stopPropagation()}>
+          <div className="hm-viewer-body" role="dialog" aria-modal="true" aria-label="查看截图" onClick={(e) => e.stopPropagation()}>
             <ViewerImage frame={viewer} highlight={results ? query.trim() : ""} />
             <div className="hm-viewer-side">
               <div className="hm-viewer-head">
@@ -928,9 +997,22 @@ function MainApp() {
                   if ((viewer.note ?? "") !== e.target.value) saveNote(viewer, e.target.value);
                 }}
               />
-              <div className="hm-viewer-ocr">
-                {viewer.ocrText ? viewer.ocrText : <span className="hm-sub">这一帧没有识别到文字</span>}
-              </div>
+              {viewer.aiDescription?.trim() && (
+                <section className="hm-viewer-ai-description">
+                  <div className="hm-viewer-ai-headline">
+                    <AiProviderLogo provider={viewer.aiProvider} model={viewer.aiModel} size={20} />
+                    <div>
+                      <div className="hm-viewer-section-title">AI 图片描述</div>
+                      {(viewer.aiModel || viewer.aiProvider) && (
+                        <div className="hm-viewer-ai-model">
+                          {[viewer.aiProvider, viewer.aiModel].filter(Boolean).join(" · ")}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div>{viewer.aiDescription}</div>
+                </section>
+              )}
               <button className="btn" onClick={() => setViewer(null)}>
                 关闭 <span className="kbd kbd-quiet">Esc</span>
               </button>
@@ -947,33 +1029,99 @@ function MainApp() {
  *  容器紧贴 img 实际显示区域，百分比天然对齐）。 */
 function ViewerImage({ frame, highlight }: { frame: FrameRow; highlight: string }) {
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
+  const [baseSize, setBaseSize] = useState<{ w: number; h: number } | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [revealed, setRevealed] = useState(false);
+  const protection = useMediaProtection();
+  const privateMatch = protection.privacyMode && isPrivateFrame(frame);
+  const nsfwMatch = protection.nsfwProtection && isNsfwFrame(frame);
+  const protectedFrame = privateMatch || nsfwMatch;
+  const concealed = protectedFrame && !revealed;
+
+  useEffect(() => {
+    setNatural(null);
+    setBaseSize(null);
+    setZoom(1);
+    setRevealed(false);
+  }, [frame.id]);
+
   const boxes = useMemo(() => {
     const q = highlight.toLowerCase();
     if (!q || !natural) return [];
     return parseRegions(frame.ocrRegions).filter(([, , , , text]) => text.toLowerCase().includes(q));
   }, [frame.ocrRegions, highlight, natural]);
 
+  const setClampedZoom = (value: number) => setZoom(Math.min(4, Math.max(0.5, Math.round(value * 4) / 4)));
+  const protectedLabel = privateMatch && nsfwMatch ? "隐私与 NSFW 保护" : privateMatch ? "隐私模式" : "NSFW 保护";
+
   return (
-    <span className="hm-viewer-imgwrap">
-      <img
-        src={convertFileSrc(frame.absPath)}
-        alt=""
-        onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
-      />
-      {natural &&
-        boxes.map(([x, y, w, h], i) => (
-          <span
-            className="hm-hitbox"
-            key={i}
-            style={{
-              left: `${(x / natural.w) * 100}%`,
-              top: `${(y / natural.h) * 100}%`,
-              width: `${(w / natural.w) * 100}%`,
-              height: `${(h / natural.h) * 100}%`,
+    <div className="hm-viewer-media">
+      <div className="hm-viewer-zoombar">
+        <div className="hm-viewer-protection">
+          {protectedFrame && (
+            <>
+              <span>{protectedLabel}{concealed ? "已模糊" : "已显示"}</span>
+              <button className="hm-zoom-btn hm-reveal-btn" type="button" onClick={() => setRevealed((value) => !value)}>
+                {concealed ? "显示原图" : "重新模糊"}
+              </button>
+            </>
+          )}
+        </div>
+        <div className="hm-viewer-zoom-controls" aria-label="图片缩放">
+          <button className="hm-zoom-btn" type="button" aria-label="缩小" disabled={zoom <= 0.5} onClick={() => setClampedZoom(zoom - 0.25)}>
+            −
+          </button>
+          <button className="hm-zoom-value" type="button" title="恢复适应窗口" onClick={() => setZoom(1)}>
+            {Math.round(zoom * 100)}%
+          </button>
+          <button className="hm-zoom-btn" type="button" aria-label="放大" disabled={zoom >= 4} onClick={() => setClampedZoom(zoom + 0.25)}>
+            +
+          </button>
+        </div>
+      </div>
+      <div
+        className="hm-viewer-imgscroll scroll-slim"
+        onWheel={(event) => {
+          if (!event.ctrlKey && !event.metaKey) return;
+          event.preventDefault();
+          setClampedZoom(zoom + (event.deltaY < 0 ? 0.25 : -0.25));
+        }}
+      >
+        <span
+          className={`hm-viewer-imgwrap${baseSize ? " sized" : ""}${concealed ? " concealed" : ""}`}
+          style={baseSize ? { width: baseSize.w * zoom, height: baseSize.h * zoom } : undefined}
+          onDoubleClick={() => setZoom((value) => (value === 1 ? 2 : 1))}
+        >
+          <img
+            className={`hm-viewer-image${privateMatch ? " frame-private" : ""}${nsfwMatch ? " frame-nsfw" : ""}${concealed ? " concealed" : ""}`}
+            src={convertFileSrc(frame.absPath)}
+            alt=""
+            style={baseSize ? { width: baseSize.w * zoom, height: baseSize.h * zoom } : undefined}
+            onLoad={(e) => {
+              const image = e.currentTarget;
+              setNatural({ w: image.naturalWidth, h: image.naturalHeight });
+              requestAnimationFrame(() => {
+                const rect = image.getBoundingClientRect();
+                setBaseSize({ w: rect.width, h: rect.height });
+              });
             }}
           />
-        ))}
-    </span>
+          {natural &&
+            boxes.map(([x, y, w, h], i) => (
+              <span
+                className="hm-hitbox"
+                key={i}
+                style={{
+                  left: `${(x / natural.w) * 100}%`,
+                  top: `${(y / natural.h) * 100}%`,
+                  width: `${(w / natural.w) * 100}%`,
+                  height: `${(h / natural.h) * 100}%`,
+                }}
+              />
+            ))}
+        </span>
+      </div>
+    </div>
   );
 }
 
