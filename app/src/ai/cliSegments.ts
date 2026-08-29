@@ -163,6 +163,12 @@ export function previewStructuredOutput(raw: string): string {
   return "";
 }
 
+/** CLI 无响应上限：整段间隔内一个事件都没有就视为链路僵死。
+ *  实测一段 15 张截图（约 6 万输入 token）正常也要 264 秒才有第一个事件
+ *  （codex 在最终 JSON 开始产出前不发任何增量），所以要给到 8 分钟，
+ *  只兜「真僵死」的底，不误杀慢但正常的段。 */
+const CLI_STALL_MS = 480_000;
+
 const abortReason = (signal: AbortSignal): Error =>
   signal.reason instanceof Error ? signal.reason : new DOMException("已取消", "AbortError");
 
@@ -213,7 +219,13 @@ export async function runViaCli<T extends z.ZodType>(
   const channel = new Channel<CliEvent>();
   let rawStream = "";
   let lastPreview = "";
+  // 无响应看门狗：CLI/网络链路僵死时（进程活着但一个事件都不发），Rust 侧的
+  // 阻塞读会永远等下去，批量任务就吊死在「等待模型响应」。这里盯事件间隔，
+  // 超时就走既有的 cli_cancel（killpg 整个进程组），让该段失败、批量继续。
+  let lastEventAt = Date.now();
+  let stalled = false;
   channel.onmessage = (msg) => {
+    lastEventAt = Date.now();
     if (msg.type === "delta") {
       rawStream += msg.text;
       const preview = previewStructuredOutput(rawStream);
@@ -230,6 +242,11 @@ export async function runViaCli<T extends z.ZodType>(
   const requestId = `cli_json_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e9).toString(36)}`;
   const onAbort = () => void invoke("cli_cancel", { requestId }).catch(() => {});
   signal?.addEventListener("abort", onAbort, { once: true });
+  const stallTimer = setInterval(() => {
+    if (Date.now() - lastEventAt <= CLI_STALL_MS) return;
+    stalled = true;
+    void invoke("cli_cancel", { requestId }).catch(() => {});
+  }, 10_000);
   let result: { output: string; usage: AiUsage | null };
   try {
     result = await invoke<{ output: string; usage: AiUsage | null }>("cli_generate_json", {
@@ -250,8 +267,12 @@ export async function runViaCli<T extends z.ZodType>(
     });
   } catch (e) {
     if (signal?.aborted) throw abortReason(signal);
+    if (stalled) {
+      throw new Error(`模型 ${Math.round(CLI_STALL_MS / 60_000)} 分钟没有任何输出，已中止本段。多为网络/代理链路僵死，请检查后重试。`);
+    }
     throw e;
   } finally {
+    clearInterval(stallTimer);
     signal?.removeEventListener("abort", onAbort);
   }
 

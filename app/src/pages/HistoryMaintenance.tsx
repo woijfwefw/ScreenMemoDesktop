@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
+import { Button } from "../ui/Button";
 import { invoke } from "@tauri-apps/api/core";
 import { fmtSize } from "../format";
 import { Select } from "../ui/Select";
+import { NumField } from "../ui/NumField";
+import { Switch } from "../ui/Switch";
 
 export type HistoryMaintenanceSettings = {
   compressAfterDays: number;
@@ -56,7 +59,6 @@ const EXPIRE_OPTIONS = [
 
 export default function HistoryMaintenance() {
   const [settings, setSettings] = useState<HistoryMaintenanceSettings | null>(null);
-  const [targetSizeDraft, setTargetSizeDraft] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [running, setRunning] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -67,11 +69,9 @@ export default function HistoryMaintenance() {
     invoke<HistoryMaintenanceSettings>("history_maintenance_settings")
       .then((value) => {
         setSettings(value);
-        setTargetSizeDraft(String(value.compressTargetKb));
       })
       .catch(() => {
         setSettings(DEFAULTS);
-        setTargetSizeDraft(String(DEFAULTS.compressTargetKb));
       });
   }, []);
 
@@ -99,17 +99,6 @@ export default function HistoryMaintenance() {
     invoke("save_history_maintenance_settings", { settings: next }).catch((reason) => setError(String(reason)));
   };
 
-  const commitTargetSize = () => {
-    if (!settings) return;
-    const parsed = Number(targetSizeDraft);
-    if (!Number.isFinite(parsed)) {
-      setTargetSizeDraft(String(settings.compressTargetKb));
-      return;
-    }
-    const next = Math.min(1000, Math.max(80, Math.round(parsed)));
-    setTargetSizeDraft(String(next));
-    if (next !== settings.compressTargetKb) update({ compressTargetKb: next });
-  };
 
   const summary = useMemo(() => {
     if (!preview) return "正在计算可处理记录…";
@@ -159,7 +148,7 @@ export default function HistoryMaintenance() {
       <div className="st-row">
         <div className="st-row-main">
           <div className="st-row-title">历史压缩</div>
-          <div className="st-row-desc">将旧截图转为清晰的 JPEG，OCR、备注、收藏和时间信息保持不变</div>
+          <div className="st-row-desc">把超过所选天数的旧截图重新压缩成体积更小的 JPEG（有损，优先保住文字可读性）；OCR、备注、收藏和时间信息不变</div>
         </div>
         <Select
           className="history-select"
@@ -174,27 +163,17 @@ export default function HistoryMaintenance() {
             <div className="st-row-title">单张目标体积</div>
             <div className="st-row-desc">可输入 80–1000 KB；优先保留文字可读性，复杂画面可能略高于目标值</div>
           </div>
-          <label className="history-size-field">
-            <input
-              type="number"
-              min={80}
-              max={1000}
-              step={10}
-              inputMode="numeric"
-              aria-label="单张目标体积（KB）"
-              value={targetSizeDraft}
-              onChange={(event) => setTargetSizeDraft(event.target.value)}
-              onBlur={commitTargetSize}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") event.currentTarget.blur();
-                if (event.key === "Escape") {
-                  setTargetSizeDraft(String(settings.compressTargetKb));
-                  event.currentTarget.blur();
-                }
-              }}
-            />
-            <span>KB</span>
-          </label>
+          <NumField
+            className="history-size-field"
+            ariaLabel="单张目标体积（KB）"
+            suffix="KB"
+            min={80}
+            max={1000}
+            step={10}
+            value={settings.compressTargetKb}
+            clamp={(raw) => (Number.isFinite(raw) ? Math.min(1000, Math.max(80, Math.round(raw))) : settings.compressTargetKb)}
+            onCommit={(kb) => update({ compressTargetKb: kb })}
+          />
         </div>
       )}
       <div className="st-row">
@@ -214,20 +193,14 @@ export default function HistoryMaintenance() {
           <div className="st-row-title">始终保留收藏</div>
           <div className="st-row-desc">收藏截图保持原始质量，并跳过过期删除</div>
         </div>
-        <label className="sw">
-          <input type="checkbox" checked={settings.keepStarred} onChange={(event) => update({ keepStarred: event.target.checked })} />
-          <i />
-        </label>
+        <Switch checked={settings.keepStarred} onChange={(next) => update({ keepStarred: next })} ariaLabel="保留收藏" />
       </div>
       <div className="st-row">
         <div className="st-row-main">
           <div className="st-row-title">每天自动维护</div>
           <div className="st-row-desc">应用启动后每天至多运行一次；默认关闭</div>
         </div>
-        <label className="sw">
-          <input type="checkbox" checked={settings.autoMaintenance} onChange={(event) => update({ autoMaintenance: event.target.checked })} />
-          <i />
-        </label>
+        <Switch checked={settings.autoMaintenance} onChange={(next) => update({ autoMaintenance: next })} ariaLabel="自动维护" />
       </div>
       <div className="history-maintenance-footer">
         <div className="history-maintenance-status">
@@ -244,13 +217,13 @@ export default function HistoryMaintenance() {
         {confirming ? (
           <div className="history-confirm">
             <span>{preview ? `确定永久删除 ${preview.expireCount} 帧？` : "确定永久删除所有已过期记录？"}</span>
-            <button className="btn btn-sm" type="button" onClick={() => setConfirming(false)}>取消</button>
-            <button className="btn btn-sm btn-danger" type="button" onClick={run}>确认维护</button>
+            <Button size="sm" type="button" onClick={() => setConfirming(false)}>取消</Button>
+            <Button variant="danger" size="sm" type="button" onClick={run}>确认维护</Button>
           </div>
         ) : (
-          <button className="btn" type="button" disabled={running || nothingEnabled} onClick={run}>
+          <Button type="button" disabled={running || nothingEnabled} onClick={run}>
             {running ? "正在维护…" : "立即维护"}
-          </button>
+          </Button>
         )}
       </div>
     </section>

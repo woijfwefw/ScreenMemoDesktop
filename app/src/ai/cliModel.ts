@@ -11,6 +11,10 @@ import type { LanguageModelV4, LanguageModelV4StreamPart, LanguageModelV4Usage }
 import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";
 
+/** 对话的无响应上限。带 4 张附件时首个增量前要「上传 + 看图」，
+ *  给 4 分钟；纯文本对话正常十几秒就有响应，误杀不了。 */
+const CLI_STALL_MS = 240_000;
+
 
 /** V4 用量结构：CLI 不返回 token 计数，全部留空 */
 const EMPTY_USAGE: LanguageModelV4Usage = {
@@ -53,7 +57,8 @@ function lastUserText(prompt: any[]): string {
   return "";
 }
 
-/** 把整段对话压成纯文本（CLI 每次调用都是无状态的，历史要自己带上） */
+/** 把整段对话压成纯文本（CLI 每次调用都是无状态的，历史要自己带上）。
+ *  历史消息里的图片附件只留占位说明——本轮的图片走 prepareRequest 落盘后单独附上。 */
 function flattenPrompt(prompt: any[]): string {
   const lines: string[] = [];
   for (const m of prompt) {
@@ -61,14 +66,48 @@ function flattenPrompt(prompt: any[]): string {
       typeof m.content === "string"
         ? m.content
         : (m.content ?? [])
-            .filter((p: any) => p.type === "text")
-            .map((p: any) => p.text)
+            .map((p: any) =>
+              p.type === "text"
+                ? p.text
+                : isImagePart(p)
+                  ? "（该消息带了一张图片附件）"
+                  : "",
+            )
+            .filter(Boolean)
             .join("\n");
     if (!text.trim()) continue;
     if (m.role === "system") lines.push(text);
     else lines.push(`${m.role === "user" ? "用户" : "助手"}：${text}`);
   }
   return lines.join("\n\n");
+}
+
+const isImagePart = (p: any) => p.type === "file" && String(p.mediaType ?? "").startsWith("image/");
+
+/** 把 file part 的 data（base64 字符串 / data URL / URL / 字节）转成 base64 字符串 */
+function fileDataToBase64(data: any): string {
+  if (typeof data === "string") return data;
+  if (data instanceof URL) return data.href;
+  if (data instanceof Uint8Array) {
+    let s = "";
+    for (let i = 0; i < data.length; i += 0x8000) s += String.fromCharCode(...data.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  return "";
+}
+
+/** 最后一条用户消息里的图片附件（本轮要真正交给 CLI 看的） */
+function lastUserImages(prompt: any[]): { data: string; mediaType: string }[] {
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const m = prompt[i];
+    if (m.role !== "user") continue;
+    if (typeof m.content === "string") return [];
+    return (m.content ?? [])
+      .filter(isImagePart)
+      .map((p: any) => ({ data: fileDataToBase64(p.data ?? p.url), mediaType: String(p.mediaType) }))
+      .filter((p: any) => p.data);
+  }
+  return [];
 }
 
 /** 检索与问题相关的屏幕记忆，拼成上下文块（CLI 无法调用我们的工具，只能预先喂） */
@@ -128,7 +167,7 @@ export function buildCliModel(
   // baseUrl 字段在 CLI 提供商里复用为可执行文件路径
   const binPath = entry.baseUrl.trim();
 
-  const run = (fullPrompt: string, abortSignal?: AbortSignal) => {
+  const run = (fullPrompt: string, images: string[], abortSignal?: AbortSignal) => {
     const requestId = `cli_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`;
     let push: ((p: LanguageModelV4StreamPart) => void) | null = null;
     let close: (() => void) | null = null;
@@ -162,21 +201,39 @@ export function buildCliModel(
             push?.({ type: "text-start", id: "0" });
           }
         };
+        // 无响应看门狗：CLI/网络僵死时子进程活着但一个事件都不发，对话会永远
+        // 停在「正在连接」。超时就 cli_cancel（killpg）并报错收尾。
+        let lastEventAt = Date.now();
+        const stallTimer = setInterval(() => {
+          if (Date.now() - lastEventAt <= CLI_STALL_MS) return;
+          clearInterval(stallTimer);
+          void invoke("cli_cancel", { requestId }).catch(() => {});
+          if (!errored) {
+            errored = true;
+            endReasoning();
+            startText();
+            push?.({
+              type: "error",
+              error: new Error(`模型 ${Math.round(CLI_STALL_MS / 60_000)} 分钟没有任何输出，已中止。多为网络/代理链路僵死，请检查后重试。`),
+            });
+            push?.({ type: "text-end", id: "0" });
+            push?.({ type: "finish", finishReason: { unified: "error", raw: undefined }, usage: EMPTY_USAGE });
+          }
+          close?.();
+        }, 10_000);
         channel.onmessage = (msg) => {
+          lastEventAt = Date.now();
           if (msg.type === "delta") {
             endReasoning();
             startText();
             push?.({ type: "text-delta", id: "0", delta: msg.text });
           } else if (msg.type === "progress") {
-            if (!reasoningStarted) {
-              reasoningStarted = true;
-              push?.({ type: "reasoning-start", id: "progress" });
-            }
-            if (!reasoningEnded && msg.text.trim()) {
-              push?.({ type: "reasoning-delta", id: "progress", delta: `${msg.text.trim()}\n` });
-            }
+            // 「正在连接模型」这类瞬态状态不进消息内容：UI 的时间线在没有任何
+            // part 时本来就会显示同款 shimmer，把它塞成 reasoning part 只会在
+            // 历史消息里固化出一个只有一行状态文字的空「推理过程」折叠块
           } else if (msg.type === "error") {
             errored = true;
+            clearInterval(stallTimer);
             endReasoning();
             startText();
             push?.({ type: "error", error: new Error(msg.message) });
@@ -184,6 +241,7 @@ export function buildCliModel(
             push?.({ type: "finish", finishReason: { unified: "error", raw: undefined }, usage: EMPTY_USAGE });
             close?.();
           } else if (msg.type === "done") {
+            clearInterval(stallTimer);
             if (!errored) {
               endReasoning();
               startText();
@@ -202,6 +260,7 @@ export function buildCliModel(
             model: modelId || null,
             requestId,
             effort: entry.effort ?? "",
+            images,
           },
           onEvent: channel,
         }).catch((e) => {
@@ -210,6 +269,7 @@ export function buildCliModel(
         });
 
         abortSignal?.addEventListener("abort", () => {
+          clearInterval(stallTimer);
           void invoke("cli_cancel", { requestId }).catch(() => {});
           close?.();
         });
@@ -239,6 +299,28 @@ export function buildCliModel(
     ].join("\n");
   };
 
+  /** 附件图片先落盘到 CLI 沙箱目录（cwd 之内），claude 用 Read 读、codex 走 localImage 附件 */
+  const prepareRequest = async (prompt: any[]) => {
+    const paths: string[] = [];
+    for (const img of lastUserImages(prompt).slice(0, 4)) {
+      const p = await invoke<string>("save_chat_attachment", {
+        base64Data: img.data,
+        mediaType: img.mediaType,
+      }).catch(() => null);
+      if (p) paths.push(p);
+    }
+    const base = await buildFullPrompt(prompt);
+    if (paths.length === 0) return { full: base, paths };
+    const note =
+      kind === "codex"
+        ? "用户在本轮消息里附了图片，已作为附件随消息提供，请结合图片内容回答。"
+        : [
+            "用户在本轮消息里附了图片（请先用 Read 工具逐个读取后再回答）：",
+            ...paths.map((p, i) => `#${i + 1} ${p}`),
+          ].join("\n");
+    return { full: `${base}\n\n${note}`, paths };
+  };
+
   return {
     specificationVersion: "v4",
     provider: entry.provider,
@@ -246,13 +328,13 @@ export function buildCliModel(
     supportedUrls: {},
 
     async doStream(options) {
-      const full = await buildFullPrompt(options.prompt as any[]);
-      return { stream: run(full, options.abortSignal) };
+      const { full, paths } = await prepareRequest(options.prompt as any[]);
+      return { stream: run(full, paths, options.abortSignal) };
     },
 
     async doGenerate(options) {
-      const full = await buildFullPrompt(options.prompt as any[]);
-      const stream = run(full, options.abortSignal);
+      const { full, paths } = await prepareRequest(options.prompt as any[]);
+      const stream = run(full, paths, options.abortSignal);
       let text = "";
       const reader = stream.getReader();
       for (;;) {

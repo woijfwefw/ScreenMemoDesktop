@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Button } from "./ui/Button";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import Onboarding from "./onboarding/Onboarding";
+import { Switch } from "./ui/Switch";
+import { NumberTicker } from "@/components/motion/number-ticker";
 import Settings, { type EngineStatus, type EngineSettings } from "./pages/Settings";
 import Favorites from "./pages/Favorites";
 import Apps from "./pages/Apps";
 import Ai from "./pages/Ai";
 import Dynamics from "./pages/Dynamics";
+import {
+  Select as BeSelect,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+} from "@/components/motion/select";
 import type { AppInfo, FrameRow, HomeStats } from "./types";
 import { useIncrementalGrid } from "./hooks";
 import { autoRunDay, getDynamicsRuntime, subscribeDynamicsRuntime } from "./ai/segments";
@@ -105,7 +114,7 @@ function MainApp() {
   const [results, setResults] = useState<FrameRow[] | null>(null);
   const [appFilter, setAppFilter] = useState<string | null>(null);
   const [deviceFilter, setDeviceFilter] = useState<string | null>(null);
-  const [menu, setMenu] = useState<null | "date" | "app" | "device">(null);
+  const [menu, setMenu] = useState<null | "date">(null);
   const [calMonth, setCalMonth] = useState(() => todayStr().slice(0, 7));
   const [apps, setApps] = useState<AppInfo[]>([]);
   const [icons, setIcons] = useState<Record<string, string>>({});
@@ -470,11 +479,11 @@ function MainApp() {
         <img src={logoUrl} className="shell-logo" alt="" />
         <span className="shell-brand">ScreenMemo</span>
         <span className={`hm-rec${recording ? " on" : ""}`}>
-          ● {recording ? t("录制中") : t("未录制")} · 今日 {stats?.todayCount ?? 0} {t("帧")}
+          ● {recording ? t("录制中") : t("未录制")} · 今日 <NumberTicker className="num-ticker" value={stats?.todayCount ?? 0} /> {t("帧")}
         </span>
         {stats && (
           <span className="hm-overview" title="使用天数 · 应用数 · 总帧数 · 总占用">
-            {stats.dayCount} 天 · {stats.appCount} 应用 · {stats.totalCount} 帧 · {fmtSize(stats.totalSize)}
+            {stats.dayCount} 天 · {stats.appCount} 应用 · <NumberTicker className="num-ticker" value={stats.totalCount} /> 帧 · {fmtSize(stats.totalSize)}
           </span>
         )}
 
@@ -514,12 +523,12 @@ function MainApp() {
                         <span className="hm-cal-title">
                           {calY} 年 {calM} 月
                         </span>
-                        <button className="hm-nav-btn" onClick={() => shiftMonth(-1)} aria-label="上个月">
+                        <Button size="icon" variant="ghost" className="hm-nav-btn" onClick={() => shiftMonth(-1)} aria-label="上个月">
                           ‹
-                        </button>
-                        <button className="hm-nav-btn" onClick={() => shiftMonth(1)} aria-label="下个月">
+                        </Button>
+                        <Button size="icon" variant="ghost" className="hm-nav-btn" onClick={() => shiftMonth(1)} aria-label="下个月">
                           ›
-                        </button>
+                        </Button>
                       </div>
                       <div className="hm-cal-grid">
                         {WEEKDAYS.map((w) => (
@@ -592,96 +601,73 @@ function MainApp() {
                 所以必须是一个真实的撑开元素，不能只靠 margin-left:auto。 */}
             <div className="shell-drag" data-tauri-drag-region />
 
-            <div className="hm-dd">
-              <button
-                className={`hm-pill${menu === "app" ? " open" : ""}${appFilter ? " filter-on" : ""}`}
-                onClick={() => setMenu(menu === "app" ? null : "app")}
-              >
-                {appFilter ? (
-                  <>
-                    <span className="hm-appicon">
-                      {icons[appFilter] ? (
-                        <img src={`data:image/png;base64,${icons[appFilter]}`} alt="" />
-                      ) : (
-                        appName(appFilter).charAt(0)
-                      )}
-                    </span>
-                    {appName(appFilter)}
-                  </>
-                ) : (
-                  "全部应用"
-                )}
-                <span className="hm-caret">▾</span>
-              </button>
-              {menu === "app" && (
-                <div className="hm-menu hm-menu-right">
-                  <button
-                    className={`hm-item hm-click${!appFilter ? " on" : ""}`}
-                    onClick={() => {
-                      setAppFilter(null);
-                      setMenu(null);
-                    }}
-                  >
-                    <span className="hm-item-name">全部应用</span>
-                  </button>
-                  {topApps.map(([id, count]) => (
-                    <button
-                      className={`hm-item hm-click${appFilter === id ? " on" : ""}`}
-                      key={id}
-                      onClick={() => {
-                        setAppFilter(appFilter === id ? null : id);
-                        setMenu(null);
-                      }}
-                    >
+            <BeSelect
+              value={appFilter ?? "all"}
+              onValueChange={(v) => setAppFilter(v === "all" ? null : v)}
+              className="beui-scope hm-filter"
+            >
+              <SelectTrigger className={`hm-pill${appFilter ? " filter-on" : ""}`}>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  {appFilter ? (
+                    <>
+                      <span className="hm-appicon">
+                        {icons[appFilter] ? (
+                          <img src={`data:image/png;base64,${icons[appFilter]}`} alt="" />
+                        ) : (
+                          appName(appFilter).charAt(0)
+                        )}
+                      </span>
+                      <span className="truncate">{appName(appFilter)}</span>
+                    </>
+                  ) : (
+                    "全部应用"
+                  )}
+                </span>
+              </SelectTrigger>
+              <SelectContent className="hm-filter-menu">
+                <SelectItem value="all">
+                  <span className="hm-item-name">全部应用</span>
+                </SelectItem>
+                {topApps.map(([id, count]) => (
+                  <SelectItem key={id} value={id}>
+                    <span className="flex min-w-0 flex-1 items-center gap-2">
                       <span className="hm-appicon">
                         {icons[id] ? <img src={`data:image/png;base64,${icons[id]}`} alt="" /> : appName(id).charAt(0)}
                       </span>
                       <span className="hm-item-name">{appName(id)}</span>
                       <span className="hm-count">{count}</span>
-                    </button>
-                  ))}
-                  {topApps.length === 0 && <div className="hm-menu-empty">这一天没有应用记录</div>}
-                </div>
-              )}
-            </div>
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </BeSelect>
 
             {devices.length > 1 && (
-              <div className="hm-dd">
-                <button
-                  className={`hm-pill${menu === "device" ? " open" : ""}${deviceFilter ? " filter-on" : ""}`}
-                  onClick={() => setMenu(menu === "device" ? null : "device")}
-                >
-                  {deviceFilter ? devices.find((d) => d.id === deviceFilter)?.name ?? "设备" : "全部设备"}
-                  <span className="hm-caret">▾</span>
-                </button>
-                {menu === "device" && (
-                  <div className="hm-menu hm-menu-right">
-                    <button
-                      className={`hm-item hm-click${!deviceFilter ? " on" : ""}`}
-                      onClick={() => {
-                        setDeviceFilter(null);
-                        setMenu(null);
-                      }}
-                    >
-                      <span className="hm-item-name">全部设备</span>
-                    </button>
-                    {devices.map((d) => (
-                      <button
-                        className={`hm-item hm-click${deviceFilter === d.id ? " on" : ""}`}
-                        key={d.id}
-                        onClick={() => {
-                          setDeviceFilter(deviceFilter === d.id ? null : d.id);
-                          setMenu(null);
-                        }}
-                      >
+              <BeSelect
+                value={deviceFilter ?? "all"}
+                onValueChange={(v) => setDeviceFilter(v === "all" ? null : v)}
+                className="beui-scope hm-filter"
+              >
+                <SelectTrigger className={`hm-pill${deviceFilter ? " filter-on" : ""}`}>
+                  <span className="truncate">
+                    {deviceFilter ? devices.find((d) => d.id === deviceFilter)?.name ?? "设备" : "全部设备"}
+                  </span>
+                </SelectTrigger>
+                <SelectContent className="hm-filter-menu">
+                  <SelectItem value="all">
+                    <span className="hm-item-name">全部设备</span>
+                  </SelectItem>
+                  {devices.map((d) => (
+                    <SelectItem key={d.id} value={d.id}>
+                      <span className="flex min-w-0 flex-1 items-center gap-2">
                         <span>{d.platform === "macos" || d.platform === "windows" ? "💻" : "📱"}</span>
                         <span className="hm-item-name">{d.name}</span>
                         <span className="hm-count">{d.count}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </BeSelect>
             )}
 
             <div className="hm-search">
@@ -744,10 +730,7 @@ function MainApp() {
             <div className="nav-rec" title={recording ? "点击停止录制" : "点击开始录制"}>
               <span className={`st-dot${recording ? " on" : ""}`} />
               <span className="nav-label">{engineBusy ? t("处理中…") : recording ? t("录制中") : t("未录制")}</span>
-              <label className="sw sw-sm">
-                <input type="checkbox" checked={recording} disabled={engineBusy} onChange={toggleRecording} />
-                <i />
-              </label>
+              <Switch size="sm" checked={recording} disabled={engineBusy} onChange={() => toggleRecording()} ariaLabel={t("录制中")} />
             </div>
             <button className={`nav-item${page === "settings" ? " on" : ""}`} onClick={() => setPage("settings")}>
               <NavIcon d={ICONS.settings} />
@@ -776,8 +759,8 @@ function MainApp() {
                             : "到「设置」里开始录制，这里会持续出现你的屏幕记忆。"}
                     </p>
                     {filteredOut && (
-                      <button
-                        className="btn"
+                      <Button
+                       
                         style={{ marginTop: 18 }}
                         onClick={() => {
                           setAppFilter(null);
@@ -785,12 +768,12 @@ function MainApp() {
                         }}
                       >
                         清除过滤
-                      </button>
+                      </Button>
                     )}
                     {!results && !filteredOut && !recording && (
-                      <button className="btn btn-primary" style={{ marginTop: 18 }} onClick={() => setPage("settings")}>
+                      <Button variant="primary" style={{ marginTop: 18 }} onClick={() => setPage("settings")}>
                         去开始录制
-                      </button>
+                      </Button>
                     )}
                   </div>
                 );
@@ -894,9 +877,9 @@ function MainApp() {
                     <div className="st-row-title">本地数据目录</div>
                     <div className="st-row-desc ob-path">{dataDir || "…"}</div>
                   </div>
-                  <button className="btn" onClick={() => invoke("open_data_dir").catch(() => {})}>
+                  <Button onClick={() => invoke("open_data_dir").catch(() => {})}>
                     打开
-                  </button>
+                  </Button>
                 </div>
               </section>
               <section className="card st-card">
@@ -948,25 +931,10 @@ function MainApp() {
         )}
       </div>
 
-      <footer className="shell-footer">
-        <span style={{ color: recording ? "var(--success)" : "var(--text-muted)" }}>●</span>
-        <span>
-          {recording ? t("引擎运行中") : hbStale ? t("引擎无响应（心跳超时）") : t("引擎未运行")}
-        </span>
-        <span className="hm-sub" style={{ marginLeft: 8 }}>
-          共 {stats?.totalCount ?? 0} 帧
-        </span>
-        <button
-          className="link-quiet"
-          onClick={() => {
-            localStorage.removeItem(ONBOARD_KEY);
-            location.reload();
-          }}
-        >
-          重新查看引导
-        </button>
-      </footer>
 
+      {/* 这一层没换 beUI：MorphingModal 的面板是 max-w-sm(384px) + 固定 p-5 的小卡片
+          对话框，而大图查看层要 1360px 全幅承载图片与 OCR 命中框。硬塞进去要把它的
+          宽度/内距/圆角/描边全部覆盖，只剩一层遮罩 —— 那就不是"用组件"了。 */}
       {viewer && (
         <div className="hm-viewer" onClick={() => setViewer(null)}>
           <div className="hm-viewer-body" role="dialog" aria-modal="true" aria-label="查看截图" onClick={(e) => e.stopPropagation()}>
@@ -1013,9 +981,9 @@ function MainApp() {
                   <div>{viewer.aiDescription}</div>
                 </section>
               )}
-              <button className="btn" onClick={() => setViewer(null)}>
+              <Button onClick={() => setViewer(null)}>
                 关闭 <span className="kbd kbd-quiet">Esc</span>
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -1061,22 +1029,22 @@ function ViewerImage({ frame, highlight }: { frame: FrameRow; highlight: string 
           {protectedFrame && (
             <>
               <span>{protectedLabel}{concealed ? "已模糊" : "已显示"}</span>
-              <button className="hm-zoom-btn hm-reveal-btn" type="button" onClick={() => setRevealed((value) => !value)}>
+              <Button size="icon" variant="ghost" className="hm-zoom-btn hm-reveal-btn" type="button" onClick={() => setRevealed((value) => !value)}>
                 {concealed ? "显示原图" : "重新模糊"}
-              </button>
+              </Button>
             </>
           )}
         </div>
         <div className="hm-viewer-zoom-controls" aria-label="图片缩放">
-          <button className="hm-zoom-btn" type="button" aria-label="缩小" disabled={zoom <= 0.5} onClick={() => setClampedZoom(zoom - 0.25)}>
+          <Button size="icon" variant="ghost" className="hm-zoom-btn" type="button" aria-label="缩小" disabled={zoom <= 0.5} onClick={() => setClampedZoom(zoom - 0.25)}>
             −
-          </button>
+          </Button>
           <button className="hm-zoom-value" type="button" title="恢复适应窗口" onClick={() => setZoom(1)}>
             {Math.round(zoom * 100)}%
           </button>
-          <button className="hm-zoom-btn" type="button" aria-label="放大" disabled={zoom >= 4} onClick={() => setClampedZoom(zoom + 0.25)}>
+          <Button size="icon" variant="ghost" className="hm-zoom-btn" type="button" aria-label="放大" disabled={zoom >= 4} onClick={() => setClampedZoom(zoom + 0.25)}>
             +
-          </button>
+          </Button>
         </div>
       </div>
       <div

@@ -5,7 +5,9 @@
  * 「对话」「动态归纳」「图片生成」三个用途各自绑定提供商与模型。
  * 对话经 Vercel AI SDK 的 DirectChatTransport 纯前端跑工具循环。
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type FC } from "react";
+import { Checkbox } from "@/components/motion/checkbox";
+import { Button } from "../ui/Button";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { useChat } from "@ai-sdk/react";
 import { DirectChatTransport } from "ai";
@@ -22,8 +24,51 @@ import { fetchModels, sortModels } from "../ai/models";
 import { compactMessages, estimateTokens, messagesTokens, capForModel, needsCompaction } from "../ai/budget";
 import { Chart, parseChart, renderAppMarkers } from "../ai/render";
 import { Combo, Select } from "../ui/Select";
+import { Switch } from "../ui/Switch";
 import { detectCliAgents, verifyCliAgent, type CliAgentInfo } from "../ai/cliModel";
 import { applyPricing, normalizeSdkUsage, recordAiUsage, type AiUsage } from "../ai/usage";
+// beUI（beui.dev）—— 原样搬进来的 shadcn registry 源码，一行没改。
+// 布局尺度按 assistant-ui 的 base demo：正文栏 44rem、消息间距 24px、
+// composer 是一张 24px 圆角卡片并吸在滚动容器底部（空态时整块垂直居中）。
+import { TodoList, type TodoItem, type TodoItemStatus } from "@/components/agents/todo-list";
+import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
+import { ImageGeneration } from "@/components/agents/image-generation";
+import { CodeBlock } from "@/components/agents/code-block";
+import type { AgentCodeLanguage } from "@/components/agents/agent-code";
+import { Citations, type CitationItem } from "@/components/agents/citations";
+import { Drawer } from "@/components/motion/drawer";
+import { MorphingModal } from "@/components/motion/morphing-modal";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/motion/popover";
+// —— assistant-ui：对话界面层（Thread/ThreadList 等 elements 源码在 components/assistant-ui/ 下）——
+import {
+  AssistantRuntimeProvider,
+  ThreadPrimitive,
+  getExternalStoreMessages,
+  MessagePrimitive,
+  useAuiEvent,
+  useAuiState,
+  useMessagePartText,
+  type AttachmentAdapter,
+  type CompleteAttachment,
+  type ExternalStoreThreadListAdapter,
+  type PendingAttachment,
+  type ToolCallMessagePartComponent,
+} from "@assistant-ui/react";
+import { useAISDKRuntime } from "@assistant-ui/react-ai-sdk";
+import { Pencil } from "lucide-react";
+import { Thread, type ThreadComponents } from "@/components/assistant-ui/elements/thread.aui";
+import { UserMessageAttachments } from "@/components/assistant-ui/elements/attachment.aui";
+import { File as AuiFile } from "@/components/assistant-ui/elements/file";
+import { Image as AuiImage } from "@/components/assistant-ui/elements/image";
+import { ThreadList } from "@/components/assistant-ui/elements/thread-list.aui";
+import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
+import { ContextBreakdown } from "@/components/assistant-ui/elements/context-breakdown";
+import {
+  Select as BeSelect,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+} from "@/components/motion/select";
 import {
   EFFORT_OPTIONS,
   PROVIDER_PRESETS,
@@ -96,17 +141,11 @@ function toUiMessage(r: StoredMessage): any {
 
 /* ---------------- 模型选择（按提供商拉取列表，可手动输入） ---------------- */
 
-export function ModelSelect({
-  entry,
-  value,
-  onChange,
-  placeholder,
-}: {
-  entry: ProviderEntry | null;
-  value: string;
-  onChange: (m: string) => void;
-  placeholder?: string;
-}) {
+/**
+ * 拉当前提供商的模型列表。原本只长在 ModelSelect 里，现在 composer 的模型下拉
+ * （beUI PromptInput 的 Select）也要同一份，抽出来共用，避免两处各拉一次。
+ */
+export function useProviderModels(entry: ProviderEntry | null) {
   const [models, setModels] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(false);
@@ -134,6 +173,22 @@ export function ModelSelect({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entry?.id, entry?.apiKey, entry?.baseUrl, entry?.provider]);
+
+  return { models, loading, err };
+}
+
+export function ModelSelect({
+  entry,
+  value,
+  onChange,
+  placeholder,
+}: {
+  entry: ProviderEntry | null;
+  value: string;
+  onChange: (m: string) => void;
+  placeholder?: string;
+}) {
+  const { models, loading, err } = useProviderModels(entry);
 
   return (
     <Combo
@@ -264,14 +319,6 @@ function ProviderForm({
                 options={EFFORT_OPTIONS}
               />
             </label>
-            <div className="ai-cli-note">
-              无需 API Key——复用该 CLI 自己的登录（首次请先在终端运行一次
-              {draft.provider === "claude-cli" ? " claude " : " codex login "}
-              完成登录），调用会消耗你的订阅额度。仅用于文字问答：已禁用其文件读写与联网工具，
-              工作目录限制在本应用数据目录内。
-              {draft.provider === "claude-cli" &&
-                "注意：Claude Code 会把每次会话记录写进 ~/.claude/projects/，其中包含我们送入的屏幕记忆片段。"}
-            </div>
           </div>
         </>
       ) : (
@@ -314,16 +361,16 @@ function ProviderForm({
         </label>
       )}
       <div className="ai-form-actions">
-        <button className="btn" onClick={onCancel}>
+        <Button onClick={onCancel}>
           取消
-        </button>
-        <button
-          className="btn btn-primary"
+        </Button>
+        <Button variant="primary"
+         
           disabled={!entryReady(draft)}
           onClick={() => onSave({ ...draft, name: draft.name.trim() || preset.label })}
         >
           保存
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -340,20 +387,6 @@ export function AiConfigCards({
 }) {
   const [editing, setEditing] = useState<ProviderEntry | null>(null);
   const [adding, setAdding] = useState(settings.providers.length === 0);
-  const [promptDrafts, setPromptDrafts] = useState<Record<string, string>>({
-    chat: settings.promptAddons?.chat ?? "",
-    segments: settings.promptAddons?.segments ?? "",
-    merge: settings.promptAddons?.merge ?? "",
-  });
-
-  useEffect(() => {
-    setPromptDrafts({
-      chat: settings.promptAddons?.chat ?? "",
-      segments: settings.promptAddons?.segments ?? "",
-      merge: settings.promptAddons?.merge ?? "",
-    });
-  }, [settings.promptAddons]);
-
   const update = (next: AiSettings) => {
     onChange(next);
     void saveSettings(next);
@@ -385,33 +418,6 @@ export function AiConfigCards({
     update({ providers, contexts });
   };
 
-  const setContext = (ctx: "chat" | "segments" | "images", patch: Partial<ContextSel>) => {
-    const cur = settings.contexts[ctx] ?? { providerId: settings.providers[0]?.id ?? "", model: "" };
-    // 换提供商时清空模型（各家模型列表不同）
-    const next = { ...cur, ...patch };
-    if (patch.providerId && patch.providerId !== cur.providerId) {
-      next.model = "";
-      next.inputPricePerMillion = undefined;
-      next.outputPricePerMillion = undefined;
-    }
-    if (patch.model !== undefined && patch.model !== cur.model) {
-      next.inputPricePerMillion = undefined;
-      next.outputPricePerMillion = undefined;
-      const targetProviderId = patch.providerId ?? next.providerId;
-      const targetEntry = settings.providers.find((provider) => provider.id === targetProviderId) ?? settings.providers[0];
-      const meta = peekModelCatalog(patch.model, targetEntry);
-      if (meta?.cost.input != null) next.inputPricePerMillion = meta.cost.input;
-      if (meta?.cost.output != null) next.outputPricePerMillion = meta.cost.output;
-    }
-    update({ ...settings, contexts: { ...settings.contexts, [ctx]: next } });
-  };
-
-  const CTX_LABELS: Record<"chat" | "segments" | "images", [string, string]> = {
-    chat: ["对话", "AI 助手问答使用"],
-    segments: ["动态归纳", "事件卡片归纳使用（需要能看图：API 视觉模型，或本地 CLI）"],
-    images: ["图片生成", "AI 助手调用 generate_image 时使用；当前支持 OpenAI / OpenAI 兼容接口"],
-  };
-
   return (
     <>
       <section className="card st-card">
@@ -428,12 +434,15 @@ export function AiConfigCards({
                 </div>
               </div>
               <span style={{ display: "inline-flex", gap: 8 }}>
-                <button className="btn" onClick={() => setEditing(p)}>
-                  编辑
-                </button>
-                <button className="btn ap-btn-danger" onClick={() => removeProvider(p.id)}>
+                {/* 本地 CLI 的路径/档位由探测决定，不开编辑入口 */}
+                {!isCliProviderType(p.provider) && (
+                  <Button onClick={() => setEditing(p)}>
+                    编辑
+                  </Button>
+                )}
+                <Button variant="danger" className="ap-btn-danger" onClick={() => removeProvider(p.id)}>
                   删除
-                </button>
+                </Button>
               </span>
             </div>
           ),
@@ -452,85 +461,13 @@ export function AiConfigCards({
           />
         ) : (
           <div className="st-row">
-            <button className="btn" onClick={() => setAdding(true)}>
+            <Button onClick={() => setAdding(true)}>
               + 添加提供商
-            </button>
+            </Button>
           </div>
         )}
       </section>
 
-      {settings.providers.length > 0 && (
-        <section className="card st-card">
-          <div className="st-card-head">用途绑定</div>
-          {(["chat", "segments", "images"] as const).map((ctx) => {
-            const sel = settings.contexts[ctx];
-            const entry = settings.providers.find((p) => p.id === sel?.providerId) ?? settings.providers[0];
-            return (
-              <div className="st-row ai-context-row" key={ctx}>
-                <div className="st-row-main">
-                  <div className="st-row-title">{CTX_LABELS[ctx][0]}</div>
-                  <div className="st-row-desc">{CTX_LABELS[ctx][1]}</div>
-                </div>
-                <span className="ai-ctx-pickers">
-                  <Select
-                    value={entry?.id ?? ""}
-                    onChange={(v) => setContext(ctx, { providerId: v })}
-                    options={settings.providers.map((p) => ({ value: p.id, label: p.name }))}
-                  />
-                  <ModelSelect
-                    entry={entry ?? null}
-                    value={sel?.model ?? ""}
-                    onChange={(m) => setContext(ctx, { model: m })}
-                    placeholder={ctx === "segments" ? "留空 = 跟随对话模型" : ctx === "images" ? "图片模型 ID" : "模型 ID"}
-                  />
-                </span>
-              </div>
-            );
-          })}
-        </section>
-      )}
-
-      <section className="card st-card ai-prompt-addons">
-        <div className="st-card-head">提示词补充说明</div>
-        <p className="st-note">只追加到内置模板末尾，不替换结构化输出、证据和合并限制；每项最多 500 字。</p>
-        {(
-          [
-            ["chat", "AI 对话", "例如：回答尽量精简，先列结论再列时间线。"],
-            ["segments", "普通事件", "例如：重点保留开发任务、文件名和 issue 编号。"],
-            ["merge", "事件合并", "例如：切换应用但仍围绕同一项目时优先视为连续活动。"],
-          ] as const
-        ).map(([key, label, placeholder]) => {
-          const value = promptDrafts[key] ?? "";
-          const saved = settings.promptAddons?.[key] ?? "";
-          return (
-            <div className="ai-prompt-addon-row" key={key}>
-              <div>
-                <strong>{label}</strong>
-                <span>{value.trim().length}/500</span>
-              </div>
-              <textarea
-                value={value}
-                maxLength={500}
-                placeholder={placeholder}
-                onChange={(event) => setPromptDrafts((current) => ({ ...current, [key]: event.currentTarget.value }))}
-              />
-              <button
-                className="btn"
-                type="button"
-                disabled={value === saved}
-                onClick={() =>
-                  update({
-                    ...settings,
-                    promptAddons: { ...(settings.promptAddons ?? {}), [key]: value.trim() },
-                  })
-                }
-              >
-                保存
-              </button>
-            </div>
-          );
-        })}
-      </section>
     </>
   );
 }
@@ -558,13 +495,26 @@ function ManagerView({
       <AiIntegrationsPanel integrations={integrations} onReload={onReloadIntegrations} />
       {onDone && (
         <div className="ai-form-actions">
-          <button className="btn btn-primary" disabled={!isContextConfigured(settings, "chat")} onClick={onDone}>
+          <Button variant="primary" disabled={!isContextConfigured(settings, "chat")} onClick={onDone}>
             完成
-          </button>
+          </Button>
         </div>
       )}
     </div>
   );
+}
+
+/** 设置页用的自包含 Skills/MCP 管理卡。AI 页顶栏的「配置」入口已移除
+ *  （首次未配置时仍会自动进入 ManagerView），常规入口挪到设置页。 */
+export function AiIntegrationsCard() {
+  const [integrations, setIntegrations] = useState<AiIntegrations>({ skills: [], mcpServers: [] });
+  const reload = useCallback(async () => {
+    setIntegrations(await loadAiIntegrations());
+  }, []);
+  useEffect(() => {
+    reload().catch(() => {});
+  }, [reload]);
+  return <AiIntegrationsPanel integrations={integrations} onReload={reload} />;
 }
 
 const SKILL_TEMPLATE = `---
@@ -728,21 +678,19 @@ function AiIntegrationsPanel({
               </div>
               <div className="st-row-desc">{skill.description} · {skill.files.length} 个文件</div>
             </div>
-            <label className="sw sw-sm" title={skill.enabled ? "停用 Skill" : "启用 Skill"}>
-              <input
-                type="checkbox"
-                checked={skill.enabled}
-                disabled={busyKey != null}
-                onChange={(event) => setSkillEnabled(skill, event.currentTarget.checked)}
-              />
-              <i />
-            </label>
-            <button className="btn" type="button" disabled={busyKey != null} onClick={() => editSkill(skill)}>
+            <Switch
+              size="sm"
+              title={skill.enabled ? "停用 Skill" : "启用 Skill"}
+              checked={skill.enabled}
+              disabled={busyKey != null}
+              onChange={(next) => setSkillEnabled(skill, next)}
+            />
+            <Button type="button" disabled={busyKey != null} onClick={() => editSkill(skill)}>
               编辑
-            </button>
-            <button className="btn ap-btn-danger" type="button" disabled={busyKey != null} onClick={() => deleteSkill(skill)}>
+            </Button>
+            <Button variant="danger" className="ap-btn-danger" type="button" disabled={busyKey != null} onClick={() => deleteSkill(skill)}>
               删除
-            </button>
+            </Button>
           </div>
         ))}
         {skillDraft != null ? (
@@ -752,19 +700,19 @@ function AiIntegrationsPanel({
               <textarea value={skillDraft} onChange={(event) => setSkillDraft(event.currentTarget.value)} spellCheck={false} />
             </label>
             <div className="ai-form-actions">
-              <button className="btn" type="button" disabled={busyKey != null} onClick={() => setSkillDraft(null)}>
+              <Button type="button" disabled={busyKey != null} onClick={() => setSkillDraft(null)}>
                 取消
-              </button>
-              <button className="btn btn-primary" type="button" disabled={busyKey != null || !skillDraft.trim()} onClick={saveSkill}>
+              </Button>
+              <Button variant="primary" type="button" disabled={busyKey != null || !skillDraft.trim()} onClick={saveSkill}>
                 {busyKey === "skill-save" ? "保存中…" : "保存 Skill"}
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
           <div className="st-row">
-            <button className="btn" type="button" onClick={() => setSkillDraft(SKILL_TEMPLATE)}>
+            <Button type="button" onClick={() => setSkillDraft(SKILL_TEMPLATE)}>
               + 添加 Skill
-            </button>
+            </Button>
           </div>
         )}
       </section>
@@ -795,24 +743,22 @@ function AiIntegrationsPanel({
                         : "尚未同步工具"}
                   </div>
                 </div>
-                <label className="sw sw-sm" title={server.enabled ? "停用服务" : "启用服务"}>
-                  <input
-                    type="checkbox"
-                    checked={server.enabled}
-                    disabled={busyKey != null}
-                    onChange={(event) => saveServerEnabled(server, event.currentTarget.checked)}
-                  />
-                  <i />
-                </label>
-                <button className="btn" type="button" disabled={busyKey != null} onClick={() => syncMcp(server)}>
+                <Switch
+                  size="sm"
+                  title={server.enabled ? "停用服务" : "启用服务"}
+                  checked={server.enabled}
+                  disabled={busyKey != null}
+                  onChange={(next) => saveServerEnabled(server, next)}
+                />
+                <Button type="button" disabled={busyKey != null} onClick={() => syncMcp(server)}>
                   {syncing ? "同步中…" : "同步"}
-                </button>
-                <button className="btn" type="button" disabled={busyKey != null} onClick={() => startMcpEdit(server)}>
+                </Button>
+                <Button type="button" disabled={busyKey != null} onClick={() => startMcpEdit(server)}>
                   编辑
-                </button>
-                <button className="btn ap-btn-danger" type="button" disabled={busyKey != null} onClick={() => deleteMcp(server)}>
+                </Button>
+                <Button variant="danger" className="ap-btn-danger" type="button" disabled={busyKey != null} onClick={() => deleteMcp(server)}>
                   删除
-                </button>
+                </Button>
               </div>
               {server.tools.length > 0 && (
                 <details className="ai-mcp-tools">
@@ -820,11 +766,11 @@ function AiIntegrationsPanel({
                   <div>
                     {server.tools.map((item) => (
                       <label key={item.dynamicName} title={item.dynamicName}>
-                        <input
-                          type="checkbox"
+                        <Checkbox
                           checked={item.enabled}
                           disabled={busyKey != null}
-                          onChange={(event) => setMcpToolEnabled(item.dynamicName, event.currentTarget.checked)}
+                          onCheckedChange={(next) => setMcpToolEnabled(item.dynamicName, next)}
+                          aria-label={item.name}
                         />
                         <span>
                           <strong>{item.name}</strong>
@@ -864,24 +810,24 @@ function AiIntegrationsPanel({
               <textarea className="ai-mcp-headers" value={headersDraft} onChange={(event) => setHeadersDraft(event.currentTarget.value)} spellCheck={false} />
             </label>
             <div className="ai-form-actions">
-              <button className="btn" type="button" disabled={busyKey != null} onClick={() => setMcpDraft(null)}>
+              <Button type="button" disabled={busyKey != null} onClick={() => setMcpDraft(null)}>
                 取消
-              </button>
-              <button
-                className="btn btn-primary"
+              </Button>
+              <Button variant="primary"
+               
                 type="button"
                 disabled={busyKey != null || !mcpDraft.name.trim() || !mcpDraft.url.trim()}
                 onClick={saveMcp}
               >
                 {busyKey === "mcp-save" ? "保存中…" : "保存 MCP"}
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
           <div className="st-row">
-            <button className="btn" type="button" onClick={() => startMcpEdit()}>
+            <Button type="button" onClick={() => startMcpEdit()}>
               + 添加 MCP 服务
-            </button>
+            </Button>
           </div>
         )}
       </section>
@@ -892,6 +838,41 @@ function AiIntegrationsPanel({
 }
 
 /* ---------------- 消息渲染 ---------------- */
+
+/** beUI CodeBlock 只认这几种语言，其余一律按纯文本上色。 */
+function toAgentLanguage(hint: string): AgentCodeLanguage {
+  const key = hint.toLowerCase();
+  if (key === "json" || key === "jsonc") return "json";
+  if (key === "diff" || key === "patch") return "diff";
+  if (key === "bash" || key === "sh" || key === "shell" || key === "zsh") return "bash";
+  if (key === "tsx" || key === "jsx") return "tsx";
+  if (key === "ts" || key === "typescript" || key === "js" || key === "javascript") return "typescript";
+  return "text";
+}
+
+const AI_MARKDOWN_COMPONENTS = {
+  // CodeBlock 自带 <pre>，这里把 Markdown 默认的那层 <pre> 拆掉，否则会套两层滚动容器
+  pre: ({ children }: any) => <>{children}</>,
+  code: ({ className, children, ...props }: any) => {
+    const fence = /language-(\w+)/.exec(className || "");
+    if (!fence) {
+      return (
+        <code className={className} {...props}>
+          {children}
+        </code>
+      );
+    }
+    return (
+      <CodeBlock
+        code={String(children).replace(/\n$/, "")}
+        language={toAgentLanguage(fence[1])}
+        filename={fence[1]}
+        maxHeight={320}
+        wrap
+      />
+    );
+  },
+};
 
 function TextWithEvidence({
   text,
@@ -941,12 +922,19 @@ function TextWithEvidence({
           seg.match(/^【frame:\s*([\d\s,]+)】$/) ??
           seg.match(/^#(\d{1,7})$/);
         if (!m) {
+          // 标记之间往往夹着「一个空格」这样的纯空白段。它们本身不带信息，
+          // 但会被渲染成块级 .ai-md，把相邻的截图缩略图各挤到一行。直接跳过。
+          if (!seg.trim()) return null;
           return seg ? (
             <div className="ai-md" key={i}>
               {/(\[app:\s*[^\]]+\])/.test(seg) ? (
                 <p>{renderAppMarkers(seg, icons)}</p>
               ) : (
-                <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm, remarkMath]}
+                  rehypePlugins={[rehypeKatex]}
+                  components={AI_MARKDOWN_COMPONENTS}
+                >
                   {normalizeMath(seg)}
                 </ReactMarkdown>
               )}
@@ -1125,126 +1113,12 @@ const jsonPreview = (value: unknown, max = 4_000) => {
   }
 };
 
-function ThinkingTimeline({
-  parts,
-  active,
-}: {
-  parts: any[];
-  active: boolean;
-}) {
-  const reasoning = parts
-    .filter((p) => p.type === "reasoning")
-    .map((p) => p.text ?? "")
-    .join("\n")
-    .trim();
-  const toolParts = parts.filter((p) => typeof p.type === "string" && p.type.startsWith("tool-"));
-  const runningTools = toolParts.filter((p) => p.state === "input-streaming" || p.state === "input-available");
-  const [open, setOpen] = useState(active);
-  const wasActive = useRef(active);
-  useEffect(() => {
-    if (active) setOpen(true);
-    else if (wasActive.current) setOpen(false);
-    wasActive.current = active;
-  }, [active]);
-
-  if (!active && !reasoning && toolParts.length === 0) return null;
-  const current = runningTools[runningTools.length - 1];
-  const currentName = current ? toolLabel(current.type.slice(5)) : "";
-  const status = active
-    ? current
-      ? `正在${currentName}`
-      : toolParts.length > 0
-        ? "正在整理答案"
-        : reasoning
-          ? "正在思考"
-          : "正在连接模型"
-    : `思考完成${toolParts.length > 0 ? ` · 调用了 ${toolParts.length} 个工具` : ""}`;
-
-  return (
-    <section className={`ai-thinking${active ? " active" : ""}`}>
-      <button className="ai-thinking-head" type="button" onClick={() => setOpen((v) => !v)}>
-        <span className={active ? "ai-tool-spin" : "ai-thinking-check"}>{active ? "" : "✓"}</span>
-        <span>{status}</span>
-        <span className="ai-thinking-caret">{open ? "▾" : "▸"}</span>
-      </button>
-      {open && (
-        <div className="ai-thinking-body">
-          {reasoning && (
-            <details className="ai-reasoning" open={active && toolParts.length === 0}>
-              <summary>推理过程</summary>
-              <div>{reasoning}</div>
-            </details>
-          )}
-          {toolParts.map((part, index) => {
-            const name = part.type.slice(5);
-            const running = part.state === "input-streaming" || part.state === "input-available";
-            const failed = part.state === "output-error" || !!part.output?.error;
-            const duration = Number(part.output?.duration_ms ?? 0);
-            const todos = name === "update_todos" ? (part.output?.items ?? part.input?.items ?? []) : [];
-            const subagents =
-              name === "delegate_subagents" ? (part.output?.results ?? part.input?.tasks ?? []) : [];
-            return (
-              <div className={`ai-tool-card${running ? " running" : failed ? " failed" : " done"}`} key={part.toolCallId ?? index}>
-                <details open={running}>
-                  <summary>
-                    <span className="ai-tool-state">{running ? <span className="ai-tool-spin" /> : failed ? "!" : "✓"}</span>
-                    <span className="ai-tool-card-name">{toolLabel(name)}</span>
-                    <span className="ai-tool-card-summary">{toolSummary(part)}</span>
-                    {duration > 0 && <span className="ai-tool-duration">{compactDuration(duration)}</span>}
-                  </summary>
-                  <div className="ai-tool-detail-grid">
-                    <div>
-                      <span>参数</span>
-                      <pre>{jsonPreview(part.input ?? {})}</pre>
-                    </div>
-                    {!running && (
-                      <div>
-                        <span>{failed ? "错误" : "结果"}</span>
-                        <pre>{jsonPreview(failed ? part.errorText ?? part.output?.error : part.output ?? {})}</pre>
-                      </div>
-                    )}
-                  </div>
-                </details>
-                {todos.length > 0 && (
-                  <ul className="ai-todos">
-                    {todos.map((item: any, i: number) => (
-                      <li className={item.status ?? "pending"} key={i}>
-                        <span>{item.status === "completed" ? "✓" : item.status === "in_progress" ? "●" : "○"}</span>
-                        {item.text}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {subagents.length > 0 && (
-                  <ul className="ai-subagents">
-                    {subagents.map((agent: any, i: number) => {
-                      const complete = agent.ok === true;
-                      const failed = agent.ok === false;
-                      return (
-                        <li className={failed ? "failed" : complete ? "complete" : "running"} key={agent.id ?? i}>
-                          <span>{failed ? "!" : complete ? "✓" : <span className="ai-tool-spin" />}</span>
-                          <strong>{agent.name || agent.id || `子代理 ${i + 1}`}</strong>
-                          <em>{agent.role || "worker"}</em>
-                          <small>
-                            {complete
-                              ? String(agent.content ?? "").replace(/\s+/g, " ").slice(0, 160)
-                              : failed
-                                ? agent.error
-                                : agent.task}
-                          </small>
-                          {agent.duration_ms > 0 && <time>{compactDuration(agent.duration_ms)}</time>}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </section>
-  );
+/** 工具里的 todo 状态用下划线（update_todos 的约定），beUI 的 TodoList 用连字符。 */
+function toTodoItem(item: any, index: number): TodoItem {
+  const raw = String(item?.status ?? "pending");
+  const status: TodoItemStatus =
+    raw === "completed" ? "completed" : raw === "in_progress" || raw === "in-progress" ? "in-progress" : raw === "cancelled" ? "cancelled" : "pending";
+  return { id: String(item?.id ?? index), title: item?.text ?? item?.title ?? "", status };
 }
 
 function GeneratedImagesFromParts({ parts, active, onPreview }: { parts: any[]; active: boolean; onPreview: (path: string) => void }) {
@@ -1254,14 +1128,19 @@ function GeneratedImagesFromParts({ parts, active, onPreview }: { parts: any[]; 
     .filter((image: any) => typeof image?.path === "string");
   const generating = active && parts.some((part) => part.type === "tool-generate_image" && part.state !== "output-available");
   if (images.length === 0 && !generating) return null;
+  // beUI ImageGeneration：queued→complete 的去模糊过渡由它自己做，我们只喂状态和图。
   return (
-    <div className="ai-generated-grid ai-generated-result">
+    <div className="grid w-full grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-2">
       {images.map((image: any, i: number) => (
-        <button key={image.path ?? i} type="button" onClick={() => onPreview(image.path)}>
-          <img src={convertFileSrc(image.path)} alt={`AI 生成图片 ${i + 1}`} loading="lazy" />
+        <button key={image.path ?? i} type="button" className="cursor-zoom-in text-left" onClick={() => onPreview(image.path)}>
+          <ImageGeneration status="complete" size="fluid" label={`AI 生成图片 ${i + 1}`} showStatus={false}>
+            <img src={convertFileSrc(image.path)} alt={`AI 生成图片 ${i + 1}`} loading="lazy" />
+          </ImageGeneration>
         </button>
       ))}
-      {generating && images.length === 0 && <div className="ai-generated-skeleton">正在生成图片…</div>}
+      {generating && images.length === 0 && (
+        <ImageGeneration status="generating" size="fluid" label="正在生成图片" statusText="正在生成图片…" />
+      )}
     </div>
   );
 }
@@ -1302,8 +1181,8 @@ function RequestLogsPanel({
     .filter(({ message }) => message.role === "assistant")
     .reverse();
   return (
-    <div className="ai-log-backdrop" role="dialog" aria-modal="true" onClick={onClose}>
-      <section className="ai-log-panel" onClick={(event) => event.stopPropagation()}>
+    <Drawer open onOpenChange={(next) => { if (!next) onClose(); }} side="right" ariaLabel="AI 调用日志" className="ai-log-panel">
+      <section className="contents">
         <header>
           <div>
             <h2>AI 调用日志</h2>
@@ -1374,140 +1253,7 @@ function RequestLogsPanel({
           })}
         </div>
       </section>
-    </div>
-  );
-}
-
-type GeneratedImageItem = {
-  path: string;
-  fileName: string;
-  createdAt: number;
-  sizeBytes: number;
-};
-
-type GeneratedImagePage = {
-  items: GeneratedImageItem[];
-  totalCount: number;
-  totalBytes: number;
-};
-
-const formatBytes = (bytes: number) => {
-  if (bytes < 1_024) return `${bytes} B`;
-  if (bytes < 1_024 * 1_024) return `${(bytes / 1_024).toFixed(1)} KB`;
-  if (bytes < 1_024 * 1_024 * 1_024) return `${(bytes / (1_024 * 1_024)).toFixed(1)} MB`;
-  return `${(bytes / (1_024 * 1_024 * 1_024)).toFixed(2)} GB`;
-};
-
-/** 对齐安卓端的生成图片记录：文件留在本地目录，面板按页懒加载缩略图。 */
-function GeneratedImagesHistoryPanel({
-  onClose,
-  onPreview,
-}: {
-  onClose: () => void;
-  onPreview: (path: string) => void;
-}) {
-  const [page, setPage] = useState<GeneratedImagePage>({ items: [], totalCount: 0, totalBytes: 0 });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState<string | null>(null);
-
-  const load = useCallback(async (offset = 0) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await invoke<GeneratedImagePage>("list_generated_images", { offset, limit: 60 });
-      setPage((current) => ({
-        ...next,
-        items: offset === 0 ? next.items : [...current.items, ...next.items],
-      }));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const remove = async (item: GeneratedImageItem) => {
-    if (!window.confirm("删除这张生成图片？此操作会同时删除本地文件。")) return;
-    setDeleting(item.path);
-    setError(null);
-    try {
-      await invoke("delete_generated_image", { path: item.path });
-      setPage((current) => ({
-        ...current,
-        items: current.items.filter((candidate) => candidate.path !== item.path),
-        totalCount: Math.max(0, current.totalCount - 1),
-        totalBytes: Math.max(0, current.totalBytes - item.sizeBytes),
-      }));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setDeleting(null);
-    }
-  };
-
-  return (
-    <div className="ai-log-backdrop" role="dialog" aria-modal="true" aria-label="生成图片历史" onClick={onClose}>
-      <section className="ai-log-panel ai-generated-history-panel" onClick={(event) => event.stopPropagation()}>
-        <header>
-          <div>
-            <h2>生成图片历史</h2>
-            <p>{page.totalCount} 张 · {formatBytes(page.totalBytes)}，图片保存在本机应用数据目录。</p>
-          </div>
-          <div className="ai-generated-history-actions">
-            <button className="btn" type="button" onClick={() => void invoke("open_generated_images_dir").catch(() => {})}>
-              打开目录
-            </button>
-            <button className="ai-panel-close" type="button" aria-label="关闭生成图片历史" onClick={onClose}>×</button>
-          </div>
-        </header>
-        <div className="ai-generated-history-body">
-          {error && <div className="st-error">{error}</div>}
-          {!loading && page.items.length === 0 && !error && (
-            <div className="ai-integration-empty">还没有生成图片。让 AI 调用图片生成工具后会自动保存在这里。</div>
-          )}
-          <div className="ai-generated-history-grid">
-            {page.items.map((item) => (
-              <article className="ai-generated-history-card" key={item.path}>
-                <button type="button" className="ai-generated-history-image" onClick={() => onPreview(item.path)}>
-                  <img
-                    src={convertFileSrc(item.path)}
-                    alt={`AI 生成图片，${new Date(item.createdAt).toLocaleString()}`}
-                    loading="lazy"
-                    decoding="async"
-                  />
-                </button>
-                <footer>
-                  <div>
-                    <time>{new Date(item.createdAt).toLocaleString()}</time>
-                    <small>{formatBytes(item.sizeBytes)}</small>
-                  </div>
-                  <button
-                    className="link-quiet"
-                    type="button"
-                    disabled={deleting === item.path}
-                    aria-label={`删除 ${item.fileName}`}
-                    onClick={() => void remove(item)}
-                  >
-                    {deleting === item.path ? "删除中" : "删除"}
-                  </button>
-                </footer>
-              </article>
-            ))}
-          </div>
-          {loading && <div className="ai-generated-history-loading"><span className="ai-tool-spin" />正在读取图片…</div>}
-          {!loading && page.items.length < page.totalCount && (
-            <button className="btn ai-generated-history-more" type="button" onClick={() => void load(page.items.length)}>
-              加载更多（剩余 {page.totalCount - page.items.length} 张）
-            </button>
-          )}
-        </div>
-      </section>
-    </div>
+    </Drawer>
   );
 }
 
@@ -1543,6 +1289,404 @@ async function prepareComposerImage(file: File): Promise<ComposerImage> {
   }
 }
 
+/* ---------------- assistant-ui 桥接：页面专属渲染件 ----------------
+ * Thread/Composer/ThreadList 的结构与交互全部交给 assistant-ui（elements 本地源码），
+ * 这里只提供 ScreenMemo 特有的渲染：证据引用、工具汉化、用量统计、模型切换、上下文余量。
+ * 组件都定义在模块级（identity 稳定），页面状态通过 SmChatContext 下发。 */
+
+type SmChatBits = {
+  frames: Map<number, FrameRow>;
+  /** framesRef 是可变 Map，靠这个计数器触发引用消费方重渲染 */
+  framesVersion: number;
+  icons: Record<string, string>;
+  onOpenFrame: (f: FrameRow) => void;
+  onPreview: (src: string) => void;
+  fallbackMeta: ChatMessageMeta;
+  providers: ProviderEntry[];
+  chatEntry: ProviderEntry | null;
+  chatModel: string;
+  setQuickChatContext: (patch: Partial<ContextSel>) => void;
+  usedTokens: number;
+  capTokens: number;
+  contextPercent: number;
+  tokenParts: ReturnType<typeof contextBreakdown>;
+  conversationUsage: ReturnType<typeof sumConversationUsage>;
+  busy: boolean;
+  compacting: boolean;
+  messagesCount: number;
+  compactNow: () => void;
+  openLogs: () => void;
+  showContext: boolean;
+  setShowContext: (v: boolean) => void;
+  onAttachmentError: (msg: string) => void;
+  /** 原地编辑确认：按原始 UIMessage id 截断此后对话，并把改好的文本直接重发 */
+  resendEdited: (uiMessageId: string, text: string) => void;
+};
+
+const SmChatContext = createContext<SmChatBits | null>(null);
+function useSmChat(): SmChatBits {
+  const bits = useContext(SmChatContext);
+  if (!bits) throw new Error("SmChatContext 未提供");
+  return bits;
+}
+
+/** assistant 消息正文：沿用既有的 TextWithEvidence（[frame:id] 缩略图、chart-v1、KaTeX、[app:] 图标）。
+ *  外层必须是普通块级流——用 flex-col 会把每个文本段/缩略图组各挤成一行。 */
+const SmText: FC = () => {
+  const { text } = useMessagePartText();
+  const bits = useSmChat();
+  return (
+    <div className="w-full">
+      <TextWithEvidence text={text} frames={bits.frames} icons={bits.icons} onOpen={bits.onOpenFrame} />
+    </div>
+  );
+};
+
+/** 工具卡：update_todos 渲染成任务清单，其余走 elements 的 ToolFallback（工具名汉化） */
+const SmToolFallback: ToolCallMessagePartComponent = (part) => {
+  if (part.toolName === "update_todos") {
+    const raw = ((part.result as any)?.items ?? (part.args as any)?.items ?? []) as any[];
+    if (raw.length > 0) return <TodoList items={raw.map(toTodoItem)} title="任务清单" collapseOnComplete={false} />;
+  }
+  return <ToolFallback {...(part as any)} toolName={toolLabel(part.toolName)} />;
+};
+
+/** assistant 消息尾注：生成图预览、网页出处、模型/耗时/用量统计（读原始 UIMessage） */
+const SmAssistantExtras: FC = () => {
+  const bits = useSmChat();
+  const message = useAuiState((s) => s.message);
+  const originals = getExternalStoreMessages<any>(message as any);
+  if (!Array.isArray(originals) || originals.length === 0) return null;
+  // joinStrategy 默认合并连续 assistant 消息：图片/出处聚合全部，统计取最后一条的 metadata
+  const parts = originals.flatMap((m: any) => m.parts ?? []);
+  const last = originals[originals.length - 1];
+  const sources: CitationItem[] = parts
+    .filter((p: any) => p.type === "source-url" || p.type === "source-document")
+    .map((p: any, i: number) => ({
+      id: String(p.sourceId ?? p.id ?? i),
+      title: p.title || p.filename || p.url || "来源",
+      url: typeof p.url === "string" ? p.url : undefined,
+      domain: p.type === "source-document" ? (p.filename ?? "文档") : undefined,
+    }));
+  return (
+    <div className="flex w-full flex-col gap-2">
+      <GeneratedImagesFromParts parts={parts} active={false} onPreview={bits.onPreview} />
+      {sources.length > 0 && <Citations citations={sources} title="网页出处" idPrefix={`src-${last.id}`} className="w-full" />}
+      <MessageStats message={last} fallback={bits.fallbackMeta} />
+    </div>
+  );
+};
+
+/** composer 里的下拉触发器：沿用迁移前 PromptInput 的幽灵样式（logo + 名称，无边框） */
+const COMPOSER_SELECT_TRIGGER =
+  "h-8 w-auto max-w-52 rounded-xl border-0 bg-transparent px-2 py-0 text-xs hover:bg-muted focus-visible:ring-2";
+
+/** composer 左下：提供商 + 模型选择（写回 contexts.chat，下一次请求生效） */
+const SmComposerLeading: FC = () => {
+  const bits = useSmChat();
+  const { models: providerModels } = useProviderModels(bits.chatEntry);
+  const entry = bits.chatEntry;
+  if (!entry) return null;
+  const list = providerModels ?? [];
+  const current = bits.chatModel || "";
+  const modelIds = current && !list.includes(current) ? [current, ...list] : list;
+  return (
+    <div className="flex min-w-0 items-center">
+      {bits.providers.length > 1 && (
+        <BeSelect value={entry.id} onValueChange={(v) => bits.setQuickChatContext({ providerId: v })}>
+          <SelectTrigger className={COMPOSER_SELECT_TRIGGER}>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="grid size-4 shrink-0 place-items-center">
+                <AiProviderLogo provider={entry.provider} size={14} />
+              </span>
+              <span className="truncate text-muted-foreground">{entry.name}</span>
+            </span>
+          </SelectTrigger>
+          <SelectContent className="right-auto w-52 shadow-none">
+            {bits.providers.map((p) => (
+              <SelectItem key={p.id} value={p.id} className="py-2">
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="grid size-5 shrink-0 place-items-center">
+                    <AiProviderLogo provider={p.provider} size={16} />
+                  </span>
+                  <span className="min-w-0 truncate text-sm text-foreground">{p.name}</span>
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </BeSelect>
+      )}
+      {modelIds.length > 0 && (
+        <BeSelect value={current} onValueChange={(m) => bits.setQuickChatContext({ model: m })}>
+          <SelectTrigger className={COMPOSER_SELECT_TRIGGER}>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="grid size-4 shrink-0 place-items-center">
+                <AiProviderLogo provider={entry.provider} model={current} size={14} />
+              </span>
+              <span className="truncate text-muted-foreground">{current || "选择模型"}</span>
+            </span>
+          </SelectTrigger>
+          <SelectContent className="right-auto w-52 shadow-none">
+            {modelIds.map((id) => (
+              <SelectItem key={id} value={id} className="py-2">
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="grid size-5 shrink-0 place-items-center">
+                    <AiProviderLogo provider={entry.provider} model={id} size={14} />
+                  </span>
+                  <span className="min-w-0 truncate text-sm text-foreground">{id}</span>
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </BeSelect>
+      )}
+    </div>
+  );
+};
+
+/** composer 右下（发送键旁）：上下文占用圆环，点击展开官方 context-breakdown 面板 */
+const SmComposerTrailing: FC = () => {
+  const bits = useSmChat();
+  if (bits.messagesCount === 0) return null;
+  const warn = bits.usedTokens > bits.capTokens * 0.9;
+  const percent = Math.min(100, Math.max(0, bits.contextPercent));
+  const radius = 5;
+  const circumference = 2 * Math.PI * radius;
+  return (
+    <Popover open={bits.showContext} onOpenChange={bits.setShowContext} side="top" align="end" panelRadius={16}>
+      <PopoverTrigger>
+        {/* 视觉上是 14px 的小环；点击热区留 20px */}
+        <button
+          type="button"
+          className="grid size-5 flex-none translate-y-[4px] place-items-center rounded-full outline-none hover:bg-muted focus-visible:ring-2"
+          title={`对话上下文约 ${bits.usedTokens} / ${bits.capTokens} tokens（${bits.contextPercent}%）`}
+          aria-label="查看上下文占用"
+        >
+          <svg width="14" height="14" viewBox="0 0 14 14" className="-rotate-90" aria-hidden="true">
+            <circle cx="7" cy="7" r={radius} fill="none" stroke="var(--bg-raised)" strokeWidth="1.8" />
+            <circle
+              cx="7"
+              cy="7"
+              r={radius}
+              fill="none"
+              stroke={warn ? "var(--warn)" : "var(--accent-solid)"}
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeDasharray={circumference}
+              strokeDashoffset={circumference * (1 - percent / 100)}
+              style={{ transition: "stroke-dashoffset 0.4s ease" }}
+            />
+          </svg>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent className="ai-context-popover">
+        {/* assistant-ui 的 context-breakdown 元素：分段条 + 逐类图例 + 剩余空间 */}
+        <ContextBreakdown
+          className="max-w-none border-0 bg-transparent p-0"
+          limit={bits.capTokens}
+          segments={[
+            { label: "用户", tokens: bits.tokenParts.user, tint: "bg-[#e77b5b]" },
+            { label: "回答", tokens: bits.tokenParts.assistant, tint: "bg-[#5f91d8]" },
+            { label: "推理", tokens: bits.tokenParts.reasoning, tint: "bg-[#9b78cf]" },
+            { label: "工具", tokens: bits.tokenParts.tools, tint: "bg-[#63a37b]" },
+          ]}
+        />
+        <div className="ai-context-usage">
+          <span>本会话接口累计</span>
+          <strong>输入 {compactNumber(bits.conversationUsage.inputTokens ?? 0)}</strong>
+          <strong>输出 {compactNumber(bits.conversationUsage.outputTokens ?? 0)}</strong>
+          {(bits.conversationUsage.cacheReadTokens ?? 0) > 0 && (
+            <strong>缓存 {compactNumber(bits.conversationUsage.cacheReadTokens!)}</strong>
+          )}
+          {bits.conversationUsage.costUsd != null && (
+            <strong>{bits.conversationUsage.costKind === "estimated" ? "约 " : ""}${bits.conversationUsage.costUsd.toFixed(6)}</strong>
+          )}
+        </div>
+        <div className="ai-context-actions">
+          <Button type="button" disabled={bits.busy || bits.compacting || bits.messagesCount < 4} onClick={() => bits.compactNow()}>
+            {bits.compacting ? "压缩中…" : "立即压缩"}
+          </Button>
+          <Button type="button" onClick={() => { bits.setShowContext(false); bits.openLogs(); }}>
+            查看调用日志
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+};
+
+const SM_SUGGESTIONS = ["我今天都干了什么？", "昨天下午我在看什么？", "帮我找一下出现过「预算」的画面"];
+
+/** 空态欢迎语 + 建议按钮（点击即发送） */
+const SmWelcome: FC = () => (
+  <div className="mb-6 flex w-full flex-col items-center px-4 text-center">
+    <h1 className="text-2xl font-medium tracking-tight" style={{ fontFamily: "var(--font-display)" }}>
+      问问你的屏幕记忆
+    </h1>
+    <p className="mt-2 text-sm text-muted-foreground">回答会附带截图出处，点击缩略图可查看原图。</p>
+    <div className="mt-5 flex w-full flex-wrap items-center justify-center gap-2">
+      {SM_SUGGESTIONS.map((s) => (
+        <ThreadPrimitive.Suggestion key={s} prompt={s} method="replace" autoSend asChild>
+          <button
+            type="button"
+            className="h-auto gap-1.5 rounded-full border border-border/60 px-3.5 py-1.5 text-sm font-normal whitespace-nowrap text-foreground transition-colors hover:bg-muted"
+          >
+            {s}
+          </button>
+        </ThreadPrimitive.Suggestion>
+      ))}
+    </div>
+  </div>
+);
+
+/** 用户消息（含原地编辑）。不走 assistant-ui 的编辑模式：那套是分支语义
+ *  （我们的存储不支持），且取消编辑时消息会被吞掉。这里编辑状态纯本地——
+ *  取消只是退出编辑，确认才截断并重发。外观沿用 elements 的用户气泡/编辑卡。 */
+const SmUserMessage: FC = () => {
+  const bits = useSmChat();
+  const message = useAuiState((s) => s.message);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const originals = getExternalStoreMessages<any>(message as any);
+  const original = originals?.[0];
+  const originalText = useMemo(
+    () =>
+      (((original?.parts ?? []) as any[])
+        .filter((p) => p.type === "text")
+        .map((p) => p.text)
+        .join("\n")),
+    [original],
+  );
+
+  if (editing) {
+    const submit = () => {
+      const text = draft.trim();
+      setEditing(false);
+      if (!text || !original) return;
+      bits.resendEdited(String(original.id), text);
+    };
+    return (
+      <MessagePrimitive.Root className="flex flex-col px-2">
+        <div className="border-border/60 bg-(--composer-bg) ms-auto flex w-full max-w-[85%] flex-col rounded-(--composer-radius) border">
+          <textarea
+            className="text-foreground min-h-14 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-base outline-none"
+            value={draft}
+            autoFocus
+            rows={2}
+            onChange={(event) => setDraft(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") setEditing(false);
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                submit();
+              }
+            }}
+            aria-label="编辑消息"
+          />
+          <div className="mx-2.5 mb-2.5 flex items-center gap-1.5 self-end">
+            <Button type="button" onClick={() => setEditing(false)}>
+              取消
+            </Button>
+            <Button type="button" variant="primary" disabled={!draft.trim()} onClick={submit}>
+              重新发送
+            </Button>
+          </div>
+        </div>
+      </MessagePrimitive.Root>
+    );
+  }
+
+  return (
+    <MessagePrimitive.Root
+      data-role="user"
+      className="group/usermsg fade-in slide-in-from-bottom-1 animate-in grid auto-rows-auto grid-cols-[minmax(72px,1fr)_auto] content-start gap-y-2 px-2 duration-150 [&:where(>*)]:col-start-2"
+    >
+      <UserMessageAttachments />
+      <div className="relative col-start-2 min-w-0">
+        <div className="bg-muted text-foreground rounded-xl px-4 py-2 wrap-break-word empty:hidden">
+          <MessagePrimitive.Parts
+            components={{
+              File: (part: any) => (
+                <div className="py-1">
+                  <AuiFile {...part} />
+                </div>
+              ),
+              Image: (part: any) => (
+                <div className="py-1">
+                  <AuiImage {...part} />
+                </div>
+              ),
+            }}
+          />
+        </div>
+        {/* 悬停才显示编辑铅笔（点击原地编辑，确认后截断并重发） */}
+        <div className="absolute start-0 top-1/2 -translate-x-full -translate-y-1/2 pe-2 opacity-0 transition-opacity group-hover/usermsg:opacity-100 focus-within:opacity-100 rtl:translate-x-full">
+          <button
+            type="button"
+            className="text-muted-foreground hover:text-foreground hover:bg-muted grid size-7 place-items-center rounded-full outline-none focus-visible:ring-2"
+            title="编辑并重新发送（会删除此后的对话）"
+            aria-label="编辑并重新发送"
+            onClick={() => {
+              setDraft(originalText);
+              setEditing(true);
+            }}
+          >
+            <Pencil className="size-3.5" />
+          </button>
+        </div>
+      </div>
+    </MessagePrimitive.Root>
+  );
+};
+
+/** 附件失败没有内建提示（选择器照样弹但静默失败），把事件接到页面的错误横幅 */
+const SmAuiEvents: FC = () => {
+  const bits = useSmChat();
+  useAuiEvent("composer.attachmentAddError", (event: any) => {
+    bits.onAttachmentError(event?.message || "附件添加失败");
+  });
+  return null;
+};
+
+/** 图片附件：沿用既有的缩放管线（≤20MB，最长边 1600，转 JPEG/PNG dataURL），后端吃 dataURL */
+class SmImageAttachmentAdapter implements AttachmentAdapter {
+  accept = "image/*";
+  async add({ file }: { file: File }): Promise<PendingAttachment> {
+    if (!file.type.startsWith("image/")) throw new Error(`${file.name} 不是图片`);
+    if (file.size > 20 * 1024 * 1024) throw new Error(`${file.name} 超过 20 MB`);
+    return {
+      id: crypto.randomUUID(),
+      type: "image",
+      name: file.name,
+      contentType: file.type,
+      file,
+      status: { type: "requires-action", reason: "composer-send" },
+    };
+  }
+  async send(attachment: PendingAttachment): Promise<CompleteAttachment> {
+    const image = await prepareComposerImage(attachment.file);
+    return {
+      ...attachment,
+      content: [{ type: "image", image: image.url }],
+      status: { type: "complete" },
+    } as CompleteAttachment;
+  }
+  async remove() {
+    /* dataURL 附件没有远端资源要清理 */
+  }
+}
+const smAttachmentAdapter = new SmImageAttachmentAdapter();
+
+const SM_THREAD_COMPONENTS: ThreadComponents = {
+  Welcome: SmWelcome,
+  Text: SmText,
+  ToolFallback: SmToolFallback,
+  AssistantMessageExtras: SmAssistantExtras,
+  ComposerLeading: SmComposerLeading,
+  ComposerTrailing: SmComposerTrailing,
+  UserMessage: SmUserMessage,
+};
+
 /* ---------------- 对话主体 ---------------- */
 
 function ChatView({
@@ -1552,7 +1696,6 @@ function ChatView({
   icons,
   onOpenFrame,
   onSettingsChange,
-  onReconfigure,
   onIntegrationsChanged,
   catalogRevision,
 }: {
@@ -1562,13 +1705,12 @@ function ChatView({
   icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
   onSettingsChange: (settings: AiSettings) => void;
-  onReconfigure: () => void;
   onIntegrationsChanged: () => Promise<void>;
   catalogRevision: number;
 }) {
   // 工具取到的帧缓存：id → FrameRow，证据引用据此渲染缩略图
   const framesRef = useRef(new Map<number, FrameRow>());
-  const [, bumpFrames] = useState(0);
+  const [framesTick, bumpFrames] = useState(0);
   const collectFrames = useCallback((rows: FrameRow[]) => {
     rows.forEach((f) => framesRef.current.set(f.id, f));
     bumpFrames((v) => v + 1);
@@ -1620,7 +1762,8 @@ function ChatView({
     } as any);
   }, [settings, integrations, appName, collectFrames]);
 
-  const { messages, sendMessage, stop, status, error, clearError, setMessages, regenerate } = useChat<any>({
+  // 整个 useChat 实例交给 useAISDKRuntime 驱动 assistant-ui（自定义 transport 原样保留）
+  const chat = useChat<any>({
     transport: transport as any,
     // Android 端把流式刷新合批，桌面也限到约 25 FPS，避免每个 token 都触发整页重排。
     throttle: 40,
@@ -1643,38 +1786,40 @@ function ChatView({
       }).catch(() => {});
     },
   });
-  const [input, setInput] = useState("");
-  const [composerImages, setComposerImages] = useState<ComposerImage[]>([]);
+  const { messages, status, error, clearError, setMessages } = chat;
+  // 编辑重发要读“此刻”的消息数组；smBits 是 memo 的，走 ref 防闭包吃旧值
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const resendEdited = useCallback(
+    (uiMessageId: string, text: string) => {
+      const current = messagesRef.current as any[];
+      const index = current.findIndex((m) => String(m.id) === uiMessageId);
+      if (index < 0) return;
+      setMessages(current.slice(0, index) as any);
+      void chat.sendMessage({ text });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- chat 实例方法引用稳定
+    [setMessages],
+  );
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const [convId, setConvId] = useState<number | null>(null);
   const [convs, setConvs] = useState<Conversation[]>([]);
-  const [showList, setShowList] = useState(false);
-  const [showModelPicker, setShowModelPicker] = useState(false);
   const [showContext, setShowContext] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
-  const [showGeneratedHistory, setShowGeneratedHistory] = useState(false);
-  const [stopping, setStopping] = useState(false);
   const [generatedPreview, setGeneratedPreview] = useState<string | null>(null);
   const restoredRef = useRef(false);
   const loggedTools = useRef(new Set<string>());
   const busy = status === "submitted" || status === "streaming";
-  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!busy) setStopping(false);
-  }, [busy]);
-
-  useEffect(() => {
-    if (!generatedPreview && !showLogs && !showGeneratedHistory) return;
+    if (!generatedPreview && !showLogs) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setGeneratedPreview(null);
       if (event.key === "Escape") setShowLogs(false);
-      if (event.key === "Escape") setShowGeneratedHistory(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [generatedPreview, showGeneratedHistory, showLogs]);
+  }, [generatedPreview, showLogs]);
 
   const reloadConvs = useCallback(
     () => invoke<Conversation[]>("list_conversations").then(setConvs).catch(() => {}),
@@ -1695,8 +1840,14 @@ function ChatView({
       const rows = await invoke<StoredMessage[]>("load_messages", { conversationId: target.id }).catch(
         () => [] as StoredMessage[],
       );
-      if (rows.length > 0) setMessages(rows.map(toUiMessage));
+      if (rows.length > 0) {
+        const ui = rows.map(toUiMessage);
+        setMessages(ui);
+        // 切页面回来走的是这条恢复路径，同样要给 [frame: id] 引用补水
+        void hydrateCitedFrames(ui);
+      }
     })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在挂载时恢复一次
   }, [setMessages]);
 
   // 消息变化后落库（流式结束时才写，避免半截状态；整会话覆盖写）
@@ -1742,12 +1893,8 @@ function ChatView({
     }
   }, [messages, convId]);
 
-  // 流式输出时贴底滚动（用户上翻超过一屏就不打扰）
-  useEffect(() => {
-    const el = listRef.current;
-    if (!el) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 480) el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  // 贴底滚动交给 beUI 的 MessageScroller（followOutput + live-edge 判定），
+  // 它比原来那句 scrollHeight 减法多做了一件事：用户主动上翻/滚轮就退出跟随。
 
   const [compacting, setCompacting] = useState(false);
   const model = chatCtx?.model ?? "";
@@ -1780,498 +1927,240 @@ function ChatView({
     void saveSettings(updated);
   };
 
-  const send = async (provided?: string) => {
-    const text = (provided ?? input).trim();
-    if ((!text && composerImages.length === 0) || busy || compacting) return;
-    const files = composerImages.map(({ filename, mediaType, url }) => ({ type: "file" as const, filename, mediaType, url }));
-    setInput("");
-    setComposerImages([]);
-    setAttachmentError(null);
-    clearError();
-    // 超过上限 90% 先压缩历史（对齐安卓 preflight compaction），再发送
-    if (needsCompaction(messages, model, chatCtx?.entry)) {
-      setCompacting(true);
-      try {
-        const prev = convId != null
-          ? await invoke<string | null>("load_conversation_summary", { conversationId: convId }).catch(() => null)
-          : null;
-        const res = await compactMessages(settings, messages, convId, appName, prev);
-        if (res) setMessages(res.messages as any);
-      } catch {
-        /* 压缩失败不挡发送，交给模型自己截断 */
-      } finally {
-        setCompacting(false);
+  // 发送入口已交给 assistant-ui 的 composer；压缩改成「越线即压」：
+  // 空闲时超过上限 90% 就自动压缩历史（对齐安卓 preflight compaction 的意图）
+  useEffect(() => {
+    if (busy || compacting || messages.length < 4) return;
+    if (!needsCompaction(messages, model, chatCtx?.entry)) return;
+    void compactNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- compactNow 每渲染新建，按消息变化触发即可
+  }, [busy, compacting, messages, model, chatCtx?.entry]);
+
+  // 会话增删改查原本内联在顶栏那个下拉菜单里；换成左侧 AISidebar 后要具名复用。
+  const resetConversation = useCallback(() => {
+    setConvId(null);
+    setMessages([]);
+    loggedTools.current.clear();
+    framesRef.current.clear();
+    localStorage.removeItem("sm_chat_cid");
+  }, [setMessages]);
+
+  // 历史消息里的 [frame: id] 只存了 id；帧缓存（framesRef）是内存态，切页面、
+  // 换会话后为空，证据缩略图会退化成灰色 #id 文本。载入历史后按引用 id 批量补水。
+  const hydrateCitedFrames = useCallback(
+    async (msgs: any[]) => {
+      const ids = new Set<number>();
+      for (const m of msgs) {
+        for (const p of m.parts ?? []) {
+          if (p?.type !== "text" || typeof p.text !== "string") continue;
+          for (const match of p.text.matchAll(/\[frame:\s*([\d\s,]+)\]|【frame:\s*([\d\s,]+)】|#(\d{1,7})\b/g)) {
+            for (const token of (match[1] ?? match[2] ?? match[3] ?? "").split(/[\s,]+/)) {
+              const id = Number(token);
+              if (Number.isInteger(id) && id > 0) ids.add(id);
+            }
+          }
+        }
       }
-    }
-    await sendMessage(files.length > 0 ? { text, files } : { text });
-  };
+      if (ids.size === 0) return;
+      // 裸 #id 可能只是普通文本（如 PR #84），多查到的 id 数据库里不存在就不返回，无副作用
+      const rows = await invoke<FrameRow[]>("frames_by_ids", { ids: [...ids].slice(0, 400) }).catch(
+        () => [] as FrameRow[],
+      );
+      if (rows.length > 0) collectFrames(rows);
+    },
+    [collectFrames],
+  );
 
-  const pickImages = async (files: FileList | null) => {
-    if (!files?.length) return;
-    setAttachmentError(null);
-    const available = Math.max(0, 4 - composerImages.length);
-    try {
-      const prepared = await Promise.all(Array.from(files).slice(0, available).map(prepareComposerImage));
-      setComposerImages((current) => [...current, ...prepared].slice(0, 4));
-      if (files.length > available) setAttachmentError("单次最多附加 4 张图片");
-    } catch (cause) {
-      setAttachmentError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    }
-  };
+  const openConversation = useCallback(
+    async (id: number) => {
+      setConvId(id);
+      loggedTools.current.clear();
+      framesRef.current.clear();
+      localStorage.setItem("sm_chat_cid", String(id));
+      const rows = await invoke<StoredMessage[]>("load_messages", { conversationId: id }).catch(
+        () => [] as StoredMessage[],
+      );
+      const ui = rows.map(toUiMessage);
+      setMessages(ui);
+      void hydrateCitedFrames(ui);
+    },
+    [setMessages, hydrateCitedFrames],
+  );
 
-  const stopCurrent = async () => {
-    if (!busy || stopping) return;
-    setStopping(true);
-    try {
-      await stop();
-    } finally {
-      // 正常情况下 status 会马上离开 streaming；兜底让按钮不会永久卡在“停止中”。
-      window.setTimeout(() => setStopping(false), 800);
-    }
-  };
+  const renameConversation = useCallback(
+    async (id: number, title: string) => {
+      await invoke("rename_conversation", { conversationId: id, title }).catch(() => {});
+      void reloadConvs();
+    },
+    [reloadConvs],
+  );
 
-  const SUGGESTIONS = ["我今天都干了什么？", "昨天下午我在看什么？", "帮我找一下出现过「预算」的画面"];
+  const deleteConversation = useCallback(
+    async (id: number) => {
+      await invoke("delete_conversation", { conversationId: id }).catch(() => {});
+      if (id === convId) resetConversation();
+      void reloadConvs();
+    },
+    [convId, reloadConvs, resetConversation],
+  );
+
+  const activeConv = convs.find((c) => c.id === convId) ?? null;
+
+  // 会话列表接给 assistant-ui 的 ThreadList：切换/新建/重命名/删除都回落到既有的 SQLite 逻辑
+  const threadListAdapter = useMemo<ExternalStoreThreadListAdapter>(
+    () => ({
+      threadId: convId != null ? String(convId) : undefined,
+      threads: convs.map((c) => ({ id: String(c.id), status: "regular" as const, title: c.title || undefined })),
+      onSwitchToNewThread: async () => {
+        // 运行中切走要先掐流，threadList 适配器不会替我们做
+        await chat.stop().catch(() => {});
+        resetConversation();
+      },
+      onSwitchToThread: async (id) => {
+        await chat.stop().catch(() => {});
+        await openConversation(Number(id));
+      },
+      onRename: (id, title) => void renameConversation(Number(id), title),
+      onDelete: (id) => void deleteConversation(Number(id)),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- chat 实例方法引用稳定
+    [convId, convs, resetConversation, openConversation, renameConversation, deleteConversation],
+  );
+
+  const runtime = useAISDKRuntime(chat as any, {
+    adapters: {
+      attachments: smAttachmentAdapter,
+      threadList: threadListAdapter,
+    },
+  });
+
+  const smBits = useMemo<SmChatBits>(
+    () => ({
+      frames: framesRef.current,
+      framesVersion: framesTick,
+      icons,
+      onOpenFrame,
+      onPreview: setGeneratedPreview,
+      fallbackMeta: {
+        providerId: chatCtx?.entry.id,
+        providerName: chatCtx?.entry.name,
+        providerType: chatCtx?.entry.provider,
+        model: chatCtx?.model || "默认模型",
+      },
+      providers: settings.providers,
+      chatEntry: chatCtx?.entry ?? null,
+      chatModel: chatCtx?.model ?? "",
+      setQuickChatContext,
+      usedTokens,
+      capTokens,
+      contextPercent,
+      tokenParts,
+      conversationUsage,
+      busy,
+      compacting,
+      messagesCount: messages.length,
+      compactNow: () => void compactNow(),
+      openLogs: () => setShowLogs(true),
+      showContext,
+      setShowContext,
+      onAttachmentError: setAttachmentError,
+      resendEdited,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- compactNow/setQuickChatContext 每渲染新建但语义稳定
+    [
+      framesTick,
+      icons,
+      onOpenFrame,
+      chatCtx?.entry,
+      chatCtx?.model,
+      settings.providers,
+      usedTokens,
+      capTokens,
+      contextPercent,
+      tokenParts,
+      conversationUsage,
+      busy,
+      compacting,
+      messages.length,
+      showContext,
+    ],
+  );
 
   return (
-    <div className="ai-chat">
-      <div className="ai-head">
-        <div className="ai-model-quick-wrap">
-          <button
-            type="button"
-            className="ai-head-model ai-head-model-button"
-            title={`${chatCtx?.entry.name ?? ""} · ${chatCtx?.model ?? ""}（点击切换）`}
-            disabled={busy}
-            onClick={() => setShowModelPicker((value) => !value)}
-          >
-            <AiProviderLogo provider={chatCtx?.entry.provider} model={chatCtx?.model} size={16} />
-            <span>{chatCtx?.entry.name}</span>
-            <span className="ai-head-model-sep">·</span>
-            <strong>{chatCtx?.model || "默认模型"}</strong>
-            <span className="hm-caret">▾</span>
-          </button>
-          {showModelPicker && (
-            <div className="ai-model-quick-popover">
-              <label>
-                <span>提供商</span>
-                <Select
-                  value={chatCtx?.entry.id ?? ""}
-                  onChange={(providerId) => setQuickChatContext({ providerId })}
-                  options={settings.providers.map((provider) => ({ value: provider.id, label: provider.name }))}
-                />
-              </label>
-              <label>
-                <span>模型</span>
-                <ModelSelect
-                  entry={chatCtx?.entry ?? null}
-                  value={settings.contexts.chat?.model ?? ""}
-                  onChange={(nextModel) => setQuickChatContext({ model: nextModel })}
-                  placeholder="模型 ID"
-                />
-              </label>
-              <button className="link-quiet" type="button" onClick={() => { setShowModelPicker(false); onReconfigure(); }}>
-                管理提供商、价格与工具
-              </button>
-            </div>
-          )}
-        </div>
-        {busy && (
-          <span className="ai-live-state">
-            <span className="ai-tool-spin" />
-            {status === "submitted" ? "正在连接" : stopping ? "正在停止" : "正在响应"}
-          </span>
-        )}
-        {messages.length > 0 && (
-          <div className="ai-context-wrap">
-            <button
-              type="button"
-              className={`ai-tokens${usedTokens > capTokens * 0.9 ? " warn" : ""}`}
-              title={`对话上下文约 ${usedTokens} / ${capTokens} tokens`}
-              onClick={() => setShowContext((value) => !value)}
-            >
-              {contextPercent}%
-            </button>
-            {showContext && (
-              <div className="ai-context-popover">
-                <div className="ai-context-title">
-                  <strong>对话上下文</strong>
-                  <span>{model || "默认模型"}</span>
-                </div>
-                <div className="ai-context-numbers">
-                  <strong>{compactNumber(usedTokens)}</strong>
-                  <span>/ {compactNumber(capTokens)} token</span>
-                  <em>{contextPercent}%</em>
-                </div>
-                <div className="ai-context-bar">
-                  <i className="user" style={{ width: `${Math.min(100, (tokenParts.user / capTokens) * 100)}%` }} />
-                  <i className="assistant" style={{ width: `${Math.min(100, (tokenParts.assistant / capTokens) * 100)}%` }} />
-                  <i className="reasoning" style={{ width: `${Math.min(100, (tokenParts.reasoning / capTokens) * 100)}%` }} />
-                  <i className="tools" style={{ width: `${Math.min(100, (tokenParts.tools / capTokens) * 100)}%` }} />
-                </div>
-                <div className="ai-context-legend">
-                  <span><i className="user" />用户 {compactNumber(tokenParts.user)}</span>
-                  <span><i className="assistant" />回答 {compactNumber(tokenParts.assistant)}</span>
-                  <span><i className="reasoning" />推理 {compactNumber(tokenParts.reasoning)}</span>
-                  <span><i className="tools" />工具 {compactNumber(tokenParts.tools)}</span>
-                </div>
-                <div className="ai-context-usage">
-                  <span>本会话接口累计</span>
-                  <strong>输入 {compactNumber(conversationUsage.inputTokens ?? 0)}</strong>
-                  <strong>输出 {compactNumber(conversationUsage.outputTokens ?? 0)}</strong>
-                  {(conversationUsage.cacheReadTokens ?? 0) > 0 && <strong>缓存 {compactNumber(conversationUsage.cacheReadTokens!)}</strong>}
-                  {conversationUsage.costUsd != null && <strong>{conversationUsage.costKind === "estimated" ? "约 " : ""}${conversationUsage.costUsd.toFixed(6)}</strong>}
-                </div>
-                <p>达到 90% 时发送前自动压缩；统计不按图片 base64 字符串误算。</p>
-                <div className="ai-context-actions">
-                  <button type="button" className="btn" disabled={busy || compacting || messages.length < 4} onClick={() => void compactNow()}>
-                    {compacting ? "压缩中…" : "立即压缩"}
-                  </button>
-                  <button type="button" className="btn" onClick={() => { setShowContext(false); setShowLogs(true); }}>
-                    查看调用日志
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-        <button
-          className="link-quiet ai-history-link"
-          type="button"
-          title="查看 AI 生成图片历史"
-          onClick={() => {
-            setShowLogs(false);
-            setShowGeneratedHistory(true);
-          }}
-        >
-          图片历史
-        </button>
-        <div className="hm-dd">
-          <button className={`hm-pill${showList ? " open" : ""}`} onClick={() => setShowList((v) => !v)}>
-            会话{convs.length > 0 ? `（${convs.length}）` : ""}
-            <span className="hm-caret">▾</span>
-          </button>
-          {showList && (
-            <div className="hm-menu hm-menu-right ai-conv-menu">
-              <button
-                className="hm-item hm-click"
-                onClick={() => {
-                  setShowList(false);
-                  setConvId(null);
-                  setMessages([]);
-                  loggedTools.current.clear();
-                  framesRef.current.clear();
-                  localStorage.removeItem("sm_chat_cid");
-                }}
-              >
-                ＋ 新建对话
-              </button>
-              {convs.map((c) => (
-                <div className={`hm-item hm-click${c.id === convId ? " on" : ""}`} key={c.id}>
-                  <button
-                    className="ai-conv-open"
-                    onClick={async () => {
-                      setShowList(false);
-                      setConvId(c.id);
-                      loggedTools.current.clear();
-                      framesRef.current.clear();
-                      localStorage.setItem("sm_chat_cid", String(c.id));
-                      const rows = await invoke<StoredMessage[]>("load_messages", {
-                        conversationId: c.id,
-                      }).catch(() => [] as StoredMessage[]);
-                      setMessages(rows.map(toUiMessage));
-                    }}
-                  >
-                    <span className="hm-item-name">{c.title || "未命名对话"}</span>
-                    <span className="hm-count">{c.messageCount}</span>
-                  </button>
-                  <button
-                    className="ai-conv-del"
-                    title="重命名"
-                    onClick={async () => {
-                      const name = window.prompt("重命名对话", c.title || "");
-                      if (name == null) return;
-                      await invoke("rename_conversation", { conversationId: c.id, title: name }).catch(() => {});
-                      void reloadConvs();
-                    }}
-                  >
-                    ✎
-                  </button>
-                  <button
-                    className="ai-conv-del"
-                    title="删除对话"
-                    onClick={async () => {
-                      await invoke("delete_conversation", { conversationId: c.id }).catch(() => {});
-                      if (c.id === convId) {
-                        setConvId(null);
-                        setMessages([]);
-                        loggedTools.current.clear();
-                        framesRef.current.clear();
-                        localStorage.removeItem("sm_chat_cid");
-                      }
-                      void reloadConvs();
-                    }}
-                  >
-                    ✕
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-        <button className="link-quiet" style={{ margin: 0 }} onClick={onReconfigure}>
-          配置
-        </button>
-      </div>
+    <AssistantRuntimeProvider runtime={runtime}>
+      <SmChatContext.Provider value={smBits}>
+        <SmAuiEvents />
+        <div className="ai-chat beui-scope">
+          {/* 左侧会话栏：assistant-ui thread-list 元素（搜索/新建/重命名/删除内建） */}
+          <aside className="ai-threads">
+            <ThreadList />
+          </aside>
 
-      <div className="ai-list" ref={listRef}>
-        {messages.length === 0 && (
-          <div className="ai-hello">
-            <p className="ai-hello-title">问问你的屏幕记忆</p>
-            <p className="hm-sub">回答会附带截图出处，点击缩略图可查看原图。</p>
-            <div className="ai-sugs">
-              {SUGGESTIONS.map((s) => (
-                <button key={s} className="ai-sug" onClick={() => void send(s)}>
-                  {s}
-                </button>
-              ))}
+          <div className="ai-thread-col">
+            <div className="ai-head">
+              <span className="ai-head-title">{activeConv?.title || "新对话"}</span>
+              {busy && (
+                <AgentProgress
+                  className="flex-none"
+                  running
+                  label={status === "submitted" ? "正在连接" : "正在响应"}
+                />
+              )}
             </div>
-          </div>
-        )}
-        {messages.map((m, mi) => {
-          const isActive = busy && m.role === "assistant" && mi === messages.length - 1;
-          const hasAssistantText = (m.parts as any[]).some((p) => p.type === "text" && p.text?.trim());
-          return (
-          <div className={`ai-msg ai-msg-${m.role}${isActive ? " active" : ""}`} key={m.id}>
-            {m.role === "assistant" && (
-              <ThinkingTimeline
-                parts={m.parts as any[]}
-                active={isActive}
-              />
-            )}
-            {(m.parts as any[]).map((p: any, i: number) => {
-              if (p.type === "text") {
-                if (m.role === "user") {
-                  return (
-                    <div className="ai-bubble" key={i}>
-                      {p.text}
-                    </div>
-                  );
-                }
-                return (
-                  <div className={isActive ? "ai-stream-text" : undefined} key={i}>
-                    <TextWithEvidence text={p.text} frames={framesRef.current} icons={icons} onOpen={onOpenFrame} />
-                    {isActive && i === m.parts.length - 1 && <span className="ai-stream-caret" />}
-                  </div>
-                );
-              }
-              if (p.type === "source-url") {
-                return (
-                  <a className="ai-source" href={p.url} target="_blank" rel="noreferrer" key={i}>
-                    {p.title || p.url}
-                  </a>
-                );
-              }
-              if (p.type === "source-document") {
-                return (
-                  <span className="ai-source" title={p.filename || p.title || "文档来源"} key={i}>
-                    {p.title || p.filename || "文档来源"}
-                  </span>
-                );
-              }
-              if (p.type === "file" && typeof p.mediaType === "string" && p.mediaType.startsWith("image/") && p.url) {
-                return (
-                  <button className="ai-file-image" type="button" key={i} onClick={() => setGeneratedPreview(p.url)}>
-                    <img src={p.url} alt={p.filename || "AI 图片"} loading="lazy" />
-                  </button>
-                );
-              }
-              // reasoning / tool-* 由上面的 ThinkingTimeline 统一按时间线展示。
-              return null;
-            })}
-            {isActive && !hasAssistantText && (
-              <div className="ai-stream-placeholder">
-                <span className="ai-stream-caret" />
-              </div>
-            )}
-            {m.role === "assistant" && (
-              <GeneratedImagesFromParts
-                parts={m.parts as any[]}
-                active={isActive}
-                onPreview={(path) => setGeneratedPreview(path)}
-              />
-            )}
-            {m.role === "assistant" && (
-              <MessageStats
-                message={m}
-                fallback={{
-                  providerId: chatCtx?.entry.id,
-                  providerName: chatCtx?.entry.name,
-                  providerType: chatCtx?.entry.provider,
-                  model: chatCtx?.model || "默认模型",
-                }}
-              />
-            )}
-            {!isActive && (
-              <div className="ai-msg-acts">
+
+            {(attachmentError || error) && (
+              <div className="st-error" style={{ margin: "0 16px 8px" }}>
+                {attachmentError || String((error as any)?.message || error)}
                 <button
                   className="link-quiet"
-                  title="复制内容"
                   onClick={() => {
-                    const t = (m.parts as any[])
-                      .filter((p) => p.type === "text")
-                      .map((p) => p.text)
-                      .join("");
-                    void navigator.clipboard.writeText(t);
+                    setAttachmentError(null);
+                    clearError();
                   }}
                 >
-                  复制
-                </button>
-                {m.role === "user" && (
-                  <button
-                    className="link-quiet"
-                    title="回填到输入框并删除此后的对话"
-                    onClick={() => {
-                      const t = (m.parts as any[])
-                        .filter((p) => p.type === "text")
-                        .map((p) => p.text)
-                        .join("");
-                      setInput(t);
-                      setMessages(messages.slice(0, mi) as any);
-                    }}
-                  >
-                    编辑重发
-                  </button>
-                )}
-                {m.role === "assistant" && mi === messages.length - 1 && (
-                  <button className="link-quiet" title="用同一个问题重新生成" onClick={() => void regenerate()}>
-                    重新生成
-                  </button>
-                )}
-                <button
-                  className="link-quiet ai-msg-del"
-                  title="删除这条消息"
-                  onClick={() => setMessages(messages.filter((_, i) => i !== mi) as any)}
-                >
-                  删除
+                  知道了
                 </button>
               </div>
             )}
-          </div>
-          );
-        })}
-        {error && (
-          <div className="st-error">
-            {String(error.message || error)}
-            <button className="link-quiet" onClick={() => clearError()}>
-              知道了
-            </button>
-          </div>
-        )}
-      </div>
 
-      <div className="ai-inputbar">
-        {(composerImages.length > 0 || attachmentError) && (
-          <div className="ai-composer-attachments">
-            {composerImages.map((image) => (
-              <div className="ai-composer-image" key={image.id} title={image.filename}>
-                <img src={image.url} alt={image.filename} />
-                <button
-                  type="button"
-                  aria-label={`移除 ${image.filename}`}
-                  onClick={() => setComposerImages((current) => current.filter((item) => item.id !== image.id))}
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-            {attachmentError && <span className="ai-attachment-error">{attachmentError}</span>}
+            <div className="min-h-0 flex-1">
+              <Thread components={SM_THREAD_COMPONENTS} />
+            </div>
           </div>
-        )}
-        <input
-          ref={fileInputRef}
-          className="ai-file-input"
-          type="file"
-          accept="image/*"
-          multiple
-          onChange={(event) => void pickImages(event.currentTarget.files)}
-        />
-        <button
-          className="btn ai-attach"
-          type="button"
-          title={isCliProviderType(chatCtx?.entry.provider ?? "") ? "本地 CLI 对话暂不接收图片附件" : "添加图片（最多 4 张）"}
-          disabled={busy || composerImages.length >= 4 || isCliProviderType(chatCtx?.entry.provider ?? "")}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          ＋图片
-        </button>
-        <textarea
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              void send();
-            }
-          }}
-          placeholder="问点什么…（Enter 发送，Shift+Enter 换行）"
-          rows={1}
-          spellCheck={false}
-        />
-        {busy ? (
-          <button className="btn ai-stop" onClick={() => void stopCurrent()} disabled={stopping}>
-            {stopping ? "停止中…" : "停止"}
-          </button>
-        ) : (
-          <button
-            className="btn btn-primary"
-            onClick={() => void send()}
-            disabled={(!input.trim() && composerImages.length === 0) || compacting}
+
+          <MorphingModal
+            viewId={generatedPreview}
+            onClose={() => setGeneratedPreview(null)}
+            placement="center"
+            className="ai-generated-preview"
           >
-            {compacting ? "压缩中…" : "发送"}
-          </button>
-        )}
-      </div>
-      {generatedPreview && (
-        <div className="ai-generated-preview" role="dialog" aria-modal="true" onClick={() => setGeneratedPreview(null)}>
-          <button className="ai-generated-preview-close" type="button" aria-label="关闭" onClick={() => setGeneratedPreview(null)}>
-            ×
-          </button>
-          <img
-            src={generatedPreview.startsWith("data:") || generatedPreview.startsWith("http") || generatedPreview.startsWith("asset:")
-              ? generatedPreview
-              : convertFileSrc(generatedPreview)}
-            alt="AI 生成图片预览"
-            onClick={(event) => event.stopPropagation()}
-          />
+            {generatedPreview && (
+              <img
+                className="max-h-full max-w-full object-contain"
+                src={generatedPreview.startsWith("data:") || generatedPreview.startsWith("http") || generatedPreview.startsWith("asset:")
+                  ? generatedPreview
+                  : convertFileSrc(generatedPreview)}
+                alt="AI 生成图片预览"
+              />
+            )}
+          </MorphingModal>
+          {showLogs && (
+            <RequestLogsPanel
+              messages={messages as any[]}
+              fallback={{
+                providerId: chatCtx?.entry.id,
+                providerName: chatCtx?.entry.name,
+                providerType: chatCtx?.entry.provider,
+                model: chatCtx?.model || "默认模型",
+              }}
+              onClose={() => setShowLogs(false)}
+            />
+          )}
         </div>
-      )}
-      {showLogs && (
-        <RequestLogsPanel
-          messages={messages as any[]}
-          fallback={{
-            providerId: chatCtx?.entry.id,
-            providerName: chatCtx?.entry.name,
-            providerType: chatCtx?.entry.provider,
-            model: chatCtx?.model || "默认模型",
-          }}
-          onClose={() => setShowLogs(false)}
-        />
-      )}
-      {showGeneratedHistory && (
-        <GeneratedImagesHistoryPanel
-          onClose={() => setShowGeneratedHistory(false)}
-          onPreview={(path) => {
-            setShowGeneratedHistory(false);
-            setGeneratedPreview(path);
-          }}
-        />
-      )}
-    </div>
+      </SmChatContext.Provider>
+    </AssistantRuntimeProvider>
   );
 }
-
-/* ---------------- 页面入口 ---------------- */
 
 export default function Ai({
   appName,
@@ -2353,7 +2242,6 @@ export default function Ai({
       icons={icons}
       onOpenFrame={onOpenFrame}
       onSettingsChange={setSettings}
-      onReconfigure={() => setEditing(true)}
       onIntegrationsChanged={reloadIntegrations}
       catalogRevision={catalogRevision}
     />
@@ -2368,7 +2256,6 @@ const MemoChat = memo(function MemoChat(props: {
   icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
   onSettingsChange: (settings: AiSettings) => void;
-  onReconfigure: () => void;
   onIntegrationsChanged: () => Promise<void>;
   catalogRevision: number;
 }) {

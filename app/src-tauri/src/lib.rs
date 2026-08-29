@@ -3431,7 +3431,8 @@ pub fn run() {
             cli_agent::verify_cli_agent,
             cli_agent::cli_run,
             cli_agent::cli_generate_json,
-            cli_agent::cli_cancel
+            cli_agent::cli_cancel,
+            cli_agent::save_chat_attachment
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

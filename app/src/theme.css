@@ -125,6 +125,7 @@
   --success: #5A7040; --info: #40719E; --warn: #83651C;  /* 均 ≥4.5:1 */
   --chart-2: #2F7D75; --chart-3: #5F5B9C; --chart-4: #63804A;
   --shadow-rgb: 20 20 19; --sh-a1: .05; --sh-a2: .07; --sh-a3: .10;
+  --sh-pop: .17;  /* 弹层浮起层：奶油底上要比卡片投影重一档才立得起来 */
   --scrim: rgb(20 20 19 / .34);
 }
 :root[data-theme="dark"] {
@@ -152,6 +153,7 @@
   --success: #A3BC80; --info: #8FB9DE; --warn: #DCBB63;
   --chart-2: #6FBDB4; --chart-3: #A19DDD; --chart-4: #9DBF7E;
   --shadow-rgb: 0 0 0; --sh-a1: .20; --sh-a2: .28; --sh-a3: .36;
+  --sh-pop: .50;
   --scrim: rgb(0 0 0 / .55);
 }
 /* 兜底：首帧内联脚本没跑起来时，至少别在暗色系统上闪白 */
@@ -197,6 +199,11 @@
   --shadow-4: 0 12px 28px -18px rgb(var(--shadow-rgb) / var(--sh-a3));
   --shadow-inset-press: inset 0 1px 1px rgb(var(--shadow-rgb) / var(--sh-a1));
   --hilite-top: inset 0 1px 0 rgb(255 255 255 / .12); /* 仅实心 accent/danger 用 */
+  /* 弹层浮起：给 beUI popover 的 portal 外层当 filter 用。必须是 drop-shadow
+     而不是 box-shadow —— 面板被 goo 变形的 clip-path 裁着，box-shadow 会被剪没；
+     祖先层的 drop-shadow 作用在裁剪后的形状上，跟着液态变形一起走。 */
+  --popover-elevation: drop-shadow(0 1px 3px rgb(var(--shadow-rgb) / var(--sh-a2)))
+    drop-shadow(0 14px 32px rgb(var(--shadow-rgb) / var(--sh-pop)));
 }
 
 /* ---------- D · 基线 ---------- */

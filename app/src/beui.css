@@ -1,0 +1,181 @@
+/*
+ * beUI（beui.dev）接入层 —— Tailwind 4 + Motion 的组件是「原样搬进来的源码」，
+ * 不改它们一行 class；配色靠把 shadcn 的语义角色桥接到我们自己的 token 上。
+ *
+ * 三条硬规则：
+ *
+ * 1. 不引 preflight。
+ *    Tailwind 的全局 reset 会把 `list-style` / 标题字重 / button 外观全部清零，
+ *    而 ui.css 那 3494 行是按浏览器默认值写的（比如 .ai-md ul 只写了 padding，
+ *    列表符号靠默认值）。一旦引入 preflight，Markdown 的项目符号和标题加粗会静默消失。
+ *    所以只引 theme 层（拿到 --color-* 变量）和 utilities 层（拿到工具类），
+ *    reset 改成下面 .beui-scope 里的作用域版本，只作用在 beUI 子树上。
+ *
+ * 2. @theme inline，不是 @theme。
+ *    inline 会让工具类直接吐 `var(--bg-window)` 而不是再包一层 --color-background，
+ *    这样 :root[data-theme] 一翻转，beUI 组件跟着换肤，不需要第二套暗色变量。
+ *
+ * 3. utilities 是 @layer，我们的 ui.css 是无层级的。
+ *    无层级样式在层叠里赢过任何 @layer —— 也就是说 ui.css 永远压得住 Tailwind。
+ *    这是想要的：beUI 子树没有 .ai-* 规则命中，互不干扰；而万一撞车，
+ *    赢的是我们自己手写的那套，不会被工具类偷偷改掉。
+ */
+
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+/* assistant-ui elements 的流式高亮动画（tool-fallback/tool-group/reasoning 用 shimmer 类） */
+@import "tw-shimmer";
+
+@source "./";
+
+/* 主题挂在 <html data-theme>，不是 .dark，所以要重定义 dark 变体 */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* ---------- shadcn 语义角色 → ScreenMemo token ---------- */
+/*
+ * 绝大多数映射走 @theme inline，直接指向我们自己的 token。
+ * 用 inline 让工具类吐出 `var(--bg-window)` 这样的原值，:root[data-theme]
+ * 一翻转 beUI 组件就跟着换肤，不需要维护第二套暗色变量。
+ *
+ * ⚠️ 不要顺手把 shadcn 的「裸名」整套铺到 :root 上。
+ *    --accent / --border / --ring 这三个名字 theme.css 已经占了，含义还不一样：
+ *    我们的 --accent 是承载文字的珊瑚橙（#B4552F），shadcn 的 --accent 是 hover 面。
+ *    整套铺过去会把 --accent 改写成灰色 hover 底，还会写出
+ *    `--border: var(--border)` 这种自引用（CSS 判定为循环，变量直接失效，
+ *    全站描边一起消失）。
+ *
+ *    只补下面两个：beUI 里确实有组件绕过工具类直接写裸名 —— TextShimmer 的渐变
+ *    是 `linear-gradient(110deg, var(--muted-foreground) 30%, var(--foreground) 50%, …)`，
+ *    配合 bg-clip-text + text-transparent，变量一空整行字就消失（「正在思考」那行）。
+ *    这两个名字 theme.css 没占，安全。
+ */
+:root {
+  --foreground: var(--text-primary);
+  --muted-foreground: var(--text-muted);
+}
+
+@theme inline {
+  --color-background: var(--bg-window);
+  --color-foreground: var(--text-primary);
+
+  --color-card: var(--bg-surface);
+  --color-card-foreground: var(--text-primary);
+  --color-popover: var(--bg-surface);
+  --color-popover-foreground: var(--text-primary);
+
+  /* primary 用 --accent-solid 而不是 --accent-fill：
+     只有它是「能压白字」的那一档（4.66:1），发送键要在上面放箭头图标。 */
+  --color-primary: var(--accent-solid);
+  --color-primary-foreground: var(--on-accent);
+
+  --color-secondary: var(--bg-raised);
+  --color-secondary-foreground: var(--text-primary);
+
+  /* muted 同时承担「填充面」和「次级文字」两个角色，对应我们的凸起面 + 弱化文字 */
+  --color-muted: var(--bg-raised);
+  --color-muted-foreground: var(--text-muted);
+
+  /* shadcn 的 accent 是 hover 面，不是品牌色 —— 别接 --accent-fill */
+  --color-accent: var(--bg-hover);
+  --color-accent-foreground: var(--text-primary);
+
+  --color-destructive: var(--danger-solid);
+  --color-destructive-foreground: var(--on-danger);
+
+  --color-border: var(--border);
+  /* beUI 的 SelectTrigger 用了 hover:border-(--color-border-strong)，
+     不定义的话 hover 态解析成无效值、悬停毫无反馈。theme.css 里有对应档。 */
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--border);
+  --color-ring: var(--ring);
+
+  --font-sans: var(--font-body);
+  --font-mono: var(--font-mono);
+
+  --default-font-family: var(--font-body);
+}
+
+/* ---------- 全局最小 reset（只管表单元素，为 portal 出去的 beUI 面板兜底） ---------- */
+/*
+ * 有 5 个 beUI 组件把面板 createPortal 到 document.body：tooltip / popover /
+ * popover-morph / combobox-content / context-menu。它们落在 #root 之外，
+ * 下面那份 .beui-scope 的作用域 reset 永远够不着。
+ *
+ * 实测（Safari/WKWebView）body 里的裸 <button>：
+ *   background-color: rgb(239,239,239)、border: 2px outset —— macOS 原生灰按钮。
+ * 而 beUI 的菜单项只写了 hover:bg-muted，没有基础底色，portal 出去就会露出系统灰。
+ * 所以这一条必须是全局的。
+ *
+ * 只取 preflight 里表单元素那一小段，不要 list-style / 标题字重 / p 的 margin ——
+ * 那几条正是会把 ui.css 依赖浏览器默认值的排版打坏的部分（见下面 .ai-md 的补偿）。
+ * 字体不用管：实测 portal 出去的按钮字体栈已经是对的。
+ *
+ * 放在 @layer base，而 ui.css 无层级 —— .btn / .link-quiet 这些照旧压得住它。
+ */
+@layer base {
+  button,
+  [type="button"],
+  [type="reset"],
+  [type="submit"] {
+    background-color: transparent;
+    background-image: none;
+    border: 0 solid var(--border);
+    color: inherit;
+    cursor: pointer;
+  }
+  button:disabled,
+  [type="button"]:disabled { cursor: default; }
+
+  /* Tailwind v4 把默认边框色改成了 currentColor：portal 到 body 的面板
+     （assistant-ui 的菜单/弹层）只写 `border` 类时会渲染出黑边。全局把默认
+     边框色兜回 token；ui.css 无层级，任何手写边框声明照旧压得住这条。 */
+  *,
+  *::before,
+  *::after { border-color: var(--border); }
+}
+
+/* ---------- 作用域 reset（preflight 的替身，只在 beUI 子树内生效） ---------- */
+@layer base {
+  .beui-scope *,
+  .beui-scope *::before,
+  .beui-scope *::after {
+    box-sizing: border-box;
+    border: 0 solid var(--border);
+  }
+  .beui-scope button,
+  .beui-scope input,
+  .beui-scope optgroup,
+  .beui-scope select,
+  .beui-scope textarea {
+    font: inherit;
+    letter-spacing: inherit;
+    color: inherit;
+    background-color: transparent;
+    border-radius: 0;
+    margin: 0;
+    padding: 0;
+  }
+  .beui-scope button { cursor: pointer; background-image: none; }
+  .beui-scope button:disabled { cursor: default; }
+  .beui-scope :is(h1, h2, h3, h4, h5, h6) { font-size: inherit; font-weight: inherit; margin: 0; }
+  .beui-scope :is(p, pre, figure, blockquote, dl, dd) { margin: 0; }
+  .beui-scope :is(ol, ul, menu) { list-style: none; margin: 0; padding: 0; }
+  .beui-scope :is(img, svg, video, canvas) { display: block; vertical-align: middle; }
+  .beui-scope :is(img, video) { max-width: 100%; height: auto; }
+  .beui-scope table { border-collapse: collapse; border-color: inherit; text-indent: 0; }
+  .beui-scope hr { height: 0; color: inherit; border-top-width: 1px; }
+  .beui-scope :is([type="button"], [type="reset"], [type="submit"]) { appearance: button; }
+  .beui-scope ::placeholder { opacity: 1; }
+
+  /* 作用域 reset 会清掉列表符号和标题字重，而 AI 回答是 Markdown，需要它们。
+     ui.css 里 .ai-md 原本靠浏览器默认值，这里显式还回来。 */
+  .beui-scope .ai-md :is(ul, ol) { list-style: revert; padding-left: 20px; }
+  .beui-scope .ai-md ul { list-style-type: disc; }
+  .beui-scope .ai-md ol { list-style-type: decimal; }
+  .beui-scope .ai-md :is(h1, h2, h3, h4, h5, h6) { font-weight: var(--fw-semibold); }
+
+  /* Tailwind 的 scrollbar-hide 不在 utilities 里，prompt-input 用到了 */
+  .beui-scope .scrollbar-hide { scrollbar-width: none; -ms-overflow-style: none; }
+  .beui-scope .scrollbar-hide::-webkit-scrollbar { display: none; }
+}

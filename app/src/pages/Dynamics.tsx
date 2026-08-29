@@ -5,6 +5,10 @@
  * 归纳在前端逐窗调用视觉模型（间隔限速），完成一张刷新一张。
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { RadioGroup, RadioGroupItem } from "@/components/motion/radio";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/motion/popover";
+import { Button } from "../ui/Button";
+import { NumField } from "../ui/NumField";
 import { invoke } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -15,6 +19,7 @@ import { isContextConfigured, resolveContext, type AiSettings } from "../ai/prov
 import type { ContextSel } from "../ai/provider";
 import { ModelSelect } from "./Ai";
 import { Select } from "../ui/Select";
+import { Loader } from "@/components/motion/loader";
 import { AiProviderLogo } from "../ui/AiProviderLogo";
 import { FrameThumbnail } from "../ui/FrameThumbnail";
 
@@ -57,42 +62,13 @@ function parseStructured(json: string | null): SegmentStructured | null {
 }
 
 
-/** 数字输入框（自由输入，失焦/回车时按范围夹紧并提交） */
-function NumInput({
-  value,
-  unit,
-  min,
-  max,
-  onCommit,
-}: {
-  value: number;
-  unit: string;
-  min: number;
-  max: number;
-  onCommit: (n: number) => void;
-}) {
-  const [text, setText] = useState(String(value));
-  useEffect(() => setText(String(value)), [value]);
-  const commit = () => {
-    const n = Math.round(Number(text));
-    if (!Number.isFinite(n)) return setText(String(value));
-    const clamped = Math.min(max, Math.max(min, n));
-    setText(String(clamped));
-    if (clamped !== value) onCommit(clamped);
-  };
+/** 顶栏日期切换用的细线箭头（文字符号在不同字号下基线不稳，SVG 不会） */
+function Chevron({ dir }: { dir: "left" | "right" | "down" }) {
+  const d = dir === "left" ? "M10 3.5 5.5 8l4.5 4.5" : dir === "right" ? "M6 3.5 10.5 8 6 12.5" : "M3.5 6 8 10.5 12.5 6";
   return (
-    <span className="dy-numcombo">
-      <input
-        className="dy-numinput"
-        value={text}
-        inputMode="numeric"
-        onChange={(e) => setText(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()}
-        title={`${min}–${max} ${unit}`}
-      />
-      <span className="dy-unit">{unit}</span>
-    </span>
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d={d} stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
   );
 }
 
@@ -247,12 +223,12 @@ function SegmentCard({
         <span className="dy-flex" />
         {merging && (
           <span className="dy-status run">
-            <span className="ai-tool-spin" /> {merging}
+            <Loader variant="spinner" size={11} label={merging} /> {merging}
           </span>
         )}
         {running && !merging && (
           <span className="dy-status run">
-            <span className="ai-tool-spin" /> 归纳中…
+            <Loader variant="spinner" size={11} label="归纳中" /> 归纳中…
           </span>
         )}
         {!running && !merging && seg.status === "pending" && <span className="dy-status">待归纳</span>}
@@ -413,8 +389,8 @@ function SegmentCard({
             <span>{mergeReason}</span>
           </div>
           {canForceMerge && (
-            <button
-              className="btn dy-force-merge"
+            <Button
+              className="dy-force-merge"
               onClick={() => {
                 if (window.confirm(`当前判断原因：${mergeReason}\n\n仍要跳过判断并与上一条事件强制合并吗？`)) {
                   onForceMerge(seg);
@@ -422,7 +398,7 @@ function SegmentCard({
               }}
             >
               强制合并
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -469,7 +445,11 @@ export default function Dynamics({
   // 弹窗：选择 补全/重建 × 当天/全部
   const [dialog, setDialog] = useState<null | "backfill" | "rebuild">(null);
   const [scope, setScope] = useState<"day" | "all">("day");
-  const [allDays, setAllDays] = useState<string[]>([]);
+  // 有截图的日期（旧 → 新）。日期箭头按它跳转：空白日直接跳过，
+  // 而不是让用户在没有记录的日子里一天天按过去。null = 还没拉到。
+  const [allDays, setAllDays] = useState<string[] | null>(null);
+  // 归纳设置收进弹层，顶栏只留入口
+  const [showSettings, setShowSettings] = useState(false);
   // 批量进度住在模块里：切到别的页面再回来还得看得见（组件卸载不该丢状态）
   const rt = useSyncExternalStore(subscribeDynamicsRuntime, getDynamicsRuntime);
   // memo 化：这是个派生对象，每次渲染换引用的话，把它放进 effect 依赖
@@ -506,6 +486,24 @@ export default function Dynamics({
   useEffect(() => {
     invoke<AiSettings>("ai_settings").then(setSettings).catch(() => {});
   }, []);
+
+  // 切天时顺手刷新有记录的日期表（home_stats 很轻）：新截到的今天要能出现在箭头路径里
+  useEffect(() => {
+    void listAllDays().then(setAllDays).catch(() => {});
+  }, [day]);
+
+  // 上一个/下一个有记录的日子。往后走时允许越过最后一个有记录的日子回到今天
+  //（今天可能还没截图，但用户得能回来看「今天」本身）。
+  const prevRecordedDay = useMemo(() => {
+    if (!allDays) return null;
+    for (let i = allDays.length - 1; i >= 0; i--) if (allDays[i] < day) return allDays[i];
+    return null;
+  }, [allDays, day]);
+  const nextRecordedDay = useMemo(() => {
+    const today = todayStr();
+    const next = allDays?.find((d) => d > day && d < today) ?? null;
+    return next ?? (day < today ? today : null);
+  }, [allDays, day]);
 
   const reload = useCallback(async (d: string) => {
     // 规划幂等：已覆盖窗口直接跳过，开销可忽略
@@ -578,7 +576,7 @@ export default function Dynamics({
     setDialog(null);
     setLocalError(null);
     clearDynamicsError();
-    const days = scope === "day" ? [day] : allDays;
+    const days = scope === "day" ? [day] : (allDays ?? []);
     // runDays 自己把进度、流式文本与错误写进模块 store，这里不再接回调：
     // 组件随时可能被卸载（切页面），回调链没人接得住
     await runDays(days, { rebuild: kind === "rebuild", appName });
@@ -647,6 +645,8 @@ export default function Dynamics({
         .filter(Boolean)
         .join(" · ")
     : "正在读取当天动态";
+  const windowMinutes = Math.round((dynSettings.segmentDurationSec ?? 300) / 60);
+  const sampleSeconds = dynSettings.segmentSampleIntervalSec ?? 20;
 
   const generate = useCallback(
     async (targets: SegmentRow[]) => {
@@ -754,82 +754,48 @@ export default function Dynamics({
     <div className="dy-page">
       <div className="dy-toolbar">
         <div className="dy-toolbar-main">
-          <div className="dy-daynav">
+          {/* 箭头在有记录的日子之间跳（跳过空白日），所以永远不因「当天没记录」而卡死 */}
+          <nav className="dy-daynav" aria-label="按日切换">
             <button
-              className="btn btn-sm dy-icon-btn"
-              disabled={!segments || segments.length === 0}
-              onClick={() => setDay(shiftDay(day, -1))}
-              aria-label="前一天"
+              type="button"
+              className="dy-nav-btn"
+              disabled={allDays != null && !prevRecordedDay}
+              onClick={() => setDay(prevRecordedDay ?? shiftDay(day, -1))}
+              title={prevRecordedDay ? `上一个有记录的日子：${fmtDayLabel(prevRecordedDay)}` : "没有更早的记录"}
+              aria-label="上一个有记录的日子"
             >
-              ‹
+              <Chevron dir="left" />
             </button>
             <div className="dy-day-info" title={dayUsageTitle}>
               <strong>{fmtDayLabel(day)}</strong>
               <span>{compactDaySummary}</span>
             </div>
             <button
-              className="btn btn-sm dy-icon-btn"
-              disabled={day >= todayStr()}
-              onClick={() => setDay(shiftDay(day, 1))}
-              aria-label="后一天"
+              type="button"
+              className="dy-nav-btn"
+              disabled={!nextRecordedDay}
+              onClick={() => nextRecordedDay && setDay(nextRecordedDay)}
+              title={nextRecordedDay ? `下一个有记录的日子：${fmtDayLabel(nextRecordedDay)}` : "已经是今天"}
+              aria-label="下一个有记录的日子"
             >
-              ›
+              <Chevron dir="right" />
             </button>
-            {day !== todayStr() && (
-              <button className="btn btn-sm" onClick={() => setDay(todayStr())}>
-                回到今天
-              </button>
-            )}
-          </div>
+          </nav>
+          {day !== todayStr() && (
+            <Button variant="ghost" onClick={() => setDay(todayStr())}>
+              回到今天
+            </Button>
+          )}
 
           {batch || progress || mergeStage ? (
             <span className="dy-ticker" title={ticker || undefined}>
               <span className="dy-ticker-dot" />
-              <span className="dy-ticker-text">{ticker || "等待模型响应…"}</span>
+              {/* codex 在整段图片分析完、开始产出 JSON 之前不发任何增量，一段十几张图
+                  正常也要三五分钟——把预期说清楚，免得看起来像卡死 */}
+              <span className="dy-ticker-text">{ticker || "模型正在分析这一段的截图，十几张图通常要三五分钟…"}</span>
             </span>
           ) : (
             <span className="dy-flex" />
-          )}
-
-          {!batch && !progress && (
-            <div className="dy-toolbar-controls" aria-label="归纳设置">
-              <div className="dy-setting">
-                <span className="dy-setting-label">时间窗</span>
-                <NumInput
-                  value={Math.round((dynSettings.segmentDurationSec ?? 300) / 60)}
-                  unit="分钟"
-                  min={1}
-                  max={60}
-                  onCommit={(n) => saveDyn({ segmentDurationSec: n * 60 })}
-                />
-              </div>
-              <div className="dy-setting">
-                <span className="dy-setting-label">采样</span>
-                <NumInput
-                  value={dynSettings.segmentSampleIntervalSec ?? 20}
-                  unit="秒"
-                  min={5}
-                  max={120}
-                  onCommit={(n) => saveDyn({ segmentSampleIntervalSec: n })}
-                />
-              </div>
-              {settings && settings.providers.length > 0 && (
-                <div className="dy-setting dy-ctx">
-                  <span className="dy-setting-label">归纳用</span>
-                  <Select
-                    value={segCtx?.entry.id ?? ""}
-                    onChange={(v) => saveCtx({ providerId: v })}
-                    options={settings.providers.map((p) => ({ value: p.id, label: p.name }))}
-                  />
-                  <ModelSelect
-                    entry={segCtx?.entry ?? null}
-                    value={settings.contexts["segments"]?.model ?? ""}
-                    onChange={(m) => saveCtx({ model: m })}
-                    placeholder="选择模型"
-                  />
-                </div>
-              )}
-            </div>
           )}
 
           {batch ? (
@@ -852,9 +818,9 @@ export default function Dynamics({
                   />
                 </span>
               </span>
-              <button className="btn btn-sm" disabled={batch.cancelling} onClick={() => cancelBatch()}>
+              <Button disabled={batch.cancelling} onClick={() => cancelBatch()}>
                 {batch.cancelling ? "停止中…" : "停止"}
-              </button>
+              </Button>
             </div>
           ) : progress ? (
             <div className="dy-toolbar-actions">
@@ -866,8 +832,7 @@ export default function Dynamics({
                   <i style={{ width: `${Math.round(((progress.done + 1) / progress.total) * 100)}%` }} />
                 </span>
               </span>
-              <button
-                className="btn btn-sm"
+              <Button
                 disabled={localCancelling}
                 onClick={() => {
                   setLocalCancelling(true);
@@ -876,23 +841,95 @@ export default function Dynamics({
                 }}
               >
                 {localCancelling ? "停止中…" : "停止"}
-              </button>
+              </Button>
             </div>
           ) : (
             <div className="dy-toolbar-actions">
+              {settings && settings.providers.length > 0 && (
+                <Popover open={showSettings} onOpenChange={setShowSettings} side="bottom" align="end" panelRadius={12}>
+                  <PopoverTrigger>
+                    <button
+                      type="button"
+                      className="dy-settings-trigger"
+                      title={`时间窗 ${windowMinutes} 分钟 · 采样 ${sampleSeconds} 秒${segCtx ? ` · ${segCtx.entry.name}${segCtx.model ? ` / ${segCtx.model}` : ""}` : ""}`}
+                    >
+                      <AiProviderLogo provider={segCtx?.entry.provider} model={segCtx?.model} size={15} />
+                      <span className="dy-settings-model">{segCtx?.model || segCtx?.entry.name || "归纳设置"}</span>
+                      <span className="dy-settings-meta">{windowMinutes} 分钟窗</span>
+                      <Chevron dir="down" />
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent className="dy-settings-popover">
+                    <div className="dy-pop-title">归纳设置</div>
+                    <div className="dy-pop-row">
+                      <div className="dy-pop-label">
+                        <strong>时间窗</strong>
+                        <span>一天按这个长度切成时间段</span>
+                      </div>
+                      <NumField
+                        className="dy-pop-num"
+                        ariaLabel="时间窗（分钟）"
+                        min={1}
+                        max={60}
+                        suffix="分钟"
+                        value={windowMinutes}
+                        clamp={(raw) => Math.min(60, Math.max(1, Math.round(raw) || 5))}
+                        onCommit={(n) => saveDyn({ segmentDurationSec: n * 60 })}
+                      />
+                    </div>
+                    <div className="dy-pop-row">
+                      <div className="dy-pop-label">
+                        <strong>采样间隔</strong>
+                        <span>每隔这么久取一帧给模型看</span>
+                      </div>
+                      <NumField
+                        className="dy-pop-num"
+                        ariaLabel="采样间隔（秒）"
+                        min={5}
+                        max={120}
+                        suffix="秒"
+                        value={sampleSeconds}
+                        clamp={(raw) => Math.min(120, Math.max(5, Math.round(raw) || 20))}
+                        onCommit={(n) => saveDyn({ segmentSampleIntervalSec: n })}
+                      />
+                    </div>
+                    <div className="dy-pop-row dy-pop-model">
+                      <div className="dy-pop-label">
+                        <strong>归纳用的模型</strong>
+                        <span>看图写事件卡片的提供商与模型</span>
+                      </div>
+                      <div className="dy-pop-model-row">
+                        <Select
+                          className="dy-pop-provider"
+                          value={segCtx?.entry.id ?? ""}
+                          onChange={(v) => saveCtx({ providerId: v })}
+                          options={settings.providers.map((p) => ({ value: p.id, label: p.name }))}
+                        />
+                        <ModelSelect
+                          entry={segCtx?.entry ?? null}
+                          value={settings.contexts["segments"]?.model ?? ""}
+                          onChange={(m) => saveCtx({ model: m })}
+                          placeholder="选择模型"
+                        />
+                      </div>
+                    </div>
+                    <p className="dy-pop-hint">改动即时保存，从下一次归纳开始生效；合并相关的参数在「设置」页。</p>
+                  </PopoverContent>
+                </Popover>
+              )}
               {aiReady ? (
                 <>
-                  <button className="btn btn-sm btn-primary" title="规划并归纳缺失的时间窗（不动已完成的）" onClick={() => openDialog("backfill")}>
+                  <Button variant="primary" title="规划并归纳缺失的时间窗（不动已完成的）" onClick={() => openDialog("backfill")}>
                     补全
-                  </button>
-                  <button className="btn btn-sm" title="删除后重新归纳（会重新消耗 AI 调用）" onClick={() => openDialog("rebuild")}>
+                  </Button>
+                  <Button title="删除后重新归纳（会重新消耗 AI 调用）" onClick={() => openDialog("rebuild")}>
                     重建
-                  </button>
+                  </Button>
                 </>
               ) : (
-                <button className="btn btn-sm" onClick={onGoAi}>
+                <Button variant="primary" onClick={onGoAi}>
                   配置 AI
-                </button>
+                </Button>
               )}
             </div>
           )}
@@ -917,7 +954,12 @@ export default function Dynamics({
       {segments && segments.length === 0 && (
         <div className="hm-empty">
           <p style={{ fontWeight: 500, marginBottom: 6 }}>这一天没有可归纳的记录</p>
-          <p className="hm-sub">有截图的日子会被切成 5 分钟的时间段，AI 把每段看图归纳成一张事件卡片。</p>
+          <p className="hm-sub">有截图的日子会被切成 {windowMinutes} 分钟的时间段，AI 把每段看图归纳成一张事件卡片。</p>
+          {prevRecordedDay && (
+            <Button size="sm" style={{ marginTop: 14 }} onClick={() => setDay(prevRecordedDay)}>
+              看最近有记录的一天：{fmtDayLabel(prevRecordedDay)}
+            </Button>
+          )}
         </div>
       )}
 
@@ -960,33 +1002,42 @@ export default function Dynamics({
                 ? "删除所选范围内的全部事件卡片，重新规划并归纳。会重新消耗 AI 调用。"
                 : "扫描所选范围，规划并归纳缺失的时间窗；已完成的卡片保持不动。"}
             </p>
-            <label className={`dy-modal-opt${scope === "day" ? " on" : ""}`}>
-              <input type="radio" name="dy-scope" checked={scope === "day"} onChange={() => setScope("day")} />
-              <span>
-                <strong>{fmtDayLabel(day)}</strong>
-                <em>{segments ? `${segments.length} 个时间段` : ""}</em>
-              </span>
-            </label>
-            <label className={`dy-modal-opt${scope === "all" ? " on" : ""}`}>
-              <input type="radio" name="dy-scope" checked={scope === "all"} onChange={() => setScope("all")} />
-              <span>
-                <strong>全部日期</strong>
-                <em>{allDays.length > 0 ? `共 ${allDays.length} 天` : "…"}</em>
-              </span>
-            </label>
+            {/* RadioGroupItem 只接字符串 label，装不下这里的 strong+em 两行，
+                所以让它只画那个点，富文本仍留在外层 .dy-modal-opt 里。 */}
+            <RadioGroup
+              className="contents"
+              value={scope}
+              onValueChange={(next) => setScope(next as typeof scope)}
+            >
+              <label className={`dy-modal-opt${scope === "day" ? " on" : ""}`} onClick={() => setScope("day")}>
+                <RadioGroupItem value="day" />
+                <span>
+                  <strong>{fmtDayLabel(day)}</strong>
+                  <em>{segments ? `${segments.length} 个时间段` : ""}</em>
+                </span>
+              </label>
+              <label className={`dy-modal-opt${scope === "all" ? " on" : ""}`} onClick={() => setScope("all")}>
+                <RadioGroupItem value="all" />
+                <span>
+                  <strong>全部日期</strong>
+                  <em>{allDays && allDays.length > 0 ? `共 ${allDays.length} 天` : "…"}</em>
+                </span>
+              </label>
+            </RadioGroup>
             <p className="dy-modal-model">
               使用模型：{segCtx ? `${segCtx.entry.name} · ${segCtx.model || "未选模型"}` : "未配置"}
             </p>
             <div className="dy-modal-actions">
-              <button className="btn" onClick={() => setDialog(null)}>
+              <Button onClick={() => setDialog(null)}>
                 取消
-              </button>
-              <button
-                className={dialog === "rebuild" ? "btn ap-btn-danger" : "btn btn-primary"}
+              </Button>
+              <Button
+                variant={dialog === "rebuild" ? "danger" : "primary"}
+                className={dialog === "rebuild" ? "ap-btn-danger" : undefined}
                 onClick={() => void startBatch()}
               >
                 {dialog === "rebuild" ? "开始重建" : "开始补全"}
-              </button>
+              </Button>
             </div>
           </div>
         </div>

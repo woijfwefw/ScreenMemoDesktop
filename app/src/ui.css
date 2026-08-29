@@ -1,74 +1,39 @@
 /* 共享 UI 组件样式，全部基于 theme.css 的语义 token */
 
 /* 按钮族：统一使用轻描边与平面底色；按下态只保留极浅内阴影。 */
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-2);
+/*
+ * 按钮外观已交给 beUI 的 Button（见 ui/Button.tsx）：按压缩放、涟漪、focus ring
+ * 都归它。这里只做两件事：
+ *
+ *   .btn         —— 保留成**纯布局钩子**，不带任何皮肤。各页面有
+ *                   `.dy-toolbar .btn { white-space: nowrap }`、
+ *                   `.st-row > .btn { margin-left: auto }` 这类规则靠它命中。
+ *   .btn-native  —— 把几何尺度压回 AppKit 档位。beUI 的 size 全是 rounded-full
+ *                   胶囊（sm/md/lg = h-8/h-10/h-12），而本应用是 --r-3 圆角 +
+ *                   --ctl-lg 高，这是 theme.css 里定死的控件档位，不跟组件走。
+ *
+ * ui.css 无层级，压得住 beUI 的 @layer utilities，所以下面这几条一定生效。
+ */
+.btn-native {
   height: var(--ctl-lg);
-  padding: 0 var(--sp-4);
+  padding-inline: var(--sp-4);
+  gap: var(--sp-2);
+  border-radius: var(--r-3);
   font-size: var(--fs-4);
   line-height: var(--lh-tight);
   font-weight: var(--fw-medium);
-  border-radius: var(--r-3);
-  border: 1px solid var(--border);
-  background-clip: padding-box;
-  background: var(--bg-surface);
-  color: var(--text-primary);
   white-space: nowrap;
-  cursor: pointer;
-  box-shadow: none;
-  transition: background var(--dur-1) var(--ease),
-    box-shadow var(--dur-1) var(--ease), filter var(--dur-1) var(--ease);
 }
-.btn:has(> svg) { padding: 0 var(--sp-3); }
-.btn:hover {
-  background: color-mix(in srgb, var(--bg-surface) 94%, rgb(var(--ink)));
-  border-color: var(--border-strong);
-  box-shadow: none;
+.btn-native:has(> svg) { padding-inline: var(--sp-3); }
+.btn-native-sm { height: var(--ctl-md); padding-inline: var(--sp-3); font-size: var(--fs-3); }
+.btn-native:disabled { opacity: 0.45; filter: saturate(0.6); cursor: default; pointer-events: none; }
+/* 危险操作走描边而不是实心：删除类按钮在设置行里成片出现，实心红太吵 */
+.btn-native-danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
 }
-.btn:active { background: var(--bg-active); box-shadow: var(--shadow-inset-press); }
-.btn:disabled { opacity: 0.45; filter: saturate(0.6); cursor: default; pointer-events: none; }
-/* 小号：与 28px 的 pill 同高，工具栏里不再出现 40 挨着 30 的错位 */
-.btn-sm { height: var(--ctl-md); padding: 0 var(--sp-3); font-size: var(--fs-3); }
-.btn-xl { height: var(--ctl-xl); padding: 0 var(--sp-5); }
-
-/* 实心珊瑚必须用 --accent-solid：白字压 #D97757 只有 3.12:1 */
-.btn-primary {
-  background: var(--accent-solid);
-  color: var(--on-accent);
-  border-color: transparent;
-  box-shadow: none;
-}
-.btn-primary:hover {
-  background: var(--accent-solid-hover);
-  border-color: transparent;
-  box-shadow: none;
-  filter: none;
-}
-.btn-primary:active {
-  background: var(--accent-solid-press);
-  box-shadow: var(--shadow-inset-press);
-}
-
-.btn-ghost {
-  background: transparent;
-  box-shadow: none;
-  color: var(--text-secondary);
-}
-.btn-ghost:hover { background: var(--bg-hover); color: var(--text-primary); box-shadow: none; }
-.btn-ghost:active { background: var(--bg-active); box-shadow: none; }
-
-.btn-danger {
-  background: var(--danger-solid);
-  color: var(--on-danger);
-  border-color: transparent;
-  box-shadow: none;
-}
-.btn-danger:hover { filter: brightness(0.94); }
-.btn-danger:active { box-shadow: var(--shadow-inset-press); }
-.btn-danger:focus-visible { outline-color: var(--ring-danger); }
+.btn-native-danger:hover { background: color-mix(in srgb, var(--danger) 8%, transparent); }
+.btn-native-danger:focus-visible { outline-color: var(--ring-danger); }
 
 /* 原先的边框是硬编码的 rgba(255,255,255,.45)，暗色下会发白 */
 .kbd {
@@ -570,12 +535,9 @@ body.ob-noselect, body.ob-noselect * {
 }
 .ob-app-row:last-child { border-bottom: none; }
 .ob-app-row:hover { background: var(--bg-raised); }
-.ob-app-row input[type="checkbox"] {
-  accent-color: var(--accent);
-  width: 15px;
-  height: 15px;
-  flex: none;
-}
+/* 现在是 beUI Checkbox（button[role=checkbox]，默认 20px）。
+   本应用照 theme.css 的固定尺寸豁免用 14–15px，只压尺寸不动配色。 */
+.ob-app-row [role="checkbox"] { width: 15px; height: 15px; flex: none; border-width: 1.5px; }
 .ob-app-name { font-size: var(--fs-4); font-weight: 500; }
 .ob-app-id {
   margin-left: auto;
@@ -694,6 +656,10 @@ body.ob-noselect, body.ob-noselect * {
   .ob-nav { padding-bottom: 20px; }
 }
 
+/* beUI 的 NumberTicker 是 inline-flex + 定高滚动列，基线比周围文字高一截，
+   夹在中文里会浮起来。压回去，并保持等宽数字对齐。 */
+.num-ticker { vertical-align: -0.14em; font-variant-numeric: tabular-nums; }
+
 /* ---------------- 主界面 ---------------- */
 .shell { display: flex; flex-direction: column; height: 100vh; }
 /* 顶栏即 macOS 标题栏：静止时与内容区之间没有分隔线，滚动才浮出来。
@@ -739,13 +705,6 @@ body.ob-noselect, body.ob-noselect * {
   flex: 1;
   background: var(--bg-canvas);
   display: flex; align-items: center; justify-content: center;
-}
-.shell-footer {
-  display: flex; align-items: center; gap: 8px;
-  padding: 6px 16px;
-  border-top: 1px solid var(--border);
-  font-size: var(--fs-3);
-  color: var(--text-muted);
 }
 .link-quiet {
   margin-left: auto;
@@ -971,12 +930,63 @@ body.ob-noselect, body.ob-noselect * {
   background: var(--bg-canvas);
 }
 .st-page {
-  max-width: 640px;
+  max-width: 1080px;
   margin: 0 auto;
   padding: 28px 24px 48px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+/* 设置页：单栏内容 + 左侧吸附目录（点击平滑滚动，滚动时高亮当前区块） */
+.st-has-nav {
+  max-width: 840px;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 28px;
+}
+.st-nav {
+  position: sticky;
+  top: 24px;
+  flex: none;
+  width: 128px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* 和右侧标题的视觉基线对齐 */
+  padding-top: 44px;
+}
+.st-nav button {
+  display: block;
+  text-align: left;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--fs-3);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.st-nav button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.st-nav button.active {
+  background: var(--accent-soft);
+  color: var(--accent-on-soft);
+  font-weight: var(--fw-medium);
+}
+.st-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+/* 目录定位用的包裹块（如 AI 配置）内部沿用同样的卡片间距 */
+.st-stack { display: flex; flex-direction: column; gap: 14px; }
+.st-main [id] { scroll-margin-top: 16px; }
+@media (max-width: 880px) {
+  .st-nav { display: none; }
+  .st-has-nav { max-width: 640px; }
 }
 .st-title {
   font-family: var(--font-display);
@@ -992,7 +1002,7 @@ body.ob-noselect, body.ob-noselect * {
   overflow: hidden;
 }
 /* 下拉只在打开时越过卡片裁剪，并让当前卡片浮到后续卡片上方。 */
-.st-card:has(.cs-menu) {
+.st-card:has(.cs [role="listbox"]) {
   position: relative;
   z-index: var(--z-popover);
   overflow: visible;
@@ -1072,30 +1082,17 @@ body.ob-noselect, body.ob-noselect * {
   flex: none;
 }
 /* 开关 */
-.sw { position: relative; display: inline-block; width: 38px; height: 22px; flex: none; }
-.sw input { opacity: 0; width: 0; height: 0; }
-.sw i {
-  position: absolute;
-  inset: 0;
-  border-radius: var(--r-full);
-  background: var(--border-strong);
-  transition: background 0.15s ease;
-  cursor: pointer;
-}
-.sw i::before {
-  content: "";
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--bg-surface);
-  transition: transform 0.15s ease;
-  box-shadow: var(--shadow-1);
-}
-.sw input:checked + i { background: var(--accent-fill); }
-.sw input:checked + i::before { transform: translateX(16px); }
+/*
+ * 开关皮肤已交给 beUI 的 Switch（见 ui/Switch.tsx）。这里只覆盖尺寸：
+ * beUI 默认 48×28 / 旋钮 20，本应用照 AppKit 用 38×22 / 16 ——
+ * 这是 theme.css 里明写的「原生固定尺寸豁免」，不跟着组件走。
+ * ui.css 无层级，压得住 beUI 的工具类，所以这几条一定生效。
+ */
+.sw-native > button { width: 38px; height: 22px; padding-inline: 3px; }
+.sw-native > button > div { width: 16px; height: 16px; }
+.sw-native-sm > button { width: 32px; height: 19px; }
+.sw-native-sm > button > div { width: 13px; height: 13px; }
+
 /* 排除应用列表 */
 .st-apps {
   border: 1px solid var(--border);
@@ -1130,12 +1127,7 @@ body.ob-noselect, body.ob-noselect * {
 }
 .st-app-row:last-child { border-bottom: none; }
 .st-app-row:hover { background: var(--bg-raised); }
-.st-app-row input[type="checkbox"] {
-  accent-color: var(--accent);
-  width: 14px;
-  height: 14px;
-  flex: none;
-}
+.st-app-row [role="checkbox"] { width: 14px; height: 14px; flex: none; border-width: 1.5px; }
 .st-app-name { font-size: var(--fs-4); font-weight: 500; }
 .st-app-id {
   margin-left: auto;
@@ -1624,9 +1616,6 @@ body.ob-noselect, body.ob-noselect * {
   color: var(--text-secondary);
 }
 .nav-rec .nav-label { flex: 1; }
-.sw-sm { width: 32px; height: 19px; }
-.sw-sm i::before { width: 13px; height: 13px; }
-.sw-sm input:checked + i::before { transform: translateX(13px); }
 
 /* ---------------- AI 助手 ---------------- */
 
@@ -1719,7 +1708,7 @@ body.ob-noselect, body.ob-noselect * {
   background: color-mix(in srgb, var(--bg-raised) 58%, transparent);
 }
 .ai-mcp-tools label { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
-.ai-mcp-tools input { margin-top: 2px; accent-color: var(--accent-fill); }
+.ai-mcp-tools [role="checkbox"] { margin-top: 2px; width: 14px; height: 14px; flex: none; border-width: 1.5px; }
 .ai-mcp-tools span { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .ai-mcp-tools strong { color: var(--text-primary); font-weight: 500; }
 .ai-mcp-tools small { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1760,119 +1749,69 @@ body.ob-noselect, body.ob-noselect * {
 .ai-prompt-addon-row textarea:focus { border-color: var(--accent); }
 .ai-prompt-addon-row > .btn { margin-top: 3px; }
 
+/* 正文栏宽度、composer 圆角与内距照抄 assistant-ui base demo 的 ThreadRoot 内联变量。
+   横向留白交给滚动容器（viewport 自己 px-4），壳这一层不再限宽 ——
+   限宽落在每一行上，欢迎语 / 消息 / 输入框才会对齐到同一条 704px measure。 */
+/* 正文栏宽度、composer 圆角与内距照抄 assistant-ui base demo 的 ThreadRoot 内联变量。
+   横向留白交给滚动容器（viewport 自己 px-4），壳这一层不限宽也不留边距 ——
+   限宽落在每一行上，欢迎语 / 消息 / 输入框才会对齐到同一条 704px measure。 */
 .ai-chat {
   height: 100%;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
-  max-width: 900px;
-  margin: 0 auto;
+  display: flex;          /* 两栏：左会话栏 + 右对话列 */
   width: 100%;
   box-sizing: border-box;
-  padding-inline: var(--sp-5);
+  overflow: hidden;
+  background: var(--bg-window);
 }
-.ai-head {
+/* 左侧会话栏（base demo 的 thread rail） */
+.ai-threads {
+  flex: none;
+  width: 208px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-2);
+  border-right: 1px solid var(--border);
+}
+.ai-thread-new {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 14px 0 10px;
-  border-bottom: 1px solid var(--border);
-}
-.ai-head-model {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+  gap: var(--sp-2);
+  height: var(--ctl-lg);
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
   font-size: var(--fs-3);
-  color: var(--text-muted);
+  text-align: left;
+  cursor: pointer;
+}
+.ai-thread-new:hover { background: var(--bg-hover); color: var(--text-primary); }
+.ai-thread-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+/* assistant-ui thread-list 元素填满会话栏并自行滚动 */
+.ai-threads > [data-slot="aui_thread-list-root"] { flex: 1; min-height: 0; overflow-y: auto; }
+.ai-head-title {
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.ai-model-quick-wrap { position: relative; flex: 1; min-width: 0; }
-.ai-head-model-button {
-  width: 100%;
-  padding: 3px 5px;
-  border: 0;
-  border-radius: var(--r-2);
-  background: transparent;
-  font-family: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.ai-head-model-button:hover { background: var(--bg-raised); color: var(--text-secondary); }
-.ai-head-model-button:disabled { cursor: default; }
-.ai-head-model-button .hm-caret { margin-left: 2px; flex: none; }
-.ai-model-quick-popover {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 0;
-  z-index: 56;
-  width: 360px;
-  display: grid;
-  gap: 10px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-4);
-  background: var(--bg-page);
-  box-shadow: var(--shadow-3);
-}
-.ai-model-quick-popover > label { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: center; gap: 8px; color: var(--text-muted); font-size: var(--fs-3); }
-.ai-model-quick-popover .cs,
-.ai-model-quick-popover .cs-btn,
-.ai-model-quick-popover .cs-combo,
-.ai-model-quick-popover .cs-combo input { width: 100%; max-width: none; box-sizing: border-box; }
-.ai-model-quick-popover > .link-quiet { justify-self: end; margin: 0; }
-.ai-head-model strong { color: var(--text-secondary); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-.ai-head-model-sep { opacity: 0.55; }
-.ai-live-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  flex: none;
-  padding: 3px 9px;
-  border-radius: var(--r-full);
-  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
-  color: var(--accent-text-on-soft);
-  font-size: var(--fs-2);
-}
-.ai-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 18px 0 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.ai-hello { text-align: center; padding: 70px 20px 20px; }
-.ai-hello-title { font-family: var(--font-display); font-size: var(--fs-7); font-weight: 600; margin: 0 0 6px; }
-.ai-sugs { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 22px; }
-.ai-sug {
-  border: 1px solid var(--border);
-  border-radius: var(--r-full);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--fs-3);
-  padding: 7px 14px;
-  cursor: pointer;
-  transition: border-color 0.12s ease, color 0.12s ease;
-}
-.ai-sug:hover { border-color: var(--accent-fill); color: var(--text-primary); }
-
-.ai-msg { display: flex; flex-direction: column; gap: 6px; }
-.ai-msg-user { align-items: flex-end; }
-.ai-bubble {
-  background: var(--accent-soft);
   color: var(--text-primary);
-  border-radius: var(--r-5) var(--r-5) var(--r-1) var(--r-5);
-  padding: 9px 14px;
   font-size: var(--fs-4);
-  line-height: 1.6;
-  max-width: 78%;
-  white-space: pre-wrap;
-  word-break: break-word;
+  font-weight: var(--fw-medium);
+}
+/* 48px 顶栏、无分隔线：base demo 的 header 是 h-12 px-4，靠留白分层而不是描边 */
+.ai-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--row-lg);
+  padding: 0 var(--sp-4);
 }
 .ai-md { font-size: var(--fs-4); line-height: 1.75; color: var(--text-primary); word-break: break-word; }
 .ai-md > *:first-child { margin-top: 0; }
@@ -1900,15 +1839,23 @@ body.ob-noselect, body.ob-noselect * {
 .ai-md th, .ai-md td { border: 1px solid var(--border); padding: 5px 10px; }
 .ai-md blockquote { border-left: 3px solid var(--border-strong); margin: 6px 0; padding: 2px 0 2px 12px; color: var(--text-secondary); }
 
-.ai-evidence { display: inline-flex; gap: 6px; vertical-align: middle; margin: 2px 4px; flex-wrap: wrap; }
+/* 截图出处：一行尽量多放几张，放不下再换行。相邻的多个 [frame:] 标记会渲染成
+   多个相邻的 .ai-evidence，它们是 inline-flex，天然排在同一行里继续流。 */
+.ai-evidence {
+  display: inline-flex;
+  gap: var(--sp-2);
+  vertical-align: middle;
+  margin: var(--sp-1) var(--sp-1) var(--sp-1) 0;
+  flex-wrap: wrap;
+}
 .ai-evidence-chip {
   border: 1px solid var(--border);
   border-radius: var(--r-2);
   padding: 0;
   overflow: hidden;
   cursor: zoom-in;
-  width: 74px;
-  height: 46px;
+  width: 132px;
+  height: 82px;
   background: var(--bg-raised);
   transition: transform 0.12s ease, border-color 0.12s ease;
 }
@@ -1916,20 +1863,6 @@ body.ob-noselect, body.ob-noselect * {
 .ai-evidence-chip img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; }
 .ai-evidence-miss { font-size: var(--fs-2); color: var(--text-muted); }
 
-.ai-tool {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  align-self: flex-start;
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--r-full);
-  padding: 5px 12px;
-  font-size: var(--fs-3);
-  color: var(--text-secondary);
-  background: var(--bg-surface);
-}
-.ai-tool-name { font-weight: 500; }
-.ai-tool-sum { color: var(--text-muted); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-tool-spin {
   display: inline-block;
   flex: none;
@@ -1942,133 +1875,9 @@ body.ob-noselect, body.ob-noselect * {
 }
 @keyframes ai-spin { to { transform: rotate(360deg); } }
 
-/* Android 同款思考时间线：推理与工具运行合并在一张可折叠卡片中。 */
-.ai-thinking {
-  margin: 0 0 4px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-4);
-  background: color-mix(in srgb, var(--bg-raised) 58%, transparent);
-  overflow: hidden;
-}
-.ai-thinking.active {
-  border-color: color-mix(in srgb, var(--accent-fill) 35%, var(--border));
-  background: color-mix(in srgb, var(--accent-soft) 20%, var(--bg-surface));
-}
-.ai-thinking-head {
-  width: 100%;
-  min-height: 38px;
-  padding: 8px 11px;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--fs-3);
-  text-align: left;
-  cursor: pointer;
-}
-.ai-thinking-head:hover { color: var(--text-primary); }
-.ai-thinking-check {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: color-mix(in srgb, var(--accent-fill) 14%, transparent);
-  color: var(--accent-fill);
-  font-size: var(--fs-1);
-}
-.ai-thinking-caret { margin-left: auto; color: var(--text-muted); }
-.ai-thinking-body { display: grid; gap: 7px; padding: 0 9px 9px; }
-.ai-reasoning {
-  border-top: 1px solid var(--border);
-  color: var(--text-muted);
-  font-size: var(--fs-3);
-  line-height: 1.65;
-  padding: 8px 3px 1px;
-}
-.ai-reasoning summary { cursor: pointer; color: var(--text-secondary); user-select: none; }
-.ai-reasoning > div { margin-top: 7px; white-space: pre-wrap; max-height: 240px; overflow-y: auto; }
-.ai-tool-card {
-  border: 1px solid var(--border);
-  border-radius: var(--r-3);
-  background: var(--bg-surface);
-  overflow: hidden;
-}
-.ai-tool-card.running { border-color: color-mix(in srgb, var(--accent-fill) 40%, var(--border)); }
-.ai-tool-card.failed { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
-.ai-tool-card details > summary {
-  min-height: 34px;
-  padding: 7px 9px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  list-style: none;
-  color: var(--text-secondary);
-  font-size: var(--fs-3);
-  cursor: pointer;
-}
-.ai-tool-card details > summary::-webkit-details-marker { display: none; }
-.ai-tool-state { width: 13px; color: var(--accent-fill); text-align: center; flex: none; }
-.ai-tool-card.failed .ai-tool-state { color: var(--danger); font-weight: 700; }
-.ai-tool-card-name { color: var(--text-primary); font-weight: 600; flex: none; }
-.ai-tool-card-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
-.ai-tool-duration { margin-left: auto; flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-.ai-tool-detail-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-  padding: 0 8px 8px 30px;
-}
-.ai-tool-detail-grid > div > span { display: block; margin-bottom: 4px; color: var(--text-muted); font-size: var(--fs-2); }
-.ai-tool-detail-grid pre {
-  max-height: 180px;
-  margin: 0;
-  padding: 7px 8px;
-  overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: var(--r-2);
-  background: var(--bg-raised);
-  color: var(--text-secondary);
-  font-size: var(--fs-2);
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-.ai-todos { list-style: none; display: grid; gap: 4px; margin: 0; padding: 0 10px 9px 31px; color: var(--text-secondary); font-size: var(--fs-3); }
-.ai-todos li { display: flex; gap: 7px; align-items: flex-start; }
-.ai-todos li.completed { color: var(--text-muted); text-decoration: line-through; }
-.ai-todos li.in_progress { color: var(--text-primary); }
-.ai-subagents {
-  list-style: none;
-  display: grid;
-  gap: 5px;
-  margin: 0;
-  padding: 0 9px 9px 30px;
-}
-.ai-subagents li {
-  display: grid;
-  grid-template-columns: 14px auto auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 7px;
-  min-height: 28px;
-  padding: 5px 7px;
-  border-radius: var(--r-2);
-  background: var(--bg-raised);
-  color: var(--text-secondary);
-  font-size: var(--fs-2);
-}
-.ai-subagents li > span { color: var(--accent-fill); text-align: center; line-height: 0; }
-.ai-subagents li.failed > span { color: var(--danger); font-weight: 700; line-height: 1; }
-.ai-subagents strong { color: var(--text-primary); font-size: var(--fs-3); font-weight: 600; }
-.ai-subagents em { color: var(--text-muted); font-style: normal; }
-.ai-subagents small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
-.ai-subagents time { color: var(--text-muted); font-variant-numeric: tabular-nums; }
-.ai-generated-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 7px; padding: 0 8px 8px 30px; }
-.ai-generated-grid button,
+/* 思考时间线（ThinkingShimmer + ToolResult）、任务清单（TodoList）、
+   生成图（ImageGeneration）现在都是 beUI 组件，自带 Tailwind 类，这里不再写样式。
+   只留下没有 beUI 对位物的两块：子代理列表和转圈指示器。 */
 .ai-file-image {
   padding: 0;
   border: 1px solid var(--border);
@@ -2077,23 +1886,7 @@ body.ob-noselect, body.ob-noselect * {
   background: var(--bg-raised);
   cursor: zoom-in;
 }
-.ai-generated-grid img,
 .ai-file-image img { width: 100%; max-height: 260px; display: block; object-fit: contain; }
-.ai-generated-result { padding: 4px 0; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
-.ai-generated-skeleton {
-  min-height: 180px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--border);
-  border-radius: var(--r-3);
-  background: linear-gradient(105deg, var(--bg-raised) 25%, var(--bg-surface) 42%, var(--bg-raised) 62%);
-  background-size: 240% 100%;
-  animation: ai-shimmer 1.4s ease-in-out infinite;
-  color: var(--text-muted);
-  font-size: var(--fs-3);
-}
-@keyframes ai-shimmer { to { background-position: -160% 0; } }
 .ai-stream-text { position: relative; }
 .ai-stream-placeholder { min-height: 22px; display: flex; align-items: center; }
 .ai-stream-caret {
@@ -2105,15 +1898,6 @@ body.ob-noselect, body.ob-noselect * {
   background: var(--accent-fill);
   vertical-align: -0.12em;
   animation: dy-blink 0.9s steps(2) infinite;
-}
-.ai-source {
-  align-self: flex-start;
-  max-width: 100%;
-  color: var(--text-muted);
-  font-size: var(--fs-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .ai-msg-stats {
   display: flex;
@@ -2127,54 +1911,24 @@ body.ob-noselect, body.ob-noselect * {
   flex-wrap: wrap;
 }
 .ai-msg-model { color: var(--text-secondary); font-weight: 500; }
-.ai-stop { min-width: 70px; }
+/* 遮罩与居中由 beUI MorphingModal 提供；这里只管图片本身。 */
 .ai-generated-preview {
-  position: fixed;
-  inset: 0;
-  z-index: 90;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 42px;
-  background: rgba(18, 18, 17, 0.72);
-  backdrop-filter: blur(4px);
+  background: transparent;
+  box-shadow: none;
 }
-.ai-generated-preview > img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--r-4); box-shadow: var(--shadow-4); }
-.ai-generated-preview-close {
-  position: absolute;
-  top: 18px;
-  right: 22px;
-  width: 34px;
-  height: 34px;
-  border: 0;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.16);
-  color: white;
-  font: inherit;
-  font-size: var(--fs-8);
-  line-height: 1;
-  cursor: pointer;
-}
+.ai-generated-preview img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--r-4); }
 @media (max-width: 720px) {
-  .ai-tool-detail-grid { grid-template-columns: 1fr; padding-left: 8px; }
-  .ai-generated-grid { padding-left: 8px; }
-  .ai-subagents { padding-left: 8px; }
-  .ai-subagents li { grid-template-columns: 14px minmax(0, auto) auto 1fr; }
-  .ai-subagents time { display: none; }
   .ai-integration-editor > label { grid-template-columns: 1fr; gap: 5px; }
 }
 
-.ai-inputbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: flex-end;
-  padding: 12px 0 16px;
-  border-top: 1px solid var(--border);
-}
 .ai-file-input { display: none; }
 .ai-composer-attachments {
-  flex: 0 0 100%;
+  /* 原来在会换行的 flex-row 输入条里要占满一整行；现在它是 flex-column 底座的子项，
+     再写 flex-basis:100% 会被解读成「容器高度的 100%」，把缩略图条撑爆。 */
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2210,24 +1964,6 @@ body.ob-noselect, body.ob-noselect * {
   cursor: pointer;
 }
 .ai-attachment-error { color: var(--danger); font-size: var(--fs-3); }
-.ai-attach { flex: none; min-height: 42px; }
-.ai-inputbar textarea {
-  flex: 1;
-  border: 1px solid var(--border);
-  border-radius: var(--r-4);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--fs-4);
-  line-height: 1.5;
-  padding: 10px 14px;
-  resize: none;
-  min-height: 42px;
-  max-height: 140px;
-}
-.ai-inputbar textarea:focus {
-  border-color: var(--accent);
-}
 
 /* ---------------- 动态（事件卡片流） ---------------- */
 
@@ -2240,26 +1976,44 @@ body.ob-noselect, body.ob-noselect * {
   z-index: 5;
 }
 .dy-toolbar-main {
-  --dy-toolbar-group-h: var(--ctl-md);
   display: flex;
   align-items: center;
   gap: var(--sp-3);
   min-width: 0;
 }
 .dy-flex { flex: 1; }
+/* 日期导航：macOS 日历式「‹ 今天 ›」——裸图标按钮 + 文字，不描边不装盒，
+   悬停才浮出软底。比分段描边组轻得多，层级靠字重而不是框线。 */
 .dy-daynav {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: var(--sp-2);
-  min-width: 0;
-  flex: 0 1 auto;
+  gap: var(--sp-1);
+  flex: none;
 }
+.dy-nav-btn {
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  border: 0;
+  padding: 0;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.dy-nav-btn:hover:not(:disabled) { background: var(--bg-raised); color: var(--text-primary); }
+.dy-nav-btn:active:not(:disabled) { background: color-mix(in srgb, var(--bg-raised) 78%, var(--border)); }
+.dy-nav-btn:disabled { color: var(--text-muted); opacity: 0.35; cursor: default; }
 .dy-day-info {
   display: flex;
   align-items: baseline;
   gap: var(--sp-2);
-  min-width: 0;
+  min-width: 96px;
   max-width: 250px;
+  justify-content: center;
   padding-inline: var(--sp-1);
   cursor: default;
 }
@@ -2271,13 +2025,7 @@ body.ob-noselect, body.ob-noselect * {
   white-space: nowrap;
   color: var(--text-muted);
   font-size: var(--fs-3);
-}
-.dy-icon-btn {
-  width: var(--ctl-md);
-  min-width: var(--ctl-md);
-  padding: 0;
-  font-size: var(--fs-5);
-  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 .dy-list { display: flex; flex-direction: column; gap: 14px; }
 
@@ -2475,18 +2223,14 @@ body.ob-noselect, body.ob-noselect * {
 .ap-panel { margin-bottom: 18px; }
 .ap-panel-body { transition: opacity 0.15s ease; }
 .ap-panel-body.off { opacity: 0.5; pointer-events: none; }
-.ap-kb {
-  width: 90px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-3);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--fs-4);
-  padding: 7px 10px;
-  text-align: right;
-}
-.ap-kb:focus { border-color: var(--accent); }
+/* .ap-kb 现在挂在 NumField 的外层 span 上（里面是 beUI Input），只管宽度与定位；
+   高度、圆角、描边、右对齐由 NumField 通过 beUI 的 classNames 插槽给。 */
+.ap-kb { width: 90px; flex: none; }
+.num-field-suffix { flex: none; color: var(--text-muted); font-size: var(--fs-3); }
+/* type=number 的原生步进器会叠在右对齐的数字上，全站数字框一律隐藏（与
+   .history-size-field 的既有约定一致，箭头键仍可步进） */
+.num-field input::-webkit-inner-spin-button,
+.num-field input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 .ap-danger { border-top: 1px dashed var(--border); margin-top: 6px; padding-top: 12px; }
 .ap-btn-danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
 .ap-btn-danger:hover { background: color-mix(in srgb, var(--danger) 8%, transparent); }
@@ -2494,52 +2238,85 @@ body.ob-noselect, body.ob-noselect * {
 /* 真实图标不加底色（字母兜底才需要色块） */
 .hm-appicon:has(img) { background: transparent; color: transparent; }
 
-/* 归纳参数始终完整显示，并作为一个轻量分段按钮组嵌入同一工具栏。 */
-.dy-toolbar-controls {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 0 auto;
-  min-height: var(--dy-toolbar-group-h);
-  box-sizing: border-box;
-  max-width: 100%;
-  padding: 0;
-  border: 0;
-  border-radius: var(--r-3);
-  background: transparent;
-}
-.dy-setting {
-  min-height: var(--ctl-md);
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: 0 var(--sp-3);
-  font-size: var(--fs-3);
-}
-.dy-toolbar-controls .dy-setting + .dy-setting { border-left: 1px solid var(--separator); }
-.dy-setting-label { flex: none; color: var(--text-muted); font-size: var(--fs-2); }
-.dy-toolbar-controls .dy-numinput,
-.dy-toolbar-controls .cs-btn,
-.dy-toolbar-controls .cs-combo input {
-  height: var(--ctl-sm);
-  box-sizing: border-box;
-  padding-block: 0;
-  font-size: var(--fs-3);
-  line-height: 1;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: var(--r-2) var(--r-2) 0 0;
-  background: transparent;
-}
-.dy-toolbar-controls .cs-btn:focus-visible {
-  outline: none;
-  border-bottom-color: var(--accent);
-}
-.dy-toolbar-controls .dy-numinput { width: 48px; padding-inline: var(--sp-2); }
 .dy-toolbar .dy-flex { flex: 1 1 0; min-width: 12px; }
-.dy-setting-label,
-.dy-unit,
 .dy-toolbar .btn,
 .dy-toolbar .hm-pill { white-space: nowrap; }
+
+/* 归纳设置：顶栏只留一个显示当前模型的入口，参数收进弹层 */
+.dy-settings-trigger {
+  height: var(--ctl-lg);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 300px;
+  padding: 0 var(--sp-2) 0 var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--fs-3);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.dy-settings-trigger:hover { background: var(--bg-raised); color: var(--text-primary); }
+.dy-settings-trigger[aria-expanded="true"] { border-color: var(--border-strong); background: var(--bg-raised); }
+.dy-settings-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-weight: var(--fw-medium);
+}
+.dy-settings-meta {
+  flex: none;
+  white-space: nowrap;
+  color: var(--text-muted);
+  padding-left: var(--sp-2);
+  border-left: 1px solid var(--separator);
+  font-variant-numeric: tabular-nums;
+}
+.dy-settings-trigger svg { flex: none; color: var(--text-muted); }
+
+/* 发丝描边画在内容层上（goo 底色层会被滤镜糊掉描边）；圆角对齐 panelRadius=12 */
+.dy-settings-popover,
+.ai-context-popover {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.dy-settings-popover {
+  width: 320px;
+  padding: 14px;
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+}
+.dy-pop-title { font-size: var(--fs-4); font-weight: var(--fw-semibold); color: var(--text-primary); margin-bottom: 4px; }
+.dy-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 9px 0;
+}
+.dy-pop-row + .dy-pop-row { border-top: 1px solid var(--separator); }
+.dy-pop-label { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dy-pop-label strong { font-size: var(--fs-4); font-weight: var(--fw-medium); color: var(--text-primary); }
+.dy-pop-label span { color: var(--text-muted); line-height: 1.5; }
+.dy-pop-num { flex: none; width: 108px; justify-content: flex-end; }
+.dy-pop-num .num-field-suffix { flex: none; }
+.dy-pop-model { flex-direction: column; align-items: stretch; }
+.dy-pop-model-row { display: flex; gap: var(--sp-2); min-width: 0; }
+.dy-pop-model-row .dy-pop-provider { flex: none; min-width: 88px; max-width: 132px; }
+.dy-pop-model-row .cs > button { height: var(--ctl-lg); padding-block: 0; font-size: var(--fs-3); }
+.dy-pop-model-row .cs-combo { flex: 1; min-width: 0; }
+.dy-pop-hint {
+  margin: 10px 0 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--separator);
+  color: var(--text-muted);
+  line-height: 1.6;
+}
 
 /* 顶栏总览统计（对齐安卓首页统计条） */
 .hm-overview { font-size: var(--fs-3); color: var(--text-muted); margin-left: 4px; white-space: nowrap; }
@@ -2559,7 +2336,7 @@ body.ob-noselect, body.ob-noselect * {
 .sv-day-label { font-size: var(--fs-1); color: var(--text-muted); }
 
 /* 历史维护：沿用设置行层级，执行区单独收口，避免把破坏性操作混进普通开关。 */
-.history-maintenance .history-select .cs-btn {
+.history-maintenance .history-select .cs > button {
   min-width: 112px;
   justify-content: space-between;
 }
@@ -2662,14 +2439,12 @@ body.ob-noselect, body.ob-noselect * {
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 .dy-modal-opt.on { border-color: var(--accent-fill); background: var(--accent-soft); }
-.dy-modal-opt input { accent-color: var(--accent-fill); }
+.dy-modal-opt [role="radio"] { width: 15px; height: 15px; flex: none; border-width: 1.5px; }
 .dy-modal-opt span { display: flex; flex-direction: column; gap: 1px; }
 .dy-modal-opt strong { font-size: var(--fs-4); font-weight: 600; }
 .dy-modal-opt em { font-style: normal; font-size: var(--fs-3); color: var(--text-muted); }
 .dy-modal-model { font-size: var(--fs-3); color: var(--text-muted); margin: 12px 0 14px; }
 .dy-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
-
-.dy-setting-hint { font-size: var(--fs-3); color: var(--text-muted); }
 
 /* 多提供商：用途绑定选择器 + 动态工具栏归纳切换 */
 .ai-ctx-pickers { display: flex; gap: 8px; align-items: center; min-width: 0; }
@@ -2686,78 +2461,26 @@ body.ob-noselect, body.ob-noselect * {
 }
 .ai-context-row { flex-wrap: wrap; }
 .ai-provider-form { padding: 10px 0; border-top: 1px dashed var(--border); }
-.dy-ctx .st-select { max-width: 130px; }
-.dy-ctx input { width: 150px; font-size: var(--fs-3); }
 
-/* ---------------- 自定义下拉 / 组合框（替代原生 select） ---------------- */
-
-.cs { position: relative; display: inline-flex; }
-.cs-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-3);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--fs-3);
-  padding: 7px 12px;
-  cursor: pointer;
-  transition: border-color 0.12s ease;
-  max-width: 220px;
-}
-.cs-btn:hover, .cs-btn.open { border-color: var(--border-strong); }
-.cs-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cs-caret { color: var(--text-muted); flex: none; cursor: pointer; }
-.cs-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  min-width: 100%;
-  max-width: 320px;
-  max-height: 280px;
-  overflow-y: auto;
-  background: var(--bg-page);
-  border: 1px solid var(--border);
-  border-radius: var(--r-4);
-  box-shadow: var(--shadow-3);
-  padding: 4px;
-  z-index: var(--z-popover);
-}
-.cs-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  border: none;
-  border-radius: var(--r-2);
-  background: transparent;
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--fs-3);
-  padding: 7px 10px;
-  cursor: pointer;
-  text-align: left;
-}
-.cs-item:hover { background: var(--bg-raised); }
-.cs-item.on { color: var(--accent-text-on-soft); background: var(--accent-soft); }
-.cs-item-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cs-check { flex: none; font-size: var(--fs-2); }
-.cs-empty { padding: 8px 10px; font-size: var(--fs-3); color: var(--text-muted); }
-
-.cs-combo input {
-  border: 1px solid var(--border);
-  border-radius: var(--r-3);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--fs-3);
-  padding: 7px 26px 7px 12px;
-  width: 180px;
-}
-.cs-combo input:focus { border-color: var(--accent); }
-.cs-combo .cs-caret { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); }
+/* ---------------- 下拉 / 组合框（beUI Select · Combobox 的布局钩子） ---------------- */
+/*
+ * 皮肤与交互整个搬给了 beUI（见 ui/Select.tsx）：原来那套 .cs-btn / .cs-menu /
+ * .cs-item 的手写样式已删除，别再往回加 —— 加了会压住 beUI 的工具类
+ * （ui.css 无层级，永远赢 @layer utilities）。
+ *
+ * 这里只留各页面用来定位与收窄的钩子，映射关系：
+ *   .cs / .cs-combo        外层容器
+ *   .cs > button           Select 的触发器（beUI 渲染成 <button aria-haspopup="listbox">）
+ *   .cs-combo > div        Combobox 的触发器外框
+ *   .cs [role="listbox"]   展开的列表
+ */
+.cs { position: relative; min-width: 0; }
+/* 面板宽度默认跟随触发器（absolute left-0 right-0）：触发器一窄，CJK 选项就会
+   竖排折行（「本地」变成 本/地）。列表最少撑到自己的内容宽，选项一律单行。 */
+.cs [role="listbox"] { min-width: max-content; }
+.cs [role="option"] { white-space: nowrap; }
+.cs > button { white-space: nowrap; }
+.cs > button > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* 事件卡片：应用 logo 链 */
 .dy-appicons { display: inline-flex; align-items: center; gap: 4px; }
@@ -2778,22 +2501,8 @@ body.ob-noselect, body.ob-noselect * {
 /* 应用页头部（标题 + 统计 + 排序控件一行） */
 .ap-list-head { display: flex; align-items: center; gap: 12px; margin: 4px 0 14px; }
 
-/* 动态页内容宽度 + 数字组合框 */
+/* 动态页内容宽度 */
 .dy-page { max-width: 1160px; }
-.dy-numcombo { display: inline-flex; align-items: center; gap: 5px; }
-.dy-unit { font-size: var(--fs-3); color: var(--text-muted); }
-.dy-numinput {
-  width: 56px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-3);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--fs-3);
-  padding: 7px 10px;
-  text-align: right;
-}
-.dy-numinput:focus { border-color: var(--accent); }
 
 /* 本地 CLI 提供商：探测提示 */
 .ai-cli-hint {
@@ -2883,34 +2592,6 @@ body.ob-noselect, body.ob-noselect * {
 .hm-card-meta > span:last-child { white-space: nowrap; }
 
 /* AI 会话列表 */
-.ai-conv-menu { min-width: 260px; max-height: 380px; overflow-y: auto; }
-.ai-conv-menu .hm-item { padding: 0; }
-.ai-conv-open {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: var(--fs-3);
-  padding: 8px 10px;
-  cursor: pointer;
-  text-align: left;
-  min-width: 0;
-}
-.ai-conv-del {
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  padding: 6px 10px;
-  font-size: var(--fs-3);
-  opacity: 0;
-}
-.hm-item:hover .ai-conv-del { opacity: 1; }
-.ai-conv-del:hover { color: var(--danger); }
 
 /* AI：用量指示 / 消息操作 / 图表 / 应用名标记 */
 .ai-tokens {
@@ -2927,18 +2608,10 @@ body.ob-noselect, body.ob-noselect * {
 }
 .ai-tokens:hover { color: var(--text-primary); border-color: var(--border-strong); }
 .ai-tokens.warn { color: var(--accent-text-on-soft); background: var(--accent-soft); border-color: transparent; }
-.ai-context-wrap { position: relative; flex: none; }
+/* 定位、遮罩与出场动画归 beUI Popover 管；这里只剩尺寸与配色。 */
 .ai-context-popover {
-  position: absolute;
-  top: calc(100% + 9px);
-  right: 0;
-  z-index: 55;
   width: 330px;
   padding: 13px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-4);
-  background: var(--bg-page);
-  box-shadow: var(--shadow-3);
   color: var(--text-secondary);
   font-size: var(--fs-3);
 }
@@ -2980,23 +2653,13 @@ body.ob-noselect, body.ob-noselect * {
 .ai-context-actions .btn { min-height: 28px; padding: 4px 9px; font-size: var(--fs-3); }
 
 /* 当前会话的结构化请求日志，展示真实流完成元数据和工具调用，而不是拼一份总 token。 */
-.ai-log-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 95;
-  display: flex;
-  justify-content: flex-end;
-  background: rgba(18, 18, 17, 0.34);
-  backdrop-filter: blur(2px);
-}
+/* 遮罩、滑入、Esc 与滚动锁都由 beUI Drawer 提供；这里只定面板本身的量。 */
 .ai-log-panel {
   width: min(720px, 78vw);
-  height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--bg-page);
   border-left: 1px solid var(--border);
-  box-shadow: var(--shadow-4);
 }
 .ai-log-panel > header {
   flex: none;
@@ -3039,94 +2702,6 @@ body.ob-noselect, body.ob-noselect * {
 .ai-log-json { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; padding: 0 8px 8px 27px; }
 .ai-log-json label { color: var(--text-muted); font-size: var(--fs-1); }
 .ai-log-json pre { max-height: 220px; overflow: auto; margin: 3px 0 0; padding: 7px; border: 1px solid var(--border); border-radius: var(--r-2); background: var(--bg-surface); color: var(--text-secondary); font-size: var(--fs-1); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
-
-/* 生成图片历史只挂载当前页，浏览器继续用原生 lazy loading 解码可见缩略图。 */
-.ai-history-link { flex: none; margin: 0; white-space: nowrap; }
-.ai-generated-history-panel { width: min(820px, 84vw); }
-.ai-generated-history-actions { display: flex; align-items: center; gap: 8px; }
-.ai-generated-history-actions .btn { min-height: 30px; padding: 4px 10px; font-size: var(--fs-3); white-space: nowrap; }
-.ai-panel-close {
-  width: 30px;
-  height: 30px;
-  border: 0;
-  border-radius: 50%;
-  background: var(--bg-raised);
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--fs-7);
-  cursor: pointer;
-}
-.ai-generated-history-body {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 14px 18px 28px;
-}
-.ai-generated-history-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
-  align-content: start;
-  gap: 11px;
-}
-.ai-generated-history-card {
-  min-width: 0;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--r-4);
-  background: var(--bg-surface);
-}
-.ai-generated-history-image {
-  width: 100%;
-  aspect-ratio: 4 / 3;
-  display: block;
-  padding: 0;
-  overflow: hidden;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-raised);
-  cursor: zoom-in;
-}
-.ai-generated-history-image img {
-  width: 100%;
-  height: 100%;
-  display: block;
-  object-fit: cover;
-}
-.ai-generated-history-card footer {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 9px;
-}
-.ai-generated-history-card footer > div { min-width: 0; display: grid; gap: 2px; }
-.ai-generated-history-card time,
-.ai-generated-history-card small {
-  overflow: hidden;
-  color: var(--text-muted);
-  font-size: var(--fs-1);
-  font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ai-generated-history-card time { color: var(--text-secondary); font-size: var(--fs-2); }
-.ai-generated-history-card footer .link-quiet { flex: none; margin: 0 0 0 auto; font-size: var(--fs-2); }
-.ai-generated-history-loading {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 90px;
-  color: var(--text-muted);
-  font-size: var(--fs-3);
-}
-.ai-generated-history-more { display: block; margin: 16px auto 0; }
-
-@media (max-width: 720px) {
-  .ai-generated-history-panel { width: 100%; }
-  .ai-generated-history-grid { grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); }
-  .ai-history-link { display: none; }
-}
 
 .ai-msg-acts {
   display: flex;
@@ -3389,7 +2964,7 @@ button, input, textarea, select { font: inherit; }
 /* 所有可缩的文字容器都允许真正收窄，超长名称与路径留在自己的行盒内。 */
 .shell-header, .hm-dategroup, .hm-dd, .ap-list-head, .ap-head,
 .dy-toolbar, .dy-toolbar-main, .dy-daynav, .dy-head, .dy-actions, .st-row, .st-row-main,
-.ai-head, .ai-head-model, .ai-inputbar, .ai-prompt-addon-row { min-width: 0; }
+.ai-head, .ai-head-title, .ai-prompt-addon-row { min-width: 0; }
 .shell-header > *, .dy-toolbar-main > *, .dy-head > *, .ai-head > * { max-width: 100%; }
 .st-row-title, .st-row-desc, .st-row-value, .ob-path,
 .ai-md, .dy-merge-copy, .dy-banner > span { overflow-wrap: anywhere; }
@@ -3410,19 +2985,15 @@ button, input, textarea, select { font: inherit; }
   gap: var(--sp-2);
   white-space: nowrap;
 }
-.dy-toolbar-actions > .btn {
-  height: var(--dy-toolbar-group-h);
-  min-height: var(--dy-toolbar-group-h);
-  max-height: var(--dy-toolbar-group-h);
-  padding-block: 0;
-  border-color: transparent;
-  background-clip: border-box;
-  line-height: 1;
+/* beUI 的 Combobox 触发器默认 h-10 + min-w-52，弹层里压回表单行档位；
+   圆角对齐旁边 Select 触发器动画用的 12px 常量 */
+.dy-pop-model-row .cs-combo > div {
+  min-width: 0;
+  width: 100%;
+  height: var(--ctl-lg);
+  border-radius: 12px;
 }
-.dy-toolbar-actions > .btn:hover { border-color: transparent; }
-.dy-ctx { min-width: 0; }
-.dy-ctx .cs, .dy-ctx .cs-combo { min-width: 0; }
-.dy-ctx input { max-width: 100%; }
+.dy-pop-model-row .cs-combo input { width: 100%; max-width: none; font-size: var(--fs-3); }
 .dy-actions { flex-wrap: wrap; row-gap: 6px; }
 .dy-usage { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 
@@ -3451,12 +3022,9 @@ button, input, textarea, select { font: inherit; }
   .ai-prompt-addon-row { grid-template-columns: minmax(76px, 96px) minmax(0, 1fr); }
   .ai-prompt-addon-row > .btn { grid-column: 2; justify-self: end; }
   .dy-toolbar-main { flex-wrap: wrap; row-gap: var(--sp-2); }
-  .dy-daynav { flex: 1 1 320px; }
   .dy-toolbar-main > .dy-flex { display: none; }
   .dy-toolbar-actions { order: 2; margin-left: auto; }
   .dy-ticker { order: 3; flex-basis: 100%; padding-inline: 0; }
-  .dy-toolbar-controls { order: 4; width: 100%; }
-  .dy-toolbar-controls .dy-ctx { flex: 1 1 auto; min-width: 0; }
   .hm-viewer { padding: 14px; }
   .hm-viewer-body { width: 100%; }
   .hm-viewer-media { width: calc(100vw - 360px); }
@@ -3472,18 +3040,8 @@ button, input, textarea, select { font: inherit; }
   .ai-prompt-addon-row > .btn { grid-column: 1; }
   .ai-log-json { grid-template-columns: 1fr; padding-left: 8px; }
   .dy-day-info { max-width: min(190px, 42vw); }
-  .dy-toolbar-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .dy-toolbar-controls .dy-setting { justify-content: space-between; }
-  .dy-toolbar-controls .dy-setting + .dy-setting { border-left: 0; }
-  .dy-toolbar-controls .dy-ctx {
-    grid-column: 1 / -1;
-    display: grid;
-    grid-template-columns: auto minmax(90px, 120px) minmax(0, 1fr);
-  }
-  .dy-toolbar-controls .dy-ctx .cs,
-  .dy-toolbar-controls .dy-ctx .cs-combo { display: flex; width: 100%; min-width: 0; }
-  .dy-toolbar-controls .dy-ctx .cs-btn,
-  .dy-toolbar-controls .dy-ctx .cs-combo input { width: 100%; max-width: none; }
+  .dy-settings-model { display: none; }
+  .dy-settings-meta { border-left: 0; padding-left: 0; }
   .hm-viewer { padding: 10px; align-items: stretch; }
   .hm-viewer-body { flex-direction: column; overflow-y: auto; max-height: 100%; }
   .hm-viewer-media { width: 100%; height: min(58vh, 520px); flex: none; }

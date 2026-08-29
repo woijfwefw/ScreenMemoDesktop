@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Checkbox } from "@/components/motion/checkbox";
+import { Button } from "../ui/Button";
 import { invoke } from "@tauri-apps/api/core";
 import logoUrl from "../assets/logo.png";
 
@@ -613,9 +615,9 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                     </p>
                   </div>
                   {permGranted !== true && (
-                    <button className="btn" onClick={openScreenPermission}>
+                    <Button onClick={openScreenPermission}>
                       前往授权
-                    </button>
+                    </Button>
                   )}
                 </div>
                 <p className="ob-note ob-anim"
@@ -656,10 +658,10 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                   visibleApps
                     .map((a) => (
                       <label className="ob-app-row" key={a.id}>
-                        <input
-                          type="checkbox"
+                        <Checkbox
                           checked={!excluded.has(a.id)}
-                          onChange={() => toggleApp(a.id)}
+                          onCheckedChange={() => toggleApp(a.id)}
+                          aria-label={`记录 ${a.name}`}
                         />
                         <span className="ob-app-icon">
                           {icons[a.id] ? (
@@ -732,10 +734,10 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
             上一步
           </button>
         )}
-        <button className="btn btn-primary" onClick={next} autoFocus>
+        <Button variant="primary" onClick={next} autoFocus>
           {step === 0 ? "开始设置" : step === TOTAL - 1 ? "进入 ScreenMemo" : "继续"}{" "}
           <span className="kbd">↩</span>
-        </button>
+        </Button>
       </div>
     </div>
   );

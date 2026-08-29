@@ -5,9 +5,12 @@
  * （use_custom 总闸：关闭时下方设置半透明不可点，能看到全局默认长什么样）。
  */
 import { useCallback, useEffect, useState } from "react";
+import { Button } from "../ui/Button";
 import { invoke } from "@tauri-apps/api/core";
 import type { FrameRow } from "../types";
 import { Select } from "../ui/Select";
+import { Switch } from "../ui/Switch";
+import { NumField } from "../ui/NumField";
 import { FrameThumbnail } from "../ui/FrameThumbnail";
 import { useIncrementalGrid } from "../hooks";
 
@@ -163,10 +166,7 @@ function AppSettingsPanel({
             {value.useCustom ? "已自定义——下方未设置的项仍跟随全局" : "跟随全局设置；打开后可单独定制"}
           </div>
         </div>
-        <label className="sw">
-          <input type="checkbox" checked={value.useCustom} onChange={(e) => save({ useCustom: e.target.checked })} />
-          <i />
-        </label>
+        <Switch checked={value.useCustom} onChange={(next) => save({ useCustom: next })} ariaLabel="按应用自定义" />
       </div>
 
       <div className={`ap-panel-body${disabled ? " off" : ""}`}>
@@ -202,16 +202,13 @@ function AppSettingsPanel({
               <div className="st-row-title">目标大小（KB）</div>
               <div className="st-row-desc">最低 50 KB</div>
             </div>
-            <input
+            <NumField
               className="ap-kb"
-              type="number"
+              ariaLabel="目标大小（KB）"
               min={50}
-              defaultValue={value.targetSizeKb ?? 200}
-              onBlur={(e) => {
-                const kb = Math.max(50, Number(e.target.value) || 200);
-                e.target.value = String(kb);
-                save({ targetSizeKb: kb });
-              }}
+              value={value.targetSizeKb ?? 200}
+              clamp={(raw) => Math.max(50, raw || 200)}
+              onCommit={(kb) => save({ targetSizeKb: kb })}
             />
           </div>
         )}
@@ -224,11 +221,11 @@ function AppSettingsPanel({
         </div>
         {confirming ? (
           <span style={{ display: "inline-flex", gap: 8 }}>
-            <button className="btn" onClick={() => setConfirming(false)}>
+            <Button onClick={() => setConfirming(false)}>
               取消
-            </button>
-            <button
-              className="btn ap-btn-danger"
+            </Button>
+            <Button variant="danger"
+              className="ap-btn-danger"
               disabled={deleting}
               onClick={async () => {
                 setDeleting(true);
@@ -242,12 +239,12 @@ function AppSettingsPanel({
               }}
             >
               {deleting ? "删除中…" : "确认删除"}
-            </button>
+            </Button>
           </span>
         ) : (
-          <button className="btn ap-btn-danger" onClick={() => setConfirming(true)}>
+          <Button variant="danger" className="ap-btn-danger" onClick={() => setConfirming(true)}>
             删除全部
-          </button>
+          </Button>
         )}
       </div>
     </section>
@@ -348,9 +345,9 @@ export default function Apps({
     return (
       <div className="ap-page">
         <div className="ap-head">
-          <button className="hm-nav-btn" onClick={() => setSelected(null)} aria-label="返回">
+          <Button size="icon" variant="ghost" className="hm-nav-btn" onClick={() => setSelected(null)} aria-label="返回">
             ‹
-          </button>
+          </Button>
           <span className="hm-appicon ap-head-icon">
             {icons[selected] ? <img src={`data:image/png;base64,${icons[selected]}`} alt="" /> : appName(selected).charAt(0)}
           </span>
@@ -435,9 +432,9 @@ export default function Apps({
             { value: "size", label: "按大小" },
           ]}
         />
-        <button className="hm-nav-btn" title={sortDesc ? "降序" : "升序"} onClick={() => setSortDesc((v) => !v)}>
+        <Button size="icon" variant="ghost" className="hm-nav-btn" title={sortDesc ? "降序" : "升序"} onClick={() => setSortDesc((v) => !v)}>
           {sortDesc ? "↓" : "↑"}
-        </button>
+        </Button>
       </div>
       {actionError && (
         <div className="st-error ap-action-error" role="status">
@@ -492,27 +489,27 @@ export default function Apps({
                 {confirmingDelete ? (
                   <>
                     <span className="ap-row-confirm-label">删除全部截图？</span>
-                    <button
-                      className="btn btn-sm ap-row-action"
+                    <Button size="sm"
+                      className="ap-row-action"
                       type="button"
                       disabled={deleting}
                       onClick={() => setConfirmDeleteApp(null)}
                     >
                       取消
-                    </button>
-                    <button
-                      className="btn btn-sm btn-danger ap-row-action"
+                    </Button>
+                    <Button variant="danger" size="sm"
+                      className="ap-row-action"
                       type="button"
                       disabled={deleting}
                       onClick={() => void deleteScreenshots(s.appId)}
                     >
                       {deleting ? "删除中…" : "确认删除"}
-                    </button>
+                    </Button>
                   </>
                 ) : (
                   <>
-                    <button
-                      className="btn btn-sm ap-row-action"
+                    <Button size="sm"
+                      className="ap-row-action"
                       type="button"
                       disabled={!s.appId || builtInExcluded || updatingCaptureApp !== null}
                       title={builtInExcluded ? "该应用由系统规则默认排除" : undefined}
@@ -525,9 +522,9 @@ export default function Apps({
                           : captureCancelled
                             ? "恢复截屏"
                             : "取消截屏"}
-                    </button>
-                    <button
-                      className="btn btn-sm ap-row-action ap-row-delete"
+                    </Button>
+                    <Button size="sm"
+                      className="ap-row-action ap-row-delete"
                       type="button"
                       disabled={!s.appId || deletingApp !== null}
                       onClick={() => {
@@ -536,7 +533,7 @@ export default function Apps({
                       }}
                     >
                       删除截图
-                    </button>
+                    </Button>
                   </>
                 )}
               </div>

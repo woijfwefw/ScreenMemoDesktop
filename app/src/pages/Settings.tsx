@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Checkbox } from "@/components/motion/checkbox";
+import { Button } from "../ui/Button";
 import { invoke } from "@tauri-apps/api/core";
 import { applyTheme, themePref, type ThemePref } from "../theme";
 import { langPref, setLangPref, useT, type LangPref } from "../i18n";
 import { Select } from "../ui/Select";
-import { AiConfigCards } from "./Ai";
+import { Switch } from "../ui/Switch";
+import { NumField } from "../ui/NumField";
+import { AiConfigCards, AiIntegrationsCard } from "./Ai";
 import { emptySettings, type AiSettings } from "../ai/provider";
 import { updateMediaProtection, useMediaProtection } from "../mediaPrivacy";
 
@@ -33,6 +37,21 @@ const DEDUPE = [
   { v: 12, label: "均衡（默认）", desc: "过滤静止画面，保留有效变化" },
   { v: 20, label: "激进", desc: "只记录明显变化，最省空间" },
 ];
+
+/** 设置页目录：id 对应各 section，左侧导航按它滚动定位与高亮 */
+const ST_NAV = [
+  ["st-sec-scope", "记录范围"],
+  ["st-sec-appearance", "外观"],
+  ["st-sec-privacy", "隐私与截图"],
+  ["st-sec-recording", "录制"],
+  ["st-sec-ocr", "文字识别"],
+  ["st-sec-ai", "AI 配置"],
+  ["st-sec-capture", "采集参数"],
+  ["st-sec-quality", "截图质量"],
+  ["st-sec-merge", "动态合并"],
+  ["st-sec-permission", "权限"],
+  ["st-sec-misc", "其他"],
+] as const;
 
 export default function Settings({
   engine,
@@ -157,11 +176,109 @@ export default function Settings({
     invoke<AiSettings>("ai_settings").then(setAiSettings).catch(() => setAiSettings(emptySettings()));
   }, []);
 
-  return (
-    <div className="st-page">
-      <h1 className="st-title">{t("设置")}</h1>
+  // 左侧目录的滚动高亮：取可视区内最靠上的 section
+  const [activeSection, setActiveSection] = useState<string>(ST_NAV[0][0]);
+  useEffect(() => {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const top = entries
+          .filter((entry) => entry.isIntersecting)
+          .sort((a, b) => a.target.getBoundingClientRect().top - b.target.getBoundingClientRect().top)[0];
+        if (top) setActiveSection(top.target.id);
+      },
+      { rootMargin: "-10% 0px -70% 0px", threshold: 0 },
+    );
+    for (const [id] of ST_NAV) {
+      const el = document.getElementById(id);
+      if (el) observer.observe(el);
+    }
+    return () => observer.disconnect();
+    // AI 配置块在 aiSettings 拉到后才挂载，届时重挂 observer
+  }, [aiSettings != null]);
 
-      <section className="card st-card">
+  return (
+    <div className="st-page st-has-nav">
+      <aside className="st-nav" aria-label="设置目录">
+        {ST_NAV.map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className={activeSection === id ? "active" : undefined}
+            onClick={() => {
+              // 点击立即高亮，不等滚动监听（避免平滑滚动期间高亮滞后）
+              setActiveSection(id);
+              document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </aside>
+      <div className="st-main">
+        <h1 className="st-title">{t("设置")}</h1>
+      <section className="card st-card" id="st-sec-scope">
+        <div className="st-card-head">
+          记录范围
+          <span className="hm-sub" style={{ fontWeight: 400 }}>
+            {excluded.size > 0 ? `另排除 ${excluded.size} 个应用` : "使用默认保护规则"}
+          </span>
+        </div>
+        <p className="st-note">
+          取消勾选的应用在前台时，引擎<strong>根本不截屏</strong>——不产生任何数据。修改即时生效。
+          系统登录窗口和 ScreenMemo 自身始终排除。
+        </p>
+        <div className="st-apps">
+          <div className="st-apps-filter">
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="搜索应用…"
+              spellCheck={false}
+            />
+            <button
+              className="ob-apps-action"
+              onClick={() => {
+                // 只作用于当前可见（过滤后）的行；不可见的排除项原样保留
+                const next = new Set(excluded);
+                shownApps.forEach((a) => next.delete(a.id));
+                saveExcluded(next);
+              }}
+            >
+              全部记录
+            </button>
+            <button
+              className="ob-apps-action"
+              onClick={() => {
+                const next = new Set(excluded);
+                shownApps.forEach((a) => (next.has(a.id) ? next.delete(a.id) : next.add(a.id)));
+                saveExcluded(next);
+              }}
+            >
+              反选
+            </button>
+          </div>
+          <div className="st-apps-list">
+            {shownApps.map((a) => (
+              <label className="st-app-row" key={a.id}>
+                <Checkbox
+                  checked={!excluded.has(a.id)}
+                  onCheckedChange={() => toggleApp(a.id)}
+                  aria-label={`记录 ${a.name}`}
+                />
+                <span className="hm-appicon">
+                  {icons[a.id] ? <img src={`data:image/png;base64,${icons[a.id]}`} alt="" /> : a.name.charAt(0)}
+                </span>
+                <span className="st-app-name">{a.name}</span>
+                <span className="st-app-id">{a.id}</span>
+              </label>
+            ))}
+            {shownApps.length === 0 && <div className="hm-menu-empty">没有匹配的应用</div>}
+          </div>
+        </div>
+      </section>
+
+
+      <section className="card st-card" id="st-sec-appearance">
         <div className="st-card-head">{t("外观")}</div>
         <div className="st-row">
           <div className="st-row-main">
@@ -199,53 +316,44 @@ export default function Settings({
         </div>
       </section>
 
-      <section className="card st-card">
+      <section className="card st-card" id="st-sec-privacy">
         <div className="st-card-head">隐私与截图显示</div>
         <div className="st-row">
           <div className="st-row-main">
             <div className="st-row-title">深色模式降低截图亮度</div>
             <div className="st-row-desc">给缩略图和大图增加本地灰暗处理，减少明亮画面在深色界面中的刺眼感</div>
           </div>
-          <label className="sw">
-            <input
-              type="checkbox"
-              checked={mediaProtection.dimScreenshotsInDark}
-              onChange={(event) => updateMediaProtection({ dimScreenshotsInDark: event.target.checked })}
-            />
-            <i />
-          </label>
+          <Switch
+            checked={mediaProtection.dimScreenshotsInDark}
+            onChange={(next) => updateMediaProtection({ dimScreenshotsInDark: next })}
+            ariaLabel="深色模式降低截图亮度"
+          />
         </div>
         <div className="st-row">
           <div className="st-row-main">
             <div className="st-row-title">NSFW 内容保护</div>
             <div className="st-row-desc">用本地 OCR 粗筛可能的成人内容并默认模糊；原图不上传、不修改，打开大图后可手动显示</div>
           </div>
-          <label className="sw">
-            <input
-              type="checkbox"
-              checked={mediaProtection.nsfwProtection}
-              onChange={(event) => updateMediaProtection({ nsfwProtection: event.target.checked })}
-            />
-            <i />
-          </label>
+          <Switch
+            checked={mediaProtection.nsfwProtection}
+            onChange={(next) => updateMediaProtection({ nsfwProtection: next })}
+            ariaLabel="NSFW 内容保护"
+          />
         </div>
         <div className="st-row">
           <div className="st-row-main">
             <div className="st-row-title">隐私模式</div>
             <div className="st-row-desc">模糊可能包含密码、验证码、令牌、卡号、证件号、私钥或助记词的截图，查看大图时再主动显示</div>
           </div>
-          <label className="sw">
-            <input
-              type="checkbox"
-              checked={mediaProtection.privacyMode}
-              onChange={(event) => updateMediaProtection({ privacyMode: event.target.checked })}
-            />
-            <i />
-          </label>
+          <Switch
+            checked={mediaProtection.privacyMode}
+            onChange={(next) => updateMediaProtection({ privacyMode: next })}
+            ariaLabel="隐私模式"
+          />
         </div>
       </section>
 
-      <section className="card st-card">
+      <section className="card st-card" id="st-sec-recording">
         <div className="st-card-head">录制</div>
         <div className="st-row">
           <div className="st-row-main">
@@ -259,9 +367,9 @@ export default function Settings({
                 : "引擎未运行，屏幕不会被记录"}
             </div>
           </div>
-          <button className={engine?.running ? "btn" : "btn btn-primary"} onClick={toggleEngine} disabled={busy}>
+          <Button variant={engine?.running ? "secondary" : "primary"} onClick={toggleEngine} disabled={busy}>
             {busy ? "处理中…" : engine?.running ? "停止录制" : "开始录制"}
-          </button>
+          </Button>
         </div>
         {error && <div className="st-error">{error}</div>}
         <div className="st-row">
@@ -269,18 +377,15 @@ export default function Settings({
             <div className="st-row-title">打开应用时自动开始录制</div>
             <div className="st-row-desc">启动 ScreenMemo 时自动拉起采集引擎（已授权屏幕录制时才会拉起）</div>
           </div>
-          <label className="sw">
-            <input
-              type="checkbox"
-              checked={settings?.autoStart ?? true}
-              onChange={(e) => settings && saveSettings({ ...settings, autoStart: e.target.checked })}
-            />
-            <i />
-          </label>
+          <Switch
+            checked={settings?.autoStart ?? true}
+            onChange={(next) => settings && saveSettings({ ...settings, autoStart: next })}
+            ariaLabel="打开应用时自动开始录制"
+          />
         </div>
       </section>
 
-      <section className="card st-card">
+      <section className="card st-card" id="st-sec-ocr">
         <div className="st-card-head">文字识别</div>
         <div className="st-row">
           <div className="st-row-main">
@@ -335,13 +440,15 @@ export default function Settings({
       </section>
 
       {aiSettings && (
-        <>
-          <div className="st-card-head" style={{ margin: "6px 2px" }}>AI 配置</div>
+        <div id="st-sec-ai" className="st-stack">
+          <div className="st-card-head" style={{ margin: "6px 2px 0" }}>AI 配置</div>
           <AiConfigCards settings={aiSettings} onChange={setAiSettings} />
-        </>
+          {/* Skills / 外部 MCP 管理：AI 页顶栏的「配置」入口已移除，统一在设置页维护 */}
+          <AiIntegrationsCard />
+        </div>
       )}
 
-      <section className="card st-card">
+      <section className="card st-card" id="st-sec-capture">
         <div className="st-card-head">采集参数</div>
         <div className="st-row">
           <div className="st-row-main">
@@ -380,7 +487,7 @@ export default function Settings({
         </div>
       </section>
 
-      <section className="card st-card">
+      <section className="card st-card" id="st-sec-quality">
         <div className="st-card-head">截图质量</div>
         <div className="st-row">
           <div className="st-row-main">
@@ -391,14 +498,11 @@ export default function Settings({
                 : "关闭时按下方格式保存原图；开启后限制每帧文件大小，长期录制最省磁盘"}
             </div>
           </div>
-          <label className="sw">
-            <input
-              type="checkbox"
-              checked={quality?.useTargetSize ?? false}
-              onChange={(e) => saveQuality({ useTargetSize: e.target.checked })}
-            />
-            <i />
-          </label>
+          <Switch
+            checked={quality?.useTargetSize ?? false}
+            onChange={(next) => saveQuality({ useTargetSize: next })}
+            ariaLabel="启用目标大小"
+          />
         </div>
         {quality?.useTargetSize && (
           <div className="st-row">
@@ -406,16 +510,13 @@ export default function Settings({
               <div className="st-row-title">目标大小（KB）</div>
               <div className="st-row-desc">最低 50 KB；应用可在「应用」页单独覆盖</div>
             </div>
-            <input
+            <NumField
               className="ap-kb"
-              type="number"
+              ariaLabel="单张目标大小（KB）"
               min={50}
-              defaultValue={quality.targetSizeKb ?? 200}
-              onBlur={(e) => {
-                const kb = Math.max(50, Number(e.target.value) || 200);
-                e.target.value = String(kb);
-                saveQuality({ targetSizeKb: kb });
-              }}
+              value={quality.targetSizeKb ?? 200}
+              clamp={(raw) => Math.max(50, raw || 200)}
+              onCommit={(kb) => saveQuality({ targetSizeKb: kb })}
             />
           </div>
         )}
@@ -453,7 +554,7 @@ export default function Settings({
         )}
       </section>
 
-      <section className="card st-card">
+      <section className="card st-card" id="st-sec-merge">
         <div className="st-card-head">动态合并</div>
         <div className="st-row">
           <div className="st-row-main">
@@ -463,14 +564,11 @@ export default function Settings({
               每次判断额外消耗一次 AI 调用，合并成功再消耗一次（重新生成合并后的总结）。
             </div>
           </div>
-          <label className="sw">
-            <input
-              type="checkbox"
-              checked={dyn?.mergeEnabled ?? true}
-              onChange={(e) => saveDyn({ mergeEnabled: e.target.checked })}
-            />
-            <i />
-          </label>
+          <Switch
+            checked={dyn?.mergeEnabled ?? true}
+            onChange={(next) => saveDyn({ mergeEnabled: next })}
+            ariaLabel="自动归纳"
+          />
         </div>
         {(dyn?.mergeEnabled ?? true) && (
           <>
@@ -481,16 +579,13 @@ export default function Settings({
                   合并会一路向前递归，这条是唯一的收敛保证；填 0 表示不限制（可能连锁合并出一条超长动态）
                 </div>
               </div>
-              <input
+              <NumField
                 className="ap-kb"
-                type="number"
+                ariaLabel="合并后最长跨度（分钟）"
                 min={0}
-                defaultValue={Math.round((dyn?.mergeMaxSpanSec ?? 3 * 3600) / 60)}
-                onBlur={(e) => {
-                  const min = Math.max(0, Number(e.target.value) || 0);
-                  e.target.value = String(min);
-                  saveDyn({ mergeMaxSpanSec: min * 60 });
-                }}
+                value={Math.round((dyn?.mergeMaxSpanSec ?? 3 * 3600) / 60)}
+                clamp={(raw) => Math.max(0, raw || 0)}
+                onCommit={(min) => saveDyn({ mergeMaxSpanSec: min * 60 })}
               />
             </div>
             <div className="st-row">
@@ -498,16 +593,13 @@ export default function Settings({
                 <div className="st-row-title">最大时间间隔（分钟）</div>
                 <div className="st-row-desc">两段之间空档超过这个值就不合并；填 0 表示不限制</div>
               </div>
-              <input
+              <NumField
                 className="ap-kb"
-                type="number"
+                ariaLabel="最大时间间隔（分钟）"
                 min={0}
-                defaultValue={Math.round((dyn?.mergeMaxGapSec ?? 3600) / 60)}
-                onBlur={(e) => {
-                  const min = Math.max(0, Number(e.target.value) || 0);
-                  e.target.value = String(min);
-                  saveDyn({ mergeMaxGapSec: min * 60 });
-                }}
+                value={Math.round((dyn?.mergeMaxGapSec ?? 3600) / 60)}
+                clamp={(raw) => Math.max(0, raw || 0)}
+                onCommit={(min) => saveDyn({ mergeMaxGapSec: min * 60 })}
               />
             </div>
             <div className="st-row">
@@ -517,16 +609,13 @@ export default function Settings({
                   合并后最多包含多少个五分钟原始事件；默认 12，填 0 表示不限制
                 </div>
               </div>
-              <input
+              <NumField
                 className="ap-kb"
-                type="number"
+                ariaLabel="最多原始事件数"
                 min={0}
-                defaultValue={dyn?.mergeMaxEvents ?? 12}
-                onBlur={(e) => {
-                  const n = Math.max(0, Math.round(Number(e.target.value) || 0));
-                  e.target.value = String(n);
-                  saveDyn({ mergeMaxEvents: n });
-                }}
+                value={dyn?.mergeMaxEvents ?? 12}
+                clamp={(raw) => Math.max(0, Math.round(raw || 0))}
+                onCommit={(n) => saveDyn({ mergeMaxEvents: n })}
               />
             </div>
             <div className="st-row">
@@ -534,80 +623,20 @@ export default function Settings({
                 <div className="st-row-title">最大图片数</div>
                 <div className="st-row-desc">合并后采样帧超过这个数就不合并；填 0 表示不限制</div>
               </div>
-              <input
+              <NumField
                 className="ap-kb"
-                type="number"
+                ariaLabel="最大图片数"
                 min={0}
-                defaultValue={dyn?.mergeMaxImages ?? 200}
-                onBlur={(e) => {
-                  const n = Math.max(0, Number(e.target.value) || 0);
-                  e.target.value = String(n);
-                  saveDyn({ mergeMaxImages: n });
-                }}
+                value={dyn?.mergeMaxImages ?? 200}
+                clamp={(raw) => Math.max(0, raw || 0)}
+                onCommit={(n) => saveDyn({ mergeMaxImages: n })}
               />
             </div>
           </>
         )}
       </section>
 
-      <section className="card st-card">
-        <div className="st-card-head">
-          记录范围
-          <span className="hm-sub" style={{ fontWeight: 400 }}>
-            {excluded.size > 0 ? `另排除 ${excluded.size} 个应用` : "使用默认保护规则"}
-          </span>
-        </div>
-        <p className="st-note">
-          取消勾选的应用在前台时，引擎<strong>根本不截屏</strong>——不产生任何数据。修改即时生效。
-          系统登录窗口和 ScreenMemo 自身始终排除。
-        </p>
-        <div className="st-apps">
-          <div className="st-apps-filter">
-            <input
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              placeholder="搜索应用…"
-              spellCheck={false}
-            />
-            <button
-              className="ob-apps-action"
-              onClick={() => {
-                // 只作用于当前可见（过滤后）的行；不可见的排除项原样保留
-                const next = new Set(excluded);
-                shownApps.forEach((a) => next.delete(a.id));
-                saveExcluded(next);
-              }}
-            >
-              全部记录
-            </button>
-            <button
-              className="ob-apps-action"
-              onClick={() => {
-                const next = new Set(excluded);
-                shownApps.forEach((a) => (next.has(a.id) ? next.delete(a.id) : next.add(a.id)));
-                saveExcluded(next);
-              }}
-            >
-              反选
-            </button>
-          </div>
-          <div className="st-apps-list">
-            {shownApps.map((a) => (
-              <label className="st-app-row" key={a.id}>
-                <input type="checkbox" checked={!excluded.has(a.id)} onChange={() => toggleApp(a.id)} />
-                <span className="hm-appicon">
-                  {icons[a.id] ? <img src={`data:image/png;base64,${icons[a.id]}`} alt="" /> : a.name.charAt(0)}
-                </span>
-                <span className="st-app-name">{a.name}</span>
-                <span className="st-app-id">{a.id}</span>
-              </label>
-            ))}
-            {shownApps.length === 0 && <div className="hm-menu-empty">没有匹配的应用</div>}
-          </div>
-        </div>
-      </section>
-
-      <section className="card st-card">
+      <section className="card st-card" id="st-sec-permission">
         <div className="st-card-head">权限</div>
         <div className="st-row">
           <div className="st-row-main">
@@ -622,12 +651,31 @@ export default function Settings({
             </div>
           </div>
           {!perm && (
-            <button className="btn" onClick={() => invoke("open_screen_permission").catch(() => {})}>
+            <Button onClick={() => invoke("open_screen_permission").catch(() => {})}>
               前往授权
-            </button>
+            </Button>
           )}
         </div>
       </section>
+
+      <section className="card st-card" id="st-sec-misc">
+        <div className="st-card-head">其他</div>
+        <div className="st-row">
+          <div className="st-row-main">
+            <div className="st-row-title">重新查看引导</div>
+            <div className="st-row-desc">重新走一遍首次启动的权限与记录范围引导</div>
+          </div>
+          <Button
+            onClick={() => {
+              localStorage.removeItem("sm_onboarded");
+              location.reload();
+            }}
+          >
+            重新查看
+          </Button>
+        </div>
+      </section>
+      </div>
     </div>
   );
 }

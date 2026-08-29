@@ -254,6 +254,10 @@ pub struct CliRunArgs {
     /// 推理档位（low/medium/high/xhigh/max）；空 = 跟随 CLI 自身配置
     #[serde(default)]
     effort: String,
+    /// 本轮聊天附带的图片绝对路径（已落盘在 cli-sandbox 内）。
+    /// claude：有图时放开 Read 工具逐个读；codex：turn/start 的 localImage 输入项。
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 /// 结构化生成（动态归纳用）：让 CLI 用 Read 工具看本地截图，产出符合 schema 的 JSON。
@@ -313,7 +317,7 @@ fn unsupported_effort_fallback(err: &str) -> Option<String> {
 ///   `--include-partial-messages` 才有真 token 增量；stream-json 必须配 `--verbose`。
 /// - codex：`exec -` 强制整个 stdin 当 prompt（绕开 ARG_MAX）；`--sandbox read-only`
 ///   是 exec 默认值但显式写出；`--ephemeral` 不落 session 文件（隐私敏感应用必选）。
-fn build_args(kind: &str, model: &Option<String>, effort: &str, minimal: bool) -> Vec<String> {
+fn build_args(kind: &str, model: &Option<String>, effort: &str, minimal: bool, image_count: usize) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     let model = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
     if kind == "claude" {
@@ -321,12 +325,17 @@ fn build_args(kind: &str, model: &Option<String>, effort: &str, minimal: bool) -
         args.extend(["--output-format".into(), "stream-json".into(), "--verbose".into()]);
         if !minimal {
             args.push("--include-partial-messages".into());
-            // 纯问答：关掉全部内建工具，避免它去读写文件
-            args.extend(["--tools".into(), String::new()]);
+            if image_count == 0 {
+                // 纯问答：关掉全部内建工具，避免它去读写文件
+                args.extend(["--tools".into(), String::new()]);
+            } else {
+                // 带附件：只放开 Read。附件落在 cli-sandbox（即 cwd）里，无需 --add-dir
+                args.extend(["--tools".into(), "Read".into()]);
+            }
             args.push("--strict-mcp-config".into());
             args.extend(["--mcp-config".into(), r#"{"mcpServers":{}}"#.into()]);
-            // 保险丝：正常一轮就该结束
-            args.extend(["--max-turns".into(), "2".into()]);
+            // 保险丝：正常一轮就该结束；每张附件图多留一轮 Read
+            args.extend(["--max-turns".into(), (image_count as u32 + 2).to_string()]);
         }
         if let Some(m) = model {
             args.extend(["--model".into(), m.into()]);
@@ -461,7 +470,7 @@ impl LineParser {
 ///   （claude 退出前最多排水 30 秒，提前 kill 会截断尾部）。
 fn spawn_cli(args: &CliRunArgs, minimal: bool, path_env: Option<&str>) -> std::io::Result<Child> {
     let mut cmd = Command::new(&args.path);
-    cmd.args(build_args(&args.kind, &args.model, &args.effort, minimal))
+    cmd.args(build_args(&args.kind, &args.model, &args.effort, minimal, args.images.len()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -486,6 +495,44 @@ fn cli_sandbox_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// 聊天附件落盘：写进 cli-sandbox/attachments —— 它在 CLI 子进程的 cwd 之内，
+/// claude 的 Read 无需 --add-dir 就能读到。返回绝对路径。
+#[tauri::command]
+pub fn save_chat_attachment(base64_data: String, media_type: String) -> Result<String, String> {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let raw = base64_data
+        .split_once(',')
+        .map(|(_, data)| data)
+        .unwrap_or(base64_data.as_str());
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|e| format!("附件图片数据无效：{e}"))?;
+    if bytes.is_empty() || bytes.len() > 40 * 1024 * 1024 {
+        return Err("附件图片为空或超过 40 MB".into());
+    }
+    let ext = match media_type.to_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        _ => "png",
+    };
+    let dir = cli_sandbox_dir()?.join("attachments");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // 同一条消息多张图会并发落盘；毫秒时间戳会撞名，加单调序号区分
+    let now = chrono::Local::now().timestamp_micros();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("chat_{now}_{}_{}.{}", std::process::id(), sequence, ext));
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// stderr 里疑似"不认识的参数"——用于决定是否用最小参数集重试一次。
 fn looks_like_bad_flag(err: &str) -> bool {
     let e = err.to_lowercase();
@@ -494,12 +541,189 @@ fn looks_like_bad_flag(err: &str) -> bool {
         .any(|k| e.contains(k))
 }
 
+/// codex 对话走 app-server：唯一能拿到 token 级增量的路径（见 cli_run 里的说明）。
+/// 取消复用 CliChildren，与 `exec` 路径同一套 —— cli_cancel 会 killpg 整个进程组。
+fn run_codex_chat(
+    args: CliRunArgs,
+    on_event: Channel<CliEvent>,
+    state: tauri::State<'_, CliChildren>,
+) -> Result<(), String> {
+    let effort = if args.effort.trim().is_empty() { "medium".to_string() } else { args.effort.clone() };
+    let mut cmd = Command::new(&args.path);
+    cmd.args([
+        "app-server",
+        "--stdio",
+        // 对话不需要这些扩展；关掉可以省下每轮都要发给模型的工具说明，也避免等 MCP 启动。
+        "--disable", "plugins",
+        "--disable", "apps",
+        "--disable", "browser_use",
+        "--disable", "computer_use",
+        "--disable", "hooks",
+        "--disable", "multi_agent",
+    ])
+    .args(["-c", &format!("model_reasoning_effort=\"{effort}\"")])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if let Some(p) = login_shell_path() {
+        cmd.env("PATH", p);
+    }
+    let cwd = cli_sandbox_dir()?;
+    cmd.current_dir(&cwd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("启动 Codex app-server 失败: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("无法写入 Codex app-server")?;
+    let stdout = child.stdout.take().ok_or("无法读取 Codex app-server")?;
+    let stderr_rx = drain_stderr_async(child.stderr.take());
+    if let Ok(mut map) = state.0.lock() {
+        map.insert(args.request_id.clone(), child);
+    }
+
+    write_json_line(
+        &mut stdin,
+        &serde_json::json!({
+            "method": "initialize",
+            "id": 1,
+            "params": {
+                "clientInfo": { "name": "screenmemo", "title": "ScreenMemo", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true, "requestAttestation": false }
+            }
+        }),
+    )?;
+
+    std::thread::spawn(move || {
+        let model = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
+        let mut saw_delta = false;
+        let mut fallback = String::new();
+        let mut failed: Option<String> = None;
+
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+
+            if v.get("id").is_some() {
+                if let Some(err) = rpc_error(&v) {
+                    failed = Some(err);
+                    break;
+                }
+                match v["id"].as_i64() {
+                    Some(1) => {
+                        let _ = write_json_line(&mut stdin, &serde_json::json!({ "method": "initialized" }));
+                        let _ = write_json_line(
+                            &mut stdin,
+                            &serde_json::json!({
+                                "method": "thread/start",
+                                "id": 2,
+                                "params": {
+                                    "model": model,
+                                    "cwd": cwd.to_string_lossy(),
+                                    "approvalPolicy": "never",
+                                    "sandbox": "read-only",
+                                    "ephemeral": true
+                                }
+                            }),
+                        );
+                    }
+                    Some(2) => {
+                        let thread_id = v["result"]["thread"]["id"].as_str().unwrap_or_default().to_string();
+                        let _ = on_event.send(CliEvent::Progress { text: "正在连接模型".into() });
+                        // 聊天附件：写法同 run_codex_app_server_once 的 localImage 输入项
+                        let mut input = vec![serde_json::json!({ "type": "text", "text": args.prompt })];
+                        input.extend(
+                            args.images
+                                .iter()
+                                .map(|p| serde_json::json!({ "type": "localImage", "path": p })),
+                        );
+                        let _ = write_json_line(
+                            &mut stdin,
+                            &serde_json::json!({
+                                "method": "turn/start",
+                                "id": 3,
+                                "params": {
+                                    "threadId": thread_id,
+                                    "input": input,
+                                    "summary": "none"
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            match v.get("method").and_then(|m| m.as_str()).unwrap_or("") {
+                "item/agentMessage/delta" => {
+                    if let Some(delta) = v["params"]["delta"].as_str() {
+                        saw_delta = true;
+                        let _ = on_event.send(CliEvent::Delta { text: delta.to_string() });
+                    }
+                }
+                // 没拿到增量时（旧版本 / 被服务端合并）用完整答案兜底，避免整条空白
+                "item/completed" => {
+                    let item = &v["params"]["item"];
+                    if item["type"] == "agentMessage" {
+                        if let Some(text) = item["text"].as_str() {
+                            fallback = text.to_string();
+                        }
+                    }
+                }
+                "error" => {
+                    if !v["params"]["willRetry"].as_bool().unwrap_or(false) {
+                        failed = Some(
+                            v["params"]["error"]["message"].as_str().unwrap_or("Codex 生成失败").to_string(),
+                        );
+                        break;
+                    }
+                }
+                "turn/failed" => {
+                    failed = Some(v["params"]["error"]["message"].as_str().unwrap_or("Codex 生成失败").to_string());
+                    break;
+                }
+                "turn/completed" => break,
+                _ => {}
+            }
+        }
+
+        let had_fallback = !fallback.is_empty();
+        if failed.is_none() && !saw_delta && had_fallback {
+            let _ = on_event.send(CliEvent::Delta { text: fallback });
+        }
+        if let Some(msg) = failed {
+            let _ = on_event.send(CliEvent::Error { message: msg });
+            return;
+        }
+        if !saw_delta && !had_fallback {
+            let err = stderr_rx.recv().unwrap_or_default();
+            let msg = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Codex 没有返回内容").to_string();
+            let _ = on_event.send(CliEvent::Error { message: msg });
+            return;
+        }
+        let _ = on_event.send(CliEvent::Done { ok: true });
+    });
+
+    Ok(())
+}
+
 #[tauri::command]
 pub fn cli_run(
     args: CliRunArgs,
     on_event: Channel<CliEvent>,
     state: tauri::State<'_, CliChildren>,
 ) -> Result<(), String> {
+    // codex 走 app-server 而不是 `exec --json`：实测 codex-cli 0.147.0 的
+    // `exec --json` 只发 thread.started / turn.started / item.completed / turn.completed，
+    // **一条 item.updated 都没有** —— 整段答案在单个 item.completed 里一次到达，
+    // 界面上就是"想了半天然后唰地全出来"。同一个二进制走 app-server 则会发
+    // item/agentMessage/delta（实测一句话切成 22 条增量，逐字到达）。
+    // claude 那边 `--include-partial-messages` 本来就有真增量，保持原路径。
+    if args.kind == "codex" {
+        return run_codex_chat(args, on_event, state);
+    }
     let path_env = login_shell_path();
     let mut child = spawn_cli(&args, false, path_env.as_deref())
         .map_err(|e| format!("启动 CLI 失败: {e}"))?;
@@ -1243,6 +1467,7 @@ mod tests {
             model: None,
             request_id: "t1".into(),
             effort: String::new(),
+            images: Vec::new(),
         };
         let mut child = spawn_cli(&args, false, None).expect("spawn 模拟 CLI");
         write_stdin(&mut child, &args.prompt);
@@ -1370,23 +1595,32 @@ mod tests {
 
     #[test]
     fn builds_text_only_args() {
-        let claude = build_args("claude", &Some("sonnet".into()), "high", false);
+        let claude = build_args("claude", &Some("sonnet".into()), "high", false, 0);
         assert!(claude.contains(&"-p".to_string()));
         assert!(claude.contains(&"stream-json".to_string()));
         assert!(claude.contains(&"--verbose".to_string()));
         assert!(claude.contains(&"--tools".to_string())); // 禁用全部内建工具
+        assert!(claude.contains(&String::new())); // --tools 的值是空串
         assert!(claude.contains(&"sonnet".to_string()));
         assert!(claude.contains(&"--effort".to_string()) && claude.contains(&"high".to_string()));
         // 回退集不带隔离旗标，但保留基本输出格式
-        let minimal = build_args("claude", &None, "", true);
+        let minimal = build_args("claude", &None, "", true, 0);
         assert!(minimal.contains(&"stream-json".to_string()));
         assert!(!minimal.contains(&"--tools".to_string()));
 
-        let codex = build_args("codex", &None, "", false);
+        let codex = build_args("codex", &None, "", false, 0);
         assert_eq!(codex[0], "exec");
         assert!(codex.contains(&"read-only".to_string()));
         assert!(codex.contains(&"--ephemeral".to_string()));
         assert_eq!(codex.last().unwrap(), "-"); // 整个 stdin 当 prompt
+    }
+
+    #[test]
+    fn chat_attachments_unlock_read_tool() {
+        let with_images = build_args("claude", &None, "", false, 3);
+        assert!(with_images.contains(&"Read".to_string())); // 附图时只放开 Read
+        assert!(!with_images.contains(&String::new()));
+        assert!(with_images.contains(&"5".to_string())); // max-turns = 图数 + 2
     }
 
     #[test]
