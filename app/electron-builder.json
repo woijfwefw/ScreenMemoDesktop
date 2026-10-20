@@ -1,0 +1,56 @@
+{
+  "appId": "com.fqyw.screenmemo.desktop",
+  "productName": "ScreenMemoDesktop",
+  "directories": {
+    "output": "release",
+    "buildResources": "build"
+  },
+  "files": [
+    "dist/**/*",
+    "dist-desktop/**/*",
+    "package.json",
+    "!node_modules/**/*",
+    "!**/*.map"
+  ],
+  "extraResources": [
+    {
+      "from": "runtime-stage/engine",
+      "to": "engine"
+    },
+    {
+      "from": "runtime-stage/engine/node_modules",
+      "to": "engine/node_modules"
+    }
+  ],
+  "asar": true,
+  "npmRebuild": false,
+  "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
+  "win": {
+    "target": "nsis",
+    "icon": "build/icon.ico",
+    "extraResources": [
+      {
+        "from": "native/bin",
+        "to": "native",
+        "filter": ["screenmemo-native.exe"]
+      }
+    ]
+  },
+  "mac": {
+    "target": "dmg",
+    "icon": "build/icon.icns",
+    "category": "public.app-category.productivity",
+    "minimumSystemVersion": "13.0",
+    "binaries": [
+      "Contents/Resources/engine/node",
+      "Contents/Resources/native/screenmemo-native"
+    ],
+    "extraResources": [
+      {
+        "from": "native/bin",
+        "to": "native",
+        "filter": ["screenmemo-native"]
+      }
+    ]
+  }
+}

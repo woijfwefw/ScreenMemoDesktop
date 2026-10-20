@@ -20,7 +20,9 @@ export const resolveTheme = (pref: ThemePref): "light" | "dark" =>
   pref === "auto" ? (mql()?.matches ? "dark" : "light") : pref;
 
 const write = (pref: ThemePref) => {
-  document.documentElement.dataset.theme = resolveTheme(pref);
+  const theme = resolveTheme(pref);
+  document.documentElement.dataset.theme = theme;
+  window.screenmemo?.setTheme?.(theme);
 };
 
 export function applyTheme(pref: ThemePref) {

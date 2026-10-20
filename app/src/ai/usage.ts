@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import type { ProviderEntry } from "./provider";
 
 /** 各家协议归一化后的单次模型调用用量。 */

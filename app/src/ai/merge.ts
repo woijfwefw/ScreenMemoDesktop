@@ -10,7 +10,7 @@
  * 2. **判定过程要留痕**。无论合并与否都写 merge_decision_*，否则用户问
  *    「为什么这两条没合并」时没有任何答案。
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import { streamObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";

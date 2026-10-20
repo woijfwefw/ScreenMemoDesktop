@@ -6,7 +6,7 @@
  * 2. 模型用 #序号 引用图片，落库前归一化回真实帧 id；
  * 3. overall_summary 固定「## 关键操作 / ## 主要活动 / ## 重点内容」三小节。
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import { generateText, streamObject } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";

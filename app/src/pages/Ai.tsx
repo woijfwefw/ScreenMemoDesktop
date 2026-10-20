@@ -5,10 +5,10 @@
  * 「对话」「动态归纳」「图片生成」三个用途各自绑定提供商与模型。
  * 对话经 Vercel AI SDK 的 DirectChatTransport 纯前端跑工具循环。
  */
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type FC } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FC } from "react";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Button } from "../ui/Button";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "../platform";
 import { useChat } from "@ai-sdk/react";
 import { DirectChatTransport } from "ai";
 import ReactMarkdown from "react-markdown";
@@ -60,7 +60,7 @@ import { Thread, type ThreadComponents } from "@/components/assistant-ui/element
 import { UserMessageAttachments } from "@/components/assistant-ui/elements/attachment.aui";
 import { File as AuiFile } from "@/components/assistant-ui/elements/file";
 import { Image as AuiImage } from "@/components/assistant-ui/elements/image";
-import { ThreadList } from "@/components/assistant-ui/elements/thread-list.aui";
+import { ThreadListItems, ThreadListNew, ThreadListRoot, ThreadListSearch } from "@/components/assistant-ui/elements/thread-list.aui";
 import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
 import { ContextBreakdown } from "@/components/assistant-ui/elements/context-breakdown";
 import {
@@ -94,6 +94,9 @@ const saveSettings = (s: AiSettings) => invoke("save_ai_settings", { settings: s
 
 type Conversation = { id: number; title: string; model: string | null; updatedAt: number; messageCount: number };
 type StoredMessage = { id: number; role: string; content: string; partsJson: string | null; createdAt: number };
+type MessagePage = { messages: StoredMessage[]; hasMore: boolean; nextBeforeId: number | null };
+type ConversationCursor = { updatedAt: number; id: number };
+type ConversationPage = { items: Conversation[]; hasMore: boolean; nextCursor: ConversationCursor | null };
 type ChatMessageMeta = {
   providerId?: string;
   providerName?: string;
@@ -106,18 +109,20 @@ type ChatMessageMeta = {
 };
 
 /** 落库：正文用于重放，工具活动等结构化片段原样存 parts_json */
-function toStored(m: any): Omit<StoredMessage, "id"> {
+function toStored(m: any, stored?: StoredMessage): StoredMessage {
   const text = (m.parts ?? [])
     .filter((p: any) => p.type === "text")
     .map((p: any) => p.text)
     .join("");
   const others = (m.parts ?? []).filter((p: any) => p.type !== "text");
   if (m.metadata) others.push({ type: "data-sm-message-meta", data: m.metadata });
+  if (String(m.id).startsWith("sum_")) others.push({ type: "data-sm-context-id", data: m.id });
   return {
+    id: stored?.id ?? Number(String(m.id).match(/^db_(\d+)$/)?.[1] ?? 0),
     role: m.role,
     content: text,
     partsJson: others.length > 0 ? JSON.stringify(others) : null,
-    createdAt: 0,
+    createdAt: stored?.createdAt ?? Date.now(),
   };
 }
 
@@ -130,14 +135,21 @@ function toUiMessage(r: StoredMessage): any {
     extra = [];
   }
   const metaPart = extra.find((p: any) => p?.type === "data-sm-message-meta");
-  extra = extra.filter((p: any) => p?.type !== "data-sm-message-meta");
+  const contextId = extra.find((p: any) => p?.type === "data-sm-context-id");
+  extra = extra.filter((p: any) => p?.type !== "data-sm-message-meta" && p?.type !== "data-sm-context-id");
   return {
-    id: `db_${r.id}`,
+    id: typeof contextId?.data === "string" ? contextId.data : `db_${r.id}`,
     role: r.role,
     parts: [...(r.content ? [{ type: "text", text: r.content }] : []), ...extra],
     ...(metaPart?.data ? { metadata: metaPart.data } : {}),
   };
 }
+
+const messageFingerprint = (message: StoredMessage) =>
+  JSON.stringify([message.role, message.content, message.partsJson]);
+
+const databaseMessageId = (message: any, records: Map<string, StoredMessage>) =>
+  records.get(String(message.id))?.id ?? Number(String(message.id).match(/^db_(\d+)$/)?.[1] ?? 0);
 
 /* ---------------- 模型选择（按提供商拉取列表，可手动输入） ---------------- */
 
@@ -1786,24 +1798,35 @@ function ChatView({
       }).catch(() => {});
     },
   });
-  const { messages, status, error, clearError, setMessages } = chat;
-  // 编辑重发要读“此刻”的消息数组；smBits 是 memo 的，走 ref 防闭包吃旧值
+  const { messages, status, error, clearError } = chat;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const resendEdited = useCallback(
-    (uiMessageId: string, text: string) => {
-      const current = messagesRef.current as any[];
-      const index = current.findIndex((m) => String(m.id) === uiMessageId);
-      if (index < 0) return;
-      setMessages(current.slice(0, index) as any);
-      void chat.sendMessage({ text });
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- chat 实例方法引用稳定
-    [setMessages],
-  );
+  const setMessages = useCallback((next: any[] | ((current: any[]) => any[])) => {
+    const value = typeof next === "function" ? next(messagesRef.current) : next;
+    messagesRef.current = value;
+    chat.setMessages(value);
+  }, [chat.setMessages]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [convId, setConvId] = useState<number | null>(null);
+  const convIdRef = useRef<number | null>(null);
   const [convs, setConvs] = useState<Conversation[]>([]);
+  const [conversationSearch, setConversationSearch] = useState("");
+  const [loadingConvs, setLoadingConvs] = useState(false);
+  const conversationCursor = useRef<ConversationCursor | null>(null);
+  const conversationsRequest = useRef(0);
+  const loadingConvsRef = useRef(false);
+  const [historyMessages, setHistoryMessages] = useState<any[]>([]);
+  const [loadingConversation, setLoadingConversation] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const historyCursor = useRef<number | null>(null);
+  const loadingHistoryRef = useRef(false);
+  const conversationSession = useRef(0);
+  const storedMessages = useRef(new Map<string, StoredMessage>());
+  const persistedContext = useRef("");
+  const queuedContext = useRef("");
+  const persistence = useRef(Promise.resolve());
+  const scrollAnchor = useRef<{ node: HTMLElement; height: number; top: number } | null>(null);
+  const uiHistoryPrefix = useRef<number | null>(null);
   const [showContext, setShowContext] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [generatedPreview, setGeneratedPreview] = useState<string | null>(null);
@@ -1821,53 +1844,138 @@ function ChatView({
     return () => window.removeEventListener("keydown", onKey);
   }, [generatedPreview, showLogs]);
 
-  const reloadConvs = useCallback(
-    () => invoke<Conversation[]>("list_conversations").then(setConvs).catch(() => {}),
-    [],
-  );
+  const reloadConvs = useCallback(async (query = conversationSearch) => {
+    const request = ++conversationsRequest.current;
+    loadingConvsRef.current = true;
+    setLoadingConvs(true);
+    try {
+      const page = await invoke<ConversationPage>("list_conversations", { query });
+      if (request !== conversationsRequest.current) return page;
+      conversationCursor.current = page.nextCursor;
+      setConvs((current) => {
+        const active = current.find((item) => item.id === convIdRef.current);
+        return active && !page.items.some((item) => item.id === active.id) ? [...page.items, active] : page.items;
+      });
+      return page;
+    } catch {
+      return null;
+    } finally {
+      if (request === conversationsRequest.current) {
+        loadingConvsRef.current = false;
+        setLoadingConvs(false);
+      }
+    }
+  }, [conversationSearch]);
+
+  const loadMoreConvs = useCallback(async () => {
+    const cursor = conversationCursor.current;
+    if (!cursor || loadingConvsRef.current) return;
+    const request = conversationsRequest.current;
+    loadingConvsRef.current = true;
+    setLoadingConvs(true);
+    try {
+      const page = await invoke<ConversationPage>("list_conversations", {
+        query: conversationSearch,
+        beforeUpdatedAt: cursor.updatedAt,
+        beforeId: cursor.id,
+      });
+      if (request !== conversationsRequest.current) return;
+      conversationCursor.current = page.nextCursor;
+      setConvs((current) => {
+        const ids = new Set(current.map((item) => item.id));
+        return [...current, ...page.items.filter((item) => !ids.has(item.id))];
+      });
+    } catch {
+      // 保留当前列表，下一次滚动继续请求。
+    } finally {
+      if (request === conversationsRequest.current) {
+        loadingConvsRef.current = false;
+        setLoadingConvs(false);
+      }
+    }
+  }, [conversationSearch]);
 
   // 启动时恢复最近一次会话（对齐安卓的 chat_active_cid 语义）
   useEffect(() => {
     if (restoredRef.current) return;
     restoredRef.current = true;
     (async () => {
-      const list = await invoke<Conversation[]>("list_conversations").catch(() => [] as Conversation[]);
-      setConvs(list);
+      const page = await reloadConvs();
+      const list = page?.items ?? [];
       const lastId = Number(localStorage.getItem("sm_chat_cid") || 0);
-      const target = list.find((c) => c.id === lastId) ?? list[0];
-      if (!target) return;
-      setConvId(target.id);
-      const rows = await invoke<StoredMessage[]>("load_messages", { conversationId: target.id }).catch(
-        () => [] as StoredMessage[],
-      );
-      if (rows.length > 0) {
-        const ui = rows.map(toUiMessage);
-        setMessages(ui);
-        // 切页面回来走的是这条恢复路径，同样要给 [frame: id] 引用补水
-        void hydrateCitedFrames(ui);
+      let target = list.find((c) => c.id === lastId);
+      if (!target && lastId > 0) {
+        const saved = await invoke<ConversationPage>("list_conversations", { conversationId: lastId }).catch(() => null);
+        target = saved?.items[0];
+        if (target) setConvs((current) => current.some((item) => item.id === target!.id) ? current : [...current, target!]);
       }
+      target ??= list[0];
+      if (!target) return;
+      await openConversation(target.id);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在挂载时恢复一次
   }, [setMessages]);
 
-  // 消息变化后落库（流式结束时才写，避免半截状态；整会话覆盖写）
-  useEffect(() => {
-    if (busy || messages.length === 0) return;
-    (async () => {
-      let id = convId;
+  const persistMessages = useCallback((snapshot = messagesRef.current as any[]) => {
+    if (snapshot.length === 0) return persistence.current;
+    const records = storedMessages.current;
+    const fingerprint = JSON.stringify(snapshot.map((message) => [message.id, messageFingerprint(toStored(message, records.get(String(message.id))))]));
+    if (fingerprint === persistedContext.current || fingerprint === queuedContext.current) return persistence.current;
+    queuedContext.current = fingerprint;
+    const session = conversationSession.current;
+    persistence.current = persistence.current.catch(() => {}).then(async () => {
+      if (session !== conversationSession.current) return;
+      let id = convIdRef.current;
       if (id == null) {
-        id = await invoke<number>("create_conversation", { title: null, model: chatCtx?.model ?? null }).catch(
-          () => null,
-        );
-        if (id == null) return;
+        id = await invoke<number>("create_conversation", { title: null, model: chatCtx?.model ?? null });
+        if (session !== conversationSession.current) return;
+        convIdRef.current = id;
         setConvId(id);
         localStorage.setItem("sm_chat_cid", String(id));
       }
-      await invoke("save_messages", { conversationId: id, messages: messages.map(toStored) }).catch(() => {});
+      const pending = snapshot.filter((message) => {
+        if (String(message.id).startsWith("sum_")) return false;
+        const stored = records.get(String(message.id));
+        return !stored || messageFingerprint(stored) !== messageFingerprint(toStored(message, stored));
+      });
+      if (pending.length > 0) {
+        const saved = await invoke<StoredMessage[]>("save_messages", {
+          conversationId: id,
+          messages: pending.map((message) => toStored(message, records.get(String(message.id)))),
+        });
+        saved.forEach((row, index) => records.set(String(pending[index].id), row));
+        if (session !== conversationSession.current) return;
+        setHistoryMessages((current) => {
+          const updates = new Map(saved.map((row) => [row.id, toUiMessage(row)]));
+          const next = current.map((message) => {
+            const rowId = records.get(String(message.id))?.id ?? Number(String(message.id).slice(3));
+            const updated = updates.get(rowId);
+            updates.delete(rowId);
+            return updated ?? message;
+          });
+          return [...next, ...updates.values()];
+        });
+      }
+      const context = snapshot.map((message) => toStored(message, records.get(String(message.id))));
+      context.forEach((row, index) => records.set(String(snapshot[index].id), row));
+      await invoke("save_conversation_context", { conversationId: id, messages: context });
+      if (session !== conversationSession.current) return;
+      persistedContext.current = fingerprint;
       void reloadConvs();
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, messages.length]);
+    }).catch((reason) => {
+      if (session === conversationSession.current) {
+        queuedContext.current = "";
+        setAttachmentError(String(reason));
+      }
+      throw reason;
+    });
+    return persistence.current;
+  }, [chatCtx?.model, reloadConvs]);
+
+  // 流式结束后增量保存历史，并单独保存模型上下文。
+  useEffect(() => {
+    if (!busy && !loadingConversation) void persistMessages(messages).catch(() => {});
+  }, [busy, messages, loadingConversation, persistMessages]);
 
   // 工具调用独立留痕；放在 effect 中，避免 React 重渲染时产生副作用或重复记录。
   useEffect(() => {
@@ -1906,15 +2014,17 @@ function ChatView({
 
   const compactNow = async () => {
     if (busy || compacting || messages.length < 4) return;
+    const session = conversationSession.current;
+    const id = convIdRef.current;
     setCompacting(true);
     try {
-      const previous = convId != null
-        ? await invoke<string | null>("load_conversation_summary", { conversationId: convId }).catch(() => null)
+      const previous = id != null
+        ? await invoke<string | null>("load_conversation_summary", { conversationId: id }).catch(() => null)
         : null;
-      const result = await compactMessages(settings, messages, convId, appName, previous);
-      if (result) setMessages(result.messages as any);
+      const result = await compactMessages(settings, messages, id, appName, previous);
+      if (result && session === conversationSession.current && id === convIdRef.current) setMessages(result.messages as any);
     } finally {
-      setCompacting(false);
+      if (session === conversationSession.current) setCompacting(false);
     }
   };
 
@@ -1938,6 +2048,19 @@ function ChatView({
 
   // 会话增删改查原本内联在顶栏那个下拉菜单里；换成左侧 AISidebar 后要具名复用。
   const resetConversation = useCallback(() => {
+    conversationSession.current += 1;
+    convIdRef.current = null;
+    storedMessages.current = new Map();
+    persistedContext.current = "";
+    queuedContext.current = "";
+    historyCursor.current = null;
+    loadingHistoryRef.current = false;
+    scrollAnchor.current = null;
+    uiHistoryPrefix.current = null;
+    setHistoryMessages([]);
+    setLoadingHistory(false);
+    setLoadingConversation(false);
+    setCompacting(false);
     setConvId(null);
     setMessages([]);
     loggedTools.current.clear();
@@ -1973,19 +2096,134 @@ function ChatView({
 
   const openConversation = useCallback(
     async (id: number) => {
+      await persistence.current;
+      const session = ++conversationSession.current;
+      convIdRef.current = id;
       setConvId(id);
+      setLoadingConversation(true);
+      setCompacting(false);
+      setMessages([]);
+      setHistoryMessages([]);
+      historyCursor.current = null;
+      loadingHistoryRef.current = false;
+      setLoadingHistory(false);
+      storedMessages.current = new Map();
+      persistedContext.current = "";
+      queuedContext.current = "";
+      uiHistoryPrefix.current = null;
       loggedTools.current.clear();
       framesRef.current.clear();
       localStorage.setItem("sm_chat_cid", String(id));
-      const rows = await invoke<StoredMessage[]>("load_messages", { conversationId: id }).catch(
-        () => [] as StoredMessage[],
-      );
-      const ui = rows.map(toUiMessage);
-      setMessages(ui);
-      void hydrateCitedFrames(ui);
+      try {
+        const [page, context] = await Promise.all([
+          invoke<MessagePage>("load_messages", { conversationId: id }),
+          invoke<StoredMessage[]>("load_conversation_context", { conversationId: id }),
+        ]);
+        if (session !== conversationSession.current) return;
+        for (const row of [...context, ...page.messages]) storedMessages.current.set(String(toUiMessage(row).id), row);
+        const modelMessages = context.map(toUiMessage);
+        persistedContext.current = JSON.stringify(modelMessages.map((message) => [message.id, messageFingerprint(toStored(message, storedMessages.current.get(String(message.id))))]));
+        queuedContext.current = persistedContext.current;
+        historyCursor.current = page.nextBeforeId;
+        const visible = page.messages.map(toUiMessage);
+        setHistoryMessages(visible);
+        setMessages(modelMessages);
+        void hydrateCitedFrames(visible);
+      } catch (reason) {
+        if (session === conversationSession.current) setAttachmentError(String(reason));
+      } finally {
+        if (session === conversationSession.current) setLoadingConversation(false);
+      }
     },
     [setMessages, hydrateCitedFrames],
   );
+
+  const loadOlderMessages = useCallback(async (viewport: HTMLElement) => {
+    const beforeId = historyCursor.current;
+    const id = convIdRef.current;
+    if (id == null || beforeId == null || loadingHistoryRef.current) return;
+    const session = conversationSession.current;
+    loadingHistoryRef.current = true;
+    setLoadingHistory(true);
+    try {
+      const page = await invoke<MessagePage>("load_messages", { conversationId: id, beforeId });
+      if (session !== conversationSession.current) return;
+      for (const row of page.messages) storedMessages.current.set(String(toUiMessage(row).id), row);
+      historyCursor.current = page.nextBeforeId;
+      scrollAnchor.current = { node: viewport, height: viewport.scrollHeight, top: viewport.scrollTop };
+      const older = page.messages.map(toUiMessage);
+      setHistoryMessages((current) => {
+        const ids = new Set(current.map((message) => databaseMessageId(message, storedMessages.current)));
+        return [...older.filter((message) => !ids.has(databaseMessageId(message, storedMessages.current))), ...current];
+      });
+      void hydrateCitedFrames(older);
+    } catch (reason) {
+      if (session === conversationSession.current) setAttachmentError(String(reason));
+    } finally {
+      if (session === conversationSession.current) {
+        loadingHistoryRef.current = false;
+        setLoadingHistory(false);
+      }
+    }
+  }, [hydrateCitedFrames]);
+
+  useLayoutEffect(() => {
+    const anchor = scrollAnchor.current;
+    if (!anchor) return;
+    anchor.node.scrollTop = anchor.top + anchor.node.scrollHeight - anchor.height;
+    scrollAnchor.current = null;
+  }, [historyMessages]);
+
+  const truncateHistory = useCallback(async (afterId: number) => {
+    await persistence.current;
+    const id = convIdRef.current;
+    if (id == null) return;
+    const session = conversationSession.current;
+    await invoke("truncate_conversation_messages", { conversationId: id, afterId });
+    if (session !== conversationSession.current) return;
+    const records = storedMessages.current;
+    for (const [key, row] of records) if (row.id > afterId) records.delete(key);
+    setHistoryMessages((current) => current.filter((message) => databaseMessageId(message, records) <= afterId));
+    persistedContext.current = "";
+    queuedContext.current = "";
+  }, []);
+
+  const loadModelPrefix = useCallback(async (id: number, before: number, session: number) => {
+    let beforeId: number | null = before;
+    let prefix: any[] = [];
+    while (beforeId != null) {
+      const page: MessagePage = await invoke("load_messages", { conversationId: id, beforeId });
+      if (session !== conversationSession.current) return null;
+      for (const row of page.messages) storedMessages.current.set(String(toUiMessage(row).id), row);
+      prefix = [...page.messages.map(toUiMessage), ...prefix];
+      beforeId = page.nextBeforeId;
+    }
+    return prefix;
+  }, []);
+
+  const resendEdited = useCallback(async (uiMessageId: string, text: string) => {
+    try {
+      await persistence.current;
+      const session = conversationSession.current;
+      const current = messagesRef.current as any[];
+      const index = current.findIndex((message) => String(message.id) === uiMessageId);
+      const edited = current[index] ?? historyMessages.find((message) => String(message.id) === uiMessageId);
+      if (!edited) return;
+      const editedId = databaseMessageId(edited, storedMessages.current);
+      let prefix = index >= 0 ? current.slice(0, index) : [];
+      if (index < 0 && convIdRef.current != null && editedId > 0) {
+        const older = await loadModelPrefix(convIdRef.current, editedId, session);
+        if (!older) return;
+        prefix = older;
+      }
+      if (editedId > 0) await truncateHistory(editedId - 1);
+      if (session !== conversationSession.current) return;
+      setMessages(prefix);
+      await chat.sendMessage({ text });
+    } catch (reason) {
+      setAttachmentError(String(reason));
+    }
+  }, [historyMessages, setMessages, chat.sendMessage, truncateHistory, loadModelPrefix]);
 
   const renameConversation = useCallback(
     async (id: number, title: string) => {
@@ -1999,6 +2237,7 @@ function ChatView({
     async (id: number) => {
       await invoke("delete_conversation", { conversationId: id }).catch(() => {});
       if (id === convId) resetConversation();
+      setConvs((current) => current.filter((conversation) => conversation.id !== id));
       void reloadConvs();
     },
     [convId, reloadConvs, resetConversation],
@@ -2014,20 +2253,82 @@ function ChatView({
       onSwitchToNewThread: async () => {
         // 运行中切走要先掐流，threadList 适配器不会替我们做
         await chat.stop().catch(() => {});
+        await persistMessages();
         resetConversation();
       },
       onSwitchToThread: async (id) => {
         await chat.stop().catch(() => {});
+        await persistMessages();
         await openConversation(Number(id));
       },
       onRename: (id, title) => void renameConversation(Number(id), title),
       onDelete: (id) => void deleteConversation(Number(id)),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- chat 实例方法引用稳定
-    [convId, convs, resetConversation, openConversation, renameConversation, deleteConversation],
+    [convId, convs, resetConversation, openConversation, renameConversation, deleteConversation, persistMessages],
   );
 
-  const runtime = useAISDKRuntime(chat as any, {
+  const visibleMessages = useMemo(() => {
+    const records = storedMessages.current;
+    const live = new Map<number, any>();
+    for (const message of messages as any[]) {
+      const id = databaseMessageId(message, records);
+      if (id > 0) live.set(id, message);
+    }
+    const visibleIds = new Set(historyMessages.map((message) => databaseMessageId(message, records)));
+    let lastVisibleId = 0;
+    for (const id of visibleIds) lastVisibleId = Math.max(lastVisibleId, id);
+    return [
+      ...historyMessages.map((message) => live.get(databaseMessageId(message, records)) ?? message),
+      ...(messages as any[]).filter((message) => {
+        if (String(message.id).startsWith("sum_")) return false;
+        const id = databaseMessageId(message, records);
+        return id === 0 || (id > lastVisibleId && !visibleIds.has(id));
+      }),
+    ];
+  }, [messages, historyMessages]);
+
+  const setUiMessages = useCallback((next: any[] | ((current: any[]) => any[])) => {
+    if (typeof next === "function") {
+      setMessages(next);
+      return;
+    }
+    const current = messagesRef.current as any[];
+    const indices = new Map(current.map((message, index) => [String(message.id), index]));
+    const shared = next.findIndex((candidate) => indices.has(String(candidate.id)));
+    if (shared >= 0) {
+      const index = indices.get(String(next[shared].id))!;
+      uiHistoryPrefix.current = null;
+      setMessages([...current.slice(0, index), ...next.slice(shared)]);
+    } else {
+      uiHistoryPrefix.current = next[0] ? databaseMessageId(next[0], storedMessages.current) || null : null;
+      setMessages(next);
+    }
+  }, [setMessages]);
+
+  const runtime = useAISDKRuntime({
+    ...chat,
+    messages: visibleMessages,
+    setMessages: setUiMessages,
+    regenerate: async (options: Parameters<typeof chat.regenerate>[0]) => {
+      try {
+        await persistence.current;
+        const session = conversationSession.current;
+        const beforeId = uiHistoryPrefix.current;
+        uiHistoryPrefix.current = null;
+        if (beforeId != null && convIdRef.current != null) {
+          const prefix = await loadModelPrefix(convIdRef.current, beforeId, session);
+          if (!prefix) return;
+          setMessages([...prefix, ...messagesRef.current]);
+        }
+        const parent = [...messagesRef.current].reverse().find((message) => databaseMessageId(message, storedMessages.current) > 0);
+        await truncateHistory(parent ? databaseMessageId(parent, storedMessages.current) : 0);
+        if (session === conversationSession.current) return await chat.regenerate(options);
+      } catch (reason) {
+        setAttachmentError(String(reason));
+      }
+    },
+  } as any, {
     adapters: {
       attachments: smAttachmentAdapter,
       threadList: threadListAdapter,
@@ -2093,7 +2394,23 @@ function ChatView({
         <div className="ai-chat beui-scope">
           {/* 左侧会话栏：assistant-ui thread-list 元素（搜索/新建/重命名/删除内建） */}
           <aside className="ai-threads">
-            <ThreadList />
+            <ThreadListRoot
+              aria-busy={loadingConvs}
+              onScroll={(event) => {
+                const node = event.currentTarget;
+                if (node.scrollTop + node.clientHeight >= node.scrollHeight - 1) void loadMoreConvs();
+              }}
+            >
+              <ThreadListNew />
+              {(convs.length > 0 || conversationSearch !== "") && (
+                <ThreadListSearch value={conversationSearch} onValueChange={(value) => {
+                  setConversationSearch(value);
+                  void reloadConvs(value);
+                }} />
+              )}
+              <ThreadListItems searchQuery={conversationSearch} />
+              {loadingConvs && <div role="status" className="text-muted-foreground px-2.5 py-2 text-sm">正在加载…</div>}
+            </ThreadListRoot>
           </aside>
 
           <div className="ai-thread-col">
@@ -2123,8 +2440,19 @@ function ChatView({
               </div>
             )}
 
-            <div className="min-h-0 flex-1">
-              <Thread components={SM_THREAD_COMPONENTS} />
+            <div
+              className="min-h-0 flex-1"
+              aria-busy={loadingConversation || loadingHistory}
+              onScrollCapture={(event) => {
+                const node = event.target;
+                if (node instanceof HTMLElement && node.dataset.slot === "aui_thread-viewport" && node.scrollTop <= 0) {
+                  void loadOlderMessages(node);
+                }
+              }}
+            >
+              {loadingConversation
+                ? <div role="status" className="text-muted-foreground px-4 py-4 text-sm">正在载入对话…</div>
+                : <Thread components={SM_THREAD_COMPONENTS} />}
             </div>
           </div>
 
@@ -2137,7 +2465,7 @@ function ChatView({
             {generatedPreview && (
               <img
                 className="max-h-full max-w-full object-contain"
-                src={generatedPreview.startsWith("data:") || generatedPreview.startsWith("http") || generatedPreview.startsWith("asset:")
+                src={generatedPreview.startsWith("data:") || generatedPreview.startsWith("http") || generatedPreview.startsWith("screenmemo-media:")
                   ? generatedPreview
                   : convertFileSrc(generatedPreview)}
                 alt="AI 生成图片预览"

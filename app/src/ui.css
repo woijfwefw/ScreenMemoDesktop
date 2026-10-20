@@ -82,6 +82,17 @@
   overflow: hidden;
   position: relative;
 }
+.ob-titlebar {
+  position: absolute;
+  top: 0;
+  left: max(env(titlebar-area-x, 0px), var(--traffic-inset));
+  width: calc(env(titlebar-area-width, 100%) - max(0px, var(--traffic-inset) - env(titlebar-area-x, 0px)));
+  height: var(--titlebar-h);
+  z-index: 2;
+  user-select: none;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
 .ob-stage {
   width: 100%;
   max-width: 620px;
@@ -91,7 +102,7 @@
   flex-direction: column;
   justify-content: center;
   /* 胶片条已绝对定位，不让它的视觉预留把短窗口的导航推出视口。 */
-  padding: 24px 40px calc(clamp(140px, 18vh, 230px) + 150px);
+  padding: var(--titlebar-h) 40px calc(clamp(140px, 18vh, 230px) + 150px);
   position: relative;
   z-index: 1;
 }
@@ -487,7 +498,7 @@ body.ob-noselect, body.ob-noselect * {
 /* 选应用步：胶片条撤走，列表弹性吃满剩余高度。
    注意整条 flex 链都要 min-height:0，否则内容会把舞台撑出窗口、内部滚动失效 */
 .ob-stage.no-strip {
-  padding: 28px 40px 16px;
+  padding: var(--titlebar-h) 40px 16px;
   justify-content: flex-start;
   min-height: 0;
 }
@@ -642,7 +653,7 @@ body.ob-noselect, body.ob-noselect * {
 @media (max-height: 700px) {
   .ob-stage:not(.no-strip) {
     justify-content: flex-start;
-    padding-top: 22px;
+    padding-top: var(--titlebar-h);
     padding-bottom: 290px;
   }
   .ob-stage:not(.no-strip) .ob-center { width: 100%; }
@@ -662,14 +673,14 @@ body.ob-noselect, body.ob-noselect * {
 
 /* ---------------- 主界面 ---------------- */
 .shell { display: flex; flex-direction: column; height: 100vh; }
-/* 顶栏即 macOS 标题栏：静止时与内容区之间没有分隔线，滚动才浮出来。
-   左内缩给红绿灯让位（macOS 84px，其它平台 12px，见 --traffic-inset）。 */
+/* 顶栏与系统窗口控件同高，左右内容避开原生按钮占用区。 */
 .shell-header {
   position: relative;
   z-index: var(--z-header);
   display: flex; align-items: center; gap: var(--sp-3);
   height: var(--titlebar-h);
-  padding: 0 var(--sp-3) 0 var(--traffic-inset);
+  padding: 0 calc(var(--sp-3) + max(0px, 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw))) 0 var(--traffic-inset);
+  container: shell-header / inline-size;
   border-bottom: 1px solid transparent;
   background: var(--bg-window);
 }
@@ -684,7 +695,7 @@ body.ob-noselect, body.ob-noselect * {
 }
 :root[data-scrolled] .shell-header::after { opacity: 1; }
 /* 顶栏空白处可拖动窗口；搜索框与按钮自己不带这个属性，见 App.tsx */
-.shell-drag { flex: 1; align-self: stretch; min-width: var(--sp-2); }
+.shell-drag { flex: 1; align-self: stretch; min-width: var(--sp-2); -webkit-app-region: drag; app-region: drag; }
 .shell-logo { width: 20px; height: 20px; border-radius: var(--r-2); }
 .shell-brand {
   font-family: var(--font-display);
@@ -743,6 +754,7 @@ body.ob-noselect, body.ob-noselect * {
 }
 .hm-search input {
   flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
   font-size: var(--fs-4);
@@ -3005,17 +3017,23 @@ button, input, textarea, select { font: inherit; }
 
 @media (max-width: 1100px) {
   .shell-header { gap: var(--sp-2); }
-  .shell-header .hm-overview { display: none; }
-  .hm-search { width: clamp(160px, 22vw, 240px); margin-left: 0; }
   .dy-page { max-width: 100%; }
   .dy-day-info { max-width: 210px; }
 }
 
-@media (max-width: 900px) {
+@container shell-header (max-width: 1100px) {
+  .hm-overview { display: none; }
+  .hm-search { width: clamp(160px, 22cqw, 240px); margin-left: 0; }
+}
+
+@container shell-header (max-width: 900px) {
   .shell-brand { display: none; }
-  .shell-header .hm-rec { overflow: hidden; text-overflow: ellipsis; max-width: 165px; }
+  .hm-rec { overflow: hidden; text-overflow: ellipsis; max-width: 165px; }
   .hm-search { flex: 1 1 150px; width: auto; min-width: 132px; }
   .hm-search .kbd { display: none; }
+}
+
+@media (max-width: 900px) {
   .ap-list-head { flex-wrap: wrap; }
   .ap-list-head > span[style] { display: none; }
   .ap-list-head > .hm-sub { flex: 1 1 220px; }

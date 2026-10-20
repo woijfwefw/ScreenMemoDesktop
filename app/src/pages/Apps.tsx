@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "../ui/Button";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import type { FrameRow } from "../types";
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";

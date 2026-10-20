@@ -6,7 +6,7 @@
  * 所以这里**不产出 tool-call**——改为在发请求前自行检索本地记忆，把上下文
  * 拼进 prompt（context-stuffing）。检索证据仍按 [frame: id] 约定引用。
  */
-import { invoke, Channel } from "@tauri-apps/api/core";
+import { invoke, Channel } from "../platform";
 import type { LanguageModelV4, LanguageModelV4StreamPart, LanguageModelV4Usage } from "@ai-sdk/provider";
 import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";

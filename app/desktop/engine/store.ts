@@ -1,0 +1,98 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { dirname, join } from "node:path";
+import { openDatabase } from "../shared/db.js";
+import { nativeModule } from "../shared/runtime.js";
+import type { EffectiveEncode } from "./config.js";
+
+const sharp = nativeModule<typeof import("sharp").default>("sharp");
+
+export class Store {
+  readonly db: ReturnType<typeof openDatabase>;
+  readonly deviceId: string;
+
+  constructor(readonly directory: string) {
+    mkdirSync(join(directory, "screenshots"), { recursive: true });
+    this.db = openDatabase(join(directory, "screenmemo.db"));
+    const idFile = join(directory, "device_id");
+    try {
+      this.deviceId = readFileSync(idFile, "utf8").trim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.deviceId = randomUUID();
+      writeFileSync(idFile, this.deviceId);
+    }
+    const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+    this.db.prepare(`INSERT INTO devices (id, name, platform) VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name`).run(this.deviceId, hostname(), platform);
+  }
+
+  async saveFrame(image: Buffer, capturedAt: number, appId: string | null,
+    windowTitle: string | null, settings: EffectiveEncode): Promise<number | null> {
+    const { bytes, extension } = await encodeFrame(image, settings);
+    const contentHash = createHash("sha256").update(bytes).digest("hex");
+    if (this.db.prepare("SELECT 1 FROM screenshots WHERE content_hash = ?").get(contentHash)) return null;
+
+    const date = new Date(capturedAt);
+    const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+    const day = `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())}`;
+    const time = `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}_${pad(date.getMilliseconds(), 3)}`;
+    const relative = `screenshots/${day}/${time}_${contentHash.slice(0, 8)}.${extension}`;
+    const absolute = this.absPath(relative);
+    mkdirSync(dirname(absolute), { recursive: true });
+    writeFileSync(absolute, bytes);
+    const result = this.db.prepare(`INSERT INTO screenshots
+      (device_id, captured_at, file_path, content_hash, app_id, window_title, ocr_text, file_size)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`)
+      .run(this.deviceId, capturedAt, relative, contentHash, appId, windowTitle, bytes.length);
+    return Number(result.lastInsertRowid);
+  }
+
+  filePathOf(id: number): string | undefined {
+    const row = this.db.prepare("SELECT file_path FROM screenshots WHERE id = ?").get(id);
+    return typeof row?.file_path === "string" ? row.file_path : undefined;
+  }
+
+  absPath(relative: string): string { return join(this.directory, relative); }
+
+  setOcrText(id: number, text: string, engine: string, regions?: string): void {
+    this.db.prepare("UPDATE screenshots SET ocr_text = ?, ocr_engine = ?, ocr_regions = ? WHERE id = ?")
+      .run(text, engine, regions || null, id);
+  }
+
+  frameCount(): number {
+    return Number(this.db.prepare("SELECT count(*) AS count FROM screenshots").get()?.count ?? 0);
+  }
+
+  close(): void { this.db.close(); }
+}
+
+async function encodeFrame(image: Buffer, settings: EffectiveEncode): Promise<{bytes: Buffer; extension: string}> {
+  const source = sharp(image).removeAlpha().toColourspace("srgb");
+  if (settings.useTargetSize) {
+    const rgb = await source.raw().toBuffer({ resolveWithObject: true });
+    const encode = (quality: number) => sharp(rgb.data, { raw: rgb.info }).webp({ quality }).toBuffer();
+    let low = 1;
+    let high = 100;
+    let under: Buffer | undefined;
+    let over: Buffer | undefined;
+    for (let attempt = 0; attempt < 12 && low <= high; attempt += 1) {
+      const quality = low + Math.floor((high - low) / 2);
+      const bytes = await encode(quality);
+      if (bytes.length <= settings.targetSizeKb * 1024) {
+        under = bytes;
+        low = quality + 1;
+      } else {
+        over = bytes;
+        high = quality - 1;
+      }
+    }
+    const bytes = under ?? over;
+    if (!bytes) throw new Error("目标大小压缩未产出图片");
+    return { bytes, extension: "webp" };
+  }
+  if (settings.format === "png") return { bytes: await source.png().toBuffer(), extension: "png" };
+  if (settings.format === "jpeg") return { bytes: await source.jpeg({ quality: settings.quality }).toBuffer(), extension: "jpg" };
+  return { bytes: await source.webp({ lossless: true }).toBuffer(), extension: "webp" };
+}

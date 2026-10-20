@@ -9,7 +9,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/motion/radio";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/motion/popover";
 import { Button } from "../ui/Button";
 import { NumField } from "../ui/NumField";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { FrameRow } from "../types";

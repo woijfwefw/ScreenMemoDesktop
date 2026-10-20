@@ -1,11 +1,11 @@
 /**
- * AI 提供商装配（Vercel AI SDK 多提供商 + Tauri http 插件 fetch）。
+ * AI 提供商装配（Vercel AI SDK 多提供商 + 桌面宿主 HTTP）。
  *
  * 对齐安卓端 ai_providers 的类型集（openai / claude / gemini / custom，OpenAI 兼容优先），
- * 再补桌面常用的 OpenAI 兼容预设。所有请求走 Tauri 的 Rust http 栈，
- * WebView 的 CORS 限制不存在，密钥也不经过任何中转服务。
+ * 再补桌面常用的 OpenAI 兼容预设。所有请求由桌面宿主发出，
+ * 不受页面 CORS 限制，密钥不经过任何中转服务。
  */
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
+import { fetch as desktopFetch } from "../desktop-http";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
@@ -189,7 +189,7 @@ export function isConfigured(s: AiSettings): boolean {
 export function buildModel(entry: ProviderEntry, modelId: string): LanguageModel {
   const baseURL = (entry.baseUrl.trim() || presetOf(entry.provider).baseUrl) || undefined;
   const apiKey = entry.apiKey.trim() || undefined;
-  const fetch = tauriFetch as typeof globalThis.fetch;
+  const fetch = desktopFetch;
 
   switch (entry.provider) {
     case "openai":
@@ -215,7 +215,7 @@ export function buildModel(entry: ProviderEntry, modelId: string): LanguageModel
 export function buildImageModel(entry: ProviderEntry, modelId: string): ImageModel {
   const baseURL = (entry.baseUrl.trim() || presetOf(entry.provider).baseUrl) || undefined;
   const apiKey = entry.apiKey.trim() || undefined;
-  const fetch = tauriFetch as typeof globalThis.fetch;
+  const fetch = desktopFetch;
   if (!modelId.trim()) throw new Error("尚未配置图片生成模型");
 
   if (entry.provider === "openai") {

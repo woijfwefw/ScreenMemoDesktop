@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Button } from "../ui/Button";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import logoUrl from "../assets/logo.png";
 
 const IS_MAC = navigator.userAgent.includes("Mac");
 const TOTAL = 6;
 
 type AppInfo = { id: string; name: string; path?: string | null };
-/** 浏览器预览环境（无 Tauri 后端）时的演示列表 */
+/** 浏览器预览环境（无桌面后端）时的演示列表 */
 const DEMO_APPS: AppInfo[] = [
   { id: "com.tencent.xinWeChat", name: "微信" },
   { id: "com.tencent.qq", name: "QQ" },
@@ -514,6 +514,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
 
   return (
     <div className="ob-root">
+      <div className="ob-titlebar" aria-hidden="true" />
       <Sparkle size={14} style={{ top: "16%", left: "14%", animationDelay: "0s" }} />
       <Sparkle size={10} style={{ top: "28%", right: "16%", animationDelay: "1.6s" }} />
       <Sparkle size={12} style={{ bottom: "38%", right: "22%", animationDelay: "3s" }} />

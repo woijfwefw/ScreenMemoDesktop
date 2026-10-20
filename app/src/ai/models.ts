@@ -1,12 +1,12 @@
 /**
  * 拉取提供商的可用模型列表（填入 key/URL 后自动刷新，方便下拉选择）。
  *
- * 走 Tauri http 插件（无 CORS），三类协议：
+ * 走桌面宿主 HTTP，三类协议：
  * - OpenAI 兼容（openai/deepseek/siliconflow/moonshot/ollama/custom）：GET {base}/models
  * - Anthropic：GET {base}/v1/models（x-api-key + anthropic-version）
  * - Gemini：GET {base}/models?key=…，过滤支持 generateContent 的条目
  */
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
+import { fetch as desktopFetch } from "../desktop-http";
 import { presetOf, type ProviderEntry } from "./provider";
 
 const trimSlash = (s: string) => s.replace(/\/+$/, "");
@@ -19,7 +19,7 @@ export async function fetchModels(s: ProviderEntry): Promise<string[]> {
   if (s.provider === "claude") {
     // base 形如 https://api.anthropic.com（不带 /v1）
     const url = `${base}${base.endsWith("/v1") ? "" : "/v1"}/models?limit=1000`;
-    const res = await tauriFetch(url, {
+    const res = await desktopFetch(url, {
       headers: { "x-api-key": key, "anthropic-version": "2023-06-01" },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -30,7 +30,7 @@ export async function fetchModels(s: ProviderEntry): Promise<string[]> {
   if (s.provider === "gemini") {
     // base 形如 https://generativelanguage.googleapis.com/v1beta；key 走请求头，不进 URL
     const url = `${base}/models?pageSize=1000`;
-    const res = await tauriFetch(url, { headers: { "x-goog-api-key": key } });
+    const res = await desktopFetch(url, { headers: { "x-goog-api-key": key } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as {
       models?: { name: string; supportedGenerationMethods?: string[] }[];
@@ -44,7 +44,7 @@ export async function fetchModels(s: ProviderEntry): Promise<string[]> {
   const query = s.provider === "siliconflow" ? "?type=text&sub_type=chat" : "";
   const headers: Record<string, string> = key ? { Authorization: `Bearer ${key}` } : {};
   const tryList = async (b: string) => {
-    const res = await tauriFetch(`${b}/models${query}`, { headers });
+    const res = await desktopFetch(`${b}/models${query}`, { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as { data?: { id: string }[] };
     return (json.data ?? []).map((m) => m.id);

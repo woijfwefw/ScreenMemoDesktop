@@ -1,5 +1,10 @@
-/target
 node_modules/
 dist/
 .DS_Store
 *.local
+app/dist-desktop/
+app/runtime-stage/
+app/runtime-cache/
+app/release/
+app/native/bin/
+app/.smoke/

@@ -6,7 +6,7 @@
  * 2. 未知模型的上限回退 272000；超过上限的 **90%** 触发自动压缩；
  * 3. 中文场景估算普遍偏低，用 **安全系数 1.2** 收紧有效上限。
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import { generateText } from "ai";
 import { buildModel, resolveContext, type AiSettings } from "./provider";
 import { buildCliModel, isCliProvider } from "./cliModel";

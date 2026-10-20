@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "../ui/Button";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import { fmtSize } from "../format";
 import { Select } from "../ui/Select";
 import { NumField } from "../ui/NumField";

@@ -4,9 +4,6 @@
  *
  * 主题实现：primitive 翻转（--ink / --paper）+ semantic 单次派生，
  * 只有两个主题块需要成对维护，其余全部自动成立。
- * 不用 light-dark()：它要 Safari 17.5+（macOS 14.5+），而 tauri.conf.json
- * 没有 minimumSystemVersion（v2 默认 10.13），项目也没有 PostCSS 可降级
- * （vite 只有 esbuild），一旦跑在 macOS 13 上整份配色会静默落空。
  *
  * 珊瑚橙有两种身份，不能混用：
  *   --accent-fill  只做指示（圆点/进度条/光标/开关轨），不承载文字

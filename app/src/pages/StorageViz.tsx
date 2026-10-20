@@ -3,7 +3,7 @@
  * 按应用占用条形图 + 最近 30 天每日新增柱状图。纯 CSS 渲染，无图表库。
  */
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import { fmtSize } from "../format";
 
 type AppStat = { appId: string; count: number; totalSize: number; lastCapturedAt: number };

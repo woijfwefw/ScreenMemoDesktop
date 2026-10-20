@@ -6,7 +6,7 @@
  * 并用 `--json-schema` 强约束输出结构。每张图消耗一次工具轮次，
  * 所以轮次上限按图片数动态给。
  */
-import { invoke, Channel } from "@tauri-apps/api/core";
+import { invoke, Channel } from "../platform";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";

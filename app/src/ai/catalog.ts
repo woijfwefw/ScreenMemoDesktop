@@ -4,7 +4,7 @@
  * Logo 仍由本地 SVG 根据模型名匹配；这里仅补全上下文上限、价格和能力。
  * 目录缓存在 localStorage，离线启动也能立即拿到上一次的数据。
  */
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
+import { fetch as desktopFetch } from "../desktop-http";
 import type { ProviderEntry } from "./provider";
 
 const URL = "https://models.dev/api.json";
@@ -223,7 +223,7 @@ export async function loadModelsDevCatalog(force = false): Promise<number> {
   if (loading) return loading;
   loading = (async () => {
     try {
-      const response = await tauriFetch(URL, {
+      const response = await desktopFetch(URL, {
         headers: { "User-Agent": "ScreenMemo models.dev catalog client" },
         signal: AbortSignal.timeout(12_000),
       });

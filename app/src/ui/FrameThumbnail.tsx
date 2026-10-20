@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "../platform";
 import { useEffect, useRef, useState, type ImgHTMLAttributes } from "react";
 import type { FrameRow } from "../types";
 import { isNsfwFrame, isPrivateFrame } from "../mediaPrivacy";

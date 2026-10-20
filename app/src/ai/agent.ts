@@ -5,7 +5,7 @@
  * 需要细节时读取事件与样本，只有文字仍不足时才真正加载图片。工具结果保持紧凑，
  * UI 则从完整 tool part 中显示进行中/成功/失败、耗时、参数和摘要。
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import { generateImage, jsonSchema, ToolLoopAgent, stepCountIs, tool } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";

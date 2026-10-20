@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "./ui/Button";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "./platform";
 import Onboarding from "./onboarding/Onboarding";
 import { Switch } from "./ui/Switch";
 import { NumberTicker } from "@/components/motion/number-ticker";
@@ -487,7 +487,7 @@ function MainApp() {
           </span>
         )}
 
-        {page !== "timeline" && <div className="shell-drag" data-tauri-drag-region />}
+        {page !== "timeline" && <div className="shell-drag" />}
 
         {page === "timeline" && (
           <>
@@ -597,9 +597,8 @@ function MainApp() {
               </div>
             )}
 
-            {/* 顶栏空白＝窗口拖拽区。Tauri 只认命中元素自身的属性，不冒泡，
-                所以必须是一个真实的撑开元素，不能只靠 margin-left:auto。 */}
-            <div className="shell-drag" data-tauri-drag-region />
+            {/* 顶栏空白区域用于拖动窗口。 */}
+            <div className="shell-drag" />
 
             <BeSelect
               value={appFilter ?? "all"}

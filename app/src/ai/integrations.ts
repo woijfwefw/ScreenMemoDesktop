@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 
 export type AiSkillMetadata = {
   name: string;

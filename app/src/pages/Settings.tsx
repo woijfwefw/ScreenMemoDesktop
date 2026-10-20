@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Button } from "../ui/Button";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform";
 import { applyTheme, themePref, type ThemePref } from "../theme";
 import { langPref, setLangPref, useT, type LangPref } from "../i18n";
 import { Select } from "../ui/Select";
