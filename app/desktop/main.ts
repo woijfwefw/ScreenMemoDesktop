@@ -1,9 +1,11 @@
 import { app, BrowserWindow, ipcMain, net, protocol, shell, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { arch, homedir, release } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { engineStopsOnQuit, settingsCommands } from "./settings.js";
+import { engineStopsOnQuit, getBrowserSettings, settingsCommands } from "./settings.js";
+import { bundledLauncherName, createBrowserIntegration, findOnPath, nodeFs, regExeRegistry } from "./browser-integration.js";
 import { engineCommands, configureEngine, stopEngineForQuit } from "./engine-control.js";
 import { cliCommands, disposeCli } from "./cli.js";
 import { mcpCommands } from "./mcp.js";
@@ -34,6 +36,42 @@ configureEngine({
     : join(desktopDir, "engine", "main.js"),
 });
 
+// 浏览器扩展的 Native Messaging 宿主：发行版用 resources/engine/ 里随包、只用相对路径的启动器（stage-runtime.mjs 生成）；
+// 开发版用绝对路径的 node（Node 24+）+ dist-desktop/browser/host.js，启动器写在数据目录里。
+const integrationFs = nodeFs();
+function devNodePath(): string | null {
+  const configured = process.env.SCREENMEMO_NODE;
+  if (configured && (isAbsolute(configured) || /[\\/]/.test(configured))) return resolve(configured);
+  return findOnPath(configured || "node", process.platform, process.env, integrationFs);
+}
+const browserIntegration = createBrowserIntegration({
+  platform: process.platform,
+  dataDir,
+  homeDir: homedir(),
+  env: process.env,
+  customDataDir: () => !!process.env.SCREENMEMO_DATA_DIR,
+  runtime: app.isPackaged
+    ? {
+        kind: "packaged",
+        bundledLauncher: join(resources, "engine", bundledLauncherName(process.platform)),
+        nodePath: join(resources, "engine", process.platform === "win32" ? "node.exe" : "node"),
+        hostScript: join(resources, "engine", "desktop", "browser", "host.js"),
+      }
+    : { kind: "dev", bundledLauncher: null, nodePath: devNodePath(), hostScript: join(desktopDir, "browser", "host.js") },
+  devMode: !app.isPackaged,
+  registry: regExeRegistry(),
+  fs: integrationFs,
+  dataQuery: invokeData,
+  readSettings: () => ({ ...getBrowserSettings() }),
+  appInfo: {
+    version: app.getVersion(),
+    electron: process.versions.electron,
+    node: process.versions.node,
+    os: release(),
+    arch: arch(),
+  },
+});
+
 protocol.registerSchemesAsPrivileged([{
   scheme: "screenmemo-media",
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
@@ -46,6 +84,7 @@ const commands: CommandMap = {
   ...cliCommands,
   ...mcpCommands,
   ...skillCommands,
+  ...browserIntegration.commands,
   screen_permission_granted: () => screenPermissionGranted(),
   open_screen_permission: async () => {
     if (process.platform === "darwin") {
@@ -288,6 +327,13 @@ void app.whenReady().then(async () => {
   registerHttp();
   registerMedia();
   createWindow();
+  // 已经注册过浏览器扩展、但应用换了位置或更新后路径变了：静默重写清单和启动器（不新增注册）。
+  // 等窗口出来再做，读注册表要起几个 reg.exe
+  setTimeout(() => {
+    void browserIntegration.repair().then(({ repaired }) => {
+      if (repaired.length > 0) console.info(`浏览器助手的注册已更新：${repaired.join(", ")}`);
+    }).catch((error) => console.error("检查浏览器助手的注册失败", error));
+  }, 5_000);
 }).catch((error) => {
   console.error("桌面应用启动失败", error);
   app.exit(1);

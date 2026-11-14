@@ -5,7 +5,7 @@ import { access, chmod, copyFile, cp, mkdir, readFile, rename, rm, writeFile } f
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const stageDir = resolve(appDir, "runtime-stage");
@@ -111,6 +111,13 @@ export async function stageRuntime() {
   if (process.platform !== "win32") await chmod(executable, 0o755);
   await copyFile(node.license, join(engine, "NODE-LICENSE.txt"));
   await cp(desktop, join(engine, "desktop"), { recursive: true, filter: runtimeFile });
+  // 浏览器扩展的 Native Messaging 启动器：和 node、desktop/ 放在一起，只用相对路径（"%~dp0node.exe" …），
+  // 不受安装路径里的非 ASCII 字符和控制台代码页影响。内容和主进程注册时检查的是同一份（desktop/browser-integration.ts）。
+  await access(join(desktop, "browser", "host.js"));
+  const integration = await import(pathToFileURL(join(desktop, "browser-integration.js")).href);
+  const launcher = join(engine, integration.bundledLauncherName(process.platform));
+  await writeFile(launcher, integration.bundledLauncherScript(process.platform));
+  if (process.platform !== "win32") await chmod(launcher, 0o755);
   const appPackage = JSON.parse(await readFile(join(appDir, "package.json"), "utf8"));
   await writeFile(join(engine, "package.json"), `${JSON.stringify({
     name: "screenmemo-engine-runtime",
