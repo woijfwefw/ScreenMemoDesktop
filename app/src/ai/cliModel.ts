@@ -12,6 +12,7 @@ import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";
 import { resolvedCliModel } from "./cliInfo";
 import { languageLabel, outputLanguage } from "./outputLanguage";
+import { BROWSER_CHECK_FAILED, screenFrames, withheldNote, type Screened } from "./browserExclusion";
 
 /** 对话的无响应上限。带 4 张附件时首个增量前要「上传 + 看图」，
  *  给 4 分钟；纯文本对话正常十几秒就有响应，误杀不了。 */
@@ -112,8 +113,8 @@ function lastUserImages(prompt: any[]): { data: string; mediaType: string }[] {
   return [];
 }
 
-/** 检索与问题相关的屏幕记忆，拼成上下文块（CLI 无法调用我们的工具，只能预先喂） */
-async function buildMemoryContext(
+/** 检索与问题相关的屏幕记忆，拼成上下文块（CLI 无法调用我们的工具，只能预先喂）；导出给单测 */
+export async function buildMemoryContext(
   question: string,
   appName: (id: string | null) => string,
   onFrames?: (frames: FrameRow[]) => void,
@@ -143,19 +144,31 @@ async function buildMemoryContext(
     const stride = Math.max(1, Math.floor(rows.length / 12));
     rows.filter((_, i) => i % stride === 0).slice(0, 12).forEach((f) => seen.set(f.id, f));
   }
-  const frames = [...seen.values()].sort((a, b) => b.capturedAt - a.capturedAt).slice(0, 24);
+  // 「设置 › 浏览器」里排除的网站：和对话工具同一道筛查（browserExclusion.ts），这些帧的 OCR 文字不进上下文；
+  // 判断读不到时这一轮一个片段都不带
+  let screened: Screened<FrameRow>;
+  try {
+    screened = await screenFrames([...seen.values()]);
+  } catch {
+    onFrames?.([]);
+    return `（${BROWSER_CHECK_FAILED}）`;
+  }
+  const frames = screened.allowed.sort((a, b) => b.capturedAt - a.capturedAt).slice(0, 24);
+  const skipped = screened.withheld.length > 0 ? `\n\n（${withheldNote(screened.withheld.length)}）` : "";
   // 关键：交给 UI 缓存，否则回答里的 [frame: id] 找不到对应帧，
   // 只能渲染成灰色的 #id 文本而不是可点的缩略图
   onFrames?.(frames);
-  if (frames.length === 0) return "（本地屏幕记忆里没有检索到相关记录）";
-  return frames
-    .map(
-      (f) =>
-        `[frame: ${f.id}] ${fmtLocal(f.capturedAt)} · ${appName(f.appId)}\n${(f.ocrText ?? "")
-          .replace(/\s+/g, " ")
-          .slice(0, 300)}`,
-    )
-    .join("\n\n");
+  if (frames.length === 0) return `（本地屏幕记忆里没有检索到相关记录）${skipped}`;
+  return (
+    frames
+      .map(
+        (f) =>
+          `[frame: ${f.id}] ${fmtLocal(f.capturedAt)} · ${appName(f.appId)}\n${(f.ocrText ?? "")
+            .replace(/\s+/g, " ")
+            .slice(0, 300)}`,
+      )
+      .join("\n\n") + skipped
+  );
 }
 
 /** 构建一个基于本地 CLI 的 LanguageModel。 */

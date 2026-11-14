@@ -567,6 +567,38 @@ export async function loadBrowserPlan(
 }
 
 /**
+ * 策略已经读过（policy = null 表示没读到）之后，问数据层一批帧里哪些属于当前被排除的网站，和单段归纳同一道判断
+ * （planBrowserContext 的 excluded）。关了接收时不问、返回空集合；**上下文读不到（命令失败 / 返回的不是对象）时抛错**，
+ * 读不到怎么办由调用方定：归纳 / 合并判定当作没有排除（excludedBrowserFrames），AI 对话一律不发（browserExclusion.ts）。
+ * start / end 只用来取本时段的搜索词和下载，这里两样都不要，传这批帧的时间范围即可。
+ */
+export async function readExcludedFrames(
+  samples: readonly Pick<FrameRow, "id" | "appId" | "windowTitle">[],
+  start: number,
+  end: number,
+  policy: BrowserPolicySnapshot | null,
+  appName: (id: string | null) => string = () => "",
+): Promise<Set<number>> {
+  if (samples.length === 0 || policy?.enabled === false) return new Set();
+  const ctx = await invoke<SegmentBrowserContext>("segment_browser_context", {
+    frameIds: samples.map((f) => f.id),
+    start,
+    end,
+    includeSearches: false,
+    includeDownloads: false,
+  });
+  if (!ctx || typeof ctx !== "object") throw new Error("segment_browser_context returned no context");
+  return planBrowserContext({
+    samples,
+    appName,
+    policy,
+    ai: { use: false, searchesAndDownloads: false },
+    ctx,
+    lang: "",
+  }).excluded;
+}
+
+/**
  * 一批帧里哪些属于当前被排除的网站（合并判定也看图，发图前用它筛掉）。读不到策略或上下文时返回空集合。
  */
 export async function excludedBrowserFrames(
@@ -577,22 +609,7 @@ export async function excludedBrowserFrames(
 ): Promise<Set<number>> {
   if (samples.length === 0) return new Set();
   const policy = await invoke<BrowserPolicySnapshot>("browser_settings").catch(() => null);
-  if (policy?.enabled === false) return new Set();
-  const ctx = await invoke<SegmentBrowserContext>("segment_browser_context", {
-    frameIds: samples.map((f) => f.id),
-    start,
-    end,
-    includeSearches: false,
-    includeDownloads: false,
-  }).catch(() => null);
-  return planBrowserContext({
-    samples,
-    appName,
-    policy,
-    ai: { use: false, searchesAndDownloads: false },
-    ctx: ctx && typeof ctx === "object" ? ctx : null,
-    lang: "",
-  }).excluded;
+  return readExcludedFrames(samples, start, end, policy, appName).catch(() => new Set<number>());
 }
 
 /** 这一段的截图都属于已排除的网站：不发给模型（标记失败，说明原因） */
