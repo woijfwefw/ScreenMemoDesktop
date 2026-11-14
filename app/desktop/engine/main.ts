@@ -10,7 +10,7 @@ import { recognizeVision } from "./ocr.js";
 import type { OcrTier } from "./ocr-models.js";
 import { Store } from "./store.js";
 import { acquireInstance, filePid } from "./instance.js";
-import { BrowserGuard } from "./browser-guard.js";
+import { BrowserGuard, type GuardReason } from "./browser-guard.js";
 
 function envInteger(key: string, fallback: number): number {
   const value = process.env[key];
@@ -97,21 +97,27 @@ async function main(): Promise<void> {
     const fallbackThreshold = envInteger("SM_PHASH_THRESHOLD", 12);
     const deduper = new FrameDeduper(rules.phashThreshold ?? fallbackThreshold);
     const lastPerApp = new Map<string, number>();
-    // 装了浏览器扩展时：排除的域名、无痕窗口在前台就不截（没装扩展时永远放行）
-    const guard = new BrowserGuard(store.db);
-    let browserSkipping = false;
+    // 装了浏览器扩展时：排除的域名、无痕窗口在前台就不截（没装扩展时只按标题认 Edge 的 InPrivate 窗口）；
+    // 守卫读库失败会自己退避重试，状态写进 browser-guard.status 给设置页看
+    const guard = new BrowserGuard(store.db, Date.now(), {
+      statusPath: join(directory, "browser-guard.status"),
+      policy: rules.browserPolicy,
+    });
+    let browserSkipping: GuardReason | null = null;
     const browserBlocked = (app: { appId: string | null; windowTitle: string | null }) => {
-      guard.poll();
-      const blocked = guard.blocks(app, rules.browserPolicy);
-      if (blocked !== browserSkipping) {
-        browserSkipping = blocked;
-        console.info(blocked ? "浏览器当前页面已排除，暂停截图" : "浏览器排除页面已离开，恢复截图");
+      const policy = rules.browserPolicy;
+      guard.poll(Date.now(), policy);
+      const reason = guard.verdict(app, policy);
+      if (reason !== browserSkipping) {
+        browserSkipping = reason;
+        if (reason) console.info("浏览器当前页面不截图，暂停截图", { reason });
+        else console.info("浏览器已离开不截图的页面，恢复截图");
       }
-      return blocked;
+      return reason !== null;
     };
     // 截图期间切到了排除的页面：再核对一次前台窗口，变了就丢掉这一帧
     const stillAllowed = async (app: { appId: string | null; windowTitle: string | null }) => {
-      if (!guard.covers(app)) return true;
+      if (!guard.covers(app, rules.browserPolicy)) return true;
       const after = await frontmost();
       return !rules.isExcluded(after.appId) && !browserBlocked(after);
     };
@@ -125,6 +131,8 @@ async function main(): Promise<void> {
       checkStop();
       if (stopping) break;
       writeFileSync(join(directory, "engine.heartbeat"), String(Date.now()));
+      // 每轮都读一次：前台不是浏览器、应用被排除时也让守卫跟上事件，browser-guard.status 也保持新鲜
+      guard.poll(Date.now(), rules.browserPolicy);
       if (loaded) {
         try {
           const app = await frontmost();
