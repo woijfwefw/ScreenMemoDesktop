@@ -14,7 +14,10 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "../shared/db.js";
 import { blankRow, insertRows, readPolicy, rowsFor } from "../browser/record.js";
-import { browserReadPolicy, excludedByPolicy, isAppNameTitle, segmentCommands, visiblePage } from "./segments.js";
+import { searchQueryOf } from "../shared/browser-url.js";
+import {
+  browserReadPolicy, downloadState, excludedByPolicy, isAppNameTitle, SEARCH_ENGINE_NAMES, searchEngineName, segmentCommands, visiblePage,
+} from "./segments.js";
 
 const T = (h: number, m: number, s = 0) => new Date(2026, 10, 14, h, m, s).getTime();
 const DAY = "2026-11-14";
@@ -280,8 +283,8 @@ describe("segment_browser_context（AI 归纳）", () => {
         { frameId: 104, domain: "news.example", title: "News A", how: "focus" },
       ],
       searches: [
-        { ts: T(10, 0, 5), engine: "google", query: "hello world" },
-        { ts: T(10, 3, 30), engine: "bing", query: "rust sqlite" },
+        { ts: T(10, 0, 5), engine: "Google", query: "hello world" },
+        { ts: T(10, 3, 30), engine: "Bing", query: "rust sqlite" },
       ],
       downloads: [],
       excludedFrameIds: [],
@@ -318,11 +321,93 @@ describe("segment_browser_context（AI 归纳）", () => {
     expect(r.searches).toEqual([]);
   });
 
+  it("排除只看 excludedFrameIds：和 pages 不重叠，pages 不带 excluded / incognito 标记；按焦点认出的帧也算", () => {
+    // 规则按宿主同一套写法规范化（www. 去掉）；103（标题就是浏览器名）、104（没有标题）是按焦点认出的
+    config({ excluded_domains: ["news.example", "www.google.com"] });
+    const r = context();
+    expect(r.excludedFrameIds).toEqual([101, 103, 104]);
+    expect(r.pages).toEqual([]);
+    // 默认跳过的无痕页不在 pages 里，但它不是「排除的网站」
+    config(null);
+    const open = context();
+    expect(open.excludedFrameIds).toEqual([]);
+    expect(open.pages.some((p: { frameId: number }) => p.frameId === 102)).toBe(false);
+    // 后来排除了无痕页的网站：算排除；另一台设备的同名网站对不到本机的帧上，不算
+    config({ excluded_domains: ["secret.example", "other-device.example"] });
+    const r2 = context();
+    expect(r2.excludedFrameIds).toEqual([102]);
+    const pageIds = r2.pages.map((p: { frameId: number }) => p.frameId);
+    expect(pageIds).toEqual([101, 103, 104]);
+    for (const p of r2.pages) {
+      expect(p).not.toHaveProperty("excluded");
+      expect(p).not.toHaveProperty("incognito");
+    }
+  });
+
+  it("下载状态只给 complete / interrupted / in_progress，认不出的为 null", () => {
+    config({ browser_record_downloads: true });
+    const db = openDatabase();
+    try {
+      for (const [k, state] of ["in_progress", "interrupted", "weird", "complete"].entries()) {
+        addEvent(db, {
+          ts: T(13, 0, k), kind: "download", url: `https://files.example/f${k}.zip`, domain: "files.example",
+          title: `f${k}.zip`, transition: state, detail: { id: 100 + k },
+        });
+      }
+    } finally {
+      db.close();
+    }
+    const r = segmentCommands.segment_browser_context({ frameIds: [], start: T(13, 0), end: T(13, 1), includeDownloads: true });
+    expect(r.downloads.map((d: { filename: string; state: string | null }) => [d.filename, d.state])).toEqual([
+      ["f0.zip", "in_progress"], ["f1.zip", "interrupted"], ["f2.zip", null], ["f3.zip", "complete"],
+    ]);
+  });
+
   it("搜索词最多 8 条、每条 100 字", () => {
     const r = segmentCommands.segment_browser_context({ frameIds: [], start: T(12, 0), end: T(12, 5), includeSearches: true });
     expect(r.searches).toHaveLength(8);
     expect(r.searches[0].query).toBe("x".repeat(100));
     expect(r.searches[7].query).toBe("query 7");
+  });
+});
+
+describe("搜索引擎显示名与下载状态", () => {
+  it("宿主认得的每个引擎 id 都有显示名（id 到显示名只在 SEARCH_ENGINE_NAMES 一处映射）", () => {
+    const pages = [
+      "https://www.google.co.jp/search?q=a", "https://www.bing.com/search?q=a", "https://duckduckgo.com/?q=a",
+      "https://www.baidu.com/s?wd=a", "https://yandex.ru/search/?text=a", "https://search.yahoo.co.jp/search?p=a",
+      "https://search.naver.com/search.naver?query=a", "https://www.ecosia.org/search?q=a", "https://search.brave.com/search?q=a",
+      "https://www.startpage.com/sp/search?query=a", "https://www.qwant.com/?q=a", "https://search.seznam.cz/?q=a",
+      "https://www.sogou.com/web?query=a", "https://www.so.com/s?q=a", "https://kagi.com/search?q=a",
+      "https://www.youtube.com/results?search_query=a", "https://search.bilibili.com/all?keyword=a", "https://github.com/search?q=a",
+      "https://en.wikipedia.org/w/index.php?search=a", "https://www.amazon.de/s?k=a", "https://www.reddit.com/search/?q=a",
+      "https://x.com/search?q=a", "https://stackoverflow.com/search?q=a", "https://www.zhihu.com/search?q=a",
+    ];
+    const ids = pages.map((url) => searchQueryOf(url)?.engine);
+    expect(ids.every((id) => typeof id === "string")).toBe(true);
+    expect(new Set(ids).size).toBe(pages.length);
+    for (const id of ids) expect(Object.keys(SEARCH_ENGINE_NAMES)).toContain(id);
+    expect(ids.map(searchEngineName).slice(0, 4)).toEqual(["Google", "Bing", "DuckDuckGo", "Baidu"]);
+  });
+
+  it("searchEngineName：大小写无关；没有 id 为 null；表里没有的原样返回", () => {
+    expect(searchEngineName("GOOGLE")).toBe("Google");
+    expect(searchEngineName("so360")).toBe("360 Search");
+    expect(searchEngineName("")).toBeNull();
+    expect(searchEngineName(null)).toBeNull();
+    expect(searchEngineName("toString")).toBe("toString");
+    expect(searchEngineName("newengine")).toBe("newengine");
+  });
+
+  it("downloadState", () => {
+    expect(downloadState("complete")).toBe("complete");
+    expect(downloadState("COMPLETE")).toBe("complete");
+    expect(downloadState("interrupted")).toBe("interrupted");
+    expect(downloadState("in_progress")).toBe("in_progress");
+    expect(downloadState("in-progress")).toBe("in_progress");
+    expect(downloadState("paused")).toBeNull();
+    expect(downloadState(null)).toBeNull();
+    expect(downloadState(3)).toBeNull();
   });
 });
 

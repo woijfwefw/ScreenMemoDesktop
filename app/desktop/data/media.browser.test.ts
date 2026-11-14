@@ -12,6 +12,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOOKBACK_MS } from "../shared/browser-align.js";
+import { readBrowserPolicy } from "../shared/browser-policy.js";
+import { domainMatches } from "../shared/browser-url.js";
 import { openDatabase } from "../shared/db.js";
 import { deleteBrowserEventsForFrames, mediaCommands } from "./media.js";
 
@@ -88,6 +90,32 @@ describe("delete_browser_events", () => {
   it("全部", () => {
     expect(mediaCommands.delete_browser_events({ all: true })).toEqual({ deleted: 5 });
     expect(remaining()).toEqual([]);
+  });
+
+  it("按网站和排除规则同一种匹配：多级子域名、*.、大小写、www.、Unicode 写法都一样", () => {
+    const stored = [
+      "example.com", "mail.example.com", "a.b.example.com", "notexample.com", "example.com.cn", "example.co",
+      "xn--fiq228c.com", "www.xn--fiq228c.com", "mail.xn--fiq228c.com", "xn--fiq228c.com.evil", "other.org",
+    ];
+    for (const rule of ["*.Example.COM", "https://WWW.example.com:8443/x", "中文.com", "https://mail.中文.com/inbox", "example.co"]) {
+      reset(stored.map((domain, i) => ({ ts: NOW - i * MIN, browser: "chrome", domain })));
+      // 和宿主 / 引擎读 excluded_domains 时完全同一套：规则先规范化，再按「本身或子域名」匹配
+      const [normalized] = readBrowserPolicy({ excluded_domains: [rule] }).excludedDomains;
+      const expected = stored.filter((domain) => !domainMatches(domain, [normalized]));
+      const { deleted } = mediaCommands.delete_browser_events({ domain: rule });
+      expect(remaining().map((r) => r.domain).sort()).toEqual([...expected].sort());
+      expect(deleted).toBe(stored.length - expected.length);
+    }
+  });
+
+  it("按网站：来源（referrer）是它子域名的下载也删；名字相近的来源不删", () => {
+    reset([
+      { ts: NOW - 3 * MIN, browser: "chrome", kind: "download", domain: "cdn.other", referrer: "docs.example.com" },
+      { ts: NOW - 2 * MIN, browser: "chrome", kind: "download", domain: "cdn.other", referrer: "notexample.com" },
+      { ts: NOW - MIN, browser: "chrome", kind: "download", domain: "cdn.other" },
+    ]);
+    expect(mediaCommands.delete_browser_events({ domain: "example.com" })).toEqual({ deleted: 1 });
+    expect(remaining()).toHaveLength(2);
   });
 });
 

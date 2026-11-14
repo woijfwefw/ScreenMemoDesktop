@@ -597,13 +597,80 @@ const CONTEXT_DOWNLOADS = 8;
 const CONTEXT_TEXT_MAX = 100;
 const CONTEXT_TITLE_MAX = 200;
 
+export type DownloadState = 'complete' | 'interrupted' | 'in_progress';
+
 type BrowserContext = {
+  /** 排除的网站、跳过的无痕页面不在这里（也没有 excluded / incognito 标记）：排除只看 excludedFrameIds */
   pages: { frameId: number; domain: string; title: string | null; how: BrowserMatch['how'] }[];
-  searches: { ts: number; engine: string; query: string }[];
-  downloads: { ts: number; filename: string; domain: string | null; state: string | null }[];
-  /** 对上了现在排除的网站的帧：AI 请求里要把这些图整张拿掉 */
+  /** engine 是给人看的名字（searchEngineName），认不出时为 null */
+  searches: { ts: number; engine: string | null; query: string }[];
+  downloads: { ts: number; filename: string; domain: string | null; state: DownloadState | null }[];
+  /** 对上了现在排除的网站的帧（excludedByPolicy）：AI 请求里要把这些图整张拿掉。哪张图不能发，以这一项为准 */
   excludedFrameIds: number[];
 };
+
+/**
+ * 搜索引擎 / 站内搜索的显示名。键是 shared/browser-url.ts SEARCH_RULES 的 engine id（落库在 search_engine 列，
+ * 宿主和兜底解析都用 searchQueryOf 得到它），值会原样写进 AI 提示词。用各家自己的品牌写法，不随界面语言变
+ * （和应用名一样是专有名词）。id → 显示名只在这里映射。
+ */
+export const SEARCH_ENGINE_NAMES: Readonly<Record<string, string>> = {
+  google: 'Google',
+  bing: 'Bing',
+  duckduckgo: 'DuckDuckGo',
+  baidu: 'Baidu',
+  yandex: 'Yandex',
+  yahoo: 'Yahoo!',
+  naver: 'Naver',
+  ecosia: 'Ecosia',
+  brave: 'Brave Search',
+  startpage: 'Startpage',
+  qwant: 'Qwant',
+  seznam: 'Seznam',
+  sogou: 'Sogou',
+  so360: '360 Search',
+  kagi: 'Kagi',
+  youtube: 'YouTube',
+  bilibili: 'bilibili',
+  github: 'GitHub',
+  wikipedia: 'Wikipedia',
+  amazon: 'Amazon',
+  reddit: 'Reddit',
+  x: 'X (Twitter)',
+  stackoverflow: 'Stack Overflow',
+  zhihu: 'Zhihu',
+};
+
+/** engine id → 显示名；没有 id 时为 null，表里没有的（更新版宿主新加的引擎）原样返回 id */
+export function searchEngineName(id: unknown): string | null {
+  if (typeof id !== 'string') return null;
+  const key = id.trim().toLowerCase();
+  if (!key) return null;
+  return Object.hasOwn(SEARCH_ENGINE_NAMES, key) ? SEARCH_ENGINE_NAMES[key] : id.trim();
+}
+
+/**
+ * 下载状态（browser_events.transition，扩展给的 chrome.downloads DownloadItem.state 原样落库）→ 约定的三种；
+ * 认不出的为 null（提示词里就不写状态）。
+ */
+export function downloadState(value: unknown): DownloadState | null {
+  if (typeof value !== 'string') return null;
+  switch (value.trim().toLowerCase().replace(/[\s-]+/g, '_')) {
+    case 'complete':
+    case 'completed':
+      return 'complete';
+    case 'interrupted':
+    case 'cancelled':
+    case 'canceled':
+    case 'failed':
+      return 'interrupted';
+    case 'in_progress':
+    case 'inprogress':
+      return 'in_progress';
+    default:
+      return null;
+  }
+}
 
 const finiteNumber = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null);
 
@@ -621,9 +688,10 @@ function framesByIds(db: DatabaseSync, ids: readonly number[]): AlignableFrame[]
  * AI 归纳用的浏览器上下文（只读，沿用 LOOKBACK_MS）：
  *   pages     每张样本帧对上的网站 + 标签标题：只要按窗口标题对上的；按焦点对上的只在窗口标题为空或就是应用名时才用。不带网址。
  *   searches  includeSearches 且开着「记录搜索词」时：[start, end] 里导航行的搜索词，再用样本帧对上的网址兜底解析；
- *             按时间排、去掉连续重复，最多 8 条、每条 100 字
- *   downloads includeDownloads 且开着「记录下载」时：[start, end] 里的下载（同一下载取最后的状态），最多 8 条
- *   excludedFrameIds 对上了排除网站的样本帧
+ *             按时间排、去掉连续重复，最多 8 条、每条 100 字；engine 是显示名（Google、Bing、Baidu…）
+ *   downloads includeDownloads 且开着「记录下载」时：[start, end] 里的下载（同一下载取最后的状态），最多 8 条；
+ *             state 是 'complete' | 'interrupted' | 'in_progress'（认不出为 null）
+ *   excludedFrameIds 对上了排除网站的样本帧：哪张图不能发给 AI 以它为准（pages 里不会出现这些帧）
  * 全部先过当前策略（visiblePage / excludedByPolicy）；关闭接收时四项都是空的。
  */
 function segmentBrowserContext(args: any = {}): BrowserContext {
@@ -656,7 +724,7 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
         how: page.how,
       });
       const hit = wantSearches ? searchQueryOf(match!.url) : null;
-      if (hit) fallbackSearches.push({ ts: frame.capturedAt, engine: hit.engine, query: hit.query });
+      if (hit) fallbackSearches.push({ ts: frame.capturedAt, engine: searchEngineName(hit.engine), query: hit.query });
     });
 
     const times = frames.map((frame) => frame.capturedAt);
@@ -674,14 +742,14 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
         FROM browser_events WHERE kind = 'navigation' AND search_query IS NOT NULL AND ts >= ?1 AND ts <= ?2
         ORDER BY ts, id`, [start, end])
         .filter((row) => sameDevice(row) && !hidden(row))
-        .map((row) => ({ ts: Number(row.ts), engine: String(row.search_engine ?? ''), query: String(row.search_query) }));
+        .map((row) => ({ ts: Number(row.ts), engine: searchEngineName(row.search_engine), query: String(row.search_query) }));
       const merged = [...found, ...fallbackSearches.filter((s) => s.ts >= start && s.ts <= end)]
         .sort((a, b) => a.ts - b.ts);
       let previous = '';
       for (const search of merged) {
         const query = clip(search.query.replace(/\s+/g, ' ').trim(), CONTEXT_TEXT_MAX);
         if (!query) continue;
-        const key = `${search.engine}\u0000${query.toLowerCase()}`;
+        const key = `${search.engine ?? ''}\u0000${query.toLowerCase()}`;
         if (key === previous) continue;
         previous = key;
         result.searches.push({ ts: search.ts, engine: search.engine, query });
@@ -702,7 +770,7 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
         }
         if (domainMatches(typeof detail?.referrerDomain === 'string' ? detail.referrerDomain : null, policy.excludedDomains)) continue;
         const key = Number.isSafeInteger(detail?.id) ? `id:${detail.id}` : `f:${row.title}\u0000${row.domain ?? ''}`;
-        const state = typeof row.transition === 'string' ? row.transition : null;
+        const state = downloadState(row.transition);
         const prior = byDownload.get(key);
         if (prior) prior.state = state ?? prior.state;
         else {
