@@ -1151,7 +1151,8 @@ const EN: Record<string, string> = {
   "这段时间浏览器扩展未连接": "The browser extension wasn't connected during this time",
   "显示原图后可见": "Reveal the original to see this",
   "这一段的截图都来自已排除的网站，没有发给 AI": "All screenshots in this segment are from excluded sites, so nothing was sent to the AI",
-  // 浏览器扩展：设置 › 浏览器 的搜索条目（pages/Settings.tsx；组名「连接」已有词条）
+  // 浏览器扩展：设置 › 浏览器 的搜索条目（settings/browserSearchEntries.ts；组名「连接」已有词条，
+  // 「记录下载」的摘要和行内说明同一个词条，见下方 BrowserSection 一节）
   "记录": "Recording",
   "连接 Chrome、Edge、Brave 等浏览器的扩展，查看每个浏览器的连接状态":
     "Connect the extension in Chrome, Edge, Brave and other browsers, and see each browser's connection status",
@@ -1159,8 +1160,8 @@ const EN: Record<string, string> = {
     "When off, no new pages are recorded, and Moments, the viewer and AI stop using existing records",
   "不记网址和标题；扩展能看到的无痕窗口在前台时也不截图":
     "URLs and titles aren't recorded, and incognito windows the extension can see aren't captured while in the foreground",
-  "从搜索结果页的网址里取出搜索词，只存在这台电脑上": "Takes search terms from search results page URLs; stored only on this computer",
-  "记下文件名、来源网站和大小；不记本机文件夹": "Records the file name, source site and size, not the folder on this computer",
+  "从搜索结果页的网址里取出搜索词，保存在这台电脑上；只有在「设置 › AI」打开「包含搜索词和下载」时，才会和截图一起发给动态归纳所选的服务商":
+    "Takes search terms from search results page URLs and stores them on this computer; they're sent with screenshots to the provider chosen for Moment summaries only when Include search terms and downloads is on in Settings › AI",
   "记下完整网址，或者只记网站域名": "Record full URLs, or only the site's domain",
   "浏览器扩展记下什么、从不读取什么": "What the browser extension records, and what it never reads",
   "命中的网站不记网址和标题，在前台时也不截图":

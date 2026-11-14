@@ -7,6 +7,7 @@
  * - 所有命令都经 invoke() 走主进程或数据进程（见 desktop/main.ts）。它们和界面同时开发：
  *   命令缺失（旧主进程，热更新后没重启）显示「需要更新 ScreenMemo」，字段缺失按缺省处理，都不抛。
  * - 不引用 desktop/shared：规则规范化交给主进程 normalize_domain_rule，显示用的 punycode 解码在 browserModel。
+ * - 设置搜索里这四组的条目在 browserSearchEntries.ts；「记录搜索词」「记录下载」的摘要要和行内说明逐字一致（测试会查）。
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Check, ChevronRight, Copy, Globe, Plus, TriangleAlert, Undo2, X } from "lucide-react";
