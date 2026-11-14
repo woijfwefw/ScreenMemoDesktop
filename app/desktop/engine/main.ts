@@ -11,6 +11,7 @@ import type { OcrTier } from "./ocr-models.js";
 import { Store } from "./store.js";
 import { acquireInstance, filePid } from "./instance.js";
 import { BrowserGuard, type GuardReason } from "./browser-guard.js";
+import { clearHeartbeat, writeHeartbeat } from "./heartbeat.js";
 
 function envInteger(key: string, fallback: number): number {
   const value = process.env[key];
@@ -132,7 +133,7 @@ async function main(): Promise<void> {
       deduper.setThreshold(rules.phashThreshold ?? fallbackThreshold);
       checkStop();
       if (stopping) break;
-      writeFileSync(join(directory, "engine.heartbeat"), String(Date.now()));
+      writeHeartbeat(directory);
       // 每轮都读一次：前台不是浏览器、应用被排除时也让守卫跟上事件，browser-guard.status 也保持新鲜
       guard.poll(Date.now(), rules.browserPolicy);
       if (loaded) {
@@ -176,6 +177,8 @@ async function main(): Promise<void> {
     console.info("采集引擎已停止", { saved, total: store.frameCount() });
   } finally {
     stopping = true;
+    // 先删心跳：浏览器扩展的宿主几秒内就暂停记录，不用等心跳过期（还持有实例锁，新引擎要等 release 后才会写新心跳）
+    clearHeartbeat(directory);
     watcher.close();
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
