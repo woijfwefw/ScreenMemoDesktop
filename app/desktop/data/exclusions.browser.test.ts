@@ -238,6 +238,67 @@ describe("记号的数量和清除（browser_frame_exclusions_stats / clear）",
   });
 });
 
+describe("后台窗口里停着排除网站 / 无痕页：没有标题的后台行只在附近有过焦点时才算", () => {
+  it("切到那个窗口时 window_focus 查不到标签（只带 windowId）：之前后台 checkpoint 报的排除标签照样按焦点认出，删记录前记下", () => {
+    config({});
+    const s = { source: "src-bg1", session: "bg1" };
+    withDb((db) => {
+      addEvent(db, { ts: T(13, 0), kind: "hello", ...s });
+      addEvent(db, { ts: T(13, 0, 5), kind: "checkpoint", windowId: 1, tabId: 1, focused: true, url: "https://news.example/a", domain: "news.example", title: "News", ...s });
+      addEvent(db, { ts: T(13, 0, 5), kind: "checkpoint", windowId: 2, tabId: 9, focused: false, excluded: true, ...s });
+      addFrame(db, 81, T(13, 0, 30), "News - Google Chrome");
+      addEvent(db, { ts: T(13, 2, 0), kind: "window_focus", windowId: 2, focused: true, ...s });
+      addFrame(db, 82, T(13, 2, 30), "Google Chrome");
+    });
+    expect(context([81, 82]).excludedFrameIds).toEqual([82]);
+    expect(mediaCommands.delete_browser_events({ from: T(13, 0), to: T(13, 3) })).toEqual({ deleted: 4 });
+    expect(tombstones()).toContain(82);
+    expect(tombstones()).not.toContain(81);
+    expect(context([81, 82]).excludedFrameIds).toEqual([82]);
+  });
+
+  it("前台标签直接跳到排除的网站（导航行不带焦点、没有标题）：靠之前那个窗口有焦点的行认出，删记录前记下", () => {
+    config({});
+    const s = { source: "src-bg2", session: "bg2" };
+    withDb((db) => {
+      addEvent(db, { ts: T(15, 0), kind: "hello", ...s });
+      addEvent(db, { ts: T(15, 0, 5), kind: "checkpoint", windowId: 1, tabId: 1, focused: true, url: "https://news.example/a", domain: "news.example", title: "News", ...s });
+      addFrame(db, 91, T(15, 0, 30), "News - Google Chrome");
+      addEvent(db, { ts: T(15, 1, 0), kind: "navigation", windowId: 1, tabId: 1, excluded: true, ...s });
+      addFrame(db, 92, T(15, 1, 30), "");
+    });
+    expect(context([91, 92]).excludedFrameIds).toEqual([92]);
+    expect(mediaCommands.delete_browser_events({ from: T(15, 0), to: T(15, 2) })).toEqual({ deleted: 3 });
+    expect(tombstones()).toContain(92);
+    expect(tombstones()).not.toContain(91);
+    expect(context([91, 92]).excludedFrameIds).toEqual([92]);
+  });
+
+  it("从没切过去：后台窗口每 5 分钟报一次排除 / 无痕标签，前台的帧都不算排除，删记录时什么都不记", () => {
+    config({});
+    const s = { source: "src-bg3", session: "bg3" };
+    const frames: number[] = [];
+    withDb((db) => {
+      addEvent(db, { ts: T(17, 0), kind: "hello", ...s });
+      for (let k = 0; k < 6; k++) {
+        const at = T(17, k * 5, 1);
+        addEvent(db, { ts: at, kind: "checkpoint", windowId: 1, tabId: 1, focused: true, url: "https://news.example/a", domain: "news.example", title: "News", ...s });
+        addEvent(db, { ts: at, kind: "checkpoint", windowId: 2, tabId: 9, focused: false, excluded: true, ...s });
+        db.prepare(`INSERT INTO browser_events (ts, received_at, device_id, source, session_id, browser, kind, window_id, tab_id, focused, incognito)
+          VALUES (?, ?, 'd1', ?, ?, 'chrome', 'checkpoint', 3, 8, 0, 1)`).run(at, at, s.source, s.session);
+        addFrame(db, 111 + k * 2, at + 30_000, "News - Google Chrome");
+        addFrame(db, 112 + k * 2, at + 60_000, "");
+        frames.push(111 + k * 2, 112 + k * 2);
+      }
+    });
+    expect(context(frames).excludedFrameIds).toEqual([]);
+    const before = tombstones();
+    expect(mediaCommands.delete_browser_events({ from: T(17, 0), to: T(17, 30) })).toEqual({ deleted: 19 });
+    expect(tombstones()).toEqual(before);
+    expect(context(frames).excludedFrameIds).toEqual([]);
+  });
+});
+
 describe("browser_sources 的缓存", () => {
   it("清除记录后立刻反映（不等缓存过期）：删掉的是中间的行也一样", () => {
     withDb((db) => {

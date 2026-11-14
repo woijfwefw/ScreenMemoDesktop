@@ -536,56 +536,98 @@ function exclusionPossible(db: DatabaseSync, policy: BrowserReadPolicy): boolean
     || (policy.skipIncognito && db.prepare('SELECT 1 AS x FROM browser_events WHERE incognito <> 0 LIMIT 1').get() !== undefined);
 }
 
-/**
- * 这些帧里截图现在不能发给 AI 的（excludedByPolicy，不看接收开关）。帧按拍摄时间切簇（相邻两帧隔了超过 LOOKBACK_MS
- * 就另起一簇），每簇对齐一次：帧可能横跨几个月，整批一起对齐要把中间的事件全读出来。
- */
-function excludedFrameIdsOf(db: DatabaseSync, ids: readonly number[]): Set<number> {
-  const out = new Set<number>();
-  if (ids.length === 0) return out;
-  const policy: BrowserReadPolicy = { ...browserReadPolicy(), enabled: true };
-  if (!exclusionPossible(db, policy)) return out;
-  const frames = framesByIds(db, [...new Set(ids)]).sort((a, b) => a.capturedAt - b.capturedAt);
-  let cluster: AlignableFrame[] = [];
-  const flush = () => {
-    const matches = alignWithPolicy(db, cluster, policy);
-    cluster.forEach((frame, i) => {
-      if (excludedByPolicy(matches[i], policy)) out.add(frame.id);
-    });
-    cluster = [];
-  };
-  for (const frame of frames) {
-    if (cluster.length > 0 && frame.capturedAt - cluster[cluster.length - 1].capturedAt > LOOKBACK_MS) flush();
-    cluster.push(frame);
-  }
-  if (cluster.length > 0) flush();
-  return out;
-}
-
 /** 删除浏览器记录的条件（WHERE 子句，不带 WHERE；参数用 ?），只引用 browser_events 自己的列 */
 export type BrowserEventScope = { sql: string; params: SQLInputValue[] };
 
 /** 找「删了就认不出是排除网站」的帧时，一次对齐最多多长时间的帧（事件另外往前多读 LOOKBACK_MS） */
 const KEEP_CHUNK_MS = 6 * 3600_000;
 
+/** 会改标签状态的事件（BrowserTimeline.apply 里写 tabs / active / focused 的几种）；出声、下载、hello 这些对不上任何帧 */
+const STATE_KINDS = new Set(['tab_activated', 'tab_updated', 'checkpoint', 'window_focus', 'navigation']);
+
+const SENSITIVE_COLS = 'id, ts, kind, session_id, window_id, focused, title';
+
 /**
- * 现在可能让帧算排除的事件时间（升序）：落库时就标了排除的行、域名命中现在清单的行、跳过无痕时的无痕行；只看 id ≤ ceiling。
- * 全走索引，不读整表：excluded / incognito 各有一个只收这些行的部分索引（shared/db.ts）；域名沿 (domain, ts) 索引
- * 一次一跳地列出不同的域名（每跳一次 B 树查找），命中清单的再按域名取时间。
+ * 这一行自己就可能让帧对上（不用看别的行）：
+ *   - 有标题：帧的窗口标题可能对上它（任何窗口的活动标签都比，见 BrowserTimeline.match）；
+ *   - 让窗口有焦点（window_focus、focused <> 0）：没有标题的帧按焦点认得到它；
+ *   - 不知道是哪个窗口：没法往下判断，当它能对上。
+ * 剩下的是后台窗口里没有标题的行（扩展每 5 分钟的 checkpoint 会把每个窗口的活动标签都报一遍，排除 / 无痕的照样报，
+ * 只是没有标题）：标题对不上，只有这个窗口在附近有过焦点，按焦点认的帧才可能对上它，见 sensitiveEventTimes。
+ */
+function triggersAlone(row: DbRow): boolean {
+  return normalizeTitle(typeof row.title === 'string' ? row.title : null) !== ''
+    || row.window_id === null || row.window_id === undefined
+    || row.kind === 'window_focus'
+    || (row.focused !== null && row.focused !== undefined && Number(row.focused) !== 0);
+}
+
+/**
+ * 现在可能让帧算排除的事件时间（升序）：落库时就标了排除的行、域名命中现在清单的行、跳过无痕时的无痕行；只看 id ≤ ceiling，
+ * 只看会改标签状态的几种事件（STATE_KINDS）。
+ * 后台窗口里没有标题的这类行（triggersAlone 为假）只有在同一会话、同一窗口前后 LOOKBACK_MS 内有过焦点
+ * （window_focus 或 focused <> 0 的行）时才算：按焦点认帧，得那个窗口有焦点、活动标签是它；焦点要在帧之前 LOOKBACK_MS 里设上，
+ * 帧又在这一行之后 LOOKBACK_MS 里，所以焦点行离这一行不超过 LOOKBACK_MS。焦点切到别的标签（带 tabId 的 window_focus、
+ * 别的标签的 tab_activated）会换掉活动标签，算进来只是多对齐几块，不会漏。这样后台窗口里一直开着排除网站或无痕页、
+ * 却从没切过去时，它每 5 分钟的 checkpoint 不会让整段历史都去对齐。
+ * 全走索引，不读整表：excluded / incognito 各有一个只收这些行的部分索引；域名沿 (domain, ts) 索引一次一跳地列出不同的域名
+ * （每跳一次 B 树查找），命中清单的再按域名取；焦点行走 idx_browser_events_focus（会话 + 窗口 + 时间，只收有焦点的行）。
  * 条件里不写 id ≤ ceiling：写了 SQLite 会改走主键整表扫描，所以取出 id 在这里比。
  */
 function sensitiveEventTimes(db: DatabaseSync, policy: BrowserReadPolicy, ceiling: number): number[] {
   const out: number[] = [];
+  const seen = new Set<number>();
+  /** 会话 + 窗口 → 后台行的时间 */
+  const background = new Map<string, { sessionId: string; windowId: number; times: number[] }>();
   const take = (rows: Iterable<DbRow>) => {
-    for (const row of rows) if (Number(row.id) <= ceiling) out.push(Number(row.ts));
+    for (const row of rows) {
+      const id = Number(row.id);
+      if (id > ceiling || seen.has(id) || !STATE_KINDS.has(String(row.kind))) continue;
+      seen.add(id);
+      const ts = Number(row.ts);
+      if (triggersAlone(row)) {
+        out.push(ts);
+        continue;
+      }
+      const sessionId = String(row.session_id ?? '');
+      const windowId = Number(row.window_id);
+      const key = `${sessionId}\u0000${windowId}`;
+      const group = background.get(key);
+      if (group) group.times.push(ts);
+      else background.set(key, { sessionId, windowId, times: [ts] });
+    }
   };
-  take(db.prepare('SELECT id, ts FROM browser_events WHERE excluded <> 0').iterate());
-  if (policy.skipIncognito) take(db.prepare('SELECT id, ts FROM browser_events WHERE incognito <> 0').iterate());
+  take(db.prepare(`SELECT ${SENSITIVE_COLS} FROM browser_events WHERE excluded <> 0`).iterate());
+  if (policy.skipIncognito) take(db.prepare(`SELECT ${SENSITIVE_COLS} FROM browser_events WHERE incognito <> 0`).iterate());
   if (policy.excludedDomains.length > 0) {
     const next = db.prepare('SELECT domain FROM browser_events WHERE domain > ? ORDER BY domain LIMIT 1');
-    const byDomain = db.prepare('SELECT id, ts FROM browser_events WHERE domain = ?');
+    const byDomain = db.prepare(`SELECT ${SENSITIVE_COLS} FROM browser_events WHERE domain = ?`);
     for (let row = next.get(''); row; row = next.get(String(row.domain))) {
       if (domainMatches(String(row.domain), policy.excludedDomains)) take(byDomain.iterate(String(row.domain)));
+    }
+  }
+  if (background.size > 0) {
+    // 条件要和 idx_browser_events_focus 的 WHERE 一字不差（focused <> 0 OR kind = 'window_focus'），SQLite 才用这个部分索引
+    const focusRows = db.prepare(`SELECT ts FROM browser_events
+      WHERE session_id = ? AND window_id = ? AND ts >= ? AND ts <= ? AND (focused <> 0 OR kind = 'window_focus') ORDER BY ts`);
+    for (const { sessionId, windowId, times } of background.values()) {
+      times.sort((a, b) => a - b);
+      // 相邻的 ±LOOKBACK_MS 合成一段，一段查一次焦点行
+      for (let i = 0; i < times.length;) {
+        let j = i + 1;
+        while (j < times.length && times[j] - LOOKBACK_MS <= times[j - 1] + LOOKBACK_MS) j += 1;
+        const focus = focusRows.all(sessionId, windowId, times[i] - LOOKBACK_MS, times[j - 1] + LOOKBACK_MS)
+          .map((row) => Number(row.ts));
+        if (focus.length > 0) {
+          let k = 0;
+          for (let m = i; m < j; m += 1) {
+            const t = times[m];
+            while (k < focus.length && focus[k] < t - LOOKBACK_MS) k += 1;
+            if (k < focus.length && focus[k] <= t + LOOKBACK_MS) out.push(t);
+          }
+        }
+        i = j;
+      }
     }
   }
   return out.sort((a, b) => a - b);
@@ -666,8 +708,10 @@ const DELETE_YIELD_EVERY_MS = 400;
  * 这样别人最多等五六百毫秒，远低于 busy_timeout。
  */
 const DELETE_YIELD_MS = 120;
-const DELETE_BATCH_MIN = 100;
-const DELETE_BATCH_MAX = 20_000;
+/** 第一批的行数：还不知道一行要删多久（冷缓存、慢盘），先小一点 */
+const DELETE_BATCH_FIRST = 200;
+const DELETE_BATCH_MIN = 50;
+const DELETE_BATCH_MAX = 10_000;
 
 const pauseCell = new Int32Array(new SharedArrayBuffer(4));
 /** 同步地停一会儿（数据 worker 本来就是串行的，停的时候没有别的命令要跑） */
@@ -676,20 +720,21 @@ function pause(ms: number): void {
 }
 
 /**
- * 按升序的主键分批删：每批一条语句（自动提交，一批一个短事务），run(第一个 id, 最后一个 id) 返回删掉的行数。
+ * 把 count 行分批删：run(start, end) 删第 [start, end) 行（一条语句、自动提交，一批一个短事务），返回删掉的行数。
+ * 每批的成本要和这一批的行数成正比、和表多大无关（按明确的 id 删，不按范围加条件扫），持锁时间才按耗时调得住。
  * 写锁一次只持有一批的时间，累计到 DELETE_YIELD_EVERY_MS 就停 DELETE_YIELD_MS 让别的连接写进去。返回删掉的总行数。
  */
-function deleteSortedIdsInBatches(ids: ArrayLike<number>, run: (first: number, last: number) => number): number {
+function deleteInBatches(count: number, run: (start: number, end: number) => number): number {
   let deleted = 0;
-  let size = 1000;
+  let size = DELETE_BATCH_FIRST;
   let held = 0;
-  for (let i = 0; i < ids.length;) {
-    const j = Math.min(ids.length, i + size);
+  for (let i = 0; i < count;) {
+    const j = Math.min(count, i + size);
     const began = performance.now();
-    deleted += run(ids[i], ids[j - 1]);
+    deleted += run(i, j);
     const took = performance.now() - began;
     i = j;
-    if (i >= ids.length) break;
+    if (i >= count) break;
     size = Math.min(DELETE_BATCH_MAX, Math.max(DELETE_BATCH_MIN,
       Math.round(size * Math.min(2, DELETE_BATCH_TARGET_MS / Math.max(1, took)))));
     held += took;
@@ -729,9 +774,10 @@ function markFramesExcluded(db: DatabaseSync, ids: readonly number[]): void {
  * browser_frame_exclusions，读取时照旧当排除网站处理（alignWithPolicy）。只存帧 id，不存网站、网址、标题；
  * 记下的帧不再跟着排除清单变：以后把网站移出清单，这些截图也不会再发给 AI（宁可少发），要放开只能在设置里清掉全部记号
  * （browser_frame_exclusions_clear）。截图删掉时记号一起删。
- * 先把记号提交，再按主键分批删（deleteSortedIdsInBatches）：写锁不会一次持有好几秒，引擎、宿主照常写库；
- * 中途出错时记号已经在了，已删的那部分照样认得出排除。
- * 只删开始时已经在表里的行（id ≤ 当时最大的 id）：计算和删除对的是同一批行，期间宿主新写的行不动。
+ * 先把记号提交，再读出要删的 id（只读，不持写锁），按明确的 id 分批删（deleteInBatches）：每批的成本只和这一批的行数有关，
+ * 要删的行稀疏地散在几百万行里（按网站删一个很少去的网站）时也不会一条语句持锁扫大半张表；写锁不会一次持有好几秒，
+ * 引擎、宿主照常写库。中途出错时记号已经在了，已删的那部分照样认得出排除。
+ * 只删开始时已经在表里的行（id ≤ 当时最大的 id）：计算和删除对的是同一批行，期间宿主新写的行不动（行写进去以后不会再改）。
  * 返回删掉的条数。
  */
 export function deleteBrowserEventsKeepingExclusions(db: DatabaseSync, scope: BrowserEventScope): number {
@@ -743,10 +789,10 @@ export function deleteBrowserEventsKeepingExclusions(db: DatabaseSync, scope: Br
     for (const row of db.prepare(`SELECT id FROM browser_events WHERE (${scope.sql}) AND id <= ?`).iterate(...scope.params, ceiling)) {
       doomed.push(Number(row.id));
     }
+    // 升序删：相邻的行多半在同一页上
     const ids = Float64Array.from(doomed).sort();
-    // 范围里不在 scope 内的行由条件再挡一次；范围里 scope 内的行正好是这一批（ids 是全部要删的行、按升序切的）
-    const remove = db.prepare(`DELETE FROM browser_events WHERE id >= ? AND id <= ? AND (${scope.sql})`);
-    return deleteSortedIdsInBatches(ids, (first, last) => Number(remove.run(first, last, ...scope.params).changes));
+    const remove = db.prepare('DELETE FROM browser_events WHERE id IN (SELECT value FROM json_each(?))');
+    return deleteInBatches(ids.length, (start, end) => Number(remove.run(JSON.stringify(Array.from(ids.subarray(start, end)))).changes));
   } finally {
     invalidateBrowserSourcesCache();
   }
@@ -764,8 +810,9 @@ export function browserFrameExclusionCount(db: DatabaseSync): number {
 export function clearBrowserFrameExclusions(db: DatabaseSync): number {
   const ids = Float64Array.from(db.prepare('SELECT screenshot_id FROM browser_frame_exclusions ORDER BY screenshot_id').all()
     .map((row) => Number(row.screenshot_id)));
+  // 表里全是要删的行：按主键范围删，扫到的就是这一批
   const remove = db.prepare('DELETE FROM browser_frame_exclusions WHERE screenshot_id >= ? AND screenshot_id <= ?');
-  return deleteSortedIdsInBatches(ids, (first, last) => Number(remove.run(first, last).changes));
+  return deleteInBatches(ids.length, (start, end) => Number(remove.run(ids[start], ids[end - 1]).changes));
 }
 
 const clip = (value: string, max: number) => {
@@ -1233,15 +1280,13 @@ function parseImageReference(value: any): number | null {
   return /^[+-]?\d+$/.test(raw) ? Number(raw) : null;
 }
 
-/** 逐图描述带回的 frameIds（给模型引用、取图）最多几个 */
-const IMAGE_META_FRAME_IDS = 8;
-
 /**
  * 逐图描述检索。每条带：
- *   frameIds         描述范围里的前 IMAGE_META_FRAME_IDS 张样本帧（模型引用、取图用）；范围里后面的帧现在属于排除的网站时，
- *                    把这些帧也追加进来——渲染端（agent.ts search_ai_image_meta）只按 frameIds 筛，看到它们就整条不发。
- *   coveredFrameIds  描述范围里的全部样本帧（筛查用：任何一帧现在不能发给 AI，整条描述都不该发）。
- * 只给这一页的条目做排除判断（excludedFrameIdsOf，不看接收开关）。
+ *   frameIds         描述范围里的全部样本帧（按顺序，不截断）。渲染端（agent.ts search_ai_image_meta）查询时按它筛帧，
+ *                    工具结果里原样存成 frame_ids；之后改了排除规则，历史重放（imageMetaModelOutput）也只按 frame_ids 重筛，
+ *                    所以这里必须给全：只给前几张的话，范围后段的帧后来被排除，含那些画面的描述还会再发给服务商。
+ *                    任何一帧现在不能发给 AI，整条描述都不发。
+ *   coveredFrameIds  同 frameIds（早先的调用方按这个名字读）。
  */
 function aiSearchImageMeta(args: any = {}) {
   const db = openDatabase();
@@ -1309,7 +1354,7 @@ function searchImageMeta(db: DatabaseSync, args: any) {
         endTime: row.end_time,
         description: firstCharacters(description, 1600),
         ...(keywords.length ? { keywords } : {}),
-        frameIds: covered.slice(0, IMAGE_META_FRAME_IDS),
+        frameIds: covered,
         coveredFrameIds: covered,
         apps: [...apps],
         aiProvider: row.ai_provider ?? null,
@@ -1321,14 +1366,6 @@ function searchImageMeta(db: DatabaseSync, args: any) {
   const offset = args.offset ?? 0;
   const limit = Math.min(50, Math.max(1, args.limit ?? 20));
   const items = hits.slice(offset, offset + limit);
-  const excluded = excludedFrameIdsOf(db, items.flatMap((item) => item.coveredFrameIds as number[]));
-  if (excluded.size > 0) {
-    for (const item of items) {
-      const shown = new Set<number>(item.frameIds);
-      const extra = (item.coveredFrameIds as number[]).filter((id) => excluded.has(id) && !shown.has(id));
-      if (extra.length > 0) item.frameIds = [...item.frameIds, ...extra];
-    }
-  }
   return { totalCount, hasMore: offset + items.length < totalCount, items };
 }
 

@@ -422,23 +422,28 @@ describe("ai_search_image_meta：一条描述覆盖的全部样本帧都要筛",
     }
   });
 
-  it("没有排除：frameIds 只给前 8 张，coveredFrameIds 是范围里的全部样本帧", () => {
+  it("没有排除：frameIds 就是范围里的全部样本帧（不截到前 8 张），coveredFrameIds 相同", () => {
     const long = find(search(), "网银");
-    expect(long.frameIds).toEqual(ids(401, 408));
+    expect(long.frameIds).toEqual(ids(401, 412));
     expect(long.coveredFrameIds).toEqual(ids(401, 412));
     expect(find(search(), "只在").frameIds).toEqual(ids(401, 403));
   });
 
-  it("范围后段的帧现在属于排除的网站：追加进 frameIds（渲染端按 frameIds 筛，整条不发）；不涉及它们的描述不变", () => {
+  it("先查到描述、后加排除、再重放：工具结果里存下的 frame_ids 带着范围后段的帧，重筛时认得出它们现在不能发", () => {
+    // 第一轮：bank.example 还没排除，渲染端把 frameIds 原样存成 frame_ids
+    const stored = find(search(), "网银").frameIds;
+    expect(segmentCommands.segment_browser_context({ frameIds: stored }).excludedFrameIds).toEqual([]);
+    // 用户随后把 bank.example 加进排除清单：重放（imageMetaModelOutput → rescreenIds）只按存下的 frame_ids 重筛，
+    // 范围后段的 #409–#412 在里面，整条描述不再发
     config({ excluded_domains: ["bank.example"] });
+    expect(segmentCommands.segment_browser_context({ frameIds: stored }).excludedFrameIds).toEqual(ids(409, 412));
+    // 现在再查：同样给全部样本帧；不涉及它们的描述不变
     const items = search();
-    expect(find(items, "网银").frameIds).toEqual([...ids(401, 408), ...ids(409, 412)]);
+    expect(find(items, "网银").frameIds).toEqual(ids(401, 412));
     expect(find(items, "只在").frameIds).toEqual(ids(401, 403));
-    // 数据层自己对这些帧的判断和追加的一致
-    expect(segmentCommands.segment_browser_context({ frameIds: ids(401, 412) }).excludedFrameIds).toEqual(ids(409, 412));
     // 关了接收也一样（不能因为关了接收就把描述放出去）
     config({ browser_extension_enabled: false, excluded_domains: ["bank.example"] });
-    expect(find(search(), "网银").frameIds).toEqual(ids(401, 412));
+    expect(segmentCommands.segment_browser_context({ frameIds: stored }).excludedFrameIds).toEqual(ids(409, 412));
   });
 });
 
@@ -521,6 +526,13 @@ describe("共享过滤函数", () => {
     expect(shown("https://www.google.com/search?q=divorce+lawyer+near+me&gs_lp=Egdnd3Mtd2l6IhZkaXZvcmNlIGxhd3llciBuZWFyIG1l&sclient=gws-wiz&hl=en"))
       .toBe("https://www.google.com/search?hl=en");
     expect(shown("https://www.bing.com/images/search?q=hiv+test+clinic&form=HDRSC3")).toBe("https://www.bing.com/images/search?form=HDRSC3");
+    // Bing 视频点开结果后的播放页、百度的 prefixsug、Naver 的 acq（敲到一半的输入）
+    expect(shown("https://www.bing.com/videos/riverview/relatedvideo?q=hiv+test+clinic&qpvt=hiv+test+clinic&mid=8A1B&FORM=VRDGAR"))
+      .toBe("https://www.bing.com/videos/riverview/relatedvideo?mid=8A1B&FORM=VRDGAR");
+    expect(shown("https://www.baidu.com/s?ie=utf-8&wd=hiv%20test%20clinic&rsv_pq=d2f1&rsv_t=8a1b&rsv_btype=i&prefixsug=hiv%2520te&rsp=0"))
+      .toBe("https://www.baidu.com/s?ie=utf-8");
+    expect(shown("https://search.naver.com/search.naver?where=nexearch&acr=1&acq=hiv+te&qdt=0&query=hiv+test+clinic"))
+      .toBe("https://search.naver.com/search.naver?where=nexearch&acr=1&qdt=0");
     // 每个已知引擎都和宿主（stripSearchQuery）一致；不是搜索页的网址原样保留
     for (const url of [
       "https://www.youtube.com/results?search_query=a+b&oq=a&sp=x", "https://www.so.com/s?q=a&pq=b&src=c",
@@ -528,6 +540,8 @@ describe("共享过滤函数", () => {
       "https://www.amazon.de/s?k=a&field-keywords=a&ref=nb", "https://duckduckgo.com/?q=a&t=h_&ia=web",
       "https://image.baidu.com/search/index?tn=baiduimage&word=a", "https://yandex.ru/images/search?text=a&from=tabbar",
       "https://www.google.com/search?q=a&gs_ssp=x&ved=y&udm=2#imgrc=z",
+      "https://www.bing.com/videos/riverview/relatedvideo?q=a+b&qpvt=a+b&mid=x", "https://www.baidu.com/s?wd=ab&prefixsug=a&tn=baidu",
+      "https://search.naver.com/search.naver?query=ab&acq=a&where=nexearch",
     ]) expect(shown(url)).toBe(stripSearchQuery(url));
     expect(shown("https://example.com/list?q=1&oq=2")).toBe("https://example.com/list?q=1&oq=2");
   });

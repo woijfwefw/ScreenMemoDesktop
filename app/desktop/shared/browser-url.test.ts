@@ -184,4 +184,41 @@ describe("searchQueryOf / stripSearchQuery", () => {
     expect(stripSearchQuery("https://www.youtube.com/results?search_query=lofi+beats&sp=x&copy=lofi%20beats"))
       .toBe("https://www.youtube.com/results?sp=x");
   });
+
+  it("Bing 视频点开结果后的播放页也是搜索页：q、qpvt 去掉，视频 id 这类参数留着", () => {
+    const url = "https://www.bing.com/videos/riverview/relatedvideo?q=hiv+test+clinic&qpvt=hiv+test+clinic&mid=8A1B2C&FORM=VRDGAR";
+    expect(searchQueryOf(url)).toEqual({ engine: "bing", query: "hiv test clinic" });
+    expect(stripSearchQuery(url)).toBe("https://www.bing.com/videos/riverview/relatedvideo?mid=8A1B2C&FORM=VRDGAR");
+    expect(searchQueryOf(stripSearchQuery(url))).toBeNull();
+  });
+
+  it("百度网页搜索只留不含输入内容的参数：prefixsug（敲到一半的输入，还多编码了一层）、rsv_* 一族都去掉", () => {
+    const url = "https://www.baidu.com/s?ie=utf-8&f=3&rsv_bp=1&tn=baidu&wd=hiv%20test%20clinic&oq=hiv%2520te&rsv_pq=d2f1a0&rsv_t=8a1bXYZ"
+      + "&rqlang=cn&rsv_enter=1&rsv_dl=ts_0&rsv_sug3=7&rsv_sug1=5&rsv_sug7=100&rsv_sug2=1&rsv_btype=i&prefixsug=hiv%2520te&rsp=0&inputT=1830&rsv_sug4=2460";
+    expect(searchQueryOf(url)).toEqual({ engine: "baidu", query: "hiv test clinic" });
+    expect(stripSearchQuery(url)).toBe("https://www.baidu.com/s?ie=utf-8&f=3&tn=baidu&rqlang=cn");
+    // 手机版用 word
+    expect(stripSearchQuery("https://m.baidu.com/s?word=%E5%A4%A9%E6%B0%94&sa=ts_1&prefixsug=%E5%A4%A9&pn=10")).toBe("https://m.baidu.com/s?pn=10");
+    // 百度图片的 prefixsug
+    expect(stripSearchQuery("https://image.baidu.com/search/index?tn=baiduimage&word=hiv+test&prefixsug=hiv%2520te"))
+      .toBe("https://image.baidu.com/search/index?tn=baiduimage");
+  });
+
+  it("Naver 的 acq（选自动补全之前敲进去的内容）去掉，别的参数留着", () => {
+    const url = "https://search.naver.com/search.naver?where=nexearch&sm=top_sug.pre&fbm=0&acr=1&acq=hiv+te&qdt=0&ie=utf8&query=hiv+test+clinic";
+    expect(stripSearchQuery(url)).toBe("https://search.naver.com/search.naver?where=nexearch&sm=top_sug.pre&fbm=0&acr=1&qdt=0&ie=utf8");
+  });
+
+  it("没列出来的参数，值是敲到一半的搜索词、或者把整个搜索词包在里面，也去掉；不相干的参数不动", () => {
+    expect(stripSearchQuery("https://search.brave.com/search?q=hiv+test+clinic&source=web&typed=HIV+te"))
+      .toBe("https://search.brave.com/search?source=web");
+    expect(stripSearchQuery("https://duckduckgo.com/?q=hiv+test&t=h_&prev=hiv+test+clinic+near+me&ia=web"))
+      .toBe("https://duckduckgo.com/?t=h_&ia=web");
+    // 值多编码了一层
+    expect(stripSearchQuery("https://www.ecosia.org/search?q=hiv+test&typed=hiv%2520t&method=index"))
+      .toBe("https://www.ecosia.org/search?method=index");
+    // 一个字的搜索词不拿来比「包含」（不然什么参数都删了）
+    expect(stripSearchQuery("https://www.bing.com/news/search?q=x&qft=interval&form=NWRFSH"))
+      .toBe("https://www.bing.com/news/search?qft=interval&form=NWRFSH");
+  });
 });
