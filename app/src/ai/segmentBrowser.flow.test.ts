@@ -1,6 +1,8 @@
 /**
  * 单段归纳 + 浏览器扩展（#13 / #15）用假的提供商跑一遍：不调任何真实模型。
  * - 构建前重读策略：当前被排除的网站的截图整张不发（不读图、不进索引），warnings 里记 browser_excluded；
+ *   以数据层的 excludedFrameIds 为准（CTX 是 desktop/data/segments.ts segment_browser_context 的真实形状），
+ *   旧约定的 pages[].excluded 标记和按 browser_settings 的排除列表再比一次只是兜底；
  * - 浏览器的图在索引里写成「应用 | 站点 | 标签标题」；
  * - 「在归纳中使用浏览器扩展信息」关掉：照样不发排除网站的图，但不加站点；
  * - 「包含搜索词和下载」打开：数据层按「设置 › 浏览器」的记录开关取，提示词里出现「本时段搜索 / 下载」；
@@ -122,14 +124,25 @@ const seg = (): SegmentRow => ({
 
 const settings = (browserContext?: unknown) => ({ providers: [], contexts: {}, ...(browserContext ? { browserContext } : {}) }) as AiSettings;
 const POLICY = { enabled: true, skipIncognito: true, excludedDomains: ["bank.example"], recordSearch: true, recordDownloads: false, urlDetail: "full" };
+/** 数据层的真实返回：排除的帧（2 按焦点、3 按标题对上了 bank.example）不在 pages 里，只在 excludedFrameIds 里 */
 const CTX = {
   pages: [
     { frameId: 1, domain: "bilibili.com", title: "Linear algebra: eigenvalues - bilibili", how: "title" },
-    { frameId: 2, domain: null, title: null, how: "focus", excluded: true },
-    { frameId: 3, domain: "online.bank.example", title: "Statement - Bank", how: "title" },
     { frameId: 4, domain: "bilibili.com", title: "Linear algebra: eigenvalues - bilibili", how: "title" },
   ],
   searches: [{ ts: T(14, 0, 5), engine: "bilibili", query: "线性代数 特征值" }],
+  downloads: [],
+  excludedFrameIds: [2, 3],
+};
+/** 旧约定（没有 excludedFrameIds）：排除的帧带 excluded 标记，或者站点还在、要按排除列表再比一次 */
+const LEGACY_CTX = {
+  pages: [
+    CTX.pages[0],
+    { frameId: 2, domain: null, title: null, how: "focus", excluded: true },
+    { frameId: 3, domain: "online.bank.example", title: "Statement - Bank", how: "title" },
+    CTX.pages[1],
+  ],
+  searches: CTX.searches,
   downloads: [],
 };
 
@@ -198,11 +211,49 @@ describe("单段归纳 + 浏览器扩展", () => {
     expect(saved()).toBeDefined();
   });
 
+  it("只有 excludedFrameIds（数据层的唯一来源）也能拿掉；读不到 browser_settings（旧版主进程）时同样拿掉", async () => {
+    host.ctx = { pages: [], searches: [], downloads: [], excludedFrameIds: [3, 99] };
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(images()).toEqual([1, 2, 4]);
+    expect(host.stream[0].prompt).not.toContain("Bank");
+    expect(JSON.parse(saved()!.structuredJson).warnings).toContain(BROWSER_EXCLUDED_WARNING);
+
+    host.invoke.length = 0;
+    host.stream.length = 0;
+    host.policyFails = true;
+    host.ctx = CTX;
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(images()).toEqual([1, 4]);
+  });
+
+  it("旧约定的 excluded 标记、按排除列表再比一次：和 excludedFrameIds 取并集，只会多拿掉", async () => {
+    host.ctx = LEGACY_CTX;
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(images()).toEqual([1, 4]);
+    expect(host.stream[0].prompt).not.toContain("Bank");
+
+    host.invoke.length = 0;
+    host.stream.length = 0;
+    host.ctx = { ...LEGACY_CTX, excludedFrameIds: [1] };
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(images()).toEqual([4]);
+    // 被排除的帧即使 pages 里有站点，也不进索引
+    expect(host.stream[0].prompt).toContain("[#1] 14:00:50 | Google Chrome | bilibili.com");
+    expect(host.stream[0].prompt).not.toContain("[#2]");
+  });
+
   it("截图全都属于排除的网站：不调模型，标记失败并说明原因", async () => {
-    host.ctx = { ...CTX, pages: CTX.pages.map((p) => ({ ...p, excluded: true })) };
+    host.ctx = { ...CTX, pages: [], excludedFrameIds: [1, 2, 3, 4] };
     await expect(runSegment(settings(), seg(), appName, undefined, undefined, { merge: false })).rejects.toThrow(ALL_EXCLUDED_ERROR);
     expect(host.stream).toHaveLength(0);
     expect(images()).toEqual([]);
     expect(host.invoke.find((c) => c.cmd === "mark_segment_failed")?.args).toMatchObject({ segmentId: 7, error: ALL_EXCLUDED_ERROR });
+  });
+
+  it("旧约定：pages 全都标了 excluded 也一样不调模型", async () => {
+    host.ctx = { ...LEGACY_CTX, pages: LEGACY_CTX.pages.map((p) => ({ ...p, excluded: true })) };
+    await expect(runSegment(settings(), seg(), appName, undefined, undefined, { merge: false })).rejects.toThrow(ALL_EXCLUDED_ERROR);
+    expect(host.stream).toHaveLength(0);
+    expect(images()).toEqual([]);
   });
 });

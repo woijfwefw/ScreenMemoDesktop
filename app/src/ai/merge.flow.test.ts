@@ -12,6 +12,9 @@ const calls = vi.hoisted(() => ({
   stream: [] as { prompt: string; images: number }[],
   pairs: [] as unknown[],
   summaryFails: false,
+  /** browser_settings / segment_browser_context 的返回；null = 旧版主进程（命令不存在） */
+  browserPolicy: null as unknown,
+  browserCtx: null as unknown,
 }));
 
 vi.mock("../platform", () => ({
@@ -24,6 +27,12 @@ vi.mock("../platform", () => ({
         return calls.pairs.shift() ?? null;
       case "frame_image_base64":
         return "aGVsbG8=";
+      case "browser_settings":
+        if (calls.browserPolicy === null) throw new Error("unknown command browser_settings");
+        return calls.browserPolicy;
+      case "segment_browser_context":
+        if (calls.browserCtx === null) throw new Error("unknown command segment_browser_context");
+        return calls.browserCtx;
       case "apply_merge":
         return {
           id: args.segmentId,
@@ -96,7 +105,7 @@ vi.mock("ai", async (importOriginal) => {
   };
 });
 
-import { tryMergeBackward, sourceEventCount } from "./merge";
+import { MERGE_ALL_EXCLUDED, tryMergeBackward, sourceEventCount } from "./merge";
 import { runViaCli } from "./cliSegments";
 import { readV2 } from "./segmentResult";
 import { z } from "zod";
@@ -152,6 +161,8 @@ beforeEach(() => {
   calls.stream = [];
   calls.pairs = [];
   calls.summaryFails = false;
+  calls.browserPolicy = null;
+  calls.browserCtx = null;
 });
 afterEach(() => vi.clearAllMocks());
 
@@ -196,6 +207,84 @@ describe("tryMergeBackward（假的提供商）", () => {
     expect(s.merge).toEqual({ source: "fallback" });
     expect(s.overall_summary).toBe("第一次挑战\n\n第二次挑战");
     expect(s.steps.map((x) => x.label)).toEqual(["第一次挑战", "第二次挑战"]);
+  });
+});
+
+describe("合并判定：当前被排除的网站的截图不发", () => {
+  const POLICY = { enabled: true, skipIncognito: true, excludedDomains: ["bank.example"], recordSearch: true, recordDownloads: false };
+  /** 数据层 segment_browser_context 的真实形状：排除的帧不在 pages 里，只在 excludedFrameIds 里 */
+  const ctxExcluding = (ids: number[]) => ({ pages: [], searches: [], downloads: [], excludedFrameIds: ids });
+  const sentImages = () => calls.invoke.filter((c) => c.cmd === "frame_image_base64").map((c) => c.args.id as number);
+  const range = (from: number, n: number) => Array.from({ length: n }, (_, i) => from + i);
+
+  it("先按两段的整个时间范围拿掉排除网站的帧，再均匀抽图；合并照常进行", async () => {
+    const prev = v2(1, 0, "第一次挑战");
+    const cur = v2(2, 5, "第二次挑战");
+    calls.pairs = [{ prev, cur }];
+    calls.browserPolicy = POLICY;
+    // 30 张里 25 张属于排除的网站（上一段全部 15 张 + 当前段前 10 张）
+    const excluded = [...range(100, 15), ...range(200, 10)];
+    calls.browserCtx = ctxExcluding(excluded);
+    const r = await tryMergeBackward(settings, cur, appName);
+    expect(r.kind).toBe("merged");
+
+    const ctxCall = calls.invoke.find((c) => c.cmd === "segment_browser_context")!;
+    expect(ctxCall.args).toMatchObject({ start: T(20, 0), end: T(20, 10), includeSearches: false, includeDownloads: false });
+    expect(ctxCall.args.frameIds).toEqual([...range(100, 15), ...range(200, 15)]);
+    // 只读、只发剩下的 5 张
+    expect(sentImages()).toEqual(range(210, 5));
+    expect(calls.stream[0].images).toBe(5);
+    expect(sentImages().some((id) => excluded.includes(id))).toBe(false);
+    // 合并总结仍是纯文字
+    expect(calls.stream[1].images).toBe(0);
+  });
+
+  it("剩下的帧超过 16 张时在剩下的里面均匀抽", async () => {
+    const prev = v2(1, 0, "第一次挑战");
+    const cur = v2(2, 5, "第二次挑战");
+    calls.pairs = [{ prev, cur }];
+    calls.browserPolicy = POLICY;
+    calls.browserCtx = ctxExcluding([101, 103, 105]);
+    await tryMergeBackward(settings, cur, appName);
+    expect(sentImages()).toHaveLength(16);
+    expect(sentImages().some((id) => [101, 103, 105].includes(id))).toBe(false);
+  });
+
+  it("两段的截图都属于排除的网站：不调模型、不读图，记下原因", async () => {
+    const prev = v2(1, 0, "第一次挑战");
+    const cur = v2(2, 5, "第二次挑战");
+    calls.pairs = [{ prev, cur }];
+    calls.browserPolicy = POLICY;
+    calls.browserCtx = ctxExcluding([...range(100, 15), ...range(200, 15)]);
+    const r = await tryMergeBackward(settings, cur, appName);
+    expect(r).toEqual({ kind: "skipped", reason: MERGE_ALL_EXCLUDED });
+    expect(calls.stream).toHaveLength(0);
+    expect(sentImages()).toEqual([]);
+    expect(calls.invoke.some((c) => c.cmd === "apply_merge")).toBe(false);
+    expect(calls.invoke.find((c) => c.cmd === "update_merge_decision")?.args).toMatchObject({ segmentId: 2, prevSegmentId: 1, reason: MERGE_ALL_EXCLUDED });
+  });
+
+  it("关了接收：不读上下文、不排除", async () => {
+    const prev = v2(1, 0, "第一次挑战");
+    const cur = v2(2, 5, "第二次挑战");
+    calls.pairs = [{ prev, cur }];
+    calls.browserPolicy = { ...POLICY, enabled: false };
+    calls.browserCtx = ctxExcluding(range(100, 15));
+    await tryMergeBackward(settings, cur, appName);
+    expect(calls.invoke.some((c) => c.cmd === "segment_browser_context")).toBe(false);
+    expect(calls.stream[0].images).toBe(16);
+  });
+
+  it("强制合并不判定、不发图，也就不用读浏览器上下文", async () => {
+    const prev = v2(1, 0, "第一次挑战");
+    const cur = v2(2, 5, "第二次挑战");
+    calls.pairs = [{ prev, cur }];
+    calls.browserPolicy = POLICY;
+    calls.browserCtx = ctxExcluding(range(100, 15));
+    const r = await tryMergeBackward(settings, cur, appName, { forced: true });
+    expect(r.kind).toBe("merged");
+    expect(calls.invoke.some((c) => c.cmd === "segment_browser_context")).toBe(false);
+    expect(sentImages()).toEqual([]);
   });
 });
 

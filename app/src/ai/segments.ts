@@ -424,9 +424,13 @@ async function loadPreviousEvent(seg: SegmentRow): Promise<PrevEvent | null> {
 /* ---------------- 浏览器扩展上下文（站点 + 标签标题、本时段搜索 / 下载） ---------------- */
 
 /**
- * 数据 worker 的 segment_browser_context 返回（已按当前策略过滤：关了接收什么都不给；排除的网站、跳过的无痕页面
- * 不带站点和标题）。excluded / incognito 是可选标记：数据层把「对上了、但这个页面现在被排除 / 是无痕」的帧也列出来，
- * 归纳才知道要把这张图从请求里拿掉。
+ * 数据 worker 的 segment_browser_context 返回（desktop/data/segments.ts，已按当前策略过滤：关了接收四项都是空的；
+ * 排除的网站、跳过的无痕页面不在 pages 里）。
+ * - excludedFrameIds：对上了「现在被排除的网站」的样本帧（数据层用和抽屉、查看器同一道 excludedByPolicy 判断）。
+ *   **这是哪张图不能发的唯一来源**：这些帧整张从请求里拿掉。
+ * - pages[].excluded / incognito：旧约定里的可选标记，数据层现在不写；读到了照样认（excluded 也算排除，incognito 不加站点）。
+ * - searches[].engine：给人看的引擎名（Google、Bing、Baidu…），认不出时为 null；
+ * - downloads[].state：'complete' | 'interrupted' | 'in_progress'，认不出时为 null。
  */
 export type SegmentBrowserContext = {
   pages: {
@@ -438,7 +442,9 @@ export type SegmentBrowserContext = {
     incognito?: boolean;
   }[];
   searches: { ts: number; engine: string | null; query: string }[];
-  downloads: { ts: number; filename: string; domain: string | null; state: string | null }[];
+  downloads: { ts: number; filename: string; domain: string | null; state: "complete" | "interrupted" | "in_progress" | null }[];
+  /** 旧版数据 worker 没有这一项 */
+  excludedFrameIds?: number[];
 };
 
 /** 主进程 browser_settings 的返回（只用到这几项） */
@@ -482,7 +488,8 @@ export function domainExcluded(domain: string | null | undefined, rules: readonl
 /**
  * 构建提示词前重读策略后，决定每张图带什么浏览器信息（纯函数，单测在 segmentPrompt.test.ts）：
  * - 关了接收（policy.enabled=false）：什么都不加，也不按网站排除（和「设置 › 浏览器」的说明一致）；
- * - 当前被排除的网站：不加，并把那张图整个拿掉（数据层标了 excluded，或者站点命中现在的排除列表）；
+ * - 当前被排除的网站：不加，并把那张图整个拿掉。以数据层的 excludedFrameIds 为准；另外两道只是兜底
+ *   （旧约定里 pages[].excluded 标了的，以及站点命中现在的排除列表的），三者取并集，只会多拿掉、不会少拿掉；
  * - 无痕页面：不加任何浏览器信息；
  * - 只认按标题对上的帧；按焦点对上的只在窗口标题为空、或者就是应用名时才用（这时窗口标题本来就没有信息）；
  * - 用户关了「在归纳中使用浏览器扩展信息」：只排除，不加；
@@ -501,9 +508,12 @@ export function planBrowserContext(input: {
   const { policy, ai, ctx } = input;
   if (!ctx || policy?.enabled === false) return plan;
   const byFrame = new Map(input.samples.map((f) => [f.id, f]));
+  for (const id of Array.isArray(ctx.excludedFrameIds) ? ctx.excludedFrameIds : []) {
+    if (byFrame.has(id)) plan.excluded.add(id);
+  }
   for (const p of Array.isArray(ctx.pages) ? ctx.pages : []) {
     const f = byFrame.get(p.frameId);
-    if (!f) continue;
+    if (!f || plan.excluded.has(f.id)) continue;
     if (p.excluded === true || domainExcluded(p.domain, policy?.excludedDomains)) {
       plan.excluded.add(f.id);
       continue;

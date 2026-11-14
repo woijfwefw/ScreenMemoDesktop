@@ -141,7 +141,22 @@ export function parseAiSettings(value: any): Record<string, any> {
   for (const key of ["provider", "apiKey", "baseUrl", "model", "segmentsModel"]) {
     if (typeof value?.[key] === "string" && value[key]) settings[key] = value[key];
   }
+  const browserContext = parseBrowserContext(value?.browserContext);
+  if (browserContext) settings.browserContext = browserContext;
   return settings;
+}
+
+/**
+ * 动态归纳里的浏览器扩展信息（渲染端 settingsStore.browserAiSettingsOf 读的同一份）：
+ * use = 在归纳中使用站点名和标签标题（没写过 = 默认开），searchesAndDownloads = 包含搜索词和下载（没写过 = 默认关）。
+ * 只认布尔值；一个有效键都没有就整块不写（读回来和「没写过」一样）。
+ */
+function parseBrowserContext(value: any): { use?: boolean; searchesAndDownloads?: boolean } | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: { use?: boolean; searchesAndDownloads?: boolean } = {};
+  if (typeof value.use === "boolean") out.use = value.use;
+  if (typeof value.searchesAndDownloads === "boolean") out.searchesAndDownloads = value.searchesAndDownloads;
+  return Object.keys(out).length ? out : undefined;
 }
 
 /** 解析 + 旧版平铺字段（provider/apiKey/baseUrl/model/segmentsModel）迁到 default 服务 */
