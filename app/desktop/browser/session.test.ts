@@ -145,6 +145,86 @@ describe("HostSession", () => {
     expect(disconnects()).toEqual([{ reason: "paused" }, { reason: "app_excluded" }, { reason: "disabled" }, null]);
   });
 
+  it("系统睡过、醒来时引擎先写了心跳：按 paused 收尾换新会话，推 enabled false → true 让扩展马上补发 checkpoint", () => {
+    const disconnects = () => (db.prepare("SELECT detail_json FROM browser_events WHERE kind = 'disconnect' ORDER BY id").all() as { detail_json: string | null }[])
+      .map((r) => (r.detail_json === null ? null : JSON.parse(r.detail_json)));
+    beat();
+    const s = session();
+    s.handle(hello());
+    s.handle(event());
+    // 平常每 5 秒一次：不换
+    for (let i = 0; i < 3; i += 1) {
+      clock += 5000;
+      beat();
+      s.tick();
+    }
+    expect(kinds()).toEqual(["hello", "tab_activated"]);
+    expect(policies()).toEqual([]);
+
+    // 睡了 20 分钟；醒来引擎先跑、写了新心跳，宿主这才 tick
+    clock += 20 * 60_000;
+    beat();
+    clock += 2000;
+    s.tick();
+    expect(kinds()).toEqual(["hello", "tab_activated", "disconnect", "hello"]);
+    expect(disconnects()).toEqual([{ reason: "paused" }]);
+    expect(policies()).toEqual([
+      { enabled: false, skipIncognito: true, recordDownloads: false, reason: "paused" },
+      { enabled: true, skipIncognito: true, recordDownloads: false, reason: null },
+    ]);
+    s.handle(event());
+    const all = rows();
+    expect(all[3].session_id).not.toBe(all[0].session_id);
+    expect(all[4]).toMatchObject({ kind: "tab_activated", session_id: all[3].session_id });
+    // 之后照常，不再换
+    clock += 5000;
+    beat();
+    s.tick();
+    expect(kinds()).toHaveLength(5);
+    expect(policies()).toHaveLength(2);
+  });
+
+  it("睡醒后第一条是扩展的消息：同样先换会话，这条消息记进新会话；ping 之类不消耗这次检查", () => {
+    beat();
+    const s = session();
+    s.handle(hello());
+    clock += 20 * 60_000;
+    beat();
+    s.handle({ type: "ping" });
+    expect(kinds()).toEqual(["hello"]);
+    clock += 100;
+    s.handle(event());
+    const all = rows();
+    expect(all.map((r) => r.kind)).toEqual(["hello", "disconnect", "hello", "tab_activated"]);
+    expect(all[3].session_id).toBe(all[2].session_id);
+    expect(policies().map((p) => p.enabled)).toEqual([false, true]);
+  });
+
+  it("睡醒时宿主先检查（心跳已经过期）：走普通的暂停 → 恢复，只换一次会话", () => {
+    beat();
+    const s = session();
+    s.handle(hello());
+    clock += 20 * 60_000;
+    s.tick(); // 心跳还是睡前的：暂停
+    expect(policies().at(-1)).toMatchObject({ enabled: false, reason: "paused" });
+    clock += 1000;
+    beat();
+    clock += 4000;
+    s.tick(); // 引擎写了心跳：恢复
+    expect(kinds()).toEqual(["hello", "disconnect", "hello"]);
+    expect(policies().map((p) => p.enabled)).toEqual([false, true]);
+  });
+
+  it("没在录制时睡过：醒来不写任何行", () => {
+    beat(T0 - 3600_000);
+    const s = session();
+    s.handle(hello());
+    clock += 20 * 60_000;
+    s.tick();
+    expect(kinds()).toEqual([]);
+    expect(policies()).toEqual([]);
+  });
+
   it("心跳阈值跟着采集间隔：max(30 秒, 3 × capture_interval_ms)", () => {
     config({ capture_interval_ms: 20_000 });
     beat(T0 - 50_000);
@@ -273,7 +353,11 @@ describe("HostSession", () => {
     expect(kinds()).toEqual(["hello"]);
     expect(db.prepare("SELECT received_at FROM browser_events").get()).toEqual({ received_at: firstAt });
     s.handle(event());
-    clock += 31_000;
+    // 30 秒后状态文件按心跳刷新（中间照常 tick：一下跳 30 秒以上会被当成系统睡过）
+    clock += 16_000;
+    beat();
+    s.tick();
+    clock += 15_000;
     beat();
     s.tick();
     expect(status()).toMatchObject({ error: null, errorCode: null, pendingRows: 0, written: 2 });

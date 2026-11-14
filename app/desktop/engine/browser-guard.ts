@@ -8,20 +8,25 @@
  *   2. 在线会话有焦点窗口的活动标签敏感（排除的网站 / 无痕）→ 不截。排除 / 无痕的标签不存标题，永远对不上窗口标题，
  *      所以别的窗口里同名的普通标签不能盖过它；
  *   3. 窗口标题对上某个活动标签 → 按那个标签判断（它的域名现在在不在排除清单里，比如规则是后加的）；
- *   4. 暂停收尾的会话最后的焦点标签敏感 → 不截（只拦不放，见 heldTabs）。只有另一个在线会话的焦点标签正好和窗口标题
- *      对上时（另一个浏览器配置在前台）以在线的为准；
- *   5. 刚开始 / 恢复录制，扩展的状态还没跟上（见下）→ 先不截，最多 RESUME_GRACE_MS。
+ *   4. 暂停收尾的会话、睡醒后过期的会话最后的焦点标签敏感 → 不截（只拦不放，见 heldTabs）。只有另一个在线会话的
+ *      焦点标签正好和窗口标题对上时（另一个浏览器配置在前台）以在线的为准；
+ *   5. 刚开始 / 恢复录制、睡醒、浏览器刚启动，扩展的状态还没跟上（见下）→ 先不截，最多 RESUME_GRACE_MS。
  * 截图要花几百毫秒，期间可能切了标签：截完再读一次新事件和前台窗口，变成敏感页面就丢掉这一帧。
- * 没装扩展、浏览器不在前台、会话已经断开（浏览器关了）时放行（标题兜底除外），和没有这个功能时一样。
+ * 没装扩展、浏览器不在前台时放行（标题兜底除外），和没有这个功能时一样。
  *
- * 恢复录制的空窗：没在录制时宿主不写任何行（停止录制、应用退出、睡眠超过 30 秒、浏览器被排除、关了接收），
+ * 恢复录制的空窗：没在录制时宿主不写任何行（停止录制、应用退出、浏览器被排除、关了接收），
  * 恢复后它最多 POLICY_POLL_MS（5 秒）才发现，再写 hello、让扩展补发 checkpoint；引擎这边一恢复就截图。这段时间里，
  * 和前台进程同一种浏览器只要有来源「状态还没跟上」就先不截：
  *   - 数据库里它最后的会话是暂停收尾的（disconnect 带原因），还没有新会话报过状态；
  *   - 宿主状态文件 <数据目录>/browser-host/<source>.status 说它连着、但在暂停（宿主启动时就在暂停，一行都没写过）；
+ *   - 睡醒：两次 poll 之间隔得比心跳过期阈值还久（系统睡眠，宿主和扩展也停着），醒来时还没结束、已经超过 STALE_MS
+ *     没有事件的会话（见 BrowserTimeline.wake）。谁先醒都一样：宿主先检查就按心跳过期暂停（上一种）；引擎先跑的话
+ *     宿主看到的心跳是新的，它自己发现两次检查隔了太久，再按暂停收尾、换会话（session.ts cycleSession）；
+ *   - 冷启动：见过的来源（这个进程里从库里读到过，或者状态文件 KNOWN_HOST_MS 内更新过）现在一个会话都没有
+ *     （浏览器关着，或者刚启动、hello 还没写进库：宿主要经启动器拉起 Node、打开数据库，常常要一秒上下）；
  *   - 刚 hello、还没报前台标签（浏览器刚启动，或者恢复后 checkpoint 还没到）。
- * 前两种从第一次因它拦截起最多拦 RESUME_GRACE_MS（宿主一直不恢复——比如扩展被卸载——也不会一直不截），
- * 第三种从 hello 起算。排除清单为空、也不跳过无痕时没什么可拦，不等。
+ * 前四种从第一次因它拦截起最多拦 RESUME_GRACE_MS；来源一直不来（扩展被卸载、另一个配置没装扩展）就只等这一次，
+ * 直到它接上过、下次再断开才重新等，不会一直不截。第五种从 hello 起算。排除清单为空、也不跳过无痕时没什么可拦，不等。
  *
  * 读库失败：按退避间隔（1 秒起翻倍，最长 30 秒）重试，不会永久失效。失败期间沿用最后读到的状态（会话超过 STALE_MS
  * 没有新事件就自然失效）；刚启动就读不了时没有状态，只剩标题兜底。
@@ -47,7 +52,7 @@ import {
   type BrowserEvent,
   type TabState,
 } from "../shared/browser-align.js";
-import type { BrowserPolicy } from "../shared/browser-policy.js";
+import { heartbeatStaleAfterMs, type BrowserPolicy } from "../shared/browser-policy.js";
 import { domainMatches } from "../shared/browser-url.js";
 
 type Frontmost = { appId: string | null; windowTitle: string | null };
@@ -81,6 +86,8 @@ export type GuardOptions = {
   hostStatusDir?: string | null;
   /** 第一次读之前的策略：关掉了接收就不读库 */
   policy?: GuardPolicy;
+  /** 采集间隔（判断「两次 poll 隔了太久 = 睡过」用，和宿主的心跳过期阈值一致）；之后 poll 可以更新，默认 5 秒 */
+  captureIntervalMs?: number;
 };
 
 const BATCH = 2000;
@@ -99,6 +106,11 @@ const HOST_STATUS_EVERY_MS = 1000;
 /** 宿主每 30 秒刷新一次状态文件：超过这么久没刷新就当宿主已经不在了 */
 const HOST_STATUS_FRESH_MS = 90_000;
 const HOST_STATUS_MAX_FILES = 64;
+/** 状态文件这么久内更新过的来源算「见过」：浏览器头天晚上关了、第二天录制中再打开，也按冷启动先等它 */
+const KNOWN_HOST_MS = 7 * 24 * 3600_000;
+/** 这个进程里从库里见过的来源最多记这么多（超了丢最久没见的） */
+const SEEN_MAX = 64;
+const DEFAULT_CAPTURE_INTERVAL_MS = 5000;
 
 /** 状态文件说「连着、但在暂停」的宿主；at = 状态文件的 updatedAt（之后开始的会话才算恢复） */
 type PausedHost = { source: string; browser: string | null; at: number };
@@ -159,28 +171,46 @@ export class BrowserGuard {
   private statusAt = -Infinity;
   private statusWarned = false;
   private pausedHosts: PausedHost[] = [];
+  /** 状态文件 KNOWN_HOST_MS 内更新过的来源（不管连没连着），冷启动用 */
+  private knownHosts: PausedHost[] = [];
   private hostsReadAt = -Infinity;
-  /** 状态还没跟上的来源 → 第一次因它拦截的时间（RESUME_GRACE_MS 从这里算）；跟上了就删掉，下次暂停重新计时 */
+  /** 这个进程里从库里见过的来源 → 浏览器种类、最后见到的时间（会话被 prune 掉也留着，冷启动用） */
+  private readonly seen = new Map<string, { browser: string | null; at: number }>();
+  /**
+   * 状态还没跟上的来源 → 第一次因它拦截的时间（RESUME_GRACE_MS 从这里算）；跟上了就删掉，下次暂停 / 断开重新计时。
+   * 一直没跟上（等满了）的留着，不再等它。
+   */
   private readonly holds = new Map<string, { since: number; browser: string | null }>();
+  /** 上一次 poll 的时间：和这次隔得比心跳过期阈值还久 = 引擎被挂起过（系统睡眠） */
+  private polledAt: number | null = null;
+  private captureIntervalMs: number;
 
   constructor(db: DatabaseSync, now = Date.now(), options: GuardOptions = {}) {
     this.db = db;
     this.statusPath = options.statusPath ?? null;
     this.hostStatusDir = options.hostStatusDir ?? null;
+    this.captureIntervalMs = options.captureIntervalMs ?? DEFAULT_CAPTURE_INTERVAL_MS;
     this.poll(now, options.policy);
   }
 
-  /** 读进新事件（读库失败时按退避间隔重试，从不抛错）；顺带刷新状态文件。policy 不给时按开启处理。 */
-  poll(now = Date.now(), policy?: GuardPolicy): void {
+  /**
+   * 读进新事件（读库失败时按退避间隔重试，从不抛错）；顺带刷新状态文件。policy 不给时按开启处理。
+   * captureIntervalMs：当前的采集间隔（不给沿用上一次的）。
+   */
+  poll(now = Date.now(), policy?: GuardPolicy, captureIntervalMs?: number): void {
+    if (captureIntervalMs !== undefined) this.captureIntervalMs = captureIntervalMs;
     // 时钟往回拨时 retryAt 可能远在未来：超过最长退避就当到点了
     const due = !this.failure || now >= this.failure.retryAt || this.failure.retryAt - now > RETRY_MAX_MS;
-    if (policy && !policy.enabled) this.suspend();
+    if (policy && !policy.enabled) this.reset();
     else {
+      // 睡醒：先记下来再读库，睡了很久的会话不会在这次 prune 里被丢掉
+      if (this.polledAt !== null && now - this.polledAt > heartbeatStaleAfterMs(this.captureIntervalMs)) this.timeline.wake(now);
       // 先读宿主状态文件、再读库：宿主恢复时先写 hello 行、再改状态文件，这个顺序下两边之间不会漏掉恢复的那一刻
       this.readHosts(now);
       if (due) this.read(now);
-      this.forgetSettled();
+      this.forgetSettled(now);
     }
+    this.polledAt = now;
     this.writeStatus(now);
   }
 
@@ -204,8 +234,8 @@ export class BrowserGuard {
     const match = this.timeline.match(app, now);
     const matched = match ? reason(match) : null;
     if (matched) return matched;
-    // 暂停收尾的会话留下的焦点标签：比在线的状态弱——别的在线会话的焦点标签和窗口标题对上了（另一个浏览器配置在前台），
-    // 就以在线的为准；否则敏感就不截
+    // 暂停收尾 / 睡醒后过期的会话留下的焦点标签：比在线的状态弱——别的在线会话的焦点标签和窗口标题对上了
+    // （另一个浏览器配置在前台），就以在线的为准；否则敏感就不截
     if (!match || !this.timeline.isFocusedMatch(match)) {
       for (const tab of this.timeline.heldTabs(app.appId, now)) {
         const r = reason(tab);
@@ -250,7 +280,10 @@ export class BrowserGuard {
     for (const host of this.pausedHosts) {
       if (compatibleBrowser(host.browser, family) && !this.timeline.syncedSince(host.source, host.at)) waiting.set(host.source, host.browser);
     }
-    this.forgetSettled();
+    for (const [source, browser] of this.knownSources()) {
+      if (!waiting.has(source) && compatibleBrowser(browser, family) && this.absent(source, now)) waiting.set(source, browser);
+    }
+    this.forgetSettled(now);
     let holding = fresh;
     for (const [source, browser] of waiting) {
       let hold = this.holds.get(source);
@@ -263,20 +296,40 @@ export class BrowserGuard {
     return holding;
   }
 
-  /** 已经跟上的来源（新会话报过状态、状态文件不再说暂停）：忘掉计时起点，下次暂停重新从头等 */
-  private forgetSettled(): void {
+  /** 已经跟上的来源（新会话报过状态、状态文件不再说暂停、冷启动的来源接上了）：忘掉计时起点，下次暂停重新从头等 */
+  private forgetSettled(now: number): void {
+    if (this.holds.size === 0) return;
+    const known = this.knownSources();
     for (const source of this.holds.keys()) {
-      const paused = this.timeline.pausedSource(source)
-        || this.pausedHosts.some((host) => host.source === source && !this.timeline.syncedSince(source, host.at));
-      if (!paused) this.holds.delete(source);
+      const waiting = this.timeline.pausedSource(source, now)
+        || this.pausedHosts.some((host) => host.source === source && !this.timeline.syncedSince(source, host.at))
+        || (known.has(source) && this.absent(source, now));
+      if (!waiting) this.holds.delete(source);
     }
   }
 
-  /** 读 <数据目录>/browser-host/*.status 里「连着、但在暂停」的宿主（最多每秒一次；读不了就当没有） */
+  /** 见过的来源 → 浏览器种类：这个进程里从库里读到过的，加上状态文件 KNOWN_HOST_MS 内更新过的（anon- 来源每次连接都换，不算） */
+  private knownSources(): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    for (const host of this.knownHosts) out.set(host.source, host.browser);
+    for (const [source, s] of this.seen) if (!source.startsWith("anon-")) out.set(source, s.browser);
+    return out;
+  }
+
+  /** 冷启动：这个来源现在一个会话都没有（浏览器关着，或者刚启动、hello 还没进库），状态文件也没说它连着在暂停 */
+  private absent(source: string, now: number): boolean {
+    return !this.timeline.present(source, now) && !this.pausedHosts.some((host) => host.source === source);
+  }
+
+  /**
+   * 读 <数据目录>/browser-host/*.status（最多每秒一次；读不了就当没有）：「连着、但在暂停」的宿主，
+   * 以及 KNOWN_HOST_MS 内更新过的来源（冷启动用）
+   */
   private readHosts(now: number): void {
     if (!this.hostStatusDir || (now >= this.hostsReadAt && now - this.hostsReadAt < HOST_STATUS_EVERY_MS)) return;
     this.hostsReadAt = now;
     const paused: PausedHost[] = [];
+    const known: PausedHost[] = [];
     let names: string[] = [];
     try {
       names = readdirSync(this.hostStatusDir).filter((name) => name.endsWith(".status")).slice(0, HOST_STATUS_MAX_FILES);
@@ -285,17 +338,19 @@ export class BrowserGuard {
     }
     for (const name of names) {
       const source = name.slice(0, -".status".length);
-      if (!/^[A-Za-z0-9-]{8,64}$/.test(source)) continue;
+      if (!/^[A-Za-z0-9-]{8,64}$/.test(source) || source.startsWith("anon-")) continue;
       try {
         const raw = JSON.parse(readFileSync(join(this.hostStatusDir, name), "utf8")) as Record<string, unknown> | null;
-        if (raw?.connected !== true || raw.paused !== true || typeof raw.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) continue;
-        if (now - raw.updatedAt > HOST_STATUS_FRESH_MS) continue;
-        paused.push({ source, browser: typeof raw.browser === "string" ? raw.browser : null, at: raw.updatedAt });
+        if (typeof raw?.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) continue;
+        const host = { source, browser: typeof raw.browser === "string" ? raw.browser : null, at: raw.updatedAt };
+        if (now - host.at <= KNOWN_HOST_MS) known.push(host);
+        if (raw.connected === true && raw.paused === true && now - host.at <= HOST_STATUS_FRESH_MS) paused.push(host);
       } catch {
         // 读的时候正好坏了 / 被删了：这次跳过
       }
     }
     this.pausedHosts = paused;
+    this.knownHosts = known;
   }
 
   private read(now: number): void {
@@ -356,6 +411,25 @@ export class BrowserGuard {
     seen.lastAt = Math.max(seen.lastAt, event.ts);
     if (event.kind === "disconnect") seen.ended = true;
     this.lastEventAt = Math.max(this.lastEventAt ?? event.ts, event.ts);
+    this.noteSource(event);
+  }
+
+  /** 记下见过的来源（冷启动用）；超过 SEEN_MAX 丢最久没见的 */
+  private noteSource(event: BrowserEvent): void {
+    if (!event.source) return;
+    const known = this.seen.get(event.source);
+    this.seen.delete(event.source);
+    this.seen.set(event.source, { browser: event.browser ?? known?.browser ?? null, at: Math.max(known?.at ?? event.ts, event.ts) });
+    if (this.seen.size <= SEEN_MAX) return;
+    let oldest: string | null = null;
+    let oldestAt = Infinity;
+    for (const [source, s] of this.seen) {
+      if (s.at < oldestAt) {
+        oldest = source;
+        oldestAt = s.at;
+      }
+    }
+    if (oldest !== null) this.seen.delete(oldest);
   }
 
   private live(now: number): boolean {
@@ -369,10 +443,12 @@ export class BrowserGuard {
   }
 
   /** 关掉了接收：丢掉全部状态；重新打开时和刚启动一样从最近的事件重放 */
-  private suspend(): void {
+  private reset(): void {
     this.pausedHosts = [];
+    this.knownHosts = [];
     this.hostsReadAt = -Infinity;
     this.holds.clear();
+    this.seen.clear();
     if (this.lastId === null && this.failure === null && this.sessions.size === 0) return;
     this.timeline = new BrowserTimeline();
     this.sessions.clear();

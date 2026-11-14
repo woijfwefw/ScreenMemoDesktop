@@ -11,6 +11,9 @@
  *   恢复时换一个新的 session_id 再写 hello，这样数据库里每段会话都有头有尾，对齐时不会把停录之前的标签状态安到之后的帧上。
  *   引擎守卫靠这个原因把暂停前的标签状态留着（只用来拦），直到恢复后扩展补发了 checkpoint。
  *   规则每 5 秒检查一次（tick），每条消息也会检查；有变化立刻推给扩展，扩展从关变开时马上补发 checkpoint。
+ *   系统睡过（两次检查之间墙钟走了比心跳过期阈值还久）而醒来时引擎先写了心跳：看起来一直在录制，但睡着时扩展
+ *   什么都没发、守卫手里的状态早就过期。照样按暂停（paused）收尾、换新会话，并推一次 enabled false → true，
+ *   让扩展马上补发 checkpoint（见 cycleSession）。
  *
  * 状态文件：<数据目录>/browser-host/<source>.status（每个扩展实例一份，多个浏览器不互相覆盖），
  * 另外照旧写 <数据目录>/browser-host.status（开发脚本 register-browser-host.mjs --status 读它）。
@@ -20,7 +23,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { browserPauseReason, readBrowserPolicy, type BrowserPauseReason, type BrowserPolicy } from "../shared/browser-policy.js";
+import {
+  browserPauseReason, captureIntervalOf, heartbeatStaleAfterMs, readBrowserPolicy, type BrowserPauseReason, type BrowserPolicy,
+} from "../shared/browser-policy.js";
 import { blankRow, browserName, insertRows, rowsFor, sourceId, type EventRow, type SessionContext } from "./record.js";
 
 /** 2：hello / checkpoint 带 incognitoAllowed，标签和导航带 active，policy 带 reason / recordDownloads */
@@ -149,6 +154,10 @@ export class HostSession {
   private errorCode: string | null = null;
   private errorAt: number | null = null;
   private pending: Pending[] = [];
+  /** 上一次 tick / 收到消息的墙钟时间 */
+  private activeAt: number | null = null;
+  /** 两次之间隔得比心跳过期阈值还久（宿主进程被挂起过：系统睡眠），下一次 sync 处理（见 cycleSession） */
+  private slept = false;
 
   constructor(options: HostOptions) {
     this.dir = options.dataDir;
@@ -167,6 +176,7 @@ export class HostSession {
   handle(raw: unknown): "exit" | undefined {
     if (this.closed || !isObject(raw)) return undefined;
     const now = this.now();
+    this.noteActive(now);
     if (raw.type === "hello") return this.onHello(raw, now);
     if (raw.type === "ping") {
       this.send({ type: "pong", ts: now });
@@ -196,6 +206,7 @@ export class HostSession {
   tick(): void {
     if (this.closed) return;
     const now = this.now();
+    this.noteActive(now);
     this.sync(now, true);
     if (this.pending.length > 0) this.flush(now);
     if (this.helloSeen && now - this.statusWrittenAt >= STATUS_HEARTBEAT_MS) this.writeStatus(now, true);
@@ -271,6 +282,7 @@ export class HostSession {
   private onHello(m: Record<string, any>, now: number): "exit" | undefined {
     if (this.helloSeen) return undefined;
     this.helloSeen = true;
+    this.slept = false;
     this.connected = true;
     this.connectedAt = now;
     this.ctx.source = sourceId(m.source) ?? `anon-${this.ctx.sessionId}`;
@@ -355,18 +367,44 @@ export class HostSession {
     }
   }
 
+  /** 记下这次 tick / 消息的墙钟时间；离上一次比心跳过期阈值还久，说明宿主进程被挂起过（系统睡眠） */
+  private noteActive(now: number): void {
+    const gap = heartbeatStaleAfterMs(captureIntervalOf(this.config, this.env));
+    if (this.activeAt !== null && now - this.activeAt > gap) this.slept = true;
+    this.activeAt = now;
+  }
+
   /** 重读规则，处理「开始 / 停止录制」的切换，规则变了就推给扩展 */
   private sync(now: number, force: boolean, push = true): void {
-    if (force || now - this.refreshedAt >= REFRESH_MIN_GAP_MS) this.refresh(now);
+    if (force || this.slept || now - this.refreshedAt >= REFRESH_MIN_GAP_MS) this.refresh(now);
     if (!this.helloSeen || this.fatal) return;
     const recording = this.reason === null;
+    const slept = push && this.slept;
+    if (push) this.slept = false;
     if (recording !== this.recording) {
       this.recording = recording;
       if (recording) this.beginSession(now);
       else this.endSession(now);
       this.writeStatus(now, true);
+    } else if (recording && slept) {
+      this.cycleSession(now);
     }
     if (push) this.pushPolicy();
+  }
+
+  /**
+   * 系统睡过、醒来时引擎先写了心跳（宿主先检查的话心跳已经过期，走的是普通的暂停 → 恢复）：
+   * 看起来一直在录制，可睡着时扩展什么都没发，引擎守卫手里是睡前的状态。按暂停收尾、换新会话（守卫把睡前的焦点标签
+   * 留着只拦不放，等新会话报了状态），再推一次 enabled false → true：扩展从关变开时马上补发 checkpoint，
+   * 不用等它自己 5 分钟一次的定时器（睡眠期间那个定时器也不走）。
+   */
+  private cycleSession(now: number): void {
+    this.endSession(now, "paused");
+    this.beginSession(now);
+    this.writeStatus(now, true);
+    this.send({ type: "policy", policy: { ...this.extensionPolicy(), enabled: false, reason: "paused" } });
+    // 下面的 pushPolicy 一定再推一次当前的（enabled: true）
+    this.lastSentPolicy = "";
   }
 
   private pushPolicy(): void {
@@ -395,9 +433,9 @@ export class HostSession {
     this.helloRowWritten = true;
   }
 
-  /** 因为暂停（关了接收、停止录制、浏览器被排除）收尾：disconnect 带上原因，和浏览器关闭的 disconnect 区分开 */
-  private endSession(now: number): void {
-    if (this.helloRowWritten) this.write([{ ...blankRow(now, "disconnect"), detail: this.reason ? { reason: this.reason } : null }], now);
+  /** 因为暂停（关了接收、停止录制、浏览器被排除、系统睡过）收尾：disconnect 带上原因，和浏览器关闭的 disconnect 区分开 */
+  private endSession(now: number, reason: BrowserPauseReason | null = this.reason): void {
+    if (this.helloRowWritten) this.write([{ ...blankRow(now, "disconnect"), detail: reason ? { reason } : null }], now);
     this.helloRowWritten = false;
   }
 

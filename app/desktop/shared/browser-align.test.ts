@@ -258,7 +258,7 @@ describe("BrowserTimeline · 暂停收尾与状态没跟上（引擎守卫用）
     expect(timeline.heldTabs("chrome.exe", at(11))).toMatchObject([{ tabId: 10, url: "https://a.example/" }]);
     expect(timeline.heldTabs("msedge.exe", at(11))).toEqual([]);
     expect(timeline.unsettled("chrome.exe", at(11), FRESH)).toEqual([{ source: "profile-a", browser: "chrome", kind: "paused" }]);
-    expect(timeline.pausedSource("profile-a")).toBe(true);
+    expect(timeline.pausedSource("profile-a", at(11))).toBe(true);
     timeline.prune(at(12));
     expect(timeline.heldTabs("chrome.exe", at(12))).toHaveLength(1);
 
@@ -270,7 +270,7 @@ describe("BrowserTimeline · 暂停收尾与状态没跟上（引擎守卫用）
     timeline.apply(tab(at(22), "checkpoint", 1, 11, "https://b.example/", "Page B", { focused: true, sessionId: "s2" }));
     expect(timeline.heldTabs("chrome.exe", at(23))).toEqual([]);
     expect(timeline.unsettled("chrome.exe", at(23), FRESH)).toEqual([]);
-    expect(timeline.pausedSource("profile-a")).toBe(false);
+    expect(timeline.pausedSource("profile-a", at(23))).toBe(false);
     expect(timeline.syncedSince("profile-a", at(10))).toBe(true);
     expect(timeline.match({ appId: "chrome.exe", windowTitle: "Page B - Google Chrome" }, at(23))?.url).toBe("https://b.example/");
   });
@@ -287,7 +287,7 @@ describe("BrowserTimeline · 暂停收尾与状态没跟上（引擎守卫用）
     closed.apply(ev(at(1), "disconnect"));
     expect(closed.heldTabs("chrome.exe", at(2))).toEqual([]);
     expect(closed.unsettled("chrome.exe", at(2), FRESH)).toEqual([]);
-    expect(closed.pausedSource("profile-a")).toBe(false);
+    expect(closed.pausedSource("profile-a", at(2))).toBe(false);
   });
 
   it("刚 hello、还没报前台标签：freshMs 内算没跟上；只有导航（不知道前台是哪个标签）也不算跟上", () => {
@@ -299,6 +299,46 @@ describe("BrowserTimeline · 暂停收尾与状态没跟上（引擎守卫用）
     expect(timeline.unsettled("msedge.exe", at(1), FRESH)).toEqual([]);
     timeline.apply(ev(at(2), "window_focus", { windowId: -1, focused: false }));
     expect(timeline.unsettled("chrome.exe", at(3), FRESH)).toEqual([]);
+  });
+
+  it("睡醒（wake）：过期、没结束的会话焦点标签只拦不放，等它有新事件；离醒来超过 STALE_MS、结束了都作废；睡很久也不会刚醒就被丢掉", () => {
+    const H = 3600_000;
+    const timeline = new BrowserTimeline();
+    timeline.apply(ev(at(0), "hello"));
+    timeline.apply(tab(at(1), "checkpoint", 1, 10, "https://a.example/", "Page A", { focused: true }));
+    const woke = at(1) + 8 * H; // 睡了 8 小时
+    // 没有 wake：过期就什么都不留（和以前一样，宿主死了不会一直拦）
+    expect(timeline.heldTabs("chrome.exe", woke)).toEqual([]);
+    expect(timeline.present("profile-a", woke)).toBe(false);
+    timeline.wake(woke);
+    timeline.prune(woke);
+    expect(timeline.focusedTabs("chrome.exe", woke)).toEqual([]);
+    expect(timeline.heldTabs("chrome.exe", woke)).toMatchObject([{ tabId: 10 }]);
+    expect(timeline.heldTabs("msedge.exe", woke)).toEqual([]);
+    expect(timeline.unsettled("chrome.exe", woke, FRESH)).toEqual([{ source: "profile-a", browser: "chrome", kind: "asleep" }]);
+    expect(timeline.pausedSource("profile-a", woke)).toBe(true);
+    expect(timeline.present("profile-a", woke)).toBe(true);
+    // 离醒来超过 STALE_MS 还没动静：作废；之后再睡醒也不往后推（上次记下以后没有新事件）
+    expect(timeline.heldTabs("chrome.exe", woke + STALE_MS + 1)).toEqual([]);
+    timeline.wake(woke + STALE_MS + 2);
+    expect(timeline.heldTabs("chrome.exe", woke + STALE_MS + 3)).toEqual([]);
+
+    // 有了新事件：又在线了，按在线的状态判断
+    const live = new BrowserTimeline();
+    live.apply(tab(at(0), "tab_activated", 1, 10, "https://a.example/", "Page A", { focused: true }));
+    live.wake(at(0) + H);
+    live.apply(tab(at(0) + H + 1000, "tab_activated", 1, 11, "https://b.example/", "Page B", { focused: true }));
+    expect(live.heldTabs("chrome.exe", at(0) + H + 2000)).toEqual([]);
+    expect(live.unsettled("chrome.exe", at(0) + H + 2000, FRESH)).toEqual([]);
+    expect(live.focusedTabs("chrome.exe", at(0) + H + 2000)).toMatchObject([{ tabId: 11 }]);
+
+    // 浏览器真的关了（disconnect 不带原因）：不留
+    const closed = new BrowserTimeline();
+    closed.apply(tab(at(0), "tab_activated", 1, 10, "https://a.example/", "Page A", { focused: true }));
+    closed.wake(at(0) + H);
+    closed.apply(ev(at(0) + H + 1000, "disconnect"));
+    expect(closed.heldTabs("chrome.exe", at(0) + H + 2000)).toEqual([]);
+    expect(closed.present("profile-a", at(0) + H + 2000)).toBe(false);
   });
 
   it("对齐（数据层）不受影响：暂停收尾之后的帧照样对不上", () => {

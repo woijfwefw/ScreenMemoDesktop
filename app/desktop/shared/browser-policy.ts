@@ -11,7 +11,7 @@
  * 另外，宿主在「没有在录制」时也不写浏览记录（browserPauseReason）：引擎心跳过期（录制已停止 / 应用已退出），
  * 或者这个浏览器所属的进程在 excluded_apps 里。
  */
-import { browserFamilyOf, compatibleBrowser } from "./browser-align.js";
+import { browserFamilyOf } from "./browser-align.js";
 import { normalizeDomainRule } from "./browser-url.js";
 
 export type UrlDetail = "full" | "domain";
@@ -88,14 +88,17 @@ export function heartbeatStaleAfterMs(captureIntervalMs: number): number {
 /** 宿主不写浏览记录的原因：disabled = 设置里关了接收；app_excluded = 浏览器在排除的应用里；paused = 没有在录制 */
 export type BrowserPauseReason = "disabled" | "app_excluded" | "paused";
 
-/** excluded_apps 里有没有和这个浏览器同一种的进程（认不出品牌时，任何同类浏览器被排除都算，宁可少记） */
+/**
+ * excluded_apps 里有没有和这个浏览器同一种的进程：只认品牌完全一致的（扩展报的 browser 等于被排除进程的浏览器种类）。
+ * 认不出品牌的 Chromium 系扩展报 chromium（Thorium、Arc、360 等），只有排除了 chromium 这一种（chromium.exe、
+ * thorium.exe）才算；排除 chrome.exe 不能让它停记——停记以后宿主一行都不写，引擎守卫没有它的标签状态，
+ * 它的进程又没被排除、照常截图，排除的网站和无痕窗口就拦不住了。代价是在「记录范围」里排除 Arc、360 这类
+ * 报不出品牌的浏览器时，装在里面的扩展照常记网页（它们的截图照样不截）。品牌是 null（扩展没报）也不算。
+ */
 export function browserAppExcluded(config: unknown, browser: string | null): boolean {
   const apps = record(config).excluded_apps;
-  if (!Array.isArray(apps)) return false;
-  return apps.some((app) => {
-    const family = typeof app === "string" ? browserFamilyOf(app) : null;
-    return family !== null && compatibleBrowser(browser, family);
-  });
+  if (!Array.isArray(apps) || browser === null) return false;
+  return apps.some((app) => typeof app === "string" && browserFamilyOf(app) === browser);
 }
 
 /**

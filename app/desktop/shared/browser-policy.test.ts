@@ -46,12 +46,16 @@ describe("录制状态联动", () => {
     expect(heartbeatStaleAfterMs(20_000)).toBe(60_000);
   });
 
-  it("excluded_apps 里有同一种浏览器才算排除；认不出品牌时任何同类浏览器被排除都算", () => {
+  it("excluded_apps 里有品牌完全一致的浏览器才算排除；认不出品牌（chromium）的只认排除了 chromium 这一种", () => {
     const config = { excluded_apps: ["chrome.exe", "code.exe"] };
     expect(browserAppExcluded(config, "chrome")).toBe(true);
     expect(browserAppExcluded(config, "edge")).toBe(false);
-    expect(browserAppExcluded(config, "chromium")).toBe(true);
-    expect(browserAppExcluded(config, null)).toBe(true);
+    // 排除 chrome.exe 不能让 Thorium 之类认不出品牌的停记（停了守卫就没有它的标签状态）
+    expect(browserAppExcluded(config, "chromium")).toBe(false);
+    expect(browserAppExcluded({ excluded_apps: ["msedge.exe", "arc.exe", "360se.exe"] }, "chromium")).toBe(false);
+    expect(browserAppExcluded({ excluded_apps: ["chromium.exe"] }, "chromium")).toBe(true);
+    expect(browserAppExcluded({ excluded_apps: ["thorium.exe"] }, "chromium")).toBe(true);
+    expect(browserAppExcluded(config, null)).toBe(false);
     expect(browserAppExcluded({ excluded_apps: ["C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"] }, "edge")).toBe(true);
     expect(browserAppExcluded({ excluded_apps: ["code.exe"] }, "chrome")).toBe(false);
     expect(browserAppExcluded({}, "chrome")).toBe(false);
