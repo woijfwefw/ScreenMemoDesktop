@@ -37,6 +37,7 @@ import { useIncrementalGrid } from "../../hooks";
 import { AppIcon, FrameCard } from "../../timeline/FrameCard";
 import { useAppPalette } from "../../timeline/appColor";
 import { toDaySegment } from "../../timeline/segmentsView";
+import { BrowserExtensionHint } from "../dynamics/WebEntry";
 import { t, tf, useT } from "../../i18n";
 import { fmtClock, fmtDayKey, fmtFirst, fmtLast, fmtPct, fmtSize, localDayKey, startOfLocalDay, type Fmt } from "./model";
 import {
@@ -911,6 +912,7 @@ export function AppDetail({
   onDeleted,
   onOpenFrame,
   onOpenDynamics,
+  onOpenSettings,
 }: {
   appId: string;
   /** 表格里的这一行（app_overview）；详情没回来之前先用它写头部 */
@@ -932,6 +934,8 @@ export function AppDetail({
   onOpenFrame: (f: FrameRow, list?: FrameRow[]) => void;
   /** 点相关动态：到动态页那一天并定位到这一段（没有就不可点） */
   onOpenDynamics?: (day: string, segmentId: number) => void;
+  /** 切到设置页（分类由调用前的 openSettingsSection 选好）；没有就不显示浏览器扩展的提示 */
+  onOpenSettings?: () => void;
 }) {
   const t = useT();
   const [showPanel, setShowPanel] = useState(initialPanel);
@@ -1193,6 +1197,7 @@ export function AppDetail({
               />
             </label>
           </div>
+          {onOpenSettings && <BrowserExtensionHint appId={appId} onOpen={onOpenSettings} />}
 
           {empty && (
             <div className="hm-empty">

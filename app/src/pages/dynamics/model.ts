@@ -1,6 +1,6 @@
 /**
- * 动态页的纯函数：状态归类、按小时分组、连续待归纳折叠、应用占比、窗口标题清洗、
- * 逐图描述范围、老格式关键操作的时间解析、类别 / 实体 / 敏感操作的标签。不依赖 React，测试在 model.test.ts。
+ * 动态页的纯函数：状态归类、按小时分组、连续待归纳折叠、应用占比、窗口标题清洗、网址的显示（抽屉 / 查看器共用）、
+ * 逐图描述范围、老格式关键操作的时间解析、类别 / 实体 / 敏感操作的标签。不依赖 React，测试在 model.test.ts、webTitles.test.ts。
  * 渲染器读的视图模型在 eventVM.ts。
  */
 import type { FrameRow } from "../../types";
@@ -152,8 +152,11 @@ export function cleanTitle(raw: string | null | undefined, appDisplayName?: stri
   return t.length > 200 ? `${t.slice(0, 199)}…` : t;
 }
 
-/** url / domain：浏览器扩展对上了网址的那几条（没装扩展时没有） */
-export type TitleCount = { appId: string | null; title: string; frames: number; url?: string; domain?: string };
+/**
+ * url / domain：浏览器扩展对上了网址的那几条（没装扩展时没有）。
+ * frameIds：这一条背后的帧（后端聚合给；数样本时就是那几张样本），抽屉据此判断要不要遮挡。
+ */
+export type TitleCount = { appId: string | null; title: string; frames: number; url?: string; domain?: string; frameIds?: number[] };
 
 /** 样本里的窗口标题按出现次数降序（后端没给聚合时用） */
 export function titlesFromSamples(samples: readonly FrameRow[]): TitleCount[] {
@@ -163,11 +166,20 @@ export function titlesFromSamples(samples: readonly FrameRow[]): TitleCount[] {
     if (!title) continue;
     const key = `${f.appId ?? ""}\u0000${title}`;
     const cur = m.get(key);
-    if (cur) cur.frames++;
-    else m.set(key, { appId: f.appId ?? null, title, frames: 1 });
+    if (cur) {
+      cur.frames++;
+      cur.frameIds!.push(f.id);
+    } else m.set(key, { appId: f.appId ?? null, title, frames: 1, frameIds: [f.id] });
   }
   return [...m.values()].sort((a, b) => b.frames - a.frames);
 }
+
+/** 帧数降序；帧数相同时带网址的条目排在纯窗口标题前面（截掉的总是信息更少的那条） */
+const byFramesWebFirst = (a: TitleCount, b: TitleCount) => b.frames - a.frames || (b.url ? 1 : 0) - (a.url ? 1 : 0);
+
+/** 两组帧 id 并起来（都没有时保持没有） */
+const joinIds = (a: readonly number[] | undefined, b: readonly number[] | undefined): number[] | undefined =>
+  a?.length ? (b?.length ? [...a, ...b] : [...a]) : b?.length ? [...b] : undefined;
 
 /** 一段（或几段）的窗口标题计数：后端聚合优先，否则数样本 */
 export function titleCounts(segs: readonly SegmentRow[]): TitleCount[] {
@@ -177,18 +189,31 @@ export function titleCounts(segs: readonly SegmentRow[]): TitleCount[] {
     for (const t of src) {
       const key = t.url ? `${t.appId ?? ""}\u0000url\u0000${t.url}` : `${t.appId ?? ""}\u0000${t.title}`;
       const cur = m.get(key);
-      if (cur) cur.frames += t.frames;
-      else m.set(key, { appId: t.appId ?? null, title: t.title, frames: t.frames, ...(t.url ? { url: t.url, domain: t.domain } : {}) });
+      if (cur) {
+        cur.frames += t.frames;
+        const ids = joinIds(cur.frameIds, t.frameIds);
+        if (ids) cur.frameIds = ids;
+      } else {
+        const ids = joinIds(t.frameIds, undefined);
+        m.set(key, {
+          appId: t.appId ?? null,
+          title: t.title,
+          frames: t.frames,
+          ...(t.url ? { url: t.url, domain: t.domain } : {}),
+          ...(ids ? { frameIds: ids } : {}),
+        });
+      }
     }
   }
-  return [...m.values()].sort((a, b) => b.frames - a.frames);
+  return [...m.values()].sort(byFramesWebFirst);
 }
 
-export type CleanTitle = { appId: string | null; title: string; frames: number; url?: string; domain?: string };
+export type CleanTitle = { appId: string | null; title: string; frames: number; url?: string; domain?: string; frameIds?: number[] };
 
 /**
  * 清洗 + 去重后的窗口标题（按帧数降序，最多 max 条）。
  * 带网址的条目：清洗后标题为空时用域名当标题；同一标题、同一网站（或没有网址）的几条并成一条，留帧数最多的网址。
+ * 并起来的条目帧 id 也并起来（遮挡看的是这一条背后的所有帧）。
  */
 export function cleanTitles(
   counts: readonly TitleCount[],
@@ -206,20 +231,215 @@ export function cleanTitles(
     const hit = index.get(key);
     if (hit && (!web || !hit.domain || hit.domain === web.domain)) {
       hit.frames += t.frames;
+      const ids = joinIds(hit.frameIds, t.frameIds);
+      if (ids) hit.frameIds = ids;
       if (web && !hit.url) Object.assign(hit, web);
       continue;
     }
     if (out.length >= max) continue;
-    const item: CleanTitle = { appId: t.appId, title, frames: t.frames, ...(web ?? {}) };
+    const ids = joinIds(t.frameIds, undefined);
+    const item: CleanTitle = { appId: t.appId, title, frames: t.frames, ...(web ?? {}), ...(ids ? { frameIds: ids } : {}) };
     if (!hit) index.set(key, item);
     out.push(item);
   }
   return out;
 }
 
-/** 一段的前几个窗口标题（清洗、去重） */
+/**
+ * 只显示文字的地方（卡片原始行、折叠行「· 窗口：…」、清单行标题）用的窗口标题：按显示文字去重，
+ * 同一标题来自不同网站时只出现一次（不会写成「首页、首页」）。
+ */
+export function titleTexts(counts: readonly TitleCount[], appName: (id: string | null) => string, max = 4): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const c of cleanTitles(counts, appName, Infinity)) {
+    const key = c.title.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c.title);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** 一段的前几个窗口标题（清洗、按显示文字去重） */
 export function segTitles(seg: SegmentRow, appName: (id: string | null) => string, max = 4): string[] {
-  return cleanTitles(titleCounts([seg]), appName, max).map((t) => t.title);
+  return titleTexts(titleCounts([seg]), appName, max);
+}
+
+/**
+ * 一个条目背后的帧（判断遮挡用）：后端给了 frameIds 就用它；老的主进程没给时，退到样本里同一应用、
+ * 清洗后标题相同的几张，一张都对不上就算这个应用的全部样本（宁可多遮）。
+ */
+export function entryFrameIds(
+  e: { appId: string | null; title: string; frameIds?: readonly number[] },
+  samples: readonly FrameRow[],
+  appName: (id: string | null) => string,
+): number[] {
+  if (e.frameIds && e.frameIds.length) return [...e.frameIds];
+  const same = samples.filter((f) => (f.appId ?? null) === e.appId);
+  const key = e.title.toLowerCase();
+  const exact = same.filter((f) => cleanTitle(f.windowTitle, appName(f.appId ?? null), f.appId).toLowerCase() === key);
+  return (exact.length ? exact : same).map((f) => f.id);
+}
+
+/* ---------------- 网址的显示 ---------------- */
+
+const PUNY_BASE = 36;
+const PUNY_TMIN = 1;
+const PUNY_TMAX = 26;
+const punyAdapt = (delta: number, points: number, first: boolean) => {
+  let d = first ? Math.floor(delta / 700) : delta >> 1;
+  d += Math.floor(d / points);
+  let k = 0;
+  while (d > ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) >> 1) {
+    d = Math.floor(d / (PUNY_BASE - PUNY_TMIN));
+    k += PUNY_BASE;
+  }
+  return k + Math.floor(((PUNY_BASE - PUNY_TMIN + 1) * d) / (d + 38));
+};
+const punyDigit = (c: number) =>
+  c >= 0x30 && c < 0x3a ? c - 0x16 : c >= 0x41 && c < 0x5b ? c - 0x41 : c >= 0x61 && c < 0x7b ? c - 0x61 : PUNY_BASE;
+
+/** RFC 3492：一个 punycode 标签（不带 xn--）→ Unicode；不合法返回 null */
+function punyDecode(input: string): string | null {
+  const out: number[] = [];
+  let n = 128;
+  let i = 0;
+  let bias = 72;
+  const basic = Math.max(0, input.lastIndexOf("-"));
+  for (let j = 0; j < basic; j++) {
+    const c = input.charCodeAt(j);
+    if (c >= 0x80) return null;
+    out.push(c);
+  }
+  for (let pos = basic > 0 ? basic + 1 : 0; pos < input.length; ) {
+    const old = i;
+    for (let w = 1, k = PUNY_BASE; ; k += PUNY_BASE) {
+      if (pos >= input.length) return null;
+      const digit = punyDigit(input.charCodeAt(pos++));
+      if (digit >= PUNY_BASE) return null;
+      i += digit * w;
+      if (i > 0x7fffffff) return null;
+      const t = k <= bias ? PUNY_TMIN : k >= bias + PUNY_TMAX ? PUNY_TMAX : k - bias;
+      if (digit < t) break;
+      w *= PUNY_BASE - t;
+      if (w > 0x7fffffff) return null;
+    }
+    const len = out.length + 1;
+    bias = punyAdapt(i - old, len, old === 0);
+    n += Math.floor(i / len);
+    i %= len;
+    if (n > 0x10ffff) return null;
+    out.splice(i++, 0, n);
+  }
+  try {
+    return String.fromCodePoint(...out);
+  } catch {
+    return null;
+  }
+}
+
+/** 主机名的 xn-- 标签转回 Unicode（例子.测试）；转不了的标签原样保留 */
+export function hostToUnicode(host: string): string {
+  return host
+    .split(".")
+    .map((label) => (/^xn--/i.test(label) ? punyDecode(label.slice(4).toLowerCase()) ?? label : label))
+    .join(".");
+}
+
+/** 显示用的文字里不留方向控制符和换行（防止用它们把网址排成别的样子） */
+const DISPLAY_CTRL = /[\u0000-\u001f\u007f‎‏‪-‮⁦-⁩]/g;
+const safeDecode = (s: string) => {
+  let out = s;
+  try {
+    out = decodeURIComponent(s);
+  } catch {
+    try {
+      out = decodeURI(s);
+    } catch {
+      /* 原样 */
+    }
+  }
+  return out.replace(DISPLAY_CTRL, "");
+};
+
+/**
+ * 一个网址在界面上怎么显示（抽屉的网页条目、查看器「网页」行共用）：
+ * - text：「Unicode 主机 + 路径」，不带协议和 www.，查询串折成「?…」、片段折成「#…」（过长由样式省略）；
+ *   不是 http(s) 的地址带上协议（ftp://…），免得看起来像网页；
+ * - href：只有 http(s) 才给（点开交给系统浏览器），别的协议显示成纯文本；
+ * - full：完整地址（主机用 Unicode、路径解码，给提示框）；
+ * - puny：Unicode 主机和 ASCII（punycode）写法不同时给 ASCII 写法，放进提示框防同形字冒充。
+ */
+export type WebLinkView = { text: string; href: string | null; full: string; puny: string | null };
+
+export function webLinkView(raw: string): WebLinkView {
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    const text = raw.replace(DISPLAY_CTRL, "").trim();
+    return { text, href: null, full: text, puny: null };
+  }
+  const web = u.protocol === "http:" || u.protocol === "https:";
+  const ascii = u.hostname.toLowerCase();
+  const uni = hostToUnicode(ascii);
+  const port = u.port ? `:${u.port}` : "";
+  const path = u.pathname === "/" ? "" : safeDecode(u.pathname);
+  const host = uni.replace(/^www\./, "");
+  const tail = `${u.search ? "?…" : ""}${u.hash ? "#…" : ""}`;
+  const text = web
+    ? `${host}${port}${path}${tail}`
+    : ascii
+      ? `${u.protocol}//${host}${port}${path}${tail}`
+      : `${u.protocol}${safeDecode(u.pathname)}${tail}`;
+  const full = ascii
+    ? `${u.protocol}//${uni}${port}${safeDecode(u.pathname)}${safeDecode(u.search)}${safeDecode(u.hash)}`
+    : safeDecode(u.href);
+  return { text: text || full, href: web ? u.href : null, full, puny: uni !== ascii ? ascii : null };
+}
+
+/** 提示框里的地址：完整地址，Unicode 和 punycode 写法不同时另起一行写 punycode */
+export const webLinkTip = (v: WebLinkView) => (v.puny ? `${v.full}\nPunycode: ${v.puny}` : v.full);
+
+/* ---------------- 浏览器扩展 ---------------- */
+
+/**
+ * 能连 ScreenMemo 浏览器扩展的浏览器（和设置里「连接浏览器」能注册的同一组：Chrome / Edge / Chromium / Brave）。
+ * Windows 是 exe 名，macOS 是 bundle id，Linux 是可执行文件名。
+ */
+export type ExtensionBrowser = "chrome" | "edge" | "brave" | "chromium";
+const EXTENSION_BROWSERS: Record<string, ExtensionBrowser> = {
+  chrome: "chrome",
+  "google-chrome": "chrome",
+  "google-chrome-stable": "chrome",
+  "com.google.chrome": "chrome",
+  "com.google.chrome.beta": "chrome",
+  "com.google.chrome.canary": "chrome",
+  msedge: "edge",
+  "microsoft-edge": "edge",
+  "microsoft-edge-stable": "edge",
+  "com.microsoft.edgemac": "edge",
+  "com.microsoft.edgemac.beta": "edge",
+  "com.microsoft.edgemac.dev": "edge",
+  brave: "brave",
+  "brave-browser": "brave",
+  "com.brave.browser": "brave",
+  chromium: "chromium",
+  "chromium-browser": "chromium",
+  "org.chromium.chromium": "chromium",
+};
+
+/** 前台应用 → 能连扩展的浏览器；别的应用（包括 Firefox 这类扩展还不支持的浏览器）返回 null */
+export const extensionBrowserOf = (appId: string | null | undefined): ExtensionBrowser | null =>
+  (appId && Object.prototype.hasOwnProperty.call(EXTENSION_BROWSERS, exeBase(appId)) ? EXTENSION_BROWSERS[exeBase(appId)] : null) ?? null;
+
+export const isExtensionBrowser = (appId: string | null | undefined) => extensionBrowserOf(appId) !== null;
+
+/** 这一段里能连扩展的浏览器帧占多少（0–1）：「主要是浏览器帧却没有网址」用 */
+export function extensionBrowserShare(seg: SegmentRow): number {
+  return appShares(seg).reduce((n, s) => n + (isExtensionBrowser(s.appId) ? s.pct : 0), 0);
 }
 
 /* ---------------- 缩略图取样 ---------------- */
@@ -660,7 +880,19 @@ export function sameSegmentRow(a: SegmentRow, b: SegmentRow): boolean {
   return (
     sameList(a.samples, b.samples, (x, y) => x.id === y.id && x.starred === y.starred && x.note === y.note && x.windowTitle === y.windowTitle) &&
     sameList(a.apps, b.apps, (x, y) => x.appId === y.appId && x.frames === y.frames) &&
-    sameList(a.titles, b.titles, (x, y) => x.appId === y.appId && x.title === y.title && x.frames === y.frames)
+    sameList(
+      a.titles,
+      b.titles,
+      // 网址 / 域名也要比：一次轮询只补上或改了网址（标题、帧数没变）时，下一次轮询就该显示新对上的网页；
+      // 帧 id 变了遮挡可能跟着变
+      (x, y) =>
+        x.appId === y.appId &&
+        x.title === y.title &&
+        x.frames === y.frames &&
+        x.url === y.url &&
+        x.domain === y.domain &&
+        sameList(x.frameIds, y.frameIds, (p, q) => p === q),
+    )
   );
 }
 
