@@ -1,0 +1,257 @@
+/**
+ * 宿主会话：什么时候写库（关闭 / 暂停 / 浏览器被排除时不写）、规则变化立即推送、按来源的状态文件、启动失败、写库失败重试。
+ * 用临时数据目录和内存库，不碰真实数据目录。
+ */
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openDatabase } from "../shared/db.js";
+import { HostSession, type HostStatus } from "./session.js";
+
+const SOURCE = "11111111-2222-3333-4444-555555555555";
+const T0 = new Date(2026, 10, 14, 12, 0, 0).getTime();
+
+let dir: string;
+let db: DatabaseSync;
+let clock: number;
+let sent: any[];
+
+function config(value: Record<string, unknown>) {
+  writeFileSync(join(dir, "config.json"), JSON.stringify(value));
+}
+function beat(at = clock) {
+  writeFileSync(join(dir, "engine.heartbeat"), String(at));
+}
+function session(extra: Partial<ConstructorParameters<typeof HostSession>[0]> = {}) {
+  return new HostSession({ dataDir: dir, db, send: (m) => sent.push(m), now: () => clock, pid: 4242, env: {}, log: () => {}, origin: "chrome-extension://abc/", ...extra });
+}
+const hello = (extra: Record<string, unknown> = {}) => ({ type: "hello", v: 2, source: SOURCE, browser: "chrome", browserVersion: "157", extensionVersion: "0.2.0", incognitoAllowed: false, ...extra });
+const tab = { id: 7, windowId: 1, active: true, url: "https://docs.example/", title: "Docs", incognito: false, audible: false };
+const event = (kind = "tab_activated") => ({ type: "event", event: { kind, ts: clock, tab, focused: true } });
+const rows = () => db.prepare("SELECT kind, session_id, url FROM browser_events ORDER BY id").all() as { kind: string; session_id: string; url: string | null }[];
+const kinds = () => rows().map((r) => r.kind);
+const status = (): HostStatus => JSON.parse(readFileSync(join(dir, "browser-host", `${SOURCE}.status`), "utf8"));
+const policies = () => sent.filter((m) => m.type === "policy").map((m) => m.policy);
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "sm-host-"));
+  db = openDatabase(":memory:");
+  clock = T0;
+  sent = [];
+});
+afterEach(() => {
+  try {
+    db.close();
+  } catch {
+    // 会话关过了
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("HostSession", () => {
+  it("在录制：hello 行 → welcome（enabled）→ 事件落库；按来源写状态文件，也照旧写单个状态文件", () => {
+    beat();
+    const s = session();
+    expect(s.handle(hello())).toBeUndefined();
+    expect(sent[0]).toMatchObject({ type: "welcome", v: 2, policy: { enabled: true, skipIncognito: true, recordDownloads: false, reason: null } });
+    s.handle(event());
+    expect(kinds()).toEqual(["hello", "tab_activated"]);
+    const st = status();
+    expect(st).toMatchObject({
+      pid: 4242, connected: true, browser: "chrome", browserVersion: "157", extensionVersion: "0.2.0", protocol: 2,
+      incognitoAllowed: false, paused: false, reason: null, error: null, origin: "chrome-extension://abc/",
+    });
+    expect(existsSync(join(dir, "browser-host.status"))).toBe(true);
+    clock += 11_000;
+    s.handle(event("tab_updated"));
+    expect(status()).toMatchObject({ written: 3, lastEventAt: clock });
+  });
+
+  it("设置里关了接收：hello / 事件 / disconnect 都不写，照常回 welcome，状态只写进状态文件", () => {
+    beat();
+    config({ browser_extension_enabled: false });
+    const s = session();
+    s.handle(hello());
+    expect(sent[0]).toMatchObject({ type: "welcome", policy: { enabled: false, reason: "disabled" } });
+    s.handle(event());
+    s.shutdown();
+    expect(kinds()).toEqual([]);
+    expect(status()).toMatchObject({ connected: false, paused: true, reason: "disabled", droppedWhilePaused: 1 });
+  });
+
+  it("引擎心跳过期（停止录制 / 应用退出）：暂停；心跳恢复后 5 秒内推送 enabled，并换新 session 写 hello", () => {
+    beat(T0 - 60_000);
+    const s = session();
+    s.handle(hello());
+    expect(sent[0].policy).toMatchObject({ enabled: false, reason: "paused" });
+    s.handle(event());
+    expect(kinds()).toEqual([]);
+    clock += 5000;
+    beat();
+    s.tick();
+    expect(policies().at(-1)).toMatchObject({ enabled: true, reason: null });
+    s.handle(event());
+    expect(kinds()).toEqual(["hello", "tab_activated"]);
+    // 再停：写 disconnect 收尾；再恢复：新的 session_id
+    clock += 60_000;
+    s.tick();
+    expect(policies().at(-1)).toMatchObject({ enabled: false, reason: "paused" });
+    s.handle(event());
+    beat();
+    s.tick();
+    s.handle(event());
+    const all = rows();
+    expect(all.map((r) => r.kind)).toEqual(["hello", "tab_activated", "disconnect", "hello", "tab_activated"]);
+    expect(all[0].session_id).toBe(all[2].session_id);
+    expect(all[3].session_id).not.toBe(all[0].session_id);
+    expect(all[4].session_id).toBe(all[3].session_id);
+  });
+
+  it("心跳阈值跟着采集间隔：max(30 秒, 3 × capture_interval_ms)", () => {
+    config({ capture_interval_ms: 20_000 });
+    beat(T0 - 50_000);
+    const s = session();
+    s.handle(hello());
+    expect(sent[0].policy.enabled).toBe(true);
+    clock += 15_000;
+    s.tick();
+    expect(policies().at(-1)).toMatchObject({ enabled: false, reason: "paused" });
+  });
+
+  it("浏览器在 excluded_apps 里：app_excluded，不写", () => {
+    beat();
+    config({ excluded_apps: ["chrome.exe"] });
+    const s = session();
+    s.handle(hello());
+    expect(sent[0].policy).toMatchObject({ enabled: false, reason: "app_excluded" });
+    s.handle(event());
+    expect(kinds()).toEqual([]);
+    expect(status()).toMatchObject({ paused: true, reason: "app_excluded" });
+  });
+
+  it("改了设置不用等下一条事件：tick 发现 config.json 变了就立即推送新规则；排除清单不发给扩展", () => {
+    beat();
+    const s = session();
+    s.handle(hello());
+    config({ browser_skip_incognito: false, browser_record_downloads: true, excluded_domains: ["bank.example"] });
+    clock += 5000;
+    beat();
+    s.tick();
+    const last = policies().at(-1);
+    expect(last).toEqual({ enabled: true, skipIncognito: false, recordDownloads: true, reason: null });
+    expect(JSON.stringify(sent)).not.toContain("bank.example");
+    // 没变化就不重复推送
+    clock += 5000;
+    beat();
+    s.tick();
+    expect(policies()).toHaveLength(1);
+    // 关掉接收：推送 disabled，写 disconnect 收尾；之后的事件和退出都不再写
+    config({ browser_extension_enabled: false });
+    clock += 5000;
+    beat();
+    s.tick();
+    expect(policies().at(-1)).toMatchObject({ enabled: false, reason: "disabled" });
+    s.handle(event());
+    s.shutdown();
+    expect(kinds()).toEqual(["hello", "disconnect"]);
+  });
+
+  it("写到一半的 config.json：沿用上一份规则", () => {
+    beat();
+    config({ browser_skip_incognito: false });
+    const s = session();
+    s.handle(hello());
+    writeFileSync(join(dir, "config.json"), "{\"browser_extension_enabled\": fal");
+    clock += 5000;
+    beat();
+    s.tick();
+    expect(s.extensionPolicy()).toMatchObject({ enabled: true, skipIncognito: false });
+  });
+
+  it("stdin 结束：在录制就写 disconnect；状态文件标成未连接", () => {
+    beat();
+    const s = session();
+    s.handle(hello());
+    s.handle(event());
+    s.shutdown();
+    expect(kinds()).toEqual(["hello", "tab_activated", "disconnect"]);
+    expect(status()).toMatchObject({ connected: false });
+  });
+
+  it("无痕访问权限：hello 和 checkpoint 里带的 incognitoAllowed、state 消息里的下载权限写进状态文件", () => {
+    beat();
+    const s = session();
+    s.handle(hello({ incognitoAllowed: false }));
+    s.handle({ type: "event", event: { kind: "checkpoint", ts: clock, incognitoAllowed: true, windows: [{ windowId: 1, focused: true, tab }] } });
+    expect(status().incognitoAllowed).toBe(true);
+    s.handle({ type: "state", downloadsAllowed: true });
+    expect(status().downloadsAllowed).toBe(true);
+  });
+
+  it("anon 来源（扩展没给合规的实例 id）不单独建状态文件", () => {
+    beat();
+    const s = session();
+    s.handle(hello({ source: "bad id!" }));
+    expect(s.statusPaths()).toHaveLength(1);
+    expect(s.ctx.source.startsWith("anon-")).toBe(true);
+  });
+
+  it("启动失败（打不开数据库 / Node 没有 node:sqlite）：写进状态文件，回 fatal error，返回 exit，什么都不写库", () => {
+    const s = session({ db: null, startupError: { code: "node_sqlite_missing", message: "需要 Node.js 24" } });
+    expect(s.handle(hello())).toBe("exit");
+    expect(sent).toEqual([{ type: "error", code: "node_sqlite_missing", message: "需要 Node.js 24", fatal: true }]);
+    expect(status()).toMatchObject({ connected: false, error: "需要 Node.js 24", errorCode: "node_sqlite_missing", paused: false });
+    expect(s.handle(event())).toBeUndefined();
+    s.shutdown();
+    expect(kinds()).toEqual([]);
+  });
+
+  it("写库失败（库被长时间锁住）：留在内存里，下次 tick 按原来的收到时间补写；状态文件记下错误，写成功后清掉", () => {
+    beat();
+    let failures = 1;
+    const flaky = new Proxy(db, {
+      get(target, key) {
+        if (key === "exec") {
+          return (sql: string) => {
+            if (sql === "BEGIN IMMEDIATE" && failures > 0) {
+              failures -= 1;
+              throw new Error("database is locked");
+            }
+            return target.exec(sql);
+          };
+        }
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as DatabaseSync;
+    const s = session({ db: flaky });
+    s.handle(hello());
+    expect(kinds()).toEqual([]);
+    expect(status()).toMatchObject({ errorCode: "write_failed", pendingRows: 1 });
+    const firstAt = clock;
+    clock += 5000;
+    beat();
+    s.tick();
+    expect(kinds()).toEqual(["hello"]);
+    expect(db.prepare("SELECT received_at FROM browser_events").get()).toEqual({ received_at: firstAt });
+    s.handle(event());
+    clock += 31_000;
+    beat();
+    s.tick();
+    expect(status()).toMatchObject({ error: null, errorCode: null, pendingRows: 0, written: 2 });
+  });
+
+  it("ping → pong；hello 之前的事件、重复的 hello 不处理", () => {
+    beat();
+    const s = session();
+    s.handle(event());
+    s.handle({ type: "ping" });
+    expect(sent).toEqual([{ type: "pong", ts: clock }]);
+    s.handle(hello());
+    s.handle(hello({ source: "99999999-2222-3333-4444-555555555555" }));
+    expect(sent.filter((m) => m.type === "welcome")).toHaveLength(1);
+    expect(kinds()).toEqual(["hello"]);
+  });
+});
