@@ -11,6 +11,7 @@ import type { OcrTier } from "./ocr-models.js";
 import { Store } from "./store.js";
 import { acquireInstance, filePid } from "./instance.js";
 import { BrowserGuard, type GuardReason } from "./browser-guard.js";
+import { clearHeartbeat, writeHeartbeat } from "./heartbeat.js";
 
 function envInteger(key: string, fallback: number): number {
   const value = process.env[key];
@@ -98,9 +99,11 @@ async function main(): Promise<void> {
     const deduper = new FrameDeduper(rules.phashThreshold ?? fallbackThreshold);
     const lastPerApp = new Map<string, number>();
     // 装了浏览器扩展时：排除的域名、无痕窗口在前台就不截（没装扩展时只按标题认 Edge 的 InPrivate 窗口）；
+    // 刚开始 / 恢复录制、扩展的标签状态还没跟上时先不截浏览器（读宿主状态文件知道哪些扩展连着但在暂停）；
     // 守卫读库失败会自己退避重试，状态写进 browser-guard.status 给设置页看
     const guard = new BrowserGuard(store.db, Date.now(), {
       statusPath: join(directory, "browser-guard.status"),
+      hostStatusDir: join(directory, "browser-host"),
       policy: rules.browserPolicy,
     });
     let browserSkipping: GuardReason | null = null;
@@ -130,7 +133,7 @@ async function main(): Promise<void> {
       deduper.setThreshold(rules.phashThreshold ?? fallbackThreshold);
       checkStop();
       if (stopping) break;
-      writeFileSync(join(directory, "engine.heartbeat"), String(Date.now()));
+      writeHeartbeat(directory);
       // 每轮都读一次：前台不是浏览器、应用被排除时也让守卫跟上事件，browser-guard.status 也保持新鲜
       guard.poll(Date.now(), rules.browserPolicy);
       if (loaded) {
@@ -174,6 +177,8 @@ async function main(): Promise<void> {
     console.info("采集引擎已停止", { saved, total: store.frameCount() });
   } finally {
     stopping = true;
+    // 先删心跳：浏览器扩展的宿主几秒内就暂停记录，不用等心跳过期（还持有实例锁，新引擎要等 release 后才会写新心跳）
+    clearHeartbeat(directory);
     watcher.close();
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);

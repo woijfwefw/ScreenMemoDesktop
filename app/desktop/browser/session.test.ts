@@ -109,6 +109,42 @@ describe("HostSession", () => {
     expect(all[4].session_id).toBe(all[3].session_id);
   });
 
+  it("暂停收尾的 disconnect 带原因（paused / app_excluded / disabled）；浏览器关闭（stdin 结束）的 disconnect 不带", () => {
+    const disconnects = () => (db.prepare("SELECT detail_json FROM browser_events WHERE kind = 'disconnect' ORDER BY id").all() as { detail_json: string | null }[])
+      .map((r) => (r.detail_json === null ? null : JSON.parse(r.detail_json)));
+    beat();
+    const s = session();
+    s.handle(hello());
+    // 停止录制：心跳过期
+    clock += 40_000;
+    s.tick();
+    // 恢复；再把这个浏览器加进排除的应用
+    beat();
+    clock += 5000;
+    s.tick();
+    config({ excluded_apps: ["chrome.exe"] });
+    clock += 5000;
+    beat();
+    s.tick();
+    // 恢复；再关掉接收
+    config({});
+    clock += 5000;
+    beat();
+    s.tick();
+    config({ browser_extension_enabled: false });
+    clock += 5000;
+    beat();
+    s.tick();
+    // 恢复；然后浏览器关了
+    config({});
+    clock += 5000;
+    beat();
+    s.tick();
+    s.shutdown();
+    expect(kinds()).toEqual(["hello", "disconnect", "hello", "disconnect", "hello", "disconnect", "hello", "disconnect"]);
+    expect(disconnects()).toEqual([{ reason: "paused" }, { reason: "app_excluded" }, { reason: "disabled" }, null]);
+  });
+
   it("心跳阈值跟着采集间隔：max(30 秒, 3 × capture_interval_ms)", () => {
     config({ capture_interval_ms: 20_000 });
     beat(T0 - 50_000);

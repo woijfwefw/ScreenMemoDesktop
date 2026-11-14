@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import {
   alignFrames,
+  browserEventFromRow,
   browserFamilyOf,
   BrowserTimeline,
   compatibleBrowser,
@@ -239,5 +240,87 @@ describe("BrowserTimeline.focusedTabs", () => {
     expect(timeline.focusedTabs("msedge.exe", at(1))).toEqual([]);
     timeline.apply(ev(at(2), "window_removed", { windowId: 1 }));
     expect(timeline.focusedTabs("chrome.exe", at(3))).toEqual([]);
+  });
+});
+
+describe("BrowserTimeline · 暂停收尾与状态没跟上（引擎守卫用）", () => {
+  const FRESH = 15_000;
+
+  it("暂停收尾的会话：不在线、不参与对齐，焦点标签留着只给 heldTabs；同一来源的新会话报了状态才作废", () => {
+    const timeline = new BrowserTimeline();
+    timeline.apply(ev(at(0), "hello"));
+    timeline.apply(tab(at(1), "checkpoint", 1, 10, "https://a.example/", "Page A", { focused: true }));
+    expect(timeline.unsettled("chrome.exe", at(2), FRESH)).toEqual([]);
+
+    timeline.apply(ev(at(10), "disconnect", { pause: "paused" }));
+    expect(timeline.focusedTabs("chrome.exe", at(11))).toEqual([]);
+    expect(timeline.match({ appId: "chrome.exe", windowTitle: "Page A - Google Chrome" }, at(11))).toBeNull();
+    expect(timeline.heldTabs("chrome.exe", at(11))).toMatchObject([{ tabId: 10, url: "https://a.example/" }]);
+    expect(timeline.heldTabs("msedge.exe", at(11))).toEqual([]);
+    expect(timeline.unsettled("chrome.exe", at(11), FRESH)).toEqual([{ source: "profile-a", browser: "chrome", kind: "paused" }]);
+    expect(timeline.pausedSource("profile-a")).toBe(true);
+    timeline.prune(at(12));
+    expect(timeline.heldTabs("chrome.exe", at(12))).toHaveLength(1);
+
+    // 恢复：新会话 hello，还没报状态
+    timeline.apply(ev(at(20), "hello", { sessionId: "s2" }));
+    expect(timeline.heldTabs("chrome.exe", at(21))).toHaveLength(1);
+    expect(timeline.unsettled("chrome.exe", at(21), FRESH).map((u) => u.kind).sort()).toEqual(["fresh", "paused"]);
+
+    timeline.apply(tab(at(22), "checkpoint", 1, 11, "https://b.example/", "Page B", { focused: true, sessionId: "s2" }));
+    expect(timeline.heldTabs("chrome.exe", at(23))).toEqual([]);
+    expect(timeline.unsettled("chrome.exe", at(23), FRESH)).toEqual([]);
+    expect(timeline.pausedSource("profile-a")).toBe(false);
+    expect(timeline.syncedSince("profile-a", at(10))).toBe(true);
+    expect(timeline.match({ appId: "chrome.exe", windowTitle: "Page B - Google Chrome" }, at(23))?.url).toBe("https://b.example/");
+  });
+
+  it("暂停超过 STALE_MS：留下的标签不再拦；真的断开（不带原因）什么都不留", () => {
+    const timeline = new BrowserTimeline();
+    timeline.apply(tab(at(0), "tab_activated", 1, 10, "https://a.example/", "Page A", { focused: true }));
+    timeline.apply(ev(at(1), "disconnect", { pause: "app_excluded" }));
+    expect(timeline.heldTabs("chrome.exe", at(1) + STALE_MS)).toHaveLength(1);
+    expect(timeline.heldTabs("chrome.exe", at(1) + STALE_MS + 1)).toEqual([]);
+
+    const closed = new BrowserTimeline();
+    closed.apply(tab(at(0), "tab_activated", 1, 10, "https://a.example/", "Page A", { focused: true }));
+    closed.apply(ev(at(1), "disconnect"));
+    expect(closed.heldTabs("chrome.exe", at(2))).toEqual([]);
+    expect(closed.unsettled("chrome.exe", at(2), FRESH)).toEqual([]);
+    expect(closed.pausedSource("profile-a")).toBe(false);
+  });
+
+  it("刚 hello、还没报前台标签：freshMs 内算没跟上；只有导航（不知道前台是哪个标签）也不算跟上", () => {
+    const timeline = new BrowserTimeline();
+    timeline.apply(ev(at(0), "hello"));
+    timeline.apply(ev(at(1), "navigation", { windowId: 1, tabId: 10, url: "https://a.example/", domain: "a.example" }));
+    expect(timeline.unsettled("chrome.exe", at(14), FRESH)).toEqual([{ source: "profile-a", browser: "chrome", kind: "fresh" }]);
+    expect(timeline.unsettled("chrome.exe", at(15), FRESH)).toEqual([]);
+    expect(timeline.unsettled("msedge.exe", at(1), FRESH)).toEqual([]);
+    timeline.apply(ev(at(2), "window_focus", { windowId: -1, focused: false }));
+    expect(timeline.unsettled("chrome.exe", at(3), FRESH)).toEqual([]);
+  });
+
+  it("对齐（数据层）不受影响：暂停收尾之后的帧照样对不上", () => {
+    const events = [
+      tab(at(0), "tab_activated", 1, 10, "https://a.example/", "Page A", { focused: true }),
+      ev(at(10), "disconnect", { pause: "paused" }),
+    ];
+    expect(alignFrames([chrome(20, "Page A - Google Chrome")], events)).toEqual([null]);
+  });
+});
+
+describe("browserEventFromRow", () => {
+  const row = (extra: Record<string, unknown>) => ({ id: 1, ts: at(0), source: "p", session_id: "s", browser: "chrome", kind: "disconnect", ...extra });
+
+  it("disconnect 的 detail_json 里认得的暂停原因才算 pause；别的行、坏 JSON、没读这一列都是 null", () => {
+    expect(browserEventFromRow(row({ detail_json: '{"reason":"paused"}' })).pause).toBe("paused");
+    expect(browserEventFromRow(row({ detail_json: '{"reason":"app_excluded"}' })).pause).toBe("app_excluded");
+    expect(browserEventFromRow(row({ detail_json: '{"reason":"disabled"}' })).pause).toBe("disabled");
+    expect(browserEventFromRow(row({ detail_json: '{"reason":"closed"}' })).pause).toBeNull();
+    expect(browserEventFromRow(row({ detail_json: "{oops" })).pause).toBeNull();
+    expect(browserEventFromRow(row({ detail_json: null })).pause).toBeNull();
+    expect(browserEventFromRow(row({})).pause).toBeNull();
+    expect(browserEventFromRow(row({ kind: "hello", detail_json: '{"reason":"paused"}' })).pause).toBeNull();
   });
 });

@@ -2,32 +2,47 @@
  * 采集引擎的浏览器守卫：前台是浏览器、而当前标签属于排除的域名或无痕窗口时，这一帧不截。
  *
  * 宿主（另一个进程）把扩展事件实时写进 browser_events；引擎每轮截图前按 id 增量读新行、喂给和数据层同一个
- * BrowserTimeline 状态机。判断顺序：
- *   1. 窗口标题对上某个活动标签 → 按那个标签判断（它的域名现在在不在排除清单里、是不是无痕）；
- *   2. 对不上（排除 / 无痕的标签不存标题，本来就对不上）→ 看有焦点窗口的活动标签，敏感就不截；
- *   3. 扩展数据说明不了前台窗口（没有在线会话；或者在线会话都不知道焦点在哪个它看得见的窗口——扩展没获准进入
- *      InPrivate 窗口时就是这样）→ 按窗口标题认 Edge 的 InPrivate 窗口（见 privateWindowTitle，只认很确定的写法）。
+ * BrowserTimeline 状态机。判断顺序（任何一步说敏感就不截，只有都不拦才截）：
+ *   1. 窗口标题认得出是 Edge 的 InPrivate 窗口（见 privateWindowTitle，只认很确定的写法）→ 不截。普通窗口的标题不会带
+ *      这个后缀，所以放在最前面：别的窗口里恰好有同名的普通标签，也不能拿它放行；
+ *   2. 在线会话有焦点窗口的活动标签敏感（排除的网站 / 无痕）→ 不截。排除 / 无痕的标签不存标题，永远对不上窗口标题，
+ *      所以别的窗口里同名的普通标签不能盖过它；
+ *   3. 窗口标题对上某个活动标签 → 按那个标签判断（它的域名现在在不在排除清单里，比如规则是后加的）；
+ *   4. 暂停收尾的会话最后的焦点标签敏感 → 不截（只拦不放，见 heldTabs）。只有另一个在线会话的焦点标签正好和窗口标题
+ *      对上时（另一个浏览器配置在前台）以在线的为准；
+ *   5. 刚开始 / 恢复录制，扩展的状态还没跟上（见下）→ 先不截，最多 RESUME_GRACE_MS。
  * 截图要花几百毫秒，期间可能切了标签：截完再读一次新事件和前台窗口，变成敏感页面就丢掉这一帧。
- * 没装扩展、浏览器不在前台、会话已经断开时放行（标题兜底除外），和没有这个功能时一样。
+ * 没装扩展、浏览器不在前台、会话已经断开（浏览器关了）时放行（标题兜底除外），和没有这个功能时一样。
+ *
+ * 恢复录制的空窗：没在录制时宿主不写任何行（停止录制、应用退出、睡眠超过 30 秒、浏览器被排除、关了接收），
+ * 恢复后它最多 POLICY_POLL_MS（5 秒）才发现，再写 hello、让扩展补发 checkpoint；引擎这边一恢复就截图。这段时间里，
+ * 和前台进程同一种浏览器只要有来源「状态还没跟上」就先不截：
+ *   - 数据库里它最后的会话是暂停收尾的（disconnect 带原因），还没有新会话报过状态；
+ *   - 宿主状态文件 <数据目录>/browser-host/<source>.status 说它连着、但在暂停（宿主启动时就在暂停，一行都没写过）；
+ *   - 刚 hello、还没报前台标签（浏览器刚启动，或者恢复后 checkpoint 还没到）。
+ * 前两种从第一次因它拦截起最多拦 RESUME_GRACE_MS（宿主一直不恢复——比如扩展被卸载——也不会一直不截），
+ * 第三种从 hello 起算。排除清单为空、也不跳过无痕时没什么可拦，不等。
  *
  * 读库失败：按退避间隔（1 秒起翻倍，最长 30 秒）重试，不会永久失效。失败期间沿用最后读到的状态（会话超过 STALE_MS
  * 没有新事件就自然失效）；刚启动就读不了时没有状态，只剩标题兜底。
- * 关掉「接收浏览器扩展的网页记录」（browser_extension_enabled = false）时守卫什么都不做：不读库、不拦截、不按标题兜底。
+ * 关掉「接收浏览器扩展的网页记录」（browser_extension_enabled = false）时守卫什么都不做：不读库、不读宿主状态文件、
+ * 不拦截、不按标题兜底。
  *
  * 状态写到 <数据目录>/browser-guard.status（设置页「浏览器」读它提示排除规则是否生效）：
  *   {failed, error, lastEventAt, live, updatedAt}；状态变了立即写，没变时每 30 秒刷新一次 updatedAt。
  * 状态里只有时间和错误信息，不含网址、域名、标题。
  */
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import {
-  BROWSER_EVENT_COLS,
+  BROWSER_GUARD_COLS,
   BrowserTimeline,
   LOOKBACK_MS,
   STALE_MS,
   browserEventFromRow,
   browserFamilyOf,
+  compatibleBrowser,
   normalizeTitle,
   type BrowserEvent,
   type TabState,
@@ -40,8 +55,11 @@ type Frontmost = { appId: string | null; windowTitle: string | null };
 /** 守卫只看这三个键（新加的搜索词、下载、网址精细度只影响宿主写什么） */
 export type GuardPolicy = Pick<BrowserPolicy, "enabled" | "skipIncognito" | "excludedDomains">;
 
-/** 为什么不截：excluded = 排除的网站；incognito = 扩展看得见的无痕窗口；private_title = 按窗口标题认出的 InPrivate 窗口 */
-export type GuardReason = "excluded" | "incognito" | "private_title";
+/**
+ * 为什么不截：excluded = 排除的网站；incognito = 扩展看得见的无痕窗口；private_title = 按窗口标题认出的 InPrivate 窗口；
+ * resuming = 刚开始 / 恢复录制，扩展的标签状态还没跟上
+ */
+export type GuardReason = "excluded" | "incognito" | "private_title" | "resuming";
 
 /** browser-guard.status 的内容（接口约定，字段不要随意增减） */
 export type GuardStatus = {
@@ -59,6 +77,8 @@ export type GuardStatus = {
 export type GuardOptions = {
   /** browser-guard.status 的路径；不给就不写（测试） */
   statusPath?: string | null;
+  /** 宿主按来源写状态文件的目录（<数据目录>/browser-host）；不给就不读（测试） */
+  hostStatusDir?: string | null;
   /** 第一次读之前的策略：关掉了接收就不读库 */
   policy?: GuardPolicy;
 };
@@ -69,6 +89,19 @@ const RETRY_MAX_MS = 30_000;
 const STATUS_HEARTBEAT_MS = 30_000;
 const PRUNE_EVERY_MS = 60_000;
 const ERROR_MAX = 300;
+/**
+ * 恢复录制后最多等扩展这么久：宿主每 5 秒（POLICY_POLL_MS）检查一次心跳，发现恢复就写 hello、推 enabled，
+ * 扩展马上补发 checkpoint；留出写库重试的余量。等到了就不再因为「还没跟上」而不截。
+ */
+export const RESUME_GRACE_MS = 15_000;
+/** 宿主状态文件最多每秒读一次 */
+const HOST_STATUS_EVERY_MS = 1000;
+/** 宿主每 30 秒刷新一次状态文件：超过这么久没刷新就当宿主已经不在了 */
+const HOST_STATUS_FRESH_MS = 90_000;
+const HOST_STATUS_MAX_FILES = 64;
+
+/** 状态文件说「连着、但在暂停」的宿主；at = 状态文件的 updatedAt（之后开始的会话才算恢复） */
+type PausedHost = { source: string; browser: string | null; at: number };
 
 /**
  * Edge（Windows）给 InPrivate 窗口的标题是「<页面> - [InPrivate] - Microsoft​ Edge」：本该放配置名的位置换成带方括号的
@@ -113,6 +146,7 @@ function writeAtomic(path: string, text: string): void {
 export class BrowserGuard {
   private readonly db: DatabaseSync;
   private readonly statusPath: string | null;
+  private readonly hostStatusDir: string | null;
   private timeline = new BrowserTimeline();
   private readonly sessions = new Map<string, SessionSeen>();
   private next: StatementSync | null = null;
@@ -124,10 +158,15 @@ export class BrowserGuard {
   private statusKey = "";
   private statusAt = -Infinity;
   private statusWarned = false;
+  private pausedHosts: PausedHost[] = [];
+  private hostsReadAt = -Infinity;
+  /** 状态还没跟上的来源 → 第一次因它拦截的时间（RESUME_GRACE_MS 从这里算）；跟上了就删掉，下次暂停重新计时 */
+  private readonly holds = new Map<string, { since: number; browser: string | null }>();
 
   constructor(db: DatabaseSync, now = Date.now(), options: GuardOptions = {}) {
     this.db = db;
     this.statusPath = options.statusPath ?? null;
+    this.hostStatusDir = options.hostStatusDir ?? null;
     this.poll(now, options.policy);
   }
 
@@ -136,28 +175,44 @@ export class BrowserGuard {
     // 时钟往回拨时 retryAt 可能远在未来：超过最长退避就当到点了
     const due = !this.failure || now >= this.failure.retryAt || this.failure.retryAt - now > RETRY_MAX_MS;
     if (policy && !policy.enabled) this.suspend();
-    else if (due) this.read(now);
+    else {
+      // 先读宿主状态文件、再读库：宿主恢复时先写 hello 行、再改状态文件，这个顺序下两边之间不会漏掉恢复的那一刻
+      this.readHosts(now);
+      if (due) this.read(now);
+      this.forgetSettled();
+    }
     this.writeStatus(now);
   }
 
-  /** 前台窗口为什么不该截；该截返回 null */
+  /** 前台窗口为什么不该截；该截返回 null。会记下「第一次因为状态没跟上而拦」的时间（见 RESUME_GRACE_MS）。 */
   verdict(app: Frontmost, policy: GuardPolicy, now = Date.now()): GuardReason | null {
-    if (!policy.enabled || !browserFamilyOf(app.appId)) return null;
+    if (!policy.enabled) return null;
+    const family = browserFamilyOf(app.appId);
+    if (!family) return null;
+    // 普通窗口的标题不会带 Edge 的「[InPrivate] - Microsoft Edge」后缀：不管扩展怎么说，先按标题认
+    if (policy.skipIncognito && privateWindowTitle(app.appId, app.windowTitle)) return "private_title";
     const reason = (tab: TabState): GuardReason | null => {
       if (tab.excluded || domainMatches(tab.domain, policy.excludedDomains)) return "excluded";
       return tab.incognito && policy.skipIncognito ? "incognito" : null;
     };
-    const match = this.timeline.match(app, now);
-    // 标题对上了扩展看得见的标签：以扩展为准（包括它说是普通页面的时候）
-    if (match) return reason(match);
-    const focused = this.timeline.focusedTabs(app.appId, now);
-    for (const tab of focused) {
+    // 有焦点窗口的活动标签敏感就不截：它没有标题，别的窗口里同名的普通标签不能盖过它
+    for (const tab of this.timeline.focusedTabs(app.appId, now)) {
       const r = reason(tab);
       if (r) return r;
     }
-    // 扩展不知道焦点在哪个它看得见的窗口：才按标题兜底
-    if (focused.length === 0 && policy.skipIncognito && privateWindowTitle(app.appId, app.windowTitle)) return "private_title";
-    return null;
+    // 标题对上了扩展看得见的标签：按它判断（规则可能是后加的）
+    const match = this.timeline.match(app, now);
+    const matched = match ? reason(match) : null;
+    if (matched) return matched;
+    // 暂停收尾的会话留下的焦点标签：比在线的状态弱——别的在线会话的焦点标签和窗口标题对上了（另一个浏览器配置在前台），
+    // 就以在线的为准；否则敏感就不截
+    if (!match || !this.timeline.isFocusedMatch(match)) {
+      for (const tab of this.timeline.heldTabs(app.appId, now)) {
+        const r = reason(tab);
+        if (r) return r;
+      }
+    }
+    return this.settling(app, family, policy, now) ? "resuming" : null;
   }
 
   /** 前台窗口是不是一个不该截的浏览器页面 */
@@ -180,11 +235,74 @@ export class BrowserGuard {
     };
   }
 
+  /**
+   * 和前台进程同一种浏览器里，有没有来源的状态还没跟上、还在等它的头 RESUME_GRACE_MS（见文件开头「恢复录制的空窗」）。
+   * 排除清单为空、也不跳过无痕时没什么可拦，不等。
+   */
+  private settling(app: Frontmost, family: string, policy: GuardPolicy, now: number): boolean {
+    if (policy.excludedDomains.length === 0 && !policy.skipIncognito) return false;
+    let fresh = false;
+    const waiting = new Map<string, string | null>();
+    for (const u of this.timeline.unsettled(app.appId, now, RESUME_GRACE_MS)) {
+      if (u.kind === "fresh") fresh = true;
+      else waiting.set(u.source, u.browser);
+    }
+    for (const host of this.pausedHosts) {
+      if (compatibleBrowser(host.browser, family) && !this.timeline.syncedSince(host.source, host.at)) waiting.set(host.source, host.browser);
+    }
+    this.forgetSettled();
+    let holding = fresh;
+    for (const [source, browser] of waiting) {
+      let hold = this.holds.get(source);
+      if (!hold || now < hold.since) {
+        hold = { since: now, browser };
+        this.holds.set(source, hold);
+      }
+      if (now - hold.since < RESUME_GRACE_MS) holding = true;
+    }
+    return holding;
+  }
+
+  /** 已经跟上的来源（新会话报过状态、状态文件不再说暂停）：忘掉计时起点，下次暂停重新从头等 */
+  private forgetSettled(): void {
+    for (const source of this.holds.keys()) {
+      const paused = this.timeline.pausedSource(source)
+        || this.pausedHosts.some((host) => host.source === source && !this.timeline.syncedSince(source, host.at));
+      if (!paused) this.holds.delete(source);
+    }
+  }
+
+  /** 读 <数据目录>/browser-host/*.status 里「连着、但在暂停」的宿主（最多每秒一次；读不了就当没有） */
+  private readHosts(now: number): void {
+    if (!this.hostStatusDir || (now >= this.hostsReadAt && now - this.hostsReadAt < HOST_STATUS_EVERY_MS)) return;
+    this.hostsReadAt = now;
+    const paused: PausedHost[] = [];
+    let names: string[] = [];
+    try {
+      names = readdirSync(this.hostStatusDir).filter((name) => name.endsWith(".status")).slice(0, HOST_STATUS_MAX_FILES);
+    } catch {
+      // 目录还不存在（从没连过扩展）
+    }
+    for (const name of names) {
+      const source = name.slice(0, -".status".length);
+      if (!/^[A-Za-z0-9-]{8,64}$/.test(source)) continue;
+      try {
+        const raw = JSON.parse(readFileSync(join(this.hostStatusDir, name), "utf8")) as Record<string, unknown> | null;
+        if (raw?.connected !== true || raw.paused !== true || typeof raw.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) continue;
+        if (now - raw.updatedAt > HOST_STATUS_FRESH_MS) continue;
+        paused.push({ source, browser: typeof raw.browser === "string" ? raw.browser : null, at: raw.updatedAt });
+      } catch {
+        // 读的时候正好坏了 / 被删了：这次跳过
+      }
+    }
+    this.pausedHosts = paused;
+  }
+
   private read(now: number): void {
     try {
       if (this.lastId === null) this.lastId = this.position(now);
       const next: StatementSync = this.next ??= this.db.prepare(
-        `SELECT ${BROWSER_EVENT_COLS} FROM browser_events WHERE id > ? AND kind <> 'download' ORDER BY id LIMIT ${BATCH}`,
+        `SELECT ${BROWSER_GUARD_COLS} FROM browser_events WHERE id > ? AND kind <> 'download' ORDER BY id LIMIT ${BATCH}`,
       );
       for (;;) {
         const rows: Record<string, unknown>[] = next.all(this.lastId);
@@ -252,6 +370,9 @@ export class BrowserGuard {
 
   /** 关掉了接收：丢掉全部状态；重新打开时和刚启动一样从最近的事件重放 */
   private suspend(): void {
+    this.pausedHosts = [];
+    this.hostsReadAt = -Infinity;
+    this.holds.clear();
     if (this.lastId === null && this.failure === null && this.sessions.size === 0) return;
     this.timeline = new BrowserTimeline();
     this.sessions.clear();
