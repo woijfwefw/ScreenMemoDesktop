@@ -303,6 +303,12 @@ function migrate(db: DatabaseSync, path: string): void {
       );
       CREATE INDEX IF NOT EXISTS idx_browser_events_ts ON browser_events(ts);
       CREATE INDEX IF NOT EXISTS idx_browser_events_domain ON browser_events(domain, ts);
+      -- 删浏览器记录而截图留着时（desktop/data/segments.ts deleteBrowserEventsKeepingExclusions）：
+      -- 删之前对上「排除的网站」、删了就认不出来的帧。只存帧 id，不存网站、网址、标题；读取时这些帧照旧当排除网站处理。
+      CREATE TABLE IF NOT EXISTS browser_frame_exclusions (
+        screenshot_id INTEGER PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      );
     `);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec("COMMIT");

@@ -316,45 +316,140 @@ const parseDetail = (value: unknown): Record<string, unknown> | null => {
 const detailText = (detail: Record<string, unknown> | null, key: string) =>
   typeof detail?.[key] === "string" ? (detail[key] as string) : null;
 
+/** 一个来源的累计：行数、最近收到时间、最近一行 / 最近一次 hello / 最近一行带浏览器名的 id、按类型的行数 */
+type SourceAgg = {
+  rows: number;
+  lastReceivedAt: number;
+  lastId: number;
+  helloId: number | null;
+  browserId: number | null;
+  kinds: Record<string, number>;
+};
+
+/**
+ * browser_sources 的累计缓存（数据 worker 进程内）。设置页「浏览器」每 5 秒轮询一次连接状态，browser_events 不设上限地增长
+ * （默认不过期，每次导航都有一行），每次都整表 GROUP BY 会一直占着数据 worker。宿主只往表里追加（AUTOINCREMENT 的 id 只增不减），
+ * 所以记下读到的最大 id，之后只读 id 更大的新行（按主键的范围查找）。
+ * 删行都在这个 worker 里（deleteBrowserEventsKeepingExclusions），删完调 invalidateBrowserSourcesCache；
+ * 另外最小 / 最大 id 对不上（别处删了行、换了库）或超过 SOURCES_CACHE_TTL_MS 时整表重算一次兜底。
+ */
+type SourcesCache = { path: string; minId: number; maxId: number; builtAt: number; sources: Map<string, SourceAgg> };
+let sourcesCache: SourcesCache | null = null;
+const SOURCES_CACHE_TTL_MS = 10 * 60_000;
+
+/** 删过 browser_events 的行之后调：下一次 browser_sources / browser_events_stats 整表重算 */
+export function invalidateBrowserSourcesCache(): void {
+  sourcesCache = null;
+}
+
+const maxNumber = (a: number | null, b: unknown): number | null => (b == null ? a : a === null ? Number(b) : Math.max(a, Number(b)));
+
+/** id > afterId 的行按来源、类型累计进 into，返回读到的最大 id */
+function scanSources(db: DatabaseSync, afterId: number, into: Map<string, SourceAgg>): number {
+  let maxId = afterId;
+  for (const row of db.prepare(`
+    SELECT source, kind, count(*) AS n, max(received_at) AS last_received_at, max(id) AS last_id,
+           max(CASE WHEN kind = 'hello' THEN id END) AS hello_id,
+           max(CASE WHEN browser IS NOT NULL THEN id END) AS browser_id
+    FROM browser_events WHERE id > ? GROUP BY source, kind
+  `).all(afterId)) {
+    const source = String(row.source);
+    let agg = into.get(source);
+    if (!agg) into.set(source, (agg = { rows: 0, lastReceivedAt: -Infinity, lastId: 0, helloId: null, browserId: null, kinds: {} }));
+    const n = Number(row.n);
+    const kind = String(row.kind);
+    agg.rows += n;
+    agg.kinds[kind] = (agg.kinds[kind] ?? 0) + n;
+    agg.lastReceivedAt = Math.max(agg.lastReceivedAt, Number(row.last_received_at));
+    agg.lastId = Math.max(agg.lastId, Number(row.last_id));
+    agg.helloId = maxNumber(agg.helloId, row.hello_id);
+    agg.browserId = maxNumber(agg.browserId, row.browser_id);
+    maxId = Math.max(maxId, Number(row.last_id));
+  }
+  return maxId;
+}
+
+/** 当前的按来源累计：有缓存时只读新行 */
+function sourceAggregates(db: DatabaseSync): Map<string, SourceAgg> {
+  const path = join(dataDir(), "screenmemo.db");
+  const now = Date.now();
+  const minId = Number(db.prepare("SELECT min(id) AS v FROM browser_events").get()?.v ?? 0);
+  const maxId = Number(db.prepare("SELECT max(id) AS v FROM browser_events").get()?.v ?? 0);
+  const cache = sourcesCache;
+  // 缓存时表是空的（minId 记 0）：之后有了行，从头读起也只是读新行
+  const sameRows = cache !== null && maxId >= cache.maxId && (cache.minId === 0 || minId <= cache.minId);
+  if (cache && sameRows && cache.path === path && now - cache.builtAt < SOURCES_CACHE_TTL_MS) {
+    if (maxId > cache.maxId) cache.maxId = scanSources(db, cache.maxId, cache.sources);
+    if (cache.minId === 0) cache.minId = minId;
+    return cache.sources;
+  }
+  const sources = new Map<string, SourceAgg>();
+  sourcesCache = { path, minId, maxId: scanSources(db, 0, sources), builtAt: now, sources };
+  return sources;
+}
+
 /**
  * 每个扩展来源（一个浏览器配置一个 source）一行：浏览器、版本（取最近一次 hello）、最近一行的收到时间和类型、行数。
  * 是否在线由调用方按 lastReceivedAt / lastKind 判断（checkpoint 每 5 分钟一次，就是心跳）。
  * 额外带上 protocol（扩展协议版本）、deviceId 和按类型的行数 kinds（只给诊断用）。不带网址、标题。
+ * 累计走 sourceAggregates 的缓存：轮询时只读新行，加上每个来源三次按主键的查找。
  */
 function browserSources(db: DatabaseSync) {
-  const groups = db.prepare(`
-    SELECT source, count(*) AS rows, max(received_at) AS last_received_at, max(id) AS last_id,
-           max(CASE WHEN kind = 'hello' THEN id END) AS hello_id,
-           max(CASE WHEN browser IS NOT NULL THEN id END) AS browser_id
-    FROM browser_events GROUP BY source ORDER BY max(received_at) DESC, source
-  `).all();
-  const kinds = new Map<string, Record<string, number>>();
-  for (const row of db.prepare("SELECT source, kind, count(*) AS n FROM browser_events GROUP BY source, kind").all()) {
-    const source = String(row.source);
-    const map = kinds.get(source) ?? {};
-    map[String(row.kind)] = Number(row.n);
-    kinds.set(source, map);
-  }
+  const groups = [...sourceAggregates(db).entries()]
+    .sort(([a, x], [b, y]) => y.lastReceivedAt - x.lastReceivedAt || (a < b ? -1 : a > b ? 1 : 0));
   const byId = db.prepare("SELECT kind, browser, device_id, detail_json FROM browser_events WHERE id = ?");
-  return groups.map((group) => {
-    const last = byId.get(Number(group.last_id));
-    const hello = group.hello_id == null ? undefined : byId.get(Number(group.hello_id));
-    const branded = group.browser_id == null ? undefined : byId.get(Number(group.browser_id));
+  return groups.map(([source, group]) => {
+    const last = byId.get(group.lastId);
+    const hello = group.helloId === null ? undefined : byId.get(group.helloId);
+    const branded = group.browserId === null ? undefined : byId.get(group.browserId);
     const detail = parseDetail(hello?.detail_json);
     return {
-      source: String(group.source),
+      source,
       browser: (branded?.browser as string | null | undefined) ?? null,
       browserVersion: detailText(detail, "browserVersion"),
       extensionVersion: detailText(detail, "extensionVersion"),
       incognitoAllowed: typeof detail?.incognitoAllowed === "boolean" ? detail.incognitoAllowed : null,
-      lastReceivedAt: Number(group.last_received_at),
+      lastReceivedAt: group.lastReceivedAt,
       lastKind: last ? String(last.kind) : null,
-      rows: Number(group.rows),
+      rows: group.rows,
       protocol: typeof detail?.protocol === "number" ? detail.protocol : null,
       deviceId: (last?.device_id as string | null | undefined) ?? null,
-      kinds: kinds.get(String(group.source)) ?? {},
+      kinds: { ...group.kinds },
     };
   });
+}
+
+/**
+ * browser_events_stats：条数、最早 / 最晚的 ts、按类型的条数 byKind（诊断里的「events by kind」和「没有导航事件」提示要它）。
+ * 不带范围时条数和 byKind 取 sourceAggregates 的累计（不整表扫描），最早 / 最晚走 ts 索引；带范围时一条 GROUP BY kind。
+ */
+function browserEventsStats(db: DatabaseSync, args: any) {
+  const scope = browserEventScope(args);
+  const byKind: Record<string, number> = {};
+  let count = 0;
+  let earliest: number | null = null;
+  let latest: number | null = null;
+  if (!scope) {
+    for (const agg of sourceAggregates(db).values()) {
+      count += agg.rows;
+      for (const [kind, n] of Object.entries(agg.kinds)) byKind[kind] = (byKind[kind] ?? 0) + n;
+    }
+    // min、max 分两条查询：一条里同时要两个时 SQLite 不走索引
+    const lo = db.prepare("SELECT min(ts) AS v FROM browser_events").get()?.v;
+    const hi = db.prepare("SELECT max(ts) AS v FROM browser_events").get()?.v;
+    earliest = lo == null ? null : Number(lo);
+    latest = hi == null ? null : Number(hi);
+  } else {
+    for (const row of db.prepare(`SELECT kind, count(*) AS n, min(ts) AS earliest, max(ts) AS latest
+      FROM browser_events WHERE ${scope.sql} GROUP BY kind`).all(...scope.params)) {
+      const n = Number(row.n);
+      count += n;
+      byKind[String(row.kind)] = n;
+      earliest = earliest === null ? Number(row.earliest) : Math.min(earliest, Number(row.earliest));
+      latest = latest === null ? Number(row.latest) : Math.max(latest, Number(row.latest));
+    }
+  }
+  return { count, earliest, latest, byKind };
 }
 
 export const queryCommands: Record<string, (args: any) => any> = {
@@ -392,17 +487,9 @@ export const queryCommands: Record<string, (args: any) => any> = {
 
   browser_sources: () => withDatabase(browserSources),
 
-  // 浏览器记录的条数与最早 / 最晚时间（ts）。可选 { domain } 或 { from, to }：只数这个范围（例如删除前的「N 条」）
-  browser_events_stats: (args = {}) => withDatabase((db) => {
-    const scope = browserEventScope(args) ?? { sql: "1 = 1", params: [] };
-    const row = db.prepare(`SELECT count(*) AS count, min(ts) AS earliest, max(ts) AS latest FROM browser_events WHERE ${scope.sql}`)
-      .get(...scope.params)!;
-    return {
-      count: Number(row.count),
-      earliest: row.earliest == null ? null : Number(row.earliest),
-      latest: row.latest == null ? null : Number(row.latest),
-    };
-  }),
+  // 浏览器记录的条数、最早 / 最晚时间（ts）和按类型的条数 byKind。
+  // 可选 { domain } 或 { from, to }：只数这个范围（例如删除前的「N 条」）
+  browser_events_stats: (args = {}) => withDatabase((db) => browserEventsStats(db, args)),
 
   storage_stats: () => withDatabase((db) => db.prepare(`
     SELECT date(captured_at/1000, 'unixepoch', 'localtime') AS day,
