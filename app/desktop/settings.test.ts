@@ -99,6 +99,37 @@ describe("ai.json 白名单解析", () => {
     expect(out.version).toBe(2);
   });
 
+  it("browserContext（动态归纳里的浏览器扩展信息）：只留布尔值，坏值和空对象不写", () => {
+    expect(parseAiSettings({ ...full, browserContext: { use: false, searchesAndDownloads: true } }).browserContext)
+      .toEqual({ use: false, searchesAndDownloads: true });
+    expect(parseAiSettings({ browserContext: { use: "no", searchesAndDownloads: true, extra: 1 } }).browserContext)
+      .toEqual({ searchesAndDownloads: true });
+    for (const bad of [{ use: "no", searchesAndDownloads: 1 }, {}, [true], "on", null, true]) {
+      expect(parseAiSettings({ browserContext: bad })).not.toHaveProperty("browserContext");
+    }
+    // 旧版平铺字段迁移时也不丢
+    expect(aiSettingsFromJson({ apiKey: "sk-x", model: "m", browserContext: { use: false } }).browserContext).toEqual({ use: false });
+  });
+
+  it("save_ai_settings → ai_settings：browserContext 读写往返不丢", () => {
+    tmp.dir = mkdtempSync(join(tmpdir(), "sm-ai-browser-"));
+    try {
+      settingsCommands.save_ai_settings({ settings: { ...full, browserContext: { use: false, searchesAndDownloads: true, junk: "x" } } });
+      const written = JSON.parse(readFileSync(join(tmp.dir, "ai.json"), "utf8"));
+      expect(written.browserContext).toEqual({ use: false, searchesAndDownloads: true });
+      const read = settingsCommands.ai_settings({});
+      expect(read.browserContext).toEqual({ use: false, searchesAndDownloads: true });
+      // 渲染端整份读出再整份存回（只改别的字段）：browserContext 照样保留
+      settingsCommands.save_ai_settings({ settings: { ...read, promptAddons: { chat: "y" } } });
+      expect(settingsCommands.ai_settings({})).toMatchObject({ promptAddons: { chat: "y" }, browserContext: { use: false, searchesAndDownloads: true } });
+      // 只开子开关、主开关没写过
+      settingsCommands.save_ai_settings({ settings: { ...read, browserContext: { searchesAndDownloads: true } } });
+      expect(settingsCommands.ai_settings({}).browserContext).toEqual({ searchesAndDownloads: true });
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
+
   it("没有文件 → 空设置", () => {
     expect(aiSettingsFromJson(undefined)).toEqual({ providers: [], contexts: {}, promptAddons: {}, version: 2 });
   });
