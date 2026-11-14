@@ -865,6 +865,8 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
     if (wantSearches) {
       const found = all(db, `SELECT id, ts, domain, incognito, excluded, search_engine, search_query, device_id
         FROM browser_events WHERE kind = 'navigation' AND search_query IS NOT NULL AND ts >= ?1 AND ts <= ?2
+          -- 0.2.1 之前的宿主连后台标签的导航也存了搜索词；后台的不算这段时间的搜索
+          AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json, '$.active') IS NOT 0 ELSE 1 END
         ORDER BY ts, id`, [start, end])
         .filter((row) => sameDevice(row) && !hidden(row))
         .map((row) => ({ ts: Number(row.ts), engine: searchEngineName(row.search_engine), query: String(row.search_query) }));

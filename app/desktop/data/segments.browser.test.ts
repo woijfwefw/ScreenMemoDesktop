@@ -126,6 +126,8 @@ beforeAll(() => {
   nav(T(10, 3, 31), "rust sqlite");
   nav(T(10, 3, 35), "device two", { source: "profile-c", session: "s3", device: "d2" });
   nav(T(10, 3, 40), "private stuff", { incognito: true });
+  /* 0.2.1 之前的宿主给后台标签的导航也存了搜索词：读取时不给 */
+  nav(T(10, 3, 45), "background tab query", { tabId: 13, detail: { active: false } });
   const download = (ts: number, id: number, filename: string, domain: string, state: string, referrerDomain: string) => addEvent(db, {
     ts, kind: "download", browser: "chrome", url: `https://${domain}/${filename}`, domain, title: filename, transition: state,
     detail: { id, referrerDomain },

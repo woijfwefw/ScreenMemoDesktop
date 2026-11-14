@@ -36,7 +36,7 @@
 宿主（`app/desktop/browser/`）按 `config.json` 和录制状态决定，扩展只听它的 `policy`：
 
 - 应用里关了「接收浏览器扩展的网页记录」（`reason: "disabled"`）；
-- ScreenMemo 没有在录制（引擎心跳超过 max(30 秒, 3 × 采集间隔) 没更新，`reason: "paused"`）；
+- ScreenMemo 没有在录制（引擎心跳文件不在、是 0，或超过 max(30 秒, 3 × 采集间隔) 没更新，`reason: "paused"`；停止录制时引擎会删掉心跳文件，宿主最多 5 秒就暂停）；
 - 这个浏览器在「设置 › 记录范围」里被排除（`reason: "app_excluded"`）。
 
 暂停期间扩展不发事件、也不排队；恢复录制时马上补发一次状态快照（checkpoint）。

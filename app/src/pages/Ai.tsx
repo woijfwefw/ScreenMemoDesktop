@@ -65,7 +65,7 @@ import { isContextConfigured, resolveContext, runtimeKey, type AiSettings } from
 import { fillMissingPrices, getAiSettingsSnapshot, requestEditService, useAiSettings } from "../ai/settingsStore";
 import { ModelPicker } from "../ai/ModelPicker";
 import { AiServicesSection } from "../settings/ai/AiServicesSection";
-import { t, useT } from "../i18n";
+import { t, tf, useT } from "../i18n";
 import { cliMetaRevision, resolvedCliModel, subscribeCliMeta } from "../ai/cliInfo";
 import { modelLabelFor } from "../settings/ai/util";
 import {
@@ -711,6 +711,13 @@ function toolSummary(part: any): string {
   }
 }
 
+/** 工具卡片上显示的摘要：报错走翻译（工具报错是写给模型的中文，英文界面也要看得懂），其余沿用 toolSummary */
+function toolSummaryText(part: any): string {
+  if (part.state === "output-error") return t(part.errorText || "执行失败");
+  if (part.output?.error) return tf("错误：{e}", { e: t(String(part.output.error)) });
+  return toolSummary(part);
+}
+
 const compactNumber = (n: number) =>
   n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
 
@@ -909,11 +916,11 @@ function RequestLogsPanel({
                           <summary>
                             <span className={failed ? "failed" : "ok"}>{failed ? "!" : "✓"}</span>
                             <strong>{toolLabel(name)}</strong>
-                            <em>{toolSummary(part)}</em>
+                            <em>{toolSummaryText(part)}</em>
                           </summary>
                           <div className="ai-log-json">
-                            <label>参数<pre>{jsonPreview(part.input ?? {})}</pre></label>
-                            <label>{failed ? "错误" : "结果"}<pre>{jsonPreview(failed ? part.errorText ?? part.output?.error : part.output ?? {})}</pre></label>
+                            <label>{t("参数")}<pre>{jsonPreview(part.input ?? {})}</pre></label>
+                            <label>{failed ? t("错误") : t("结果")}<pre>{jsonPreview(failed ? part.errorText ?? part.output?.error : part.output ?? {})}</pre></label>
                           </div>
                         </details>
                       );

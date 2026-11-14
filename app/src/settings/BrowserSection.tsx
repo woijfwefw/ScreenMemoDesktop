@@ -1419,7 +1419,7 @@ const SitesGroup = memo(function SitesGroup({
       )}
       {offer && (
         <Confirm
-          text={tf("{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响。", { d: offer.display })}
+          text={tf("{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响，也仍不会发给 AI。", { d: offer.display })}
           confirmLabel={t("删除记录")}
           busy={deleting}
           onCancel={() => {

@@ -698,6 +698,13 @@ const EN: Record<string, string> = {
   "Z.ai 国际": "Z.ai international",
 
   "连接": "Connection",
+  "参数": "Input",
+  "结果": "Result",
+  "错误": "Error",
+  "执行失败": "Failed",
+  "错误：{e}": "Error: {e}",
+  "暂时无法确认这些截图是否来自「设置 › 浏览器」里排除的网站，这次没有发送它们的截图和文字，请稍后重试":
+    "Couldn't confirm whether these screenshots are from sites excluded in Settings › Browser, so their screenshots and text weren't sent this time. Try again later",
   "立即连接": "Connect",
   "点击停止录制（屏幕截图和浏览器记录都会暂停）": "Click to stop recording (screenshots and browser records both pause)",
   "两段的截图都来自已排除的网站，没有发给 AI，无法判定": "Both segments' screenshots are from excluded sites, so none were sent to the AI and no decision was made",
@@ -1345,8 +1352,8 @@ const EN: Record<string, string> = {
     "This version of ScreenMemo can't edit excluded sites yet; update or restart ScreenMemo and try again",
   "添加网站，如 bank.example 或粘贴网址": "Add a site, such as bank.example, or paste a URL",
   "要排除的网站": "Site to exclude",
-  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响。":
-    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected.",
+  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响，也仍不会发给 AI。":
+    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected and still won't be sent to the AI.",
   "删除记录": "Delete records",
   "已移除 {d}": "Removed {d}",
   "撤销": "Undo",
