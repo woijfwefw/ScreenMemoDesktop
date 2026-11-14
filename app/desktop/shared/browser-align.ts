@@ -102,7 +102,7 @@ export type UnsettledSource = { source: string; browser: string | null; kind: "f
 
 const CHROMIUM = new Set(["chrome", "edge", "brave", "vivaldi", "opera", "chromium", "arc", "360", "qq", "sogou", "yandex"]);
 
-/** 前台进程 → 浏览器种类。Windows 是 exe 名，macOS 是 bundle id；不是已知浏览器返回 null。 */
+/** 前台进程 → 浏览器种类。Windows 是 exe 名，macOS 是 bundle id（键里带点的只用于 macOS）；不是已知浏览器返回 null。 */
 const BROWSER_APPS: Record<string, string> = {
   "chrome": "chrome", "com.google.chrome": "chrome", "com.google.chrome.beta": "chrome", "com.google.chrome.canary": "chrome",
   "msedge": "edge", "com.microsoft.edgemac": "edge", "com.microsoft.edgemac.beta": "edge", "com.microsoft.edgemac.dev": "edge",
@@ -116,10 +116,28 @@ const BROWSER_APPS: Record<string, string> = {
   "waterfox": "firefox", "librewolf": "firefox", "floorp": "firefox", "zen": "firefox",
 };
 
-export function browserFamilyOf(appId: string | null | undefined): string | null {
+/** 前台进程 / excluded_apps 里的一项 → BROWSER_APPS 键的写法：只取文件名、小写、去掉 .exe */
+export function browserAppKey(appId: string | null | undefined): string | null {
   if (!appId) return null;
-  const base = appId.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, "");
-  return BROWSER_APPS[base] ?? null;
+  return appId.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, "") || null;
+}
+
+export function browserFamilyOf(appId: string | null | undefined): string | null {
+  const key = browserAppKey(appId);
+  // hasOwn：「constructor.exe」之类不能取到 Object 原型上的东西
+  return key !== null && Object.hasOwn(BROWSER_APPS, key) ? BROWSER_APPS[key] : null;
+}
+
+/**
+ * 报这个品牌（扩展的 browser）的扩展可能装在哪些浏览器进程里：BROWSER_APPS 的键，只取这个平台的写法
+ * （macOS 是 bundle id，别的平台是可执行文件名）。品牌认不出（chromium）可能是任何 Chromium 系浏览器
+ * （以 chrome.exe 运行的 Ungoogled Chromium 也报 chromium）；没报品牌（null）可能是任何浏览器；
+ * 别的品牌是同一种的所有进程（Firefox 和它的分支都报 firefox，macOS 上 Chrome 正式版 / Beta / Canary 都报 chrome）。
+ */
+export function browserAppsReporting(browser: string | null, platform: string): string[] {
+  const mac = platform === "darwin";
+  const fits = (family: string) => browser === null || (browser === "chromium" ? CHROMIUM.has(family) : family === browser);
+  return Object.entries(BROWSER_APPS).filter(([key, family]) => key.includes(".") === mac && fits(family)).map(([key]) => key);
 }
 
 /** 扩展报的浏览器（来自 userAgentData）和前台进程是不是同一种。认不出品牌的 Chromium 系扩展可以配任何 Chromium 系进程。 */
@@ -336,10 +354,12 @@ export class BrowserTimeline {
   /**
    * 这个来源现在有没有会话：在线（含刚 hello），或者暂停 / 睡醒后留着只拦不放。没有 = 浏览器关着，
    * 或者刚启动、hello 还没写进库（引擎守卫按「冷启动」先等一下）。
+   * gone：已经知道宿主不在了的会话 id（宿主状态文件说它断开了 / 很久没刷新 / 进程没了，可库里没有 disconnect：
+   * 断电、强制关机、写库失败），不算。
    */
-  present(source: string, at: number): boolean {
+  present(source: string, at: number, gone?: ReadonlySet<string>): boolean {
     for (const s of this.sessions.values()) {
-      if (s.source !== source) continue;
+      if (s.source !== source || gone?.has(s.id)) continue;
       if ((!s.ended && at - s.lastAt <= STALE_MS) || this.holding(s) || this.asleep(s, at)) return true;
     }
     return false;

@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import {
   alignFrames,
+  browserAppsReporting,
   browserEventFromRow,
   browserFamilyOf,
   BrowserTimeline,
@@ -53,6 +54,17 @@ describe("browserFamilyOf / compatibleBrowser", () => {
     expect(browserFamilyOf("org.mozilla.firefox")).toBe("firefox");
     expect(browserFamilyOf("code.exe")).toBeNull();
     expect(browserFamilyOf(null)).toBeNull();
+  });
+
+  it("browserAppsReporting：报这个品牌的扩展可能在哪些进程里（按平台取 exe 名或 bundle id）", () => {
+    expect(browserAppsReporting("chrome", "win32")).toEqual(["chrome"]);
+    expect(browserAppsReporting("chrome", "darwin")).toEqual(["com.google.chrome", "com.google.chrome.beta", "com.google.chrome.canary"]);
+    expect(browserAppsReporting("firefox", "win32")).toEqual(["firefox", "waterfox", "librewolf", "floorp", "zen"]);
+    const chromium = browserAppsReporting("chromium", "win32");
+    expect(chromium).toEqual(expect.arrayContaining(["chrome", "msedge", "thorium", "arc", "360se", "qqbrowser", "sogouexplorer"]));
+    expect(chromium).not.toContain("firefox");
+    expect(browserAppsReporting(null, "win32")).toEqual(expect.arrayContaining([...chromium, "firefox"]));
+    expect(browserAppsReporting("nope", "win32")).toEqual([]);
   });
 
   it("扩展认不出品牌（chromium）时可以配任何 Chromium 系进程，但不配 Firefox", () => {
@@ -339,6 +351,19 @@ describe("BrowserTimeline · 暂停收尾与状态没跟上（引擎守卫用）
     closed.apply(ev(at(0) + H + 1000, "disconnect"));
     expect(closed.heldTabs("chrome.exe", at(0) + H + 2000)).toEqual([]);
     expect(closed.present("profile-a", at(0) + H + 2000)).toBe(false);
+  });
+
+  it("present 的 gone：已经知道宿主不在了的会话不算还在（只影响 present，焦点标签照样拿来拦）", () => {
+    const timeline = new BrowserTimeline();
+    timeline.apply(ev(at(0), "hello"));
+    timeline.apply(tab(at(1), "checkpoint", 1, 10, "https://a.example/", "Page A", { focused: true, excluded: true }));
+    expect(timeline.present("profile-a", at(60))).toBe(true);
+    expect(timeline.present("profile-a", at(60), new Set(["s1"]))).toBe(false);
+    expect(timeline.present("profile-a", at(60), new Set(["other"]))).toBe(true);
+    expect(timeline.focusedTabs("chrome.exe", at(60))).toMatchObject([{ tabId: 10, excluded: true }]);
+    // 同一来源的新会话不在 gone 里：在
+    timeline.apply(ev(at(70), "hello", { sessionId: "s2" }));
+    expect(timeline.present("profile-a", at(80), new Set(["s1"]))).toBe(true);
   });
 
   it("对齐（数据层）不受影响：暂停收尾之后的帧照样对不上", () => {

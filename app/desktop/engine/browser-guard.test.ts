@@ -2,11 +2,13 @@
  * 采集引擎的浏览器守卫：宿主写进 browser_events 的事件 → 前台是排除 / 无痕页面时不截图；
  * 读库失败退避重试、browser-guard.status、关掉接收时什么都不做、Edge InPrivate 标题兜底；
  * 标题对上别的窗口不能盖过敏感的焦点标签；开始 / 恢复录制、睡醒（宿主先检查 / 引擎先跑）、浏览器冷启动时扩展状态还没跟上
- * 先不截；认不出品牌的浏览器不因别的浏览器被排除而停记（和真实的宿主会话一起跑）。
+ * 先不截（上一段会话没写 disconnect 就没了时按宿主状态文件认出来）；认不出品牌的浏览器不因别的浏览器被排除而停记，
+ * 只写守卫要用的行，守卫照样拦（和真实的宿主会话一起跑）。
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../shared/db.js";
 import { STALE_MS } from "../shared/browser-align.js";
@@ -377,7 +379,8 @@ describe("BrowserGuard · 开始 / 恢复录制时扩展的状态还没跟上", 
 
   const beat = (at = clock) => writeFileSync(join(dir, "engine.heartbeat"), String(at));
   const config = (value: Record<string, unknown>) => writeFileSync(join(dir, "config.json"), JSON.stringify(value));
-  const host = () => new HostSession({ dataDir: dir, db, send: () => {}, now: () => clock, pid: 4242, env: {}, log: () => {} });
+  // pid 用测试进程自己的：守卫会按状态文件里的 pid 看宿主进程还在不在
+  const host = () => new HostSession({ dataDir: dir, db, send: () => {}, now: () => clock, pid: process.pid, env: {}, log: () => {}, platform: "win32" });
   const hello = { type: "hello", v: 2, source: SOURCE, browser: "chrome", incognitoAllowed: true };
   const checkpoint = (url: string, title: string) => ({
     type: "event",
@@ -622,7 +625,10 @@ describe("BrowserGuard · 睡眠、浏览器冷启动、认不出品牌的浏览
 
   const beat = (at = clock) => writeFileSync(join(dir, "engine.heartbeat"), String(at));
   const config = (value: Record<string, unknown>) => writeFileSync(join(dir, "config.json"), JSON.stringify(value));
-  const host = () => new HostSession({ dataDir: dir, db, send: (m) => sent.push(m as never), now: () => clock, pid: 4242, env: {}, log: () => {} });
+  // pid 用测试进程自己的：守卫会按状态文件里的 pid 看宿主进程还在不在
+  const host = (database: DatabaseSync = db) => new HostSession({
+    dataDir: dir, db: database, send: (m) => sent.push(m as never), now: () => clock, pid: process.pid, env: {}, log: () => {}, platform: "win32",
+  });
   const pushed = () => sent.filter((m) => m.type === "policy").map((m) => m.policy!.enabled);
   const hello = { type: "hello", v: 2, source: SOURCE, browser: "chrome", incognitoAllowed: true };
   const checkpoint = (url: string, title: string) => ({
@@ -825,21 +831,121 @@ describe("BrowserGuard · 睡眠、浏览器冷启动、认不出品牌的浏览
     expect(guard.verdict(news, policy, clock)).toBe("resuming");
   });
 
-  it("排除了 chrome.exe：认不出品牌的 Chromium 系浏览器（Thorium）照常记录，守卫照样拦它的排除网站和无痕窗口", () => {
-    config({ excluded_apps: ["chrome.exe"], excluded_domains: ["bank.example"] });
+  // 认不出品牌的扩展报 chromium：宿主分不清它在被排除的进程里，还是在没被排除、照常截图的浏览器里
+  for (const [excludedApp, appId, name] of [
+    ["chrome.exe", "thorium.exe", "Thorium"],
+    ["chromium.exe", "arc.exe", "Arc"],
+    ["thorium.exe", "360se.exe", "360"],
+  ] as const) {
+    it(`排除了 ${excludedApp}、扩展报 chromium（其实装在 ${name} 里）：不停记，只写守卫要用的行；守卫一直拦它的排除网站和无痕窗口`, () => {
+      config({ excluded_apps: [excludedApp], excluded_domains: ["bank.example"] });
+      beat();
+      const h = host();
+      h.handle({ ...hello, browser: "chromium" });
+      expect(sent[0]).toMatchObject({ type: "welcome", policy: { enabled: true, reason: null } });
+      h.handle(checkpoint("https://bank.example/accounts", "Bank"));
+      const guard = guardFor();
+      const app = (title: string) => ({ appId, windowTitle: title });
+      expect(guard.verdict(app(`Bank - ${name}`), policy, clock)).toBe("excluded");
+      run(RESUME_GRACE_MS + 1000, guard, h);
+      expect(guard.verdict(app(`Bank - ${name}`), policy, clock)).toBe("excluded");
+      h.handle({ type: "event", event: { kind: "window_focus", ts: clock, windowId: 9, incognito: true, tab: { id: 5, windowId: 9, active: true, url: "https://x.example/", title: "X", incognito: true } } });
+      guard.poll(clock);
+      expect(guard.verdict(app(`X - ${name}`), policy, clock)).toBe("incognito");
+      // 普通页面照常截
+      h.handle(checkpoint("https://news.example/", "News"));
+      guard.poll(clock);
+      expect(guard.verdict(app(`News - ${name}`), policy, clock)).toBeNull();
+      // 落库的行里没有网址、域名、标题
+      expect(db.prepare("SELECT count(*) AS n FROM browser_events WHERE url IS NOT NULL OR domain IS NOT NULL OR title IS NOT NULL").get()).toEqual({ n: 0 });
+    });
+  }
+
+  it("上一段会话没写 disconnect 就没了（断电 / 强制关机），几分钟后录制中重新打开浏览器：按状态文件当它已断开，hello 进库之前先不截", () => {
+    config({ excluded_domains: ["bank.example"] });
     beat();
-    const h = host();
-    h.handle({ ...hello, browser: "chromium" });
-    expect(sent[0]).toMatchObject({ type: "welcome", policy: { enabled: true, reason: null } });
-    h.handle(checkpoint("https://bank.example/accounts", "Bank"));
+    const h1 = host();
+    h1.handle(hello);
+    h1.handle(checkpoint("https://bank.example/accounts", "Bank"));
+    h1.handle({ type: "event", event: { kind: "window_focus", ts: clock, windowId: -1 } }); // 关机前在用别的应用
+    // 不调 shutdown：宿主没来得及收尾。4 分钟后（库里的会话还没过 STALE_MS）引擎重启
+    clock += 4 * MIN;
+    beat();
     const guard = guardFor();
-    const thorium = (title: string) => ({ appId: "thorium.exe", windowTitle: title });
-    expect(guard.verdict(thorium("Bank - Thorium"), policy, clock)).toBe("excluded");
-    guard.poll(clock + RESUME_GRACE_MS);
-    expect(guard.verdict(thorium("Bank - Thorium"), policy, clock + RESUME_GRACE_MS)).toBe("excluded");
-    clock += RESUME_GRACE_MS + 1000;
-    h.handle({ type: "event", event: { kind: "window_focus", ts: clock, windowId: 9, incognito: true, tab: { id: 5, windowId: 9, active: true, url: "https://x.example/", title: "X", incognito: true } } });
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+    // 浏览器起来了：hello 进库后等它报状态，再按状态判断
+    clock += 1000;
+    const h2 = host();
+    h2.handle(hello);
     guard.poll(clock);
-    expect(guard.verdict(thorium("X - Thorium"), policy, clock)).toBe("incognito");
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+    h2.handle(checkpoint("https://bank.example/accounts", "Bank"));
+    clock += 200;
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
+  });
+
+  it("宿主进程没了（崩溃后浏览器马上重开，状态文件还新鲜）：按 pid 认出来，同样先等", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h1 = host();
+    h1.handle(hello);
+    h1.handle(checkpoint("https://news.example/", "News"));
+    clock += 20_000;
+    let alive = true;
+    const guard = new BrowserGuard(db, clock, { hostStatusDir: join(dir, "browser-host"), processAlive: () => alive });
+    expect(guard.verdict(bank, policy, clock)).toBeNull();
+    alive = false;
+    clock += 2000;
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+    expect(guard.verdict(bank, policy, clock + RESUME_GRACE_MS)).toBeNull();
+  });
+
+  it("关浏览器时 disconnect 没写进库（库被锁住），状态文件写着未连接：重新打开时同样先等", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    let locked = false;
+    const flaky = new Proxy(db, {
+      get(target, key) {
+        if (key === "exec") {
+          return (sql: string) => {
+            if (sql === "BEGIN IMMEDIATE" && locked) throw new Error("database is locked");
+            return target.exec(sql);
+          };
+        }
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as DatabaseSync;
+    const h1 = host(flaky);
+    h1.handle(hello);
+    h1.handle(checkpoint("https://news.example/", "News"));
+    locked = true;
+    clock += 1000;
+    h1.shutdown();
+    expect(db.prepare("SELECT count(*) AS n FROM browser_events WHERE kind = 'disconnect'").get()).toEqual({ n: 0 });
+    clock += 30_000;
+    const guard = guardFor();
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+  });
+
+  it("宿主还连着（状态文件新鲜、进程在）：不按冷启动等；重连时旧宿主后退出、把状态文件改成未连接，也不影响新会话", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h1 = host();
+    h1.handle(hello);
+    h1.handle(checkpoint("https://news.example/", "News"));
+    const guard = guardFor();
+    run(2 * MIN, guard, h1);
+    expect(guard.verdict(news, policy, clock)).toBeNull();
+    // 扩展重连：新宿主先接上，旧宿主随后才收尾
+    const h2 = host();
+    h2.handle(hello);
+    h2.handle(checkpoint("https://news.example/", "News"));
+    clock += 100;
+    h1.shutdown();
+    run(5000, guard, h2);
+    expect(guard.verdict(news, policy, clock)).toBeNull();
   });
 });

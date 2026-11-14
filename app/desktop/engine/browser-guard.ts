@@ -23,7 +23,9 @@
  *     没有事件的会话（见 BrowserTimeline.wake）。谁先醒都一样：宿主先检查就按心跳过期暂停（上一种）；引擎先跑的话
  *     宿主看到的心跳是新的，它自己发现两次检查隔了太久，再按暂停收尾、换会话（session.ts cycleSession）；
  *   - 冷启动：见过的来源（这个进程里从库里读到过，或者状态文件 KNOWN_HOST_MS 内更新过）现在一个会话都没有
- *     （浏览器关着，或者刚启动、hello 还没写进库：宿主要经启动器拉起 Node、打开数据库，常常要一秒上下）；
+ *     （浏览器关着，或者刚启动、hello 还没写进库：宿主要经启动器拉起 Node、打开数据库，常常要一秒上下）。
+ *     状态文件说宿主已经不在了（connected 为 false、超过 HOST_STATUS_FRESH_MS 没刷新、pid 对应的进程没了）的会话
+ *     不算：断电、强制关机，或关浏览器时 disconnect 没写进库，库里的会话看起来还在线，重新打开浏览器时一样要等；
  *   - 刚 hello、还没报前台标签（浏览器刚启动，或者恢复后 checkpoint 还没到）。
  * 前四种从第一次因它拦截起最多拦 RESUME_GRACE_MS；来源一直不来（扩展被卸载、另一个配置没装扩展）就只等这一次，
  * 直到它接上过、下次再断开才重新等，不会一直不截。第五种从 hello 起算。排除清单为空、也不跳过无痕时没什么可拦，不等。
@@ -88,7 +90,19 @@ export type GuardOptions = {
   policy?: GuardPolicy;
   /** 采集间隔（判断「两次 poll 隔了太久 = 睡过」用，和宿主的心跳过期阈值一致）；之后 poll 可以更新，默认 5 秒 */
   captureIntervalMs?: number;
+  /** 宿主进程还在不在（按状态文件里的 pid）；默认 process.kill(pid, 0)，测试可替换 */
+  processAlive?: (pid: number) => boolean;
 };
+
+/** 进程在不在：只有确定没有这个进程（ESRCH）才算不在；没权限（EPERM）等别的错误都当还在 */
+function defaultProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+  }
+}
 
 const BATCH = 2000;
 const RETRY_BASE_MS = 1000;
@@ -173,6 +187,12 @@ export class BrowserGuard {
   private pausedHosts: PausedHost[] = [];
   /** 状态文件 KNOWN_HOST_MS 内更新过的来源（不管连没连着），冷启动用 */
   private knownHosts: PausedHost[] = [];
+  /**
+   * 状态文件说宿主已经不在了的会话 id：connected 为 false、超过 HOST_STATUS_FRESH_MS 没刷新，或者 pid 对应的进程没了。
+   * 库里却没有它的 disconnect（断电、强制关机、蓝屏，关浏览器时写库失败）时，冷启动不能把它当成还在（见 absent）
+   */
+  private goneSessions = new Set<string>();
+  private readonly processAlive: (pid: number) => boolean;
   private hostsReadAt = -Infinity;
   /** 这个进程里从库里见过的来源 → 浏览器种类、最后见到的时间（会话被 prune 掉也留着，冷启动用） */
   private readonly seen = new Map<string, { browser: string | null; at: number }>();
@@ -190,6 +210,7 @@ export class BrowserGuard {
     this.statusPath = options.statusPath ?? null;
     this.hostStatusDir = options.hostStatusDir ?? null;
     this.captureIntervalMs = options.captureIntervalMs ?? DEFAULT_CAPTURE_INTERVAL_MS;
+    this.processAlive = options.processAlive ?? defaultProcessAlive;
     this.poll(now, options.policy);
   }
 
@@ -316,9 +337,13 @@ export class BrowserGuard {
     return out;
   }
 
-  /** 冷启动：这个来源现在一个会话都没有（浏览器关着，或者刚启动、hello 还没进库），状态文件也没说它连着在暂停 */
+  /**
+   * 冷启动：这个来源现在一个会话都没有（浏览器关着，或者刚启动、hello 还没进库），状态文件也没说它连着在暂停。
+   * 状态文件说宿主已经不在了的会话不算（goneSessions）：上一段会话没写 disconnect 就没了，15 分钟内重新打开浏览器时
+   * 库里的它看起来还在线，可它的焦点多半早已不是会话恢复出来、此刻在前台的那一页。
+   */
   private absent(source: string, now: number): boolean {
-    return !this.timeline.present(source, now) && !this.pausedHosts.some((host) => host.source === source);
+    return !this.timeline.present(source, now, this.goneSessions) && !this.pausedHosts.some((host) => host.source === source);
   }
 
   /**
@@ -330,6 +355,7 @@ export class BrowserGuard {
     this.hostsReadAt = now;
     const paused: PausedHost[] = [];
     const known: PausedHost[] = [];
+    const gone = new Set<string>();
     let names: string[] = [];
     try {
       names = readdirSync(this.hostStatusDir).filter((name) => name.endsWith(".status")).slice(0, HOST_STATUS_MAX_FILES);
@@ -344,13 +370,18 @@ export class BrowserGuard {
         if (typeof raw?.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) continue;
         const host = { source, browser: typeof raw.browser === "string" ? raw.browser : null, at: raw.updatedAt };
         if (now - host.at <= KNOWN_HOST_MS) known.push(host);
-        if (raw.connected === true && raw.paused === true && now - host.at <= HOST_STATUS_FRESH_MS) paused.push(host);
+        // 连着的宿主每 30 秒刷新一次；进程没了（断电重启后、崩溃）也不算连着
+        const pid = typeof raw.pid === "number" && Number.isSafeInteger(raw.pid) && raw.pid > 0 ? raw.pid : null;
+        const alive = raw.connected === true && now - host.at <= HOST_STATUS_FRESH_MS && (pid === null || this.processAlive(pid));
+        if (alive && raw.paused === true) paused.push(host);
+        if (!alive && typeof raw.sessionId === "string") gone.add(raw.sessionId);
       } catch {
         // 读的时候正好坏了 / 被删了：这次跳过
       }
     }
     this.pausedHosts = paused;
     this.knownHosts = known;
+    this.goneSessions = gone;
   }
 
   private read(now: number): void {
@@ -446,6 +477,7 @@ export class BrowserGuard {
   private reset(): void {
     this.pausedHosts = [];
     this.knownHosts = [];
+    this.goneSessions = new Set();
     this.hostsReadAt = -Infinity;
     this.holds.clear();
     this.seen.clear();
