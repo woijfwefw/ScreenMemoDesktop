@@ -1,0 +1,647 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { posix, win32 } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  bundledLauncherScript,
+  compareVersions,
+  createBrowserIntegration,
+  DEV_EXTENSION_ID,
+  findOnPath,
+  HOST_NAME,
+  launcherScript,
+  launcherTargets,
+  parseBrowserList,
+  parseRegExport,
+  type BrowserIntegrationOptions,
+  type FsLayer,
+  type HostRuntime,
+  type Registry,
+} from "./browser-integration.js";
+
+/* ---------------- 假的文件系统和注册表（不碰真实的磁盘和 HKCU） ---------------- */
+
+class MemoryFs implements FsLayer {
+  files = new Map<string, string>();
+  dirs = new Set<string>();
+  writes: string[] = [];
+  constructor(private readonly path: typeof win32 | typeof posix) {}
+  private key(value: string): string {
+    const normal = this.path.normalize(value);
+    return this.path === win32 ? normal.toLowerCase() : normal;
+  }
+  put(file: string, text: string): void {
+    this.files.set(this.key(file), text);
+  }
+  get(file: string): string | undefined {
+    return this.files.get(this.key(file));
+  }
+  mkdir(directory: string): void {
+    this.dirs.add(this.key(directory));
+  }
+  exists(value: string): boolean {
+    const key = this.key(value);
+    if (this.files.has(key) || this.dirs.has(key)) return true;
+    const prefix = key.endsWith(this.path.sep) ? key : key + this.path.sep;
+    return [...this.files.keys(), ...this.dirs].some((entry) => entry.startsWith(prefix));
+  }
+  readText(file: string): string | null {
+    return this.files.get(this.key(file)) ?? null;
+  }
+  writeText(file: string, text: string): void {
+    this.writes.push(file);
+    this.put(file, text);
+  }
+  remove(file: string): void {
+    this.files.delete(this.key(file));
+  }
+  list(directory: string): string[] {
+    const prefix = this.key(directory) + this.path.sep;
+    const names: string[] = [];
+    for (const [key] of this.files) {
+      if (!key.startsWith(prefix)) continue;
+      const rest = key.slice(prefix.length);
+      if (!rest.includes(this.path.sep)) names.push(rest);
+    }
+    return names;
+  }
+}
+
+class FakeRegistry implements Registry {
+  values = new Map<string, string | null>();
+  reads = 0;
+  writes: string[] = [];
+  failWrites = new Set<string>();
+  async read(key: string) {
+    this.reads += 1;
+    return this.values.has(key) ? { exists: true as const, value: this.values.get(key)! } : { exists: false as const, detail: "ERROR: not found" };
+  }
+  async write(key: string, value: string) {
+    if (this.failWrites.has(key)) return "ERROR: Access is denied.";
+    this.writes.push(key);
+    this.values.set(key, value);
+    return null;
+  }
+  async remove(key: string) {
+    if (!this.values.has(key)) return "ERROR: not found";
+    this.values.delete(key);
+    return null;
+  }
+}
+
+const KEY = {
+  chrome: `Software\\Google\\Chrome\\NativeMessagingHosts\\${HOST_NAME}`,
+  edge: `Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}`,
+  chromium: `Software\\Chromium\\NativeMessagingHosts\\${HOST_NAME}`,
+  brave: `Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\${HOST_NAME}`,
+};
+
+const HOME = "C:\\Users\\Ana";
+const DATA = `${HOME}\\AppData\\Roaming\\ScreenMemoDesktop`;
+const MANIFEST = `${DATA}\\browser-host\\${HOST_NAME}.json`;
+const RESOURCES = "C:\\Program Files\\ScreenMemoDesktop\\resources";
+const ENGINE = `${RESOURCES}\\engine`;
+const PACKAGED: HostRuntime = {
+  kind: "packaged",
+  bundledLauncher: `${ENGINE}\\screenmemo-browser-host.cmd`,
+  nodePath: `${ENGINE}\\node.exe`,
+  hostScript: `${ENGINE}\\desktop\\browser\\host.js`,
+};
+const DEV_NODE = "C:\\tools\\node\\node.exe";
+const DEV_HOST = "D:\\src\\app\\dist-desktop\\browser\\host.js";
+const DEV: HostRuntime = { kind: "dev", bundledLauncher: null, nodePath: DEV_NODE, hostScript: DEV_HOST };
+const NOW = 1_800_000_000_000;
+
+function packagedFs(): MemoryFs {
+  const fs = new MemoryFs(win32);
+  fs.put(PACKAGED.bundledLauncher!, bundledLauncherScript("win32"));
+  fs.put(PACKAGED.nodePath!, "MZ");
+  fs.put(PACKAGED.hostScript, "// host");
+  return fs;
+}
+
+function devFs(): MemoryFs {
+  const fs = new MemoryFs(win32);
+  fs.put(DEV_NODE, "MZ");
+  fs.put(DEV_HOST, "// host");
+  return fs;
+}
+
+function setup(overrides: Partial<BrowserIntegrationOptions> & { fs?: MemoryFs; registry?: FakeRegistry } = {}) {
+  const fs = overrides.fs ?? packagedFs();
+  const registry = overrides.registry ?? new FakeRegistry();
+  const clock = { now: NOW };
+  const integration = createBrowserIntegration({
+    platform: "win32",
+    dataDir: () => DATA,
+    homeDir: HOME,
+    env: { LOCALAPPDATA: `${HOME}\\AppData\\Local`, ProgramFiles: "C:\\Program Files", "ProgramFiles(x86)": "C:\\Program Files (x86)" },
+    customDataDir: () => false,
+    runtime: PACKAGED,
+    devMode: false,
+    now: () => clock.now,
+    pidAlive: () => true,
+    ...overrides,
+    fs,
+    registry,
+  });
+  return { integration, fs, registry, clock };
+}
+
+const manifestOf = (fs: MemoryFs, file = MANIFEST) => JSON.parse(fs.get(file) ?? "null");
+
+/* ---------------- 启动器 ---------------- */
+
+describe("启动器", () => {
+  it("随包的 Windows 启动器只用相对路径，并且关掉回显（回显会弄坏 Native Messaging 分帧）", () => {
+    const text = bundledLauncherScript("win32");
+    expect(text.split("\r\n")[0]).toBe("@echo off");
+    expect(text).toContain("\"%~dp0node.exe\" \"%~dp0desktop\\browser\\host.js\" %*");
+    expect(text).not.toMatch(/[A-Z]:\\/);
+    expect(launcherTargets("win32", text, PACKAGED.bundledLauncher!)).toEqual({
+      node: `${ENGINE}\\node.exe`,
+      host: `${ENGINE}\\desktop\\browser\\host.js`,
+    });
+  });
+
+  it("随包的 POSIX 启动器从自己的目录找 node", () => {
+    const text = bundledLauncherScript("darwin");
+    expect(text.startsWith("#!/bin/sh\n")).toBe(true);
+    expect(launcherTargets("darwin", text, "/Applications/ScreenMemo.app/Contents/Resources/engine/screenmemo-browser-host.sh")).toEqual({
+      node: "/Applications/ScreenMemo.app/Contents/Resources/engine/node",
+      host: "/Applications/ScreenMemo.app/Contents/Resources/engine/desktop/browser/host.js",
+    });
+  });
+
+  it("绝对路径启动器：非 ASCII 路径先切 UTF-8，% 转义，自定义数据目录写进环境变量，能原样认回来", () => {
+    const target = { node: "C:\\Users\\张三\\node\\node.exe", host: "D:\\100%\\host.js", dataDir: "D:\\测试数据" };
+    const text = launcherScript("win32", target);
+    expect(text).toContain("chcp 65001 >nul");
+    expect(text).toContain("set \"SCREENMEMO_DATA_DIR=D:\\测试数据\"");
+    expect(text).toContain("\"D:\\100%%\\host.js\" %*");
+    expect(launcherTargets("win32", text, "D:\\x\\l.cmd")).toEqual({ node: target.node, host: target.host });
+    const ascii = launcherScript("win32", { node: DEV_NODE, host: DEV_HOST });
+    expect(ascii).not.toContain("chcp");
+    expect(ascii).not.toContain("SCREENMEMO_DATA_DIR");
+  });
+
+  it("POSIX 绝对路径启动器给路径加单引号，带单引号的路径也能认回来", () => {
+    const target = { node: "/opt/it's/node", host: "/home/a b/host.js", dataDir: "/tmp/sm" };
+    const text = launcherScript("linux", target);
+    expect(text).toContain("export SCREENMEMO_DATA_DIR='/tmp/sm'");
+    expect(launcherTargets("linux", text, "/x/l.sh")).toEqual({ node: target.node, host: target.host });
+  });
+});
+
+describe("reg export 解析", () => {
+  const utf16 = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
+
+  it("UTF-16 文件里的默认值（含中文用户名和转义的反斜杠）", () => {
+    const file = [
+      "Windows Registry Editor Version 5.00",
+      "",
+      `[HKEY_CURRENT_USER\\${KEY.chrome}]`,
+      "@=\"C:\\\\Users\\\\张三\\\\AppData\\\\Roaming\\\\ScreenMemoDesktop\\\\browser-host\\\\com.screenmemo.browser.json\"",
+      "",
+    ].join("\r\n");
+    expect(parseRegExport(utf16(file))).toBe("C:\\Users\\张三\\AppData\\Roaming\\ScreenMemoDesktop\\browser-host\\com.screenmemo.browser.json");
+  });
+
+  it("没有默认值、默认值不是 REG_SZ、只在子键里有默认值 → null", () => {
+    expect(parseRegExport(utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\X]\r\n\"other\"=\"1\"\r\n"))).toBeNull();
+    expect(parseRegExport(utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\X]\r\n@=hex(2):43,00\r\n"))).toBeNull();
+    expect(parseRegExport(utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\X]\r\n\r\n[HKEY_CURRENT_USER\\X\\Y]\r\n@=\"z\"\r\n"))).toBeNull();
+  });
+});
+
+/* ---------------- 注册 ---------------- */
+
+describe("注册（Windows）", () => {
+  it("发行版：清单指向随包的启动器，HKCU 四个浏览器都指向同一份清单，不在数据目录写启动器", async () => {
+    const { integration, fs, registry } = setup();
+    const status = await integration.register();
+    expect(manifestOf(fs)).toEqual({
+      name: HOST_NAME,
+      description: "ScreenMemo browser companion host",
+      path: PACKAGED.bundledLauncher,
+      type: "stdio",
+      allowed_origins: [`chrome-extension://${DEV_EXTENSION_ID}/`],
+    });
+    for (const key of Object.values(KEY)) expect(registry.values.get(key)).toBe(MANIFEST);
+    expect(fs.exists(`${DATA}\\browser-host\\screenmemo-browser-host.cmd`)).toBe(false);
+    for (const browser of status.browsers) {
+      expect(browser).toMatchObject({ registered: true, ownRegistration: true, manifestOk: true, state: "not_set_up", diagnosis: "never_connected" });
+      expect(browser.registration.via).toBe(browser.id);
+    }
+    expect(status.errors).toBeUndefined();
+    expect(status.launcherPath).toBe(PACKAGED.bundledLauncher);
+  });
+
+  it("只注册指定的浏览器；写注册表失败的单独报出来", async () => {
+    const registry = new FakeRegistry();
+    registry.failWrites.add(KEY.brave);
+    const { integration } = setup({ registry });
+    const status = await integration.register(["chrome", "brave"]);
+    expect([...registry.values.keys()]).toEqual([KEY.chrome]);
+    expect(status.errors).toEqual([{ browser: "brave", error: "ERROR: Access is denied." }]);
+    expect(status.browsers.find((b) => b.id === "brave")!.diagnosis).toBe("not_registered");
+  });
+
+  it("数据目录用 SCREENMEMO_DATA_DIR 改过：发行版也在数据目录写绝对路径的启动器，把数据目录传给宿主", async () => {
+    const { integration, fs } = setup({ customDataDir: () => true });
+    await integration.register(["edge"]);
+    const launcher = `${DATA}\\browser-host\\screenmemo-browser-host.cmd`;
+    expect(manifestOf(fs).path).toBe(launcher);
+    expect(fs.get(launcher)).toContain(`set "SCREENMEMO_DATA_DIR=${DATA}"`);
+    expect(fs.get(launcher)).toContain(`"${PACKAGED.nodePath}" "${PACKAGED.hostScript}" %*`);
+  });
+
+  it("随包的启动器缺失（旧安装包）：退回绝对路径的启动器", async () => {
+    const fs = packagedFs();
+    fs.remove(PACKAGED.bundledLauncher!);
+    const { integration } = setup({ fs });
+    await integration.register(["chrome"]);
+    expect(manifestOf(fs).path).toBe(`${DATA}\\browser-host\\screenmemo-browser-host.cmd`);
+  });
+
+  it("开发版：绝对路径的 node + dist-desktop/browser/host.js；找不到 node 时报错，不写注册表", async () => {
+    const { integration, fs } = setup({ fs: devFs(), runtime: DEV, devMode: true });
+    await integration.register(["chrome"]);
+    expect(fs.get(`${DATA}\\browser-host\\screenmemo-browser-host.cmd`)).toContain(`"${DEV_NODE}" "${DEV_HOST}" %*`);
+
+    const missing = setup({ fs: devFs(), runtime: { ...DEV, nodePath: null }, devMode: true });
+    await expect(missing.integration.register()).rejects.toThrow("Node.js");
+    expect(missing.registry.values.size).toBe(0);
+  });
+
+  it("额外的扩展 id（商店版）进 allowed_origins，格式不对的忽略", async () => {
+    const { integration, fs } = setup({ extraExtensionIds: ["a".repeat(32), "not-an-id"] });
+    await integration.register(["chrome"]);
+    expect(manifestOf(fs).allowed_origins).toEqual([`chrome-extension://${DEV_EXTENSION_ID}/`, `chrome-extension://${"a".repeat(32)}/`]);
+  });
+
+  it("parseBrowserList：去重，拒绝不认识的浏览器", () => {
+    expect(parseBrowserList(undefined)).toBeUndefined();
+    expect(parseBrowserList(["edge", "edge", "chrome"])).toEqual(["edge", "chrome"]);
+    expect(() => parseBrowserList(["firefox"])).toThrow("firefox");
+    expect(() => parseBrowserList("chrome")).toThrow();
+  });
+});
+
+describe("Edge 的查找顺序与注销", () => {
+  it("Edge 自己的键没有时退回 Chromium、Chrome 的键", async () => {
+    const { integration } = setup();
+    await integration.register(["chrome"]);
+    const status = await integration.status();
+    const edge = status.browsers.find((b) => b.id === "edge")!;
+    expect(edge).toMatchObject({ registered: true, ownRegistration: false });
+    expect(edge.registration.via).toBe("chrome");
+    expect(status.browsers.find((b) => b.id === "brave")!.registered).toBe(false);
+  });
+
+  it("断开 Edge 后 Chrome 还注册着，Edge 照样能连；再断开 Chrome 才真正断开", async () => {
+    const { integration, fs } = setup();
+    await integration.register(["chrome", "edge"]);
+    let status = await integration.unregister(["edge"]);
+    expect(status.browsers.find((b) => b.id === "edge")!.registration.via).toBe("chrome");
+    expect(fs.exists(MANIFEST)).toBe(true);
+    status = await integration.unregister(["chrome"]);
+    expect(status.browsers.find((b) => b.id === "edge")!.registered).toBe(false);
+    // 一个注册都不剩：清单删掉
+    expect(fs.exists(MANIFEST)).toBe(false);
+  });
+
+  it("注销只删指向本应用清单的键；别的数据目录的注册和宿主状态文件留着", async () => {
+    const registry = new FakeRegistry();
+    registry.values.set(KEY.brave, "D:\\sm-test\\browser-host\\com.screenmemo.browser.json");
+    const fs = packagedFs();
+    const statusFile = `${DATA}\\browser-host\\abcdef12-0000-4000-8000-000000000000.status`;
+    fs.put(statusFile, JSON.stringify({ connected: false, updatedAt: NOW }));
+    const { integration } = setup({ registry, fs });
+    await integration.register(["chrome", "edge"]);
+    const status = await integration.unregister();
+    expect(registry.values.has(KEY.chrome)).toBe(false);
+    expect(registry.values.has(KEY.edge)).toBe(false);
+    expect(registry.values.get(KEY.brave)).toBe("D:\\sm-test\\browser-host\\com.screenmemo.browser.json");
+    expect(status.browsers.find((b) => b.id === "brave")!.diagnosis).toBe("foreign_registration");
+    expect(fs.exists(MANIFEST)).toBe(false);
+    expect(fs.exists(statusFile)).toBe(true);
+  });
+});
+
+/* ---------------- 启动时的静默修复 ---------------- */
+
+describe("启动时修复过期的注册", () => {
+  it("没注册过：什么都不写", async () => {
+    const { integration, fs, registry } = setup();
+    expect(await integration.repair()).toEqual({ repaired: [] });
+    expect(fs.writes).toEqual([]);
+    expect(registry.writes).toEqual([]);
+  });
+
+  it("发行版换了安装位置：清单里的旧启动器路径不存在了 → 重写清单，不新增注册", async () => {
+    const registry = new FakeRegistry();
+    registry.values.set(KEY.chrome, MANIFEST);
+    const fs = packagedFs();
+    fs.put(MANIFEST, JSON.stringify({ name: HOST_NAME, type: "stdio", path: "D:\\Old\\resources\\engine\\screenmemo-browser-host.cmd", allowed_origins: [`chrome-extension://${DEV_EXTENSION_ID}/`] }));
+    const { integration } = setup({ registry, fs });
+    let status = await integration.status();
+    expect(status.browsers[0]).toMatchObject({ registered: true, manifestOk: false, diagnosis: "broken" });
+    expect(status.browsers[0].manifestProblems).toContain("launcher_missing");
+
+    expect(await integration.repair()).toEqual({ repaired: ["chrome"] });
+    expect(manifestOf(fs).path).toBe(PACKAGED.bundledLauncher);
+    expect(registry.writes).toEqual([]);
+    status = await integration.status();
+    expect(status.browsers[0]).toMatchObject({ manifestOk: true, diagnosis: "never_connected" });
+    // 已经是最新的：再跑一次不写
+    const before = fs.writes.length;
+    expect(await integration.repair()).toEqual({ repaired: [] });
+    expect(fs.writes.length).toBe(before);
+  });
+
+  it("allowed_origins 缺了扩展 id → forbidden；修复后补上", async () => {
+    const registry = new FakeRegistry();
+    registry.values.set(KEY.edge, MANIFEST);
+    const fs = packagedFs();
+    fs.put(MANIFEST, JSON.stringify({ name: HOST_NAME, type: "stdio", path: PACKAGED.bundledLauncher, allowed_origins: [] }));
+    const { integration } = setup({ registry, fs });
+    const edge = (await integration.status()).browsers.find((b) => b.id === "edge")!;
+    expect(edge.diagnosis).toBe("forbidden");
+    await integration.repair();
+    expect(manifestOf(fs).allowed_origins).toEqual([`chrome-extension://${DEV_EXTENSION_ID}/`]);
+  });
+
+  it("开发版：只修真正坏掉的（node 不在了），不覆盖开发者手动指定的启动器", async () => {
+    const registry = new FakeRegistry();
+    registry.values.set(KEY.chrome, MANIFEST);
+    const fs = devFs();
+    const launcher = `${DATA}\\browser-host\\screenmemo-browser-host.cmd`;
+    const customNode = "E:\\node24\\node.exe";
+    fs.put(customNode, "MZ");
+    fs.put(launcher, launcherScript("win32", { node: customNode, host: DEV_HOST }));
+    fs.put(MANIFEST, JSON.stringify({ name: HOST_NAME, type: "stdio", path: launcher, allowed_origins: [`chrome-extension://${DEV_EXTENSION_ID}/`] }));
+    const { integration } = setup({ registry, fs, runtime: DEV, devMode: true });
+    expect(await integration.repair()).toEqual({ repaired: [] });
+    expect(fs.get(launcher)).toContain(customNode);
+
+    fs.remove(customNode);
+    const status = await integration.status();
+    expect(status.browsers[0].manifestProblems).toContain("launcher_broken");
+    expect(await integration.repair()).toEqual({ repaired: ["chrome"] });
+    expect(fs.get(launcher)).toContain(DEV_NODE);
+  });
+});
+
+/* ---------------- 连接状态 ---------------- */
+
+const row = (over: Record<string, unknown>) => ({
+  source: "11111111-2222-4333-8444-555555555555",
+  browser: "chrome",
+  browserVersion: "157",
+  extensionVersion: "0.1.0",
+  incognitoAllowed: false,
+  lastReceivedAt: NOW - 2 * 60_000,
+  lastKind: "checkpoint",
+  rows: 42,
+  ...over,
+});
+
+async function registeredWith(rows: unknown[] | Error, statusFiles: Record<string, unknown> = {}, extra: Partial<BrowserIntegrationOptions> = {}) {
+  const fs = packagedFs();
+  for (const [source, value] of Object.entries(statusFiles)) fs.put(`${DATA}\\browser-host\\${source}.status`, JSON.stringify(value));
+  const queries: string[] = [];
+  const result = setup({
+    fs,
+    dataQuery: async (command) => {
+      queries.push(command);
+      if (command === "browser_sources") {
+        if (rows instanceof Error) throw rows;
+        return rows;
+      }
+      if (command === "browser_events_stats") return { count: 30, earliest: NOW - 3600_000, latest: NOW - 60_000, byKind: { checkpoint: 20, window_focus: 10 } };
+      throw new Error(`未知桌面命令：${command}`);
+    },
+    ...extra,
+  });
+  await result.integration.register();
+  return { ...result, queries };
+}
+
+describe("连接状态", () => {
+  it("最近一行 received_at 在 7 分钟内、不是 disconnect → 已连接", async () => {
+    const { integration } = await registeredWith([row({})]);
+    const chrome = (await integration.status()).browsers.find((b) => b.id === "chrome")!;
+    expect(chrome.state).toBe("connected");
+    expect(chrome.diagnosis).toBeNull();
+    expect(chrome.sources).toHaveLength(1);
+    expect(chrome.sources[0]).toMatchObject({ live: true, rows: 42, browserVersion: "157", outdated: false, hidden: false });
+  });
+
+  it("最后一行是 disconnect，或者 7 分钟没有动静 → 未连接（以前连过：went_quiet）", async () => {
+    let status = await (await registeredWith([row({ lastKind: "disconnect" })])).integration.status();
+    expect(status.browsers[0]).toMatchObject({ state: "disconnected", diagnosis: "went_quiet" });
+    status = await (await registeredWith([row({ lastReceivedAt: NOW - 8 * 60_000 })])).integration.status();
+    expect(status.browsers[0]).toMatchObject({ state: "disconnected", diagnosis: "went_quiet" });
+  });
+
+  it("暂停时宿主不写行、只更新状态文件 → 已暂停", async () => {
+    const source = "11111111-2222-4333-8444-555555555555";
+    const { integration } = await registeredWith(
+      [row({ lastReceivedAt: NOW - 30 * 60_000 })],
+      { [source]: { pid: 10, connected: true, browser: "chrome", paused: true, reason: "paused", updatedAt: NOW - 20_000 } },
+    );
+    const chrome = (await integration.status()).browsers[0];
+    expect(chrome.state).toBe("paused");
+    expect(chrome.sources[0]).toMatchObject({ live: true, paused: true, reason: "paused", pid: 10 });
+  });
+
+  it("状态文件比最近一行旧：它说的「已暂停」不算数", async () => {
+    const source = "11111111-2222-4333-8444-555555555555";
+    const { integration } = await registeredWith(
+      [row({ lastReceivedAt: NOW - 5_000 })],
+      { [source]: { pid: 10, connected: true, browser: "chrome", paused: true, updatedAt: NOW - 60_000 } },
+    );
+    expect((await integration.status()).browsers[0].state).toBe("connected");
+  });
+
+  it("宿主进程被强行结束（状态文件停在 connected、进程不在了）→ 不算在线", async () => {
+    const source = "11111111-2222-4333-8444-555555555555";
+    const { integration } = await registeredWith(
+      [row({ lastReceivedAt: NOW - 60_000 })],
+      { [source]: { pid: 4242, connected: true, browser: "chrome", updatedAt: NOW - 90_000 } },
+      { pidAlive: (pid) => pid !== 4242 },
+    );
+    expect((await integration.status()).browsers[0].state).toBe("disconnected");
+  });
+
+  it("关闭接收时宿主只写状态文件：没有数据库行也能显示连接，并带上状态文件里的版本", async () => {
+    const source = "99999999-2222-4333-8444-555555555555";
+    const { integration } = await registeredWith([], {
+      [source]: { pid: 7, connected: true, browser: "edge", browserVersion: "157", extensionVersion: "0.2.0", incognitoAllowed: true, paused: false, updatedAt: NOW - 5_000 },
+    });
+    const edge = (await integration.status()).browsers.find((b) => b.id === "edge")!;
+    expect(edge.state).toBe("connected");
+    expect(edge.sources[0]).toMatchObject({ extensionVersion: "0.2.0", incognitoAllowed: true, rows: 0, lastReceivedAt: null, hasStatusFile: true });
+  });
+
+  it("anon- 来源和没有品牌的来源不出现在界面数据里；Opera 之类放进 otherSources；扩展过旧标出来", async () => {
+    const { integration } = await registeredWith([
+      row({ source: "anon-3b1f0000-0000-4000-8000-000000000000" }),
+      row({ source: "22222222-2222-4333-8444-555555555555", browser: null }),
+      row({ source: "33333333-2222-4333-8444-555555555555", browser: "opera" }),
+      row({ source: "44444444-2222-4333-8444-555555555555", browser: "brave", extensionVersion: "0.0.9" }),
+    ]);
+    const status = await integration.status();
+    expect(status.browsers.find((b) => b.id === "chrome")!.sources).toEqual([]);
+    expect(status.browsers.find((b) => b.id === "chrome")!.state).toBe("not_set_up");
+    expect(status.otherSources.map((s) => s.browser)).toEqual(["opera"]);
+    expect(status.browsers.find((b) => b.id === "brave")!.sources[0].outdated).toBe(true);
+  });
+
+  it("宿主状态文件里有启动错误 → host_error", async () => {
+    const source = "11111111-2222-4333-8444-555555555555";
+    const { integration } = await registeredWith([], {
+      [source]: { pid: 1, connected: false, browser: "chrome", error: "node:sqlite unavailable (Node 22)", updatedAt: NOW - 10_000 },
+    });
+    expect((await integration.status()).browsers[0]).toMatchObject({ state: "disconnected", diagnosis: "host_error" });
+  });
+
+  it("数据进程还没有 browser_sources（或数据库打不开）：照常返回，带上错误", async () => {
+    const { integration } = await registeredWith(new Error("未知桌面命令：browser_sources"));
+    const status = await integration.status();
+    expect(status.sourcesError).toContain("browser_sources");
+    expect(status.browsers[0].state).toBe("not_set_up");
+  });
+
+  it("旧版宿主的单个 browser-host.status 按里面的 source 认领", async () => {
+    const source = "55555555-2222-4333-8444-555555555555";
+    const { integration, fs } = await registeredWith([]);
+    fs.put(`${DATA}\\browser-host.status`, JSON.stringify({ pid: 3, connected: true, source, browser: "chrome", updatedAt: NOW - 1_000 }));
+    expect((await integration.status()).browsers[0].state).toBe("connected");
+  });
+
+  it("引擎守卫状态：没有文件 / 太久没更新 / 读库失败", async () => {
+    const { integration, fs, clock } = await registeredWith([]);
+    expect((await integration.status()).guard).toMatchObject({ present: false, stale: true, failed: false });
+    fs.put(`${DATA}\\browser-guard.status`, JSON.stringify({ failed: true, error: "database is locked", lastEventAt: NOW - 1000, live: true, updatedAt: NOW - 10_000 }));
+    expect((await integration.status()).guard).toEqual({ present: true, failed: true, error: "database is locked", lastEventAt: NOW - 1000, live: true, updatedAt: NOW - 10_000, stale: false });
+    clock.now += 10 * 60_000;
+    expect((await integration.status()).guard.stale).toBe(true);
+  });
+
+  it("注册表结果缓存 30 秒（设置页每 5 秒轮询），注册 / 注销后立即重读", async () => {
+    const { integration, registry, clock } = await registeredWith([]);
+    const reads = registry.reads;
+    await integration.status();
+    await integration.status();
+    expect(registry.reads).toBe(reads);
+    clock.now += 31_000;
+    await integration.status();
+    expect(registry.reads).toBe(reads + 4);
+  });
+
+  it("安装检测只看文件：User Data 目录或程序文件", async () => {
+    const fs = packagedFs();
+    fs.mkdir(`${HOME}\\AppData\\Local\\Microsoft\\Edge\\User Data`);
+    fs.put("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "MZ");
+    const { integration } = setup({ fs });
+    const installed = Object.fromEntries((await integration.status()).browsers.map((b) => [b.id, b.installed]));
+    expect(installed).toEqual({ chrome: true, edge: true, chromium: false, brave: false });
+  });
+});
+
+/* ---------------- 诊断 ---------------- */
+
+describe("诊断信息", () => {
+  it("可复制的文字：版本、注册表值、清单路径、错误、按类型的计数；不含完整来源 id，用户目录换成 ~", async () => {
+    const source = "11111111-2222-4333-8444-555555555555";
+    const { integration, registry } = await registeredWith([row({})], {
+      [source]: { pid: 5, connected: true, browser: "chrome", error: "last error text", updatedAt: NOW - 1_000 },
+    }, { readSettings: () => ({ enabled: true, excludedDomains: ["bank.example"] }), appInfo: { version: "0.1.0", electron: "44", node: "24" } });
+    registry.values.delete(KEY.brave);
+    const text = await integration.diagnostics();
+    expect(text).toContain("app: 0.1.0 (packaged), electron 44, node 24");
+    expect(text).toContain("data dir: ~\\AppData\\Roaming\\ScreenMemoDesktop");
+    expect(text).not.toContain(HOME);
+    expect(text).toContain(`registry: HKCU\\${KEY.chrome} = ~\\AppData`);
+    expect(text).toContain(`registry: HKCU\\${KEY.brave}: registry entry not visible`);
+    expect(text).toContain("settings: enabled=true excludedDomains=1 rule(s)");
+    expect(text).not.toContain("bank.example");
+    expect(text).toContain("extension=0.1.0");
+    expect(text).toContain("host error: last error text");
+    expect(text).toContain("events by kind: checkpoint=20 window_focus=10");
+    expect(text).toContain("navigation events missing");
+    expect(text).toContain("source #1 (11111111…)");
+    expect(text).not.toContain(source);
+    expect(text).toContain("MSIX");
+  });
+
+  it("隐藏的来源只出现在诊断里", async () => {
+    const { integration } = await registeredWith([row({ source: "anon-3b1f0000-0000-4000-8000-000000000000", browser: null })]);
+    const text = await integration.diagnostics();
+    expect(text).toContain("[hidden sources: anon- or unknown browser]");
+    expect(text).toContain("source #1 (anon-3b1…)");
+  });
+});
+
+/* ---------------- macOS / Linux ---------------- */
+
+describe("macOS / Linux：清单放进各浏览器的 NativeMessagingHosts 目录", () => {
+  it("默认只注册装了的浏览器（不凭空造出配置目录），注销时删掉", async () => {
+    const fs = new MemoryFs(posix);
+    const home = "/home/ana";
+    const data = "/home/ana/.local/share/ScreenMemoDesktop";
+    fs.put("/opt/screenmemo/node", "ELF");
+    fs.put("/opt/screenmemo/desktop/browser/host.js", "//");
+    fs.put(`${home}/.config/google-chrome/Local State`, "{}");
+    const integration = createBrowserIntegration({
+      platform: "linux",
+      dataDir: () => data,
+      homeDir: home,
+      env: {},
+      customDataDir: () => false,
+      runtime: { kind: "dev", bundledLauncher: null, nodePath: "/opt/screenmemo/node", hostScript: "/opt/screenmemo/desktop/browser/host.js" },
+      devMode: true,
+      registry: new FakeRegistry(),
+      fs,
+      now: () => NOW,
+    });
+    const status = await integration.register();
+    const chromeManifest = `${home}/.config/google-chrome/NativeMessagingHosts/${HOST_NAME}.json`;
+    expect(manifestOf(fs, chromeManifest).path).toBe(`${data}/browser-host/screenmemo-browser-host.sh`);
+    expect(fs.exists(`${home}/.config/chromium`)).toBe(false);
+    expect(status.browsers.find((b) => b.id === "chrome")).toMatchObject({ installed: true, registered: true, manifestOk: true });
+    expect(status.browsers.find((b) => b.id === "chromium")!.registered).toBe(false);
+    expect(fs.get(`${data}/browser-host/screenmemo-browser-host.sh`)).toContain("exec '/opt/screenmemo/node' '/opt/screenmemo/desktop/browser/host.js' \"$@\"");
+
+    const after = await integration.unregister();
+    expect(fs.exists(chromeManifest)).toBe(false);
+    expect(after.browsers.every((b) => !b.registered)).toBe(true);
+  });
+});
+
+/* ---------------- 其他 ---------------- */
+
+describe("杂项", () => {
+  it("DEV_EXTENSION_ID 和 browser-extension/manifest.json 的 key 一致", () => {
+    const manifest = JSON.parse(readFileSync(new URL("../browser-extension/manifest.json", import.meta.url), "utf8"));
+    const hex = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex").slice(0, 32);
+    expect([...hex].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join("")).toBe(DEV_EXTENSION_ID);
+  });
+
+  it("findOnPath：Windows 只认 node.exe，跳过相对路径和带引号的条目", () => {
+    const fs = new MemoryFs(win32);
+    fs.put("C:\\nvm\\node.cmd", "");
+    fs.put("C:\\Program Files\\nodejs\\node.exe", "MZ");
+    const env = { PATH: "relative\\bin;C:\\nvm;\"C:\\Program Files\\nodejs\"" };
+    expect(findOnPath("node", "win32", env, fs)).toBe("C:\\Program Files\\nodejs\\node.exe");
+    expect(findOnPath("node", "win32", { PATH: "C:\\nvm" }, fs)).toBeNull();
+  });
+
+  it("版本比较按数字逐段", () => {
+    expect(compareVersions("0.10.0", "0.9.9")).toBe(1);
+    expect(compareVersions("0.1", "0.1.0")).toBe(0);
+    expect(compareVersions("0.0.9", "0.1.0")).toBe(-1);
+  });
+});
