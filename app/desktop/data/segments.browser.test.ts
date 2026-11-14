@@ -1,31 +1,78 @@
 /**
- * day_segments({ activity: true }) 的窗口聚合：装了浏览器扩展时网页按网址聚合、带域名；
- * 对不上网址的帧（别的应用、事件之前的帧）照旧按窗口标题。临时数据目录里的新库，不碰真实数据。
+ * 浏览器扩展记录在数据层的读取：day_segments({ activity: true }) 的窗口聚合、查看器的 frame_page、
+ * AI 的 segment_browser_context。三处共用一道「读取时套用当前策略」的过滤（关闭接收、排除网站、无痕、
+ * 搜索词、只记域名），按设备分开对齐。临时数据目录里的新库，不碰真实数据。
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 const tmp = vi.hoisted(() => ({ dir: "" }));
 vi.mock("../shared/paths.js", () => ({ dataDir: () => tmp.dir, resourcesDir: () => tmp.dir }));
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "../shared/db.js";
 import { blankRow, insertRows, readPolicy, rowsFor } from "../browser/record.js";
-import { segmentCommands } from "./segments.js";
+import { browserReadPolicy, excludedByPolicy, isAppNameTitle, segmentCommands, visiblePage } from "./segments.js";
 
 const T = (h: number, m: number, s = 0) => new Date(2026, 10, 14, h, m, s).getTime();
 const DAY = "2026-11-14";
 
+type Ev = {
+  ts: number;
+  kind: string;
+  source?: string;
+  session?: string;
+  browser?: string | null;
+  device?: string | null;
+  windowId?: number | null;
+  tabId?: number | null;
+  focused?: boolean | null;
+  url?: string | null;
+  domain?: string | null;
+  title?: string | null;
+  incognito?: boolean;
+  excluded?: boolean;
+  transition?: string | null;
+  engine?: string | null;
+  query?: string | null;
+  detail?: Record<string, unknown> | null;
+};
+
+function addEvent(db: DatabaseSync, e: Ev) {
+  db.prepare(`INSERT INTO browser_events
+    (ts, received_at, device_id, source, session_id, browser, kind, window_id, tab_id, focused,
+     url, domain, title, incognito, excluded, transition, search_engine, search_query, detail_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    e.ts, e.ts, e.device === undefined ? "d1" : e.device, e.source ?? "profile-b", e.session ?? "s2",
+    e.browser === undefined ? "chrome" : e.browser, e.kind, e.windowId ?? null, e.tabId ?? null,
+    e.focused === undefined || e.focused === null ? null : e.focused ? 1 : 0,
+    e.url ?? null, e.domain ?? null, e.title ?? null, e.incognito ? 1 : 0, e.excluded ? 1 : 0,
+    e.transition ?? null, e.engine ?? null, e.query ?? null, e.detail ? JSON.stringify(e.detail) : null,
+  );
+}
+
+const config = (value: Record<string, unknown> | null) => {
+  const file = join(tmp.dir, "config.json");
+  if (value === null) rmSync(file, { force: true });
+  else writeFileSync(file, JSON.stringify(value));
+};
+
 beforeAll(() => {
   tmp.dir = mkdtempSync(join(tmpdir(), "sm-seg-browser-"));
   const db = openDatabase();
-  db.exec("INSERT OR IGNORE INTO devices (id, name, platform) VALUES ('d1', 'pc', 'windows')");
+  db.exec("INSERT OR IGNORE INTO devices (id, name, platform) VALUES ('d1', 'pc', 'windows'), ('d2', 'laptop', 'windows')");
   const shot = db.prepare(
     "INSERT INTO screenshots (device_id, captured_at, file_path, content_hash, app_id, window_title) VALUES ('d1', ?, ?, ?, ?, ?)",
   );
+  const shotWithId = db.prepare(
+    "INSERT INTO screenshots (id, device_id, captured_at, file_path, content_hash, app_id, window_title) VALUES (?, 'd1', ?, ?, ?, ?, ?)",
+  );
+  const segment = db.prepare("INSERT INTO segments (id, device_id, start_time, end_time, status) VALUES (?, 'd1', ?, ?, 'pending')");
+
+  /* 段 1（09:00–09:05）：扩展连上之前只有窗口标题；之后一个英文网页、一个 IDN 网页（id 1..6） */
   const frames: [number, string, string][] = [
-    // 扩展连上之前：只有窗口标题
     [T(9, 0, 5), "chrome.exe", "Earlier page - Google Chrome"],
     [T(9, 0, 30), "chrome.exe", "Pull requests · acme/app - Google Chrome"],
     [T(9, 0, 35), "chrome.exe", "Pull requests · acme/app - Google Chrome"],
@@ -34,7 +81,7 @@ beforeAll(() => {
     [T(9, 2, 0), "code.exe", "main.ts - app - Visual Studio Code"],
   ];
   frames.forEach(([at, app, title], i) => shot.run(at, `f/${i}.webp`, `h${i}`, app, title));
-  db.prepare("INSERT INTO segments (id, device_id, start_time, end_time, status) VALUES (1, 'd1', ?, ?, 'pending')").run(T(9, 0), T(9, 5));
+  segment.run(1, T(9, 0), T(9, 5));
 
   const ctx = { deviceId: "d1", source: "profile-a", sessionId: "s1", browser: "chrome" };
   const policy = readPolicy({});
@@ -42,8 +89,67 @@ beforeAll(() => {
   insertRows(db, ctx, [blankRow(T(9, 0, 20), "hello")], T(9, 0, 20));
   write({ kind: "checkpoint", windows: [{ windowId: 1, focused: true, tab: { id: 3, windowId: 1, url: "https://github.com/acme/app/pulls", title: "Pull requests · acme/app" } }] }, T(9, 0, 21));
   write({ kind: "tab_activated", focused: true, tab: { id: 4, windowId: 1, url: "https://例子.测试/页面", title: "例子" } }, T(9, 1, 20));
+
+  /* 段 2（10:00–10:05）：搜索结果页、当时没跳过的无痕页、标题只是浏览器名 / 没有标题的帧（按焦点认）、
+     另一台设备的同名标签、导航里的搜索词、下载 */
+  segment.run(2, T(10, 0), T(10, 5));
+  addEvent(db, { ts: T(9, 59, 0), kind: "hello" });
+  addEvent(db, {
+    ts: T(9, 59, 10), kind: "checkpoint", windowId: 1, tabId: 10, focused: true,
+    url: "https://www.google.com/search?q=hello+world&hl=en", domain: "google.com", title: "hello world - Google Search",
+  });
+  shotWithId.run(101, T(10, 0, 5), "f/101.webp", "h101", "chrome.exe", "hello world - Google Search - Google Chrome");
+  addEvent(db, {
+    ts: T(10, 1, 0), kind: "tab_activated", windowId: 1, tabId: 11, focused: true, incognito: true,
+    url: "https://secret.example/x", domain: "secret.example", title: "Secret page",
+  });
+  shotWithId.run(102, T(10, 1, 5), "f/102.webp", "h102", "chrome.exe", "Secret page - Google Chrome");
+  addEvent(db, {
+    ts: T(10, 2, 0), kind: "tab_activated", windowId: 1, tabId: 12, focused: true,
+    url: "https://news.example/a", domain: "news.example", title: "News A",
+  });
+  shotWithId.run(103, T(10, 2, 5), "f/103.webp", "h103", "chrome.exe", "Google Chrome");
+  shotWithId.run(104, T(10, 2, 10), "f/104.webp", "h104", "chrome.exe", "");
+  addEvent(db, {
+    ts: T(10, 3, 0), kind: "checkpoint", source: "profile-c", session: "s3", device: "d2", windowId: 1, tabId: 20, focused: true,
+    url: "https://other-device.example/", domain: "other-device.example", title: "Other device",
+  });
+  shotWithId.run(105, T(10, 3, 5), "f/105.webp", "h105", "chrome.exe", "Other device - Google Chrome");
+  const nav = (ts: number, query: string, extra: Partial<Ev> = {}) => addEvent(db, {
+    ts, kind: "navigation", windowId: 1, tabId: 12, transition: "typed",
+    url: `https://www.bing.com/search?q=${encodeURIComponent(query)}`, domain: "bing.com", engine: "bing", query, ...extra,
+  });
+  nav(T(10, 3, 30), "rust sqlite");
+  nav(T(10, 3, 31), "rust sqlite");
+  nav(T(10, 3, 35), "device two", { source: "profile-c", session: "s3", device: "d2" });
+  nav(T(10, 3, 40), "private stuff", { incognito: true });
+  const download = (ts: number, id: number, filename: string, domain: string, state: string, referrerDomain: string) => addEvent(db, {
+    ts, kind: "download", browser: "chrome", url: `https://${domain}/${filename}`, domain, title: filename, transition: state,
+    detail: { id, referrerDomain },
+  });
+  download(T(10, 4, 0), 5, "report.pdf", "files.example", "in_progress", "docs.example");
+  download(T(10, 4, 10), 5, "report.pdf", "files.example", "complete", "docs.example");
+  download(T(10, 4, 20), 6, "statement.pdf", "cdn.example", "complete", "bank.example");
+
+  /* 段 3（11:00–11:10）：一个窗口两帧、十个窗口各一帧、一个网页一帧 → 最多 8 条，网页排在同样一帧的窗口前 */
+  segment.run(3, T(11, 0), T(11, 10));
+  shotWithId.run(201, T(11, 0, 0), "f/201.webp", "h201", "code.exe", "a.ts");
+  shotWithId.run(202, T(11, 0, 10), "f/202.webp", "h202", "code.exe", "a.ts");
+  for (let k = 0; k < 10; k++) {
+    shotWithId.run(210 + k, T(11, 1, k * 10), `f/${210 + k}.webp`, `h${210 + k}`, "code.exe", `file${k}.ts`);
+  }
+  addEvent(db, {
+    ts: T(11, 8, 0), kind: "checkpoint", windowId: 1, tabId: 30, focused: true,
+    url: "https://docs.example/guide", domain: "docs.example", title: "Guide",
+  });
+  shotWithId.run(230, T(11, 8, 5), "f/230.webp", "h230", "chrome.exe", "Guide - Google Chrome");
+
+  /* 12:00–12:05：十条搜索（第一条很长）——上限与截断 */
+  for (let k = 0; k < 10; k++) nav(T(12, 0, k * 10), k === 0 ? "x".repeat(150) : `query ${k}`);
   db.close();
 });
+
+afterEach(() => config(null));
 
 afterAll(() => {
   try {
@@ -53,20 +159,202 @@ afterAll(() => {
   }
 });
 
+const seg = (id: number) => segmentCommands.day_segments({ day: DAY, activity: true }).find((s: { id: number }) => s.id === id);
+const context = (extra: Record<string, unknown> = {}) => segmentCommands.segment_browser_context({
+  frameIds: [101, 102, 103, 104, 105], start: T(10, 0), end: T(10, 5), includeSearches: true, includeDownloads: true, ...extra,
+});
+
 describe("day_segments 活动聚合 + 浏览器事件", () => {
-  it("对上网址的帧按网址聚合（标签标题、Unicode 域名），其余照旧是窗口标题", () => {
-    const [seg] = segmentCommands.day_segments({ day: DAY, activity: true });
-    expect(seg.frameCount).toBe(6);
-    expect(seg.titles).toEqual([
-      { appId: "chrome.exe", title: "Pull requests · acme/app", frames: 3, url: "https://github.com/acme/app/pulls", domain: "github.com" },
-      { appId: "chrome.exe", title: "Earlier page - Google Chrome", frames: 1 },
-      { appId: "chrome.exe", title: "例子", frames: 1, url: "https://xn--fsqu00a.xn--0zwm56d/%E9%A1%B5%E9%9D%A2", domain: "例子.测试" },
-      { appId: "code.exe", title: "main.ts - app - Visual Studio Code", frames: 1 },
+  it("对上网址的帧按网址聚合（标签标题、Unicode 域名），其余照旧是窗口标题；每条带帧 id，同样帧数时网页在前", () => {
+    const s = seg(1);
+    expect(s.frameCount).toBe(6);
+    expect(s.titles).toEqual([
+      { appId: "chrome.exe", title: "Pull requests · acme/app", frames: 3, url: "https://github.com/acme/app/pulls", domain: "github.com", frameIds: [2, 3, 4] },
+      { appId: "chrome.exe", title: "例子", frames: 1, url: "https://xn--fsqu00a.xn--0zwm56d/%E9%A1%B5%E9%9D%A2", domain: "例子.测试", frameIds: [5] },
+      { appId: "chrome.exe", title: "Earlier page - Google Chrome", frames: 1, frameIds: [1] },
+      { appId: "code.exe", title: "main.ts - app - Visual Studio Code", frames: 1, frameIds: [6] },
     ]);
   });
 
   it("不带 activity 的调用方不付这次聚合", () => {
-    const [seg] = segmentCommands.day_segments({ day: DAY });
-    expect(seg.titles).toBeUndefined();
+    const [s] = segmentCommands.day_segments({ day: DAY });
+    expect(s.titles).toBeUndefined();
+  });
+
+  it("无痕页默认不显示；标题只是浏览器名或没有标题的帧按焦点认；另一台设备的事件不对到本机的帧上", () => {
+    expect(seg(2).titles).toEqual([
+      { appId: "chrome.exe", title: "News A", frames: 2, url: "https://news.example/a", domain: "news.example", frameIds: [103, 104] },
+      {
+        appId: "chrome.exe", title: "hello world - Google Search", frames: 1,
+        url: "https://www.google.com/search?q=hello+world&hl=en", domain: "google.com", frameIds: [101],
+      },
+      { appId: "chrome.exe", title: "Secret page - Google Chrome", frames: 1, frameIds: [102] },
+      { appId: "chrome.exe", title: "Other device - Google Chrome", frames: 1, frameIds: [105] },
+    ]);
+  });
+
+  it("最多 8 条：先按帧数，同样帧数时网页条目排在纯窗口标题前", () => {
+    const titles = seg(3).titles;
+    expect(titles).toHaveLength(8);
+    expect(titles.map((t: { title: string }) => t.title)).toEqual([
+      "a.ts", "Guide", "file0.ts", "file1.ts", "file2.ts", "file3.ts", "file4.ts", "file5.ts",
+    ]);
+    expect(titles[0].frameIds).toEqual([201, 202]);
+  });
+});
+
+describe("读取时套用当前策略", () => {
+  it("关闭接收：不带任何浏览器字段，帧照常按窗口标题统计", () => {
+    config({ browser_extension_enabled: false });
+    const s = seg(1);
+    expect(s.frameCount).toBe(6);
+    expect(s.titles.some((t: { url?: string; domain?: string }) => t.url !== undefined || t.domain !== undefined)).toBe(false);
+    expect(s.titles[0]).toEqual({ appId: "chrome.exe", title: "Pull requests · acme/app - Google Chrome", frames: 3, frameIds: [2, 3, 4] });
+    expect(segmentCommands.frame_page({ frameId: 2 })).toBeNull();
+    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [] });
+  });
+
+  it("后来才排除的网站（含子域名、Unicode 写法）：清掉网址、域名、标题，帧按窗口标题统计", () => {
+    config({ excluded_domains: ["github.com", "例子.测试"] });
+    const s = seg(1);
+    expect(s.titles).toEqual([
+      { appId: "chrome.exe", title: "Pull requests · acme/app - Google Chrome", frames: 3, frameIds: [2, 3, 4] },
+      { appId: "chrome.exe", title: "Earlier page - Google Chrome", frames: 1, frameIds: [1] },
+      { appId: "chrome.exe", title: "例子 - Google Chrome", frames: 1, frameIds: [5] },
+      { appId: "code.exe", title: "main.ts - app - Visual Studio Code", frames: 1, frameIds: [6] },
+    ]);
+    expect(segmentCommands.frame_page({ frameId: 2 })).toBeNull();
+    // 按焦点认出的帧同样清掉：标题只是浏览器名的那帧回到窗口标题，没有标题的那帧不进列表（frameCount 照算）
+    config({ excluded_domains: ["*.news.example"] });
+    const s2 = seg(2);
+    expect(s2.frameCount).toBe(5);
+    expect(s2.titles.some((t: { domain?: string }) => t.domain === "news.example")).toBe(false);
+    expect(s2.titles).toContainEqual({ appId: "chrome.exe", title: "Google Chrome", frames: 1, frameIds: [103] });
+  });
+
+  it("关掉「跳过无痕」后，当时记下的无痕页照常显示", () => {
+    config({ browser_skip_incognito: false });
+    const secret = seg(2).titles.find((t: { frameIds: number[] }) => t.frameIds.includes(102));
+    expect(secret).toMatchObject({ url: "https://secret.example/x", domain: "secret.example", title: "Secret page" });
+  });
+
+  it("只记域名：网址只留到网站；关掉「记录搜索词」：网址里的搜索词参数去掉", () => {
+    config({ browser_url_detail: "domain" });
+    expect(seg(1).titles[0]).toMatchObject({ url: "https://github.com/", frames: 3 });
+    config({ browser_record_search: false });
+    const google = seg(2).titles.find((t: { frameIds: number[] }) => t.frameIds.includes(101));
+    expect(google.url).toBe("https://www.google.com/search?hl=en");
+  });
+});
+
+describe("frame_page（查看器「网页」行）", () => {
+  it("按标题对上的帧", () => {
+    expect(segmentCommands.frame_page({ frameId: 2 })).toEqual({
+      url: "https://github.com/acme/app/pulls", domain: "github.com", title: "Pull requests · acme/app", how: "title",
+    });
+    expect(segmentCommands.frame_page({ frameId: 5 })).toMatchObject({ domain: "例子.测试", how: "title" });
+  });
+
+  it("没有标题 / 标题就是浏览器名时按焦点认", () => {
+    expect(segmentCommands.frame_page({ frameId: 103 })).toEqual({
+      url: "https://news.example/a", domain: "news.example", title: "News A", how: "focus",
+    });
+    expect(segmentCommands.frame_page({ frameId: 104 })).toMatchObject({ how: "focus" });
+  });
+
+  it("对不上、不是浏览器、另一台设备、不存在的帧、默认跳过的无痕页 → null", () => {
+    expect(segmentCommands.frame_page({ frameId: 1 })).toBeNull();
+    expect(segmentCommands.frame_page({ frameId: 6 })).toBeNull();
+    expect(segmentCommands.frame_page({ frameId: 105 })).toBeNull();
+    expect(segmentCommands.frame_page({ frameId: 99999 })).toBeNull();
+    expect(segmentCommands.frame_page({ frameId: 102 })).toBeNull();
+  });
+});
+
+describe("segment_browser_context（AI 归纳）", () => {
+  it("网站 + 标签标题（不带网址）；搜索词含导航行和对上网址的兜底解析，去掉连续重复、别的设备和无痕的；下载默认不给", () => {
+    expect(context()).toEqual({
+      pages: [
+        { frameId: 101, domain: "google.com", title: "hello world - Google Search", how: "title" },
+        { frameId: 103, domain: "news.example", title: "News A", how: "focus" },
+        { frameId: 104, domain: "news.example", title: "News A", how: "focus" },
+      ],
+      searches: [
+        { ts: T(10, 0, 5), engine: "google", query: "hello world" },
+        { ts: T(10, 3, 30), engine: "bing", query: "rust sqlite" },
+      ],
+      downloads: [],
+      excludedFrameIds: [],
+    });
+  });
+
+  it("没要搜索词和下载时不给", () => {
+    const r = context({ includeSearches: false, includeDownloads: false });
+    expect(r.searches).toEqual([]);
+    expect(r.downloads).toEqual([]);
+    expect(r.pages).toHaveLength(3);
+  });
+
+  it("关掉「记录搜索词」时即使要了也不给", () => {
+    config({ browser_record_search: false });
+    expect(context().searches).toEqual([]);
+  });
+
+  it("开了「记录下载」：同一下载取最后的状态；来源网站被排除的下载不给", () => {
+    config({ browser_record_downloads: true });
+    expect(context().downloads).toEqual([
+      { ts: T(10, 4, 0), filename: "report.pdf", domain: "files.example", state: "complete" },
+      { ts: T(10, 4, 20), filename: "statement.pdf", domain: "cdn.example", state: "complete" },
+    ]);
+    config({ browser_record_downloads: true, excluded_domains: ["bank.example"] });
+    expect(context().downloads.map((d: { filename: string }) => d.filename)).toEqual(["report.pdf"]);
+  });
+
+  it("对上排除网站的帧：不给上下文，列进 excludedFrameIds；它的搜索词也不给", () => {
+    config({ excluded_domains: ["google.com", "bing.com"] });
+    const r = context();
+    expect(r.excludedFrameIds).toEqual([101]);
+    expect(r.pages.map((p: { frameId: number }) => p.frameId)).toEqual([103, 104]);
+    expect(r.searches).toEqual([]);
+  });
+
+  it("搜索词最多 8 条、每条 100 字", () => {
+    const r = segmentCommands.segment_browser_context({ frameIds: [], start: T(12, 0), end: T(12, 5), includeSearches: true });
+    expect(r.searches).toHaveLength(8);
+    expect(r.searches[0].query).toBe("x".repeat(100));
+    expect(r.searches[7].query).toBe("query 7");
+  });
+});
+
+describe("共享过滤函数", () => {
+  const match = (extra: Record<string, unknown> = {}) => ({
+    tabId: 1, windowId: 1, url: "https://mail.bank.example/inbox", domain: "mail.bank.example", title: "Inbox",
+    incognito: false, excluded: false, at: 0, sessionId: "s", source: "p", browser: "chrome", how: "title" as const, ...extra,
+  });
+
+  it("visiblePage / excludedByPolicy 按当前策略判断", () => {
+    const open = browserReadPolicy({});
+    expect(visiblePage(match(), open)).toEqual({ url: "https://mail.bank.example/inbox", domain: "mail.bank.example", title: "Inbox", how: "title" });
+    const strict = browserReadPolicy({ excluded_domains: ["bank.example"] });
+    expect(visiblePage(match(), strict)).toBeNull();
+    expect(excludedByPolicy(match(), strict)).toBe(true);
+    expect(excludedByPolicy(match({ excluded: true, url: null, domain: null }), open)).toBe(true);
+    expect(excludedByPolicy(match(), browserReadPolicy({ browser_extension_enabled: false, excluded_domains: ["bank.example"] }))).toBe(false);
+    expect(visiblePage(match({ incognito: true }), open)).toBeNull();
+    expect(visiblePage(match({ url: "file:///C:/x.pdf", domain: null }), open)).toBeNull();
+  });
+
+  it("默认值与约定一致", () => {
+    expect(browserReadPolicy({})).toMatchObject({
+      enabled: true, skipIncognito: true, excludedDomains: [], recordSearch: true, recordDownloads: false, urlDetail: "full",
+    });
+  });
+
+  it("isAppNameTitle：可执行文件名、浏览器名才算", () => {
+    expect(isAppNameTitle("Google Chrome", "C:\\Program Files\\Google\\Chrome\\chrome.exe")).toBe(true);
+    expect(isAppNameTitle("msedge", "msedge.exe")).toBe(true);
+    expect(isAppNameTitle("Microsoft Edge", "com.microsoft.edgemac")).toBe(true);
+    expect(isAppNameTitle("Google Chrome - Inbox", "chrome.exe")).toBe(false);
+    expect(isAppNameTitle("", "chrome.exe")).toBe(false);
   });
 });

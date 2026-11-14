@@ -2,8 +2,12 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { openDatabase } from '../shared/db.js';
 import { readConfig } from '../shared/config.js';
 import { frameRow } from './queries.js';
-import { alignFrames, BROWSER_EVENT_COLS, browserEventFromRow, LOOKAHEAD_MS, LOOKBACK_MS } from '../shared/browser-align.js';
-import { displayDomain } from '../shared/browser-url.js';
+import {
+  alignFrames, BROWSER_EVENT_COLS, browserEventFromRow, browserFamilyOf, LOOKAHEAD_MS, LOOKBACK_MS, normalizeTitle,
+  type BrowserEvent, type BrowserMatch,
+} from '../shared/browser-align.js';
+import { readBrowserPolicy, type BrowserPolicy } from '../shared/browser-policy.js';
+import { displayDomain, domainMatches, searchQueryOf } from '../shared/browser-url.js';
 
 type DbRow = Record<string, any>;
 type FrameRow = ReturnType<typeof frameRow>;
@@ -305,17 +309,195 @@ function daySegments({ day, activity }: any): SegmentRow[] {
   return rows;
 }
 
-/** 每段带回的窗口标题条数与单条长度上限 */
-const ACTIVITY_TITLES = 6;
+/* ---------------- 浏览器扩展记录：读取时套用当前策略 ---------------- */
+
+/**
+ * 读数据时的浏览器策略：每次读都取 config.json 的当前值（落库时的规则可能已经变了）。
+ * 前三项来自 readBrowserPolicy；后三项是约定的新键，这里按约定的默认值自己读。
+ *   browser_record_search    默认 true；false 时网址里的搜索词不再显示，也不给 AI
+ *   browser_record_downloads 默认 false；false 时下载记录不给 AI
+ *   browser_url_detail       'full'（默认）| 'domain'：只显示到网站（协议 + 主机）
+ */
+export type BrowserReadPolicy = BrowserPolicy & {
+  recordSearch: boolean;
+  recordDownloads: boolean;
+  urlDetail: 'full' | 'domain';
+};
+
+export function browserReadPolicy(config: Record<string, any> = readConfig()): BrowserReadPolicy {
+  return {
+    ...readBrowserPolicy(config),
+    recordSearch: config.browser_record_search !== false,
+    recordDownloads: config.browser_record_downloads === true,
+    urlDetail: config.browser_url_detail === 'domain' ? 'domain' : 'full',
+  };
+}
+
+/** 套过当前策略、可以显示 / 交给 AI 的网页；domain 是存储用的 ASCII（punycode）写法 */
+export type VisiblePage = { url: string; domain: string; title: string | null; how: BrowserMatch['how'] };
+
+/** 当前策略下这一页算「排除的网站」：落库时就排除的，或命中现在的 excluded_domains（含子域名）。关闭接收时什么都不算。 */
+export function excludedByPolicy(match: BrowserMatch | null | undefined, policy: BrowserReadPolicy): boolean {
+  return policy.enabled && !!match && (match.excluded || domainMatches(match.domain, policy.excludedDomains));
+}
+
+/**
+ * 抽屉（day_segments）、查看器（frame_page）、AI（segment_browser_context）共用的唯一一道过滤：
+ *   - 关闭接收（browser_extension_enabled=false）：什么都不给；
+ *   - 排除的网站（落库时或现在的清单）、跳过无痕时的无痕页面：不给网址、域名、标题，帧照常按窗口标题统计；
+ *   - 关掉「记录搜索词」：网址里命中搜索规则的那个参数去掉；只记域名：网址只留到网站。
+ * 返回 null = 这一帧当作没对上网页。
+ */
+export function visiblePage(match: BrowserMatch | null | undefined, policy: BrowserReadPolicy): VisiblePage | null {
+  if (!policy.enabled || !match || !match.url || !match.domain) return null;
+  if (match.excluded || (match.incognito && policy.skipIncognito)) return null;
+  if (domainMatches(match.domain, policy.excludedDomains)) return null;
+  let url = match.url;
+  if (!policy.recordSearch) url = withoutSearchTerms(url);
+  if (policy.urlDetail === 'domain') url = siteOnly(url);
+  return { url, domain: match.domain, title: match.title, how: match.how };
+}
+
+/** 去掉网址里的搜索词参数（searchQueryOf 认得的那个；一个结果页可能有两个同义参数，最多来回几轮） */
+function withoutSearchTerms(url: string): string {
+  let current = url;
+  for (let round = 0; round < 4; round += 1) {
+    const hit = searchQueryOf(current);
+    if (!hit) return current;
+    let parsed: URL;
+    try {
+      parsed = new URL(current);
+    } catch {
+      return current;
+    }
+    let removed = false;
+    for (const name of [...new Set(parsed.searchParams.keys())]) {
+      if (parsed.searchParams.getAll(name).some((value) => value.replace(/\s+/g, ' ').trim().slice(0, 500) === hit.query)) {
+        parsed.searchParams.delete(name);
+        removed = true;
+      }
+    }
+    if (!removed) return current;
+    current = parsed.href;
+  }
+  return current;
+}
+
+/** 只记域名时：网址只留协议 + 主机（+ 端口） */
+function siteOnly(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.origin && parsed.origin !== 'null' ? `${parsed.origin}/` : url;
+  } catch {
+    return url;
+  }
+}
+
+/** 浏览器自己的名字（不同语言的常见写法）；窗口标题只是这个时，它和应用名一样没有信息量 */
+const BROWSER_PRODUCT_NAMES: Record<string, readonly string[]> = {
+  chrome: ['google chrome'],
+  edge: ['microsoft edge'],
+  brave: ['brave', 'brave browser'],
+  vivaldi: ['vivaldi'],
+  opera: ['opera', 'opera gx'],
+  chromium: ['chromium'],
+  arc: ['arc'],
+  firefox: ['firefox', 'mozilla firefox'],
+  '360': ['360安全浏览器', '360极速浏览器', '360 secure browser'],
+  qq: ['qq浏览器', 'qq browser'],
+  sogou: ['搜狗浏览器', '搜狗高速浏览器'],
+  yandex: ['yandex', 'yandex browser', 'яндекс браузер'],
+};
+
+/** 窗口标题是不是就是应用名（可执行文件名、浏览器名）：这样的帧可以按有焦点窗口认网页 */
+export function isAppNameTitle(windowTitle: string | null | undefined, appId: string | null | undefined): boolean {
+  const title = normalizeTitle(windowTitle);
+  if (!title || !appId) return false;
+  if (title === appId.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, '')) return true;
+  const family = browserFamilyOf(appId);
+  return family !== null && (title === family || (BROWSER_PRODUCT_NAMES[family] ?? []).includes(title));
+}
+
+type AlignableFrame = { id: number; capturedAt: number; appId: string | null; windowTitle: string | null; deviceId: string | null };
+type DeviceEvent = BrowserEvent & { deviceId: string | null };
+
+function alignableFrame(row: DbRow): AlignableFrame {
+  return {
+    id: Number(row.id),
+    capturedAt: Number(row.captured_at),
+    appId: (row.app_id as string | null) ?? null,
+    windowTitle: typeof row.window_title === 'string' ? row.window_title : null,
+    deviceId: (row.device_id as string | null) ?? null,
+  };
+}
+
+/** 对齐用的事件（不含下载），ts ∈ [from, to) */
+function loadAlignEvents(db: DatabaseSync, from: number, to: number): DeviceEvent[] {
+  return all(db, `SELECT ${BROWSER_EVENT_COLS}, device_id FROM browser_events
+    WHERE ts >= ?1 AND ts < ?2 AND kind <> 'download' ORDER BY ts, id`, [from, to])
+    .map((row) => ({ ...browserEventFromRow(row), deviceId: (row.device_id as string | null) ?? null }));
+}
+
+/**
+ * 帧逐一对上标签（同样顺序返回），按设备分开：只用同一台设备（或没记设备）的扩展事件。
+ * 窗口标题就是应用名的帧当作没有标题，让对齐退回「有焦点窗口的活动标签」。
+ */
+function alignBrowserFrames(frames: readonly AlignableFrame[], events: readonly DeviceEvent[]): (BrowserMatch | null)[] {
+  const out: (BrowserMatch | null)[] = new Array(frames.length).fill(null);
+  if (events.length === 0) return out;
+  const byDevice = new Map<string, number[]>();
+  frames.forEach((frame, i) => {
+    if (!browserFamilyOf(frame.appId)) return;
+    const key = frame.deviceId ?? '';
+    const list = byDevice.get(key);
+    if (list) list.push(i);
+    else byDevice.set(key, [i]);
+  });
+  for (const [device, indexes] of byDevice) {
+    const own = device ? events.filter((event) => event.deviceId === null || event.deviceId === device) : events;
+    const matches = alignFrames(indexes.map((i) => ({
+      capturedAt: frames[i].capturedAt,
+      appId: frames[i].appId,
+      windowTitle: isAppNameTitle(frames[i].windowTitle, frames[i].appId) ? null : frames[i].windowTitle,
+    })), own);
+    indexes.forEach((i, k) => {
+      out[i] = matches[k];
+    });
+  }
+  return out;
+}
+
+/** 一批帧的对齐结果：关闭接收、没有浏览器帧时不读事件 */
+function alignWithPolicy(db: DatabaseSync, frames: readonly AlignableFrame[], policy: BrowserReadPolicy): (BrowserMatch | null)[] {
+  const browserFrames = frames.filter((frame) => browserFamilyOf(frame.appId));
+  if (!policy.enabled || browserFrames.length === 0) return new Array(frames.length).fill(null);
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const frame of browserFrames) {
+    lo = Math.min(lo, frame.capturedAt);
+    hi = Math.max(hi, frame.capturedAt);
+  }
+  return alignBrowserFrames(frames, loadAlignEvents(db, lo - LOOKBACK_MS, hi + LOOKAHEAD_MS + 1));
+}
+
+const clip = (value: string, max: number) => {
+  const chars = Array.from(value);
+  return chars.length > max ? chars.slice(0, max).join('') : value;
+};
+
+/** 每段带回的窗口标题条数与单条长度上限（抽屉也最多显示这么多） */
+const ACTIVITY_TITLES = 8;
 const ACTIVITY_TITLE_MAX = 200;
 
 /**
  * 动态页的当段活动聚合：真实帧数、各应用帧数、帧数最多的窗口标题（装了浏览器扩展时，网页按网址聚合并带上域名）。
- * 一条查询取整段时间范围内的帧（四列，不带 OCR），再按 [start, end) 二分落到各段；
- * 与 plan_segments 规划窗口时一样不分设备。只读，不改表结构。
+ * 一条查询取整段时间范围内的帧（五列，不带 OCR），再按 [start, end) 二分落到各段；
+ * 与 plan_segments 规划窗口时一样不分设备（对齐浏览器事件时才按设备分开）。只读，不改表结构。
  * `device_id IN (SELECT id FROM devices)` 不筛掉任何行（device_id NOT NULL REFERENCES devices），
  * 只是让查询走 idx_screenshots_time(device_id, captured_at)：不带它就是整表扫描（连同行内的 OCR 文本页）。
- * 浏览器事件多取前 LOOKBACK_MS（截图那一刻的标签状态要从更早的事件重放出来）和后 LOOKAHEAD_MS。
+ * 浏览器事件多取前 LOOKBACK_MS（截图那一刻的标签状态要从更早的事件重放出来）和后 LOOKAHEAD_MS，
+ * 对上的网页过一遍 visiblePage（当前策略）。每条带上它覆盖的帧 id（渲染端按帧判断隐私遮挡）。
+ * 最多 ACTIVITY_TITLES 条，按帧数降序；帧数相同时网页条目排在纯窗口标题前面。
  */
 function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
   if (rows.length === 0) return;
@@ -325,17 +507,12 @@ function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
     lo = Math.min(lo, row.startTime);
     hi = Math.max(hi, row.endTime);
   }
-  const frames = all(db, `SELECT captured_at, app_id, window_title FROM screenshots
+  const frames = all(db, `SELECT id, captured_at, app_id, window_title, device_id FROM screenshots
     WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ?1 AND captured_at < ?2
-    ORDER BY captured_at`, [lo, hi]);
-  const times = frames.map((frame) => Number(frame.captured_at));
-  const events = all(db, `SELECT ${BROWSER_EVENT_COLS} FROM browser_events
-    WHERE ts >= ?1 AND ts < ?2 AND kind <> 'download' ORDER BY ts, id`, [lo - LOOKBACK_MS, hi + LOOKAHEAD_MS]).map(browserEventFromRow);
-  const pages = events.length === 0 ? [] : alignFrames(frames.map((frame, i) => ({
-    capturedAt: times[i],
-    appId: (frame.app_id as string | null) ?? null,
-    windowTitle: typeof frame.window_title === 'string' ? frame.window_title : null,
-  })), events);
+    ORDER BY captured_at`, [lo, hi]).map(alignableFrame);
+  const times = frames.map((frame) => frame.capturedAt);
+  const policy = browserReadPolicy();
+  const matches = alignWithPolicy(db, frames, policy);
   const lowerBound = (target: number) => {
     let a = 0;
     let b = times.length;
@@ -352,19 +529,24 @@ function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
     const titles = new Map<string, TitleEntry>();
     let count = 0;
     for (let i = lowerBound(row.startTime); i < frames.length && times[i] < row.endTime; i += 1) {
-      const appId = (frames[i].app_id as string | null) ?? null;
+      const frame = frames[i];
+      const appId = frame.appId;
       count += 1;
       apps.set(appId ?? '', (apps.get(appId ?? '') ?? 0) + 1);
-      const raw = typeof frames[i].window_title === 'string' ? (frames[i].window_title as string).trim() : '';
-      const page = pages[i];
-      if (page?.url && page.domain) {
+      const raw = frame.windowTitle?.trim() ?? '';
+      const page = visiblePage(matches[i], policy);
+      if (page) {
         // 同一网址算一条；标题取扩展给的标签标题（不带「- Google Chrome」这类后缀）
         const key = `${appId ?? ''}\u0000url\u0000${page.url}`;
         const hit = titles.get(key);
-        if (hit) hit.frames += 1;
-        else {
+        if (hit) {
+          hit.frames += 1;
+          hit.frameIds!.push(frame.id);
+        } else {
           const title = (page.title ?? raw).slice(0, ACTIVITY_TITLE_MAX);
-          titles.set(key, { appId, title, frames: 1, url: page.url, domain: displayDomain(page.domain) ?? page.domain });
+          titles.set(key, {
+            appId, title, frames: 1, url: page.url, domain: displayDomain(page.domain) ?? page.domain, frameIds: [frame.id],
+          });
         }
         continue;
       }
@@ -372,14 +554,171 @@ function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
       const title = raw.length > ACTIVITY_TITLE_MAX ? raw.slice(0, ACTIVITY_TITLE_MAX) : raw;
       const key = `${appId ?? ''}\u0000${title}`;
       const hit = titles.get(key);
-      if (hit) hit.frames += 1;
-      else titles.set(key, { appId, title, frames: 1 });
+      if (hit) {
+        hit.frames += 1;
+        hit.frameIds!.push(frame.id);
+      } else titles.set(key, { appId, title, frames: 1, frameIds: [frame.id] });
     }
     row.frameCount = count;
     row.apps = [...apps.entries()]
       .map(([appId, n]) => ({ appId: appId || null, frames: n }))
       .sort((a, b) => b.frames - a.frames);
-    row.titles = [...titles.values()].sort((a, b) => b.frames - a.frames).slice(0, ACTIVITY_TITLES);
+    // sort 是稳定的：帧数、是否网页都相同的条目保持首次出现的顺序
+    row.titles = [...titles.values()]
+      .sort((a, b) => b.frames - a.frames || Number(b.url !== undefined) - Number(a.url !== undefined))
+      .slice(0, ACTIVITY_TITLES);
+  }
+}
+
+/**
+ * 查看器「网页」行：这一帧对上的网页（取 [t − LOOKBACK_MS, t + LOOKAHEAD_MS] 的事件对齐，再套当前策略）。
+ * domain 是显示用的 Unicode 写法（与 day_segments 一致）；对不上、被策略挡掉时返回 null。只读。
+ */
+function framePage({ frameId }: any): { url: string; domain: string; title: string | null; how: BrowserMatch['how'] } | null {
+  const policy = browserReadPolicy();
+  if (!policy.enabled) return null;
+  const id = Number(frameId);
+  if (!Number.isSafeInteger(id)) return null;
+  const db = openDatabase();
+  try {
+    const row = get(db, 'SELECT id, captured_at, app_id, window_title, device_id FROM screenshots WHERE id = ?1', [id]);
+    if (!row) return null;
+    const frame = alignableFrame(row);
+    const page = visiblePage(alignWithPolicy(db, [frame], policy)[0], policy);
+    return page ? { url: page.url, domain: displayDomain(page.domain) ?? page.domain, title: page.title, how: page.how } : null;
+  } finally {
+    db.close();
+  }
+}
+
+/** segment_browser_context 每块的条数与单条长度上限 */
+const CONTEXT_SEARCHES = 8;
+const CONTEXT_DOWNLOADS = 8;
+const CONTEXT_TEXT_MAX = 100;
+const CONTEXT_TITLE_MAX = 200;
+
+type BrowserContext = {
+  pages: { frameId: number; domain: string; title: string | null; how: BrowserMatch['how'] }[];
+  searches: { ts: number; engine: string; query: string }[];
+  downloads: { ts: number; filename: string; domain: string | null; state: string | null }[];
+  /** 对上了现在排除的网站的帧：AI 请求里要把这些图整张拿掉 */
+  excludedFrameIds: number[];
+};
+
+const finiteNumber = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+
+function framesByIds(db: DatabaseSync, ids: readonly number[]): AlignableFrame[] {
+  const out: AlignableFrame[] = [];
+  for (let start = 0; start < ids.length; start += 500) {
+    const chunk = ids.slice(start, start + 500);
+    out.push(...all(db, `SELECT id, captured_at, app_id, window_title, device_id FROM screenshots
+      WHERE id IN (${chunk.map(() => '?').join(',')})`, chunk).map(alignableFrame));
+  }
+  return out;
+}
+
+/**
+ * AI 归纳用的浏览器上下文（只读，沿用 LOOKBACK_MS）：
+ *   pages     每张样本帧对上的网站 + 标签标题：只要按窗口标题对上的；按焦点对上的只在窗口标题为空或就是应用名时才用。不带网址。
+ *   searches  includeSearches 且开着「记录搜索词」时：[start, end] 里导航行的搜索词，再用样本帧对上的网址兜底解析；
+ *             按时间排、去掉连续重复，最多 8 条、每条 100 字
+ *   downloads includeDownloads 且开着「记录下载」时：[start, end] 里的下载（同一下载取最后的状态），最多 8 条
+ *   excludedFrameIds 对上了排除网站的样本帧
+ * 全部先过当前策略（visiblePage / excludedByPolicy）；关闭接收时四项都是空的。
+ */
+function segmentBrowserContext(args: any = {}): BrowserContext {
+  const policy = browserReadPolicy();
+  const result: BrowserContext = { pages: [], searches: [], downloads: [], excludedFrameIds: [] };
+  if (!policy.enabled) return result;
+  const ids = [...new Set((Array.isArray(args.frameIds) ? args.frameIds : [])
+    .map(Number).filter((id: number) => Number.isSafeInteger(id)))] as number[];
+  const wantSearches = args.includeSearches === true && policy.recordSearch;
+  const wantDownloads = args.includeDownloads === true && policy.recordDownloads;
+  const db = openDatabase();
+  try {
+    const byId = new Map(framesByIds(db, ids).map((frame) => [frame.id, frame]));
+    const frames = ids.flatMap((id) => byId.get(id) ?? []);
+    const matches = alignWithPolicy(db, frames, policy);
+    const fallbackSearches: BrowserContext['searches'] = [];
+    frames.forEach((frame, i) => {
+      const match = matches[i];
+      if (excludedByPolicy(match, policy)) {
+        result.excludedFrameIds.push(frame.id);
+        return;
+      }
+      const page = visiblePage(match, policy);
+      if (!page) return;
+      if (page.how === 'focus' && normalizeTitle(frame.windowTitle) && !isAppNameTitle(frame.windowTitle, frame.appId)) return;
+      result.pages.push({
+        frameId: frame.id,
+        domain: displayDomain(page.domain) ?? page.domain,
+        title: page.title ? clip(page.title, CONTEXT_TITLE_MAX) : null,
+        how: page.how,
+      });
+      const hit = wantSearches ? searchQueryOf(match!.url) : null;
+      if (hit) fallbackSearches.push({ ts: frame.capturedAt, engine: hit.engine, query: hit.query });
+    });
+
+    const times = frames.map((frame) => frame.capturedAt);
+    const start = finiteNumber(args.start) ?? (times.length ? Math.min(...times) : null);
+    const end = finiteNumber(args.end) ?? (times.length ? Math.max(...times) : null);
+    if (start === null || end === null || (!wantSearches && !wantDownloads)) return result;
+    const devices = new Set(frames.map((frame) => frame.deviceId).filter((device): device is string => device !== null));
+    const sameDevice = (row: DbRow) => devices.size === 0 || row.device_id == null || devices.has(row.device_id);
+    const hidden = (row: DbRow) => Number(row.excluded ?? 0) !== 0
+      || (Number(row.incognito ?? 0) !== 0 && policy.skipIncognito)
+      || domainMatches(row.domain, policy.excludedDomains);
+
+    if (wantSearches) {
+      const found = all(db, `SELECT id, ts, domain, incognito, excluded, search_engine, search_query, device_id
+        FROM browser_events WHERE kind = 'navigation' AND search_query IS NOT NULL AND ts >= ?1 AND ts <= ?2
+        ORDER BY ts, id`, [start, end])
+        .filter((row) => sameDevice(row) && !hidden(row))
+        .map((row) => ({ ts: Number(row.ts), engine: String(row.search_engine ?? ''), query: String(row.search_query) }));
+      const merged = [...found, ...fallbackSearches.filter((s) => s.ts >= start && s.ts <= end)]
+        .sort((a, b) => a.ts - b.ts);
+      let previous = '';
+      for (const search of merged) {
+        const query = clip(search.query.replace(/\s+/g, ' ').trim(), CONTEXT_TEXT_MAX);
+        if (!query) continue;
+        const key = `${search.engine}\u0000${query.toLowerCase()}`;
+        if (key === previous) continue;
+        previous = key;
+        result.searches.push({ ts: search.ts, engine: search.engine, query });
+        if (result.searches.length >= CONTEXT_SEARCHES) break;
+      }
+    }
+
+    if (wantDownloads) {
+      const byDownload = new Map<string, BrowserContext['downloads'][number]>();
+      for (const row of all(db, `SELECT id, ts, domain, title, transition, incognito, excluded, detail_json, device_id
+        FROM browser_events WHERE kind = 'download' AND ts >= ?1 AND ts <= ?2 ORDER BY ts, id`, [start, end])) {
+        if (!sameDevice(row) || hidden(row) || typeof row.title !== 'string' || !row.title.trim()) continue;
+        let detail: any = null;
+        try {
+          detail = typeof row.detail_json === 'string' ? JSON.parse(row.detail_json) : null;
+        } catch {
+          detail = null;
+        }
+        if (domainMatches(typeof detail?.referrerDomain === 'string' ? detail.referrerDomain : null, policy.excludedDomains)) continue;
+        const key = Number.isSafeInteger(detail?.id) ? `id:${detail.id}` : `f:${row.title}\u0000${row.domain ?? ''}`;
+        const state = typeof row.transition === 'string' ? row.transition : null;
+        const prior = byDownload.get(key);
+        if (prior) prior.state = state ?? prior.state;
+        else {
+          byDownload.set(key, {
+            ts: Number(row.ts),
+            filename: clip(row.title.trim(), CONTEXT_TEXT_MAX),
+            domain: typeof row.domain === 'string' ? displayDomain(row.domain) ?? row.domain : null,
+            state,
+          });
+        }
+      }
+      result.downloads = [...byDownload.values()].slice(0, CONTEXT_DOWNLOADS);
+    }
+    return result;
+  } finally {
+    db.close();
   }
 }
 
@@ -781,6 +1120,8 @@ export const segmentCommands: Record<string, (args: any) => any> = {
   ai_segment_result: aiSegmentResult,
   ai_segment_samples: aiSegmentSamples,
   segment_samples: segmentSamplesAll,
+  frame_page: framePage,
+  segment_browser_context: segmentBrowserContext,
   ai_search_image_meta: aiSearchImageMeta,
   record_ai_usage: recordAiUsage,
   save_segment_result: saveSegmentResult,
