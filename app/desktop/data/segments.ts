@@ -46,7 +46,7 @@ type SegmentRow = {
   frameCount?: number;
   apps?: { appId: string | null; frames: number }[];
   /** 窗口标题按帧数降序；浏览器扩展对得上网址的帧按网址聚合，带 url / domain（显示用 Unicode 域名） */
-  titles?: { appId: string | null; title: string; frames: number; url?: string; domain?: string }[];
+  titles?: { appId: string | null; title: string; frames: number; url?: string; domain?: string; frameIds?: number[] }[];
 };
 
 const FRAME_COLS = 'id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size, window_title';
