@@ -39,6 +39,7 @@ import { useAppPalette } from "../../timeline/appColor";
 import { toDaySegment } from "../../timeline/segmentsView";
 import { BrowserExtensionHint } from "../dynamics/WebEntry";
 import { t, tf, useT } from "../../i18n";
+import { browserFamily } from "../../settings/browserModel";
 import { fmtClock, fmtDayKey, fmtFirst, fmtLast, fmtPct, fmtSize, localDayKey, startOfLocalDay, type Fmt } from "./model";
 import {
   columnHeight,
@@ -861,7 +862,12 @@ function AppSettingsPanel({
       <div className="st-row ap-danger">
         <div className="st-row-main">
           <div className="st-row-title">删除该应用的全部截图</div>
-          <div className="st-row-desc">不可恢复；不会把应用从记录范围移除</div>
+          <div className="st-row-desc">
+            {/* 浏览器：delete_app_frames 连这个浏览器的网页记录一起删（desktop/data/media.ts） */}
+            {browserFamily(appId) !== null
+              ? t("不可恢复；同时删除这个浏览器的全部网页记录；不会把应用从记录范围移除")
+              : "不可恢复；不会把应用从记录范围移除"}
+          </div>
         </div>
         {confirming ? (
           <span style={{ display: "inline-flex", gap: 8 }}>
