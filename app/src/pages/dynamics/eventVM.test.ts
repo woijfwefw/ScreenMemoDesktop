@@ -88,6 +88,8 @@ describe("v2", () => {
       { type: "other", name: "第七章习题" },
     ]);
     expect(vm.windows).toEqual([]);
+    // 没有浏览器扩展的网址：没有「网页」
+    expect(vm.pages).toEqual([]);
     expect(vm.notes).toEqual(["第七章作业共 8 题"]);
     expect(vm.flags).toEqual([{ time: at(14, 1, 30), type: "download", detail: "下载课件", app: "Chrome", frameId: "105" }]);
     // 键 → 中文原文（界面再 t()），标记 i18n
@@ -148,6 +150,37 @@ describe("v2", () => {
     expect(vm.originals[1]).toMatchObject({ id: 2, start: at(14, 5), end: at(14, 10), narrative: ["后来的事。"] });
   });
 
+  it("网页：只取浏览器扩展对上了网址的条目（带帧 id），窗口标题仍由「涉及」代替", () => {
+    const vm = toEventVM(
+      seg({
+        json: V2,
+        titles: [
+          { appId: "Code.exe", title: "App.tsx - repo", frames: 9 },
+          { appId: "chrome.exe", title: "Pull requests · acme/app", frames: 5, url: "https://github.com/acme/app/pulls", domain: "github.com", frameIds: [1, 2, 3, 4, 5] },
+          { appId: "chrome.exe", title: "新标签页", frames: 2, url: "https://example.org/", domain: "example.org", frameIds: [6, 7] },
+          { appId: "chrome.exe", title: "Pull requests · acme/app - Google Chrome", frames: 1, frameIds: [8] },
+        ],
+      }),
+      appName,
+    )!;
+    expect(vm.windows).toEqual([]);
+    expect(vm.pages).toEqual([
+      // 同名的窗口标题帧并进来（帧数、帧 id 一起）
+      { appId: "chrome.exe", title: "Pull requests · acme/app", url: "https://github.com/acme/app/pulls", domain: "github.com", frameIds: [1, 2, 3, 4, 5, 8] },
+      // 泛化标题换成域名
+      { appId: "chrome.exe", title: "example.org", url: "https://example.org/", domain: "example.org", frameIds: [6, 7] },
+    ]);
+  });
+
+  it("网页最多 8 条：从全部条目里挑带网址的，不被前面的窗口标题挤掉", () => {
+    const titles = [
+      ...Array.from({ length: 8 }, (_, i) => ({ appId: "Code.exe", title: `file${i}.ts`, frames: 20 - i })),
+      ...Array.from({ length: 10 }, (_, i) => ({ appId: "chrome.exe", title: `Page ${i}`, frames: 10 - i, url: `https://p${i}.example/`, domain: `p${i}.example` })),
+    ];
+    const vm = toEventVM(seg({ json: V2, titles }), appName)!;
+    expect(vm.pages.map((p) => p.title)).toEqual(["Page 0", "Page 1", "Page 2", "Page 3", "Page 4", "Page 5", "Page 6", "Page 7"]);
+  });
+
   it("待归纳 / 失败 / 空摘要没有视图模型", () => {
     expect(toEventVM(seg({ status: "pending", result: null }), appName)).toBeNull();
     expect(toEventVM(seg({ status: "failed", json: V2 }), appName)).toBeNull();
@@ -198,6 +231,10 @@ describe("老格式", () => {
     expect(vm.notes).toEqual(["右栏与侧栏互斥", "小时标题吸顶"]);
     expect(vm.entities).toEqual([]);
     expect(vm.windows.map((w) => w.title)).toEqual(["群聊"]);
+    // 后端没给聚合：数样本，帧 id 是那几张样本
+    expect(vm.windows[0].frameIds).toEqual([2]);
+    // 老格式的网页留在「窗口」里，不另列「网页」
+    expect(vm.pages).toEqual([]);
     // 老数据的中文标签原样显示
     expect(vm.cats).toEqual([
       { label: "开发", i18n: false },

@@ -14,7 +14,6 @@ import type { FrameRow } from "../../types";
 import { currentLang, t, tf, useT } from "../../i18n";
 import {
   appShares,
-  cleanTitles,
   describeRanges,
   evenPick,
   fmtPct,
@@ -25,6 +24,7 @@ import {
   rangeOfFrame,
   segFrames,
   titleCounts,
+  titleTexts,
   type AiRange,
   type AppShare,
   type DescRange,
@@ -257,10 +257,10 @@ export function SharesText({ shares, appName }: { shares: AppShare[]; appName: (
   );
 }
 
-/** 没有归纳正文的行（待归纳 / 失败 / 空摘要）的第二行：帧数 · 应用占比 · 窗口标题 */
+/** 没有归纳正文的行（待归纳 / 失败 / 空摘要）的第二行：帧数 · 应用占比 · 窗口标题（只有文字：按显示文字去重） */
 export function rawLine(seg: SegmentRow, appName: (id: string | null) => string) {
   const shares = appShares(seg);
-  const wins = cleanTitles(titleCounts([seg]), appName, 3).map((w) => w.title);
+  const wins = titleTexts(titleCounts([seg]), appName, 3);
   return { shares, wins };
 }
 
@@ -349,7 +349,7 @@ function foldStats(fold: FoldEntry, appName: (id: string | null) => string) {
     counted,
     thumbs,
     shares: mergedShares(segs),
-    titles: cleanTitles(titleCounts(segs), appName, 4).map((x) => x.title),
+    titles: titleTexts(titleCounts(segs), appName, 4),
   };
 }
 

@@ -3,7 +3,8 @@
  *
  * 头部（吸顶，和选中的卡片同一个底色）重复这一段的时间（点它在列表里定位）、时长 · 帧数 · 应用数、
  * 第几条 / 共几条、上一条 / 下一条 / 关闭，然后是标题和标签——一眼就知道看的是哪一张卡片。
- * 正文依次：正文全文 → 记下的 → 涉及（老格式：窗口）→ 敏感操作（短而值钱的几节先看到）→ 经过（每步的时间、要点、补充、
+ * 正文依次：正文全文 → 记下的 → 涉及 → 网页（浏览器扩展对上的；老格式和没有归纳正文时是「窗口」，网页也在里面）
+ * → 敏感操作（短而值钱的几节先看到）→ 经过（每步的时间、要点、补充、
  * 这一步的截图）→ 截图（全部）→ 由 N 段合并（原始事件切换 + 合并原因）/ 合并判定（折叠）→ 原始归纳（老格式）→ 页脚。
  * 空的小节整节不出现。逐图描述只在大图查看器里（点任何一张截图）。
  *
@@ -41,15 +42,25 @@ import { Loader } from "@/components/motion/loader";
 import { invoke } from "../../platform";
 // FrameThumbnail 自己懒加载（进入视口才请求缩略图）：抽屉里上百张也不会一次全请求
 import { FrameThumbnail as FrameImg } from "../../ui/FrameThumbnail";
-import { AppIcon } from "../../timeline/TodayAside";
 import { AiProviderLogo } from "../../ui/AiProviderLogo";
 import { languageLabel, outputLanguage, sameOutputLanguage } from "../../ai/outputLanguage";
 import type { EntityType } from "../../ai/segmentResult";
 import type { SegmentRow } from "../../ai/segments";
 import type { FrameRow } from "../../types";
 import { currentLang, t, tf, useT } from "../../i18n";
-import { ENTITY_TYPE_LABEL, appShares, cleanTitles, firstLine, fmtPct, hasFrameCount, isRiskyAction, keyActionLabel, titleCounts, type SegState } from "./model";
-import { eventVMOf, flagsIn, stepFrames, type EventVM, type FlagVM } from "./eventVM";
+import {
+  ENTITY_TYPE_LABEL,
+  appShares,
+  extensionBrowserShare,
+  firstLine,
+  fmtPct,
+  hasFrameCount,
+  isRiskyAction,
+  keyActionLabel,
+  type SegState,
+} from "./model";
+import { eventVMOf, flagsIn, segWindows, stepFrames, type EventVM, type FlagVM, type WindowVM } from "./eventVM";
+import { WindowEntry, useBrowserPresence, useEntryMask } from "./WebEntry";
 import { splitStream } from "./JournalCard";
 import {
   AppIcons,
@@ -133,6 +144,8 @@ function useAllSamples(seg: SegmentRow): FrameRow[] {
 }
 
 /* ---------------- 小零件 ---------------- */
+
+const NO_ENTRIES: WindowVM[] = [];
 
 const ENTITY_ICON: Record<EntityType, LucideIcon> = {
   person: User,
@@ -473,6 +486,20 @@ function DrawerContent({
   const samples = useAllSamples(seg);
   const src = useMemo(() => descSource(seg, samples), [seg, samples]);
   const openFrame = (f: FrameRow) => openInViewer(seg, src, f, actions.onOpenFrame);
+
+  // 窗口 / 网页的条目（vm 按段对象缓存，数组本身稳定）与遮挡
+  const winsFull = useMemo(() => (vm ? vm.windows : segWindows(seg, appName)), [vm, seg, appName]);
+  const pages = vm?.pages ?? NO_ENTRIES;
+  const maskable = useMemo(() => [...winsFull, ...pages], [winsFull, pages]);
+  const masked = useEntryMask(maskable, samples, appName);
+  // 主要是浏览器帧却一条网址都没有、而扩展以前连过（设置里也没关）：说一句「这段时间浏览器扩展未连接」。
+  // 后端没给活动聚合（seg.titles 不在）时不知道有没有网址，不说
+  const wantOff = useMemo(
+    () => !!seg.titles && !seg.titles.some((x) => x.url) && extensionBrowserShare(seg) > 0.5,
+    [seg],
+  );
+  const presence = useBrowserPresence(wantOff);
+  const showOff = wantOff && presence.ready && !!presence.browsers?.length && presence.enabled !== false;
   const [showAll, setShowAll] = useState(false);
   const [orig, setOrig] = useState(0);
   const [confirm, setConfirm] = useState(false);
@@ -603,33 +630,31 @@ function DrawerContent({
       </ul>
     </Section>
   );
-  // 老格式：窗口标题代替「涉及」；没有归纳正文的段（待归纳 / 失败 / 归纳中）也列窗口
-  // 装了浏览器扩展：网页那几条显示域名 + 网址（点开用系统浏览器打开），其余照旧是窗口标题
-  const winsFull = vm
-    ? vm.windows
-    : cleanTitles(titleCounts([seg]), appName, 8).map((w) => ({ appId: w.appId, title: w.title, url: w.url, domain: w.domain }));
-  const winSec = winsFull.length > 0 && (
-    <Section title={t("窗口")} count={winsFull.some((w) => w.url) ? t("来自窗口标题和浏览器扩展") : t("来自窗口标题")}>
-      <ul className="dy-ents">
-        {winsFull.map((w, i) => (
-          <li className={`dy-ent win${w.url ? " web" : ""}`} key={i} title={w.url ? `${w.title}\n${w.url}` : w.title}>
-            {w.appId ? <AppIcon id={w.appId} icons={ctx.icons} name={appName(w.appId)} size={14} /> : null}
-            {w.url ? (
-              <span className="pg">
-                <span className="hd">
-                  <span className="dm">{w.domain}</span>
-                  {w.title !== w.domain && <span className="nm">{w.title}</span>}
-                </span>
-                <a className="url" href={w.url} target="_blank" rel="noreferrer">
-                  {w.url}
-                </a>
-              </span>
-            ) : (
-              <span className="nm">{w.title}</span>
-            )}
-          </li>
-        ))}
-      </ul>
+  // 老格式：窗口标题代替「涉及」；没有归纳正文的段（待归纳 / 失败 / 归纳中）也列窗口。
+  // 装了浏览器扩展：网页那几条是 WebEntry（标签标题 + 弱化的「主机 + 路径」，点开用系统浏览器打开），其余照旧是窗口标题。
+  // v2：窗口标题由「涉及」代替，网页单独放在「涉及」后面的「网页」里（同一个 WebEntry，归纳前后长得一样）。
+  // 条目背后有被模糊的帧（隐私模式 / NSFW 保护）：只留图标和域名，标题和链接换成「显示原图后可见」
+  const entryList = (list: readonly WindowVM[]) => (
+    <ul className="dy-ents">
+      {list.map((w, i) => (
+        <WindowEntry key={i} entry={w} masked={masked(w)} icons={ctx.icons} appName={appName} />
+      ))}
+    </ul>
+  );
+  const offLine = showOff && <p className="dy-web-off">{t("这段时间浏览器扩展未连接")}</p>;
+  const winSec = (winsFull.length > 0 || offLine) && (
+    <Section
+      title={t("窗口")}
+      count={winsFull.length > 0 ? (winsFull.some((w) => w.url) ? t("来自窗口标题和浏览器扩展") : t("来自窗口标题")) : undefined}
+    >
+      {winsFull.length > 0 && entryList(winsFull)}
+      {offLine}
+    </Section>
+  );
+  const webSec = (pages.length > 0 || offLine) && (
+    <Section title={t("网页")} count={pages.length > 0 ? t("来自浏览器扩展") : undefined}>
+      {pages.length > 0 && entryList(pages)}
+      {offLine}
     </Section>
   );
 
@@ -927,7 +952,7 @@ function DrawerContent({
       {lead}
       {notesSec}
       {entSec}
-      {(vm?.legacy || !vm) && winSec}
+      {vm && !vm.legacy ? webSec : winSec}
       {flagsSec}
       {stepsSec}
       {shotsSec}

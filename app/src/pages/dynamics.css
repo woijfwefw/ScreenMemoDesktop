@@ -469,12 +469,11 @@
 .dy-ent > .tw-icon { flex: none; border-radius: 3px; }
 .dy-ent .nm { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dy-ent .nt { flex: 0 1 auto; max-width: 45%; margin-left: auto; padding-left: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--text-muted); text-align: right; }
-/* 窗口 · 网页（浏览器扩展给了网址）：第一行域名 + 标签标题，第二行网址 */
+/* 网页（WebEntry：浏览器扩展给了网址）：第一行标签标题（和窗口标题同一个 .nm），第二行弱化的「主机 + 路径」。
+   只有 http(s) 是链接（a.url）；别的协议是纯文本（span.url.plain）；被遮挡时第二行是「显示原图后可见」（.cc） */
 .dy-ent.web { align-items: flex-start; }
 .dy-ent.web > .tw-icon { margin-top: 2px; }
 .dy-ent .pg { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
-.dy-ent .pg .hd { display: flex; gap: 6px; min-width: 0; }
-.dy-ent .pg .dm { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .dy-ent .pg .url {
   align-self: flex-start;
   max-width: 100%;
@@ -487,8 +486,49 @@
   text-decoration: none;
   border-radius: 3px;
 }
-.dy-ent .pg .url:hover { color: var(--accent); text-decoration: underline; }
-.dy-ent .pg .url:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.dy-ent .pg a.url:hover { color: var(--accent); text-decoration: underline; }
+.dy-ent .pg a.url:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.dy-ent .cc { color: var(--text-muted); }
+/* 主要是浏览器帧却没有网址（扩展以前连过）：一行弱化的说明 */
+.dy-web-off { margin: 0; font-size: var(--text-xs); line-height: 18px; color: var(--text-muted); }
+.dy-ents + .dy-web-off { margin-top: 6px; }
+
+/* 大图查看器「信息」里「网页」行的链接（timeline/Viewer.tsx；本文件由 App 静态引入，全局可用） */
+a.dy-weblink { color: inherit; text-decoration: none; border-radius: 3px; }
+a.dy-weblink:hover { color: var(--accent); text-decoration: underline; }
+/* dd 裁掉溢出（省略号）：环画在里面，不被裁掉 */
+a.dy-weblink:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+
+/* 浏览器应用详情页的一行提示「想看到网站而不只是窗口标题？连接浏览器扩展 →」（WebEntry.tsx 的 BrowserExtensionHint）：
+   纯文字一行，不加底色、色条 */
+.dy-exthint {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin: 0 0 8px;
+  font-size: var(--text-xs);
+  line-height: 24px;
+  color: var(--text-muted);
+}
+.dy-exthint .tx { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dy-exthint .x {
+  appearance: none;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.dy-exthint .x:hover { background: var(--bg-active); color: var(--text-primary); }
+.dy-exthint .x:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
 
 .dy-notes { list-style: none; margin: 0; padding: 0; }
 .dy-notes li { position: relative; padding-left: 14px; font-size: 13.5px; line-height: 1.7; color: var(--text-primary); overflow-wrap: anywhere; }

@@ -6,6 +6,7 @@
  * - 老格式（三小节 Markdown、手机导入的数据、`<!--sm:original-->` 分隔的合并事件）：
  *   标题 / 摘要沿用时间线右栏的那套（toDaySegment），「关键操作」→ 经过、「重点内容」→ 记下的、
  *   窗口标题 → 窗口（没有「涉及」）、合并前的原始事件按标记拆开，正文原文放在 rawMarkdown 里（详情里折叠显示）。
+ * - 浏览器扩展对上的网页：老格式留在「窗口」里，v2 单独放进 pages（详情里「涉及」后面的「网页」）。
  *
  * 纯函数、不依赖 React；界面文字（类别、敏感操作类型）给的是中文原文，渲染时再过 t()。
  * 测试在 eventVM.test.ts。
@@ -28,6 +29,7 @@ import {
   stripTitleRange,
   summaryText,
   titleCounts,
+  type CleanTitle,
 } from "./model";
 
 /** 经过的一步（时间是毫秒；老格式里没写时间的条目 timed = false，排在最后） */
@@ -48,8 +50,8 @@ export type FlagVM = { time: number; type: string; detail: string; app: string; 
 /** 类别标签：label 是中文原文；i18n = 它来自语言无关的键，显示时要 t()（老数据的中文标签原样显示） */
 export type CatVM = { label: string; i18n: boolean };
 export type EntityVM = { type: EntityType; name: string; note?: string };
-/** url / domain：浏览器扩展对上了网址时才有 */
-export type WindowVM = { appId: string | null; title: string; url?: string; domain?: string };
+/** url / domain：浏览器扩展对上了网址时才有；frameIds：这一条背后的帧（判断遮挡），老的主进程不给 */
+export type WindowVM = { appId: string | null; title: string; url?: string; domain?: string; frameIds?: number[] };
 export type OriginalVM = {
   id?: number;
   start: number;
@@ -71,6 +73,11 @@ export type EventVM = {
   entities: EntityVM[];
   /** 只有老格式：数据库里的窗口标题（详情里叫「窗口」，代替「涉及」） */
   windows: WindowVM[];
+  /**
+   * 只有 v2：浏览器扩展对上了网址的网页（详情里「涉及」后面的「网页」）。和待归纳时「窗口」里的网页条目同一份数据，
+   * 归纳前后长得一样；不并进模型写的「涉及」，两种来源分开
+   */
+  pages: WindowVM[];
   notes: string[];
   flags: FlagVM[];
   cats: CatVM[];
@@ -90,6 +97,31 @@ export type EventVM = {
 const CLAUSE = /[，。；：！？]|[,;!?](?=\s|$)/;
 
 const fin = (n: number) => Number.isFinite(n);
+
+/* ---------------- 窗口 / 网页 ---------------- */
+
+/** 抽屉「窗口」「网页」最多列几条（和后端每段带回的条数一致） */
+export const WINDOW_LIMIT = 8;
+
+const windowVM = (w: CleanTitle): WindowVM => ({
+  appId: w.appId,
+  title: w.title,
+  ...(w.url ? { url: w.url, domain: w.domain } : {}),
+  ...(w.frameIds?.length ? { frameIds: w.frameIds } : {}),
+});
+
+/** 一段的窗口标题（清洗、去重，网页条目带网址）：老格式的「窗口」、没有归纳正文时的「窗口」 */
+export function segWindows(seg: SegmentRow, appName: (id: string | null) => string, max = WINDOW_LIMIT): WindowVM[] {
+  return cleanTitles(titleCounts([seg]), appName, max).map(windowVM);
+}
+
+/** 一段里浏览器扩展对上了网址的网页（v2 的「网页」）：从全部清洗后的条目里取带网址的那部分 */
+export function segPages(seg: SegmentRow, appName: (id: string | null) => string, max = WINDOW_LIMIT): WindowVM[] {
+  return cleanTitles(titleCounts([seg]), appName, Infinity)
+    .filter((w) => w.url)
+    .slice(0, max)
+    .map(windowVM);
+}
 
 /* ---------------- v2 ---------------- */
 
@@ -125,7 +157,7 @@ function cats(list: readonly string[]): CatVM[] {
   return out;
 }
 
-function fromV2(seg: SegmentRow, r: NonNullable<ReturnType<typeof readV2>>): EventVM {
+function fromV2(seg: SegmentRow, r: NonNullable<ReturnType<typeof readV2>>, appName: (id: string | null) => string): EventVM {
   const narrative = paragraphsOf(r.overall_summary);
   const title = r.title || splitHeadline(narrative[0] ?? "")[0];
   const steps = r.steps.map(stepVM);
@@ -153,6 +185,7 @@ function fromV2(seg: SegmentRow, r: NonNullable<ReturnType<typeof readV2>>): Eve
     chips,
     entities: r.entities,
     windows: [],
+    pages: segPages(seg, appName),
     notes: r.notes,
     flags: r.key_actions.map((a) => flagVM(a, seg.startTime)).sort(byTime),
     cats: cats(r.categories),
@@ -267,7 +300,9 @@ function fromLegacy(seg: SegmentRow, appName: (id: string | null) => string): Ev
     steps,
     chips: legacyChips(steps),
     entities: [],
-    windows: cleanTitles(titleCounts([seg]), appName, 8).map((w) => ({ appId: w.appId, title: w.title, url: w.url, domain: w.domain })),
+    // 网页条目留在「窗口」里（和待归纳时一样），不另列「网页」
+    windows: segWindows(seg, appName),
+    pages: [],
     notes: sec.highlights,
     flags: readKeyActions(structured?.key_actions).map((a) => flagVM(a, seg.startTime)).sort(byTime),
     cats: cats(segCategories(seg, structured)),
@@ -284,7 +319,7 @@ function fromLegacy(seg: SegmentRow, appName: (id: string | null) => string): Ev
 export function toEventVM(seg: SegmentRow, appName: (id: string | null) => string): EventVM | null {
   if (seg.status !== "completed" || !seg.result) return null;
   const v2 = readV2(seg.result.structuredJson);
-  if (v2 && (v2.title || v2.overall_summary)) return fromV2(seg, v2);
+  if (v2 && (v2.title || v2.overall_summary)) return fromV2(seg, v2, appName);
   return fromLegacy(seg, appName);
 }
 

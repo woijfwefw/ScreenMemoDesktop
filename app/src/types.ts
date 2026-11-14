@@ -14,6 +14,10 @@ export type FrameRow = {
   /** 截图时前台窗口标题（screenshots.window_title）；老数据 / 取不到时为 null。
    *  可选：AI 工具、动态样本等少数来源构造的行可能不带它。 */
   windowTitle?: string | null;
+  /** 浏览器扩展对上的网页（已按当前浏览器设置过滤；domain 是显示用的 Unicode 域名）。
+   *  可选：大多数来源不带，查看器自己用 frame_page 去问；带了（哪怕是 null = 没对上网页）就直接用，不再问。 */
+  url?: string | null;
+  domain?: string | null;
   /** 仅用于从动态卡片打开大图时携带对应的 AI 图片描述，不落库到 screenshots。 */
   aiDescription?: string | null;
   aiProvider?: string | null;

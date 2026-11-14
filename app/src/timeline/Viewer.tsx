@@ -22,11 +22,67 @@ import { fmtSize, parseRegions } from "../format";
 import { AiProviderLogo } from "../ui/AiProviderLogo";
 import { isNsfwFrame, isPrivateFrame, useMediaProtection } from "../mediaPrivacy";
 import { t, tf } from "../i18n";
-import { splitKeywords, type AiRange } from "../pages/dynamics/model";
+import { splitKeywords, webLinkTip, webLinkView, type AiRange } from "../pages/dynamics/model";
+import { WebLink } from "../pages/dynamics/WebEntry";
 import { AppIcon, fmtClock } from "./FrameCard";
 
 /** 动态页交给查看器的帧多带一个 aiRange：这条 AI 描述覆盖的首末两张的时间与张数（别的页面没有） */
 type ViewerFrame = FrameRow & { aiRange?: AiRange };
+
+/* ---------- 这一帧对上的网页（浏览器扩展）：frame_page，主进程已按当前浏览器设置过滤 ---------- */
+
+type FramePage = { url: string | null; domain: string | null };
+const PAGES = new Map<number, { at: number; page: FramePage | null }>();
+const PAGE_TTL = 30_000;
+/** 主进程有没有 frame_page（老主进程没有：问过一次失败就不再问） */
+let hasFramePage = true;
+
+function asPage(v: unknown): FramePage | null {
+  if (!v || typeof v !== "object") return null;
+  const r = v as { url?: unknown; domain?: unknown };
+  const url = typeof r.url === "string" && r.url.trim() ? r.url : null;
+  const domain = typeof r.domain === "string" && r.domain.trim() ? r.domain : null;
+  return url || domain ? { url, domain } : null;
+}
+
+const cachedPage = (id: number) => {
+  const hit = PAGES.get(id);
+  return hit && Date.now() - hit.at < PAGE_TTL ? hit : null;
+};
+
+/** 帧带着 url / domain（调用方已经知道）就直接用；否则问 frame_page。没对上网页 = null（「网页」行不出现） */
+function useFramePage(frame: FrameRow): FramePage | null {
+  const preset = frame.url !== undefined || frame.domain !== undefined ? asPage({ url: frame.url, domain: frame.domain }) : undefined;
+  const [state, setState] = useState<{ id: number; page: FramePage | null } | null>(null);
+  const ask = preset === undefined;
+  useEffect(() => {
+    if (!ask || !hasFramePage) return;
+    const id = frame.id;
+    const hit = cachedPage(id);
+    if (hit) {
+      setState({ id, page: hit.page });
+      return;
+    }
+    let live = true;
+    invoke<unknown>("frame_page", { frameId: id })
+      .then((r) => {
+        const page = asPage(r);
+        PAGES.set(id, { at: Date.now(), page });
+        if (PAGES.size > 500) PAGES.delete(PAGES.keys().next().value as number);
+        if (live) setState({ id, page });
+      })
+      .catch((e) => {
+        if (/未知桌面命令[:：]\s*frame_page\b|unknown (?:desktop )?command/i.test(String(e))) hasFramePage = false;
+        if (live) setState({ id, page: null });
+      });
+    return () => {
+      live = false;
+    };
+  }, [ask, frame.id]);
+  if (preset !== undefined) return preset;
+  if (state?.id === frame.id) return state.page;
+  return cachedPage(frame.id)?.page ?? null;
+}
 
 /* 帧详情对话框（E · 融合版）：左边大图舞台（缩放 / 平移 / OCR 命中框 / 隐私遮挡），
    右边 384px 信息面板（收藏 · 复制文字 · 打开所在文件夹，详情 | OCR 文本）。
@@ -96,6 +152,9 @@ export default function Viewer({
   const windowTitle = frame.windowTitle?.trim() ?? "";
   const ocr = frame.ocrText?.trim() ? frame.ocrText : "";
   const query = highlight.trim();
+  // 「信息」里「窗口」下面的「网页」：显示规则和动态抽屉一样（Unicode 主机 + 路径，查询串折叠，提示框里是完整地址）
+  const page = useFramePage(frame);
+  const pageView = useMemo(() => (page?.url ? webLinkView(page.url) : null), [page?.url]);
 
   const idx = useMemo(() => list.findIndex((f) => f.id === frame.id), [list, frame.id]);
   const prev = idx > 0 ? list[idx - 1] : null;
@@ -592,6 +651,21 @@ export default function Viewer({
                           <dd className="concealed">显示原图后可见</dd>
                         ) : (
                           <dd title={windowTitle}>{windowTitle}</dd>
+                        )}
+                      </>
+                    )}
+                    {/* 没对上网页时不出现；被模糊的帧：网址和标题一样是画面内容，显示原图后才给看 */}
+                    {page && (
+                      <>
+                        <dt>{t("网页")}</dt>
+                        {concealed ? (
+                          <dd className="concealed">{t("显示原图后可见")}</dd>
+                        ) : pageView ? (
+                          <dd title={webLinkTip(pageView)}>
+                            <WebLink view={pageView} className="dy-weblink" />
+                          </dd>
+                        ) : (
+                          <dd title={page.domain ?? undefined}>{page.domain}</dd>
                         )}
                       </>
                     )}
