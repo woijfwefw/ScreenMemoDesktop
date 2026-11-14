@@ -19,12 +19,16 @@ import {
   __resetForTest,
   __setPeekForTest,
   bindPurpose,
+  browserAiSettingsOf,
+  effectiveBrowserAi,
+  extensionEverConnected,
   getAiMeta,
   getAiSettingsSnapshot,
   isV2,
   loadAiSettings,
   migrateAiSettings,
   removeProvider,
+  setBrowserAi,
   setPurposePrices,
   upsertProvider,
 } from "./settingsStore";
@@ -78,6 +82,37 @@ describe("读入", () => {
     await loadAiSettings();
     await flush();
     expect(host.saves).toHaveLength(0);
+  });
+});
+
+describe("浏览器信息的默认值", () => {
+  const base: AiSettings = { providers: [], contexts: {} };
+  const withBrowser = (browserContext: unknown) => ({ ...base, browserContext }) as AiSettings;
+
+  it("扩展连接过：默认用站点 + 标签标题，搜索词和下载默认关；没连接过两个都关", () => {
+    expect(effectiveBrowserAi(base, true)).toEqual({ use: true, searchesAndDownloads: false });
+    expect(effectiveBrowserAi(base, false)).toEqual({ use: false, searchesAndDownloads: false });
+    expect(effectiveBrowserAi(null)).toEqual({ use: true, searchesAndDownloads: false });
+  });
+
+  it("关了主开关，子开关跟着不生效；打开子开关才带搜索词和下载", () => {
+    expect(effectiveBrowserAi(withBrowser({ use: false, searchesAndDownloads: true }))).toEqual({ use: false, searchesAndDownloads: false });
+    expect(effectiveBrowserAi(withBrowser({ searchesAndDownloads: true }))).toEqual({ use: true, searchesAndDownloads: true });
+    expect(effectiveBrowserAi(withBrowser({ searchesAndDownloads: true }), false)).toEqual({ use: false, searchesAndDownloads: false });
+  });
+
+  it("写坏的值按没写过处理", () => {
+    expect(browserAiSettingsOf(withBrowser({ use: "yes", searchesAndDownloads: 1 }))).toEqual({});
+    expect(browserAiSettingsOf(withBrowser([true]))).toEqual({});
+    expect(effectiveBrowserAi(withBrowser({ use: "no", searchesAndDownloads: "yes" }))).toEqual({ use: true, searchesAndDownloads: false });
+  });
+
+  it("扩展连接过：有正常来源才算（anon- 来源、没报浏览器的来源、读不到都不算）", () => {
+    expect(extensionEverConnected([{ source: "8f0c2b7e-1", browser: "chrome", lastReceivedAt: 1 }])).toBe(true);
+    expect(extensionEverConnected([{ source: "anon-1", browser: "chrome" }, { source: "x", browser: null }, { source: "y", browser: " " }])).toBe(false);
+    expect(extensionEverConnected([])).toBe(false);
+    expect(extensionEverConnected(null)).toBe(false);
+    expect(extensionEverConnected({ rows: [] })).toBe(false);
   });
 });
 
@@ -193,6 +228,24 @@ describe("写入", () => {
     const bound = await upsertProvider(getAiSettingsSnapshot()!.providers[0], { autoBind: true });
     expect(bound).not.toContain("images");
     expect(host.saves.at(-1).contexts.images).toEqual({ providerId: "", model: "" });
+  });
+
+  it("浏览器信息：setBrowserAi 整份保存（服务 / promptAddons / version 不丢）；没变化不保存；读回一致", async () => {
+    host.file = { version: 2, providers: [p("a")], contexts: { chat: { providerId: "a", model: "m" } }, promptAddons: { segments: "keep" } };
+    await loadAiSettings();
+    await setBrowserAi({ searchesAndDownloads: true });
+    expect(host.saves).toHaveLength(1);
+    expect(host.saves[0].browserContext).toEqual({ searchesAndDownloads: true });
+    expect(host.saves[0].promptAddons).toEqual({ segments: "keep" });
+    expect(host.saves[0].providers.map((x: any) => x.id)).toEqual(["a"]);
+    expect(host.saves[0].version).toBe(2);
+    await setBrowserAi({ searchesAndDownloads: true });
+    expect(host.saves).toHaveLength(1);
+    await setBrowserAi({ use: false });
+    expect(host.saves[1].browserContext).toEqual({ searchesAndDownloads: true, use: false });
+    __resetForTest();
+    await loadAiSettings();
+    expect(browserAiSettingsOf(getAiSettingsSnapshot())).toEqual({ use: false, searchesAndDownloads: true });
   });
 
   it("更换服务商：清掉新服务商没有的绑定（一次保存），再自动挑", async () => {
