@@ -11,7 +11,8 @@
  *      macOS / Linux 把清单复制进各浏览器的 NativeMessagingHosts 目录。
  *
  * Windows 上 Edge 找不到自己的键时会退回 Chromium、Chrome 的键（只读第一个找到的），所以状态按每个浏览器的查找顺序判断，
- * 断开 Edge 之后如果 Chrome 还注册着，Edge 照样连得上。
+ * 只删 Edge 自己的键时如果 Chrome 还注册着，Edge 照样连得上；设置页断开单个浏览器时带 fallback，把它会退回去读的键一起删
+ * （会一起断开的浏览器先在确认里列出来，见 BrowserStatus.unregisterKeys）。
  *
  * 注意：从 MSIX 打包的程序（例如某些桌面版开发工具）里启动的进程，写 HKCU 会被重定向到那个包的私有注册表，
  * 自己读得到、浏览器却看不到。发行版的 ScreenMemo 不是 MSIX 包，用户不受影响；诊断里会写明「注册表项浏览器不可见」的可能。
@@ -347,8 +348,14 @@ export interface BrowserStatus {
   installed: boolean;
   /** 浏览器按自己的查找顺序能找到指向本应用清单的注册 */
   registered: boolean;
-  /** 自己的键 / 目录里有本应用的注册（断开这个浏览器时删的就是它） */
+  /** 自己的键 / 目录里有本应用的注册 */
   ownRegistration: boolean;
+  /**
+   * 要真的断开这个浏览器得删哪些浏览器的注册：按它的查找顺序，删到第一个不是本应用的注册为止。
+   * Windows 上 Edge 自己的键删了还会退回读 Chromium、Chrome 的键，所以可能是 ["edge", "chromium", "chrome"]；没注册时为 []。
+   * 设置页据此在确认里列出会一起断开的浏览器（#7 #10）。
+   */
+  unregisterKeys: BrowserId[];
   manifestOk: boolean;
   manifestProblems: ManifestProblem[];
   registration: BrowserRegistration;
@@ -505,7 +512,8 @@ export function findOnPath(name: string, platform: NodeJS.Platform, env: Record<
 export interface BrowserIntegration {
   status(): Promise<IntegrationStatus>;
   register(browsers?: readonly BrowserId[]): Promise<IntegrationStatus>;
-  unregister(browsers?: readonly BrowserId[]): Promise<IntegrationStatus>;
+  /** fallback：连同这些浏览器会退回去读的注册一起删（见 BrowserStatus.unregisterKeys），删完它们才真的断开 */
+  unregister(browsers?: readonly BrowserId[], options?: { fallback?: boolean }): Promise<IntegrationStatus>;
   /** 应用启动时调用：已经注册、但清单 / 启动器的路径过期了（应用换了位置、更新后路径变了），静默重写。不新增注册。 */
   repair(): Promise<{ repaired: BrowserId[] }>;
   diagnostics(): Promise<string>;
@@ -643,6 +651,22 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
       if (entry.value) return { location: entry.location, value: entry.value, via: candidate, ours: isOurs(entry.value), detail: entry.detail };
     }
     return { location: own[browser].location, value: null, via: null, ours: false, detail: own[browser].detail };
+  }
+
+  /**
+   * 断开这个浏览器要删哪些键：按 resolveRegistration 的查找顺序，跳过没值的键，本应用的都要删，
+   * 遇到第一个别人的注册就停（浏览器只读第一个有值的键，读到别人的就连不上本应用了）。
+   */
+  function unregisterKeysFor(browser: BrowserId, own: Record<BrowserId, OwnRegistration>): BrowserId[] {
+    const order = platform === "win32" ? WINDOWS_LOOKUP[browser] : [browser];
+    const keys: BrowserId[] = [];
+    for (const candidate of order) {
+      const value = own[candidate].value;
+      if (!value) continue;
+      if (!isOurs(value)) break;
+      keys.push(candidate);
+    }
+    return keys;
   }
 
   /* ----- 安装检测（只看文件，不碰注册表）----- */
@@ -813,6 +837,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
         installed: installed(id),
         registered,
         ownRegistration: isOurs(own[id].value),
+        unregisterKeys: unregisterKeysFor(id, own),
         manifestOk: registered && !manifestProblems.some((problem) => HARD_PROBLEMS.has(problem)),
         manifestProblems,
         registration,
@@ -879,9 +904,14 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
     return result;
   }
 
-  async function unregister(browsers?: readonly BrowserId[]): Promise<IntegrationStatus> {
-    const targets = browsers ?? BROWSER_IDS;
+  async function unregister(browsers?: readonly BrowserId[], unregisterOptions: { fallback?: boolean } = {}): Promise<IntegrationStatus> {
     const own = await readOwnRegistrations(true);
+    const requested = browsers ?? BROWSER_IDS;
+    // 设置页断开单个浏览器时带 fallback：按刚读的注册表把它会退回去读的键一起删（确认里已经列出会一起断开的浏览器），
+    // 不然断开 Edge 后它照样读 Chromium / Chrome 的键连上，按钮等于没按（#7 #10）
+    const targets = unregisterOptions.fallback
+      ? [...new Set(requested.flatMap((browser) => [browser, ...unregisterKeysFor(browser, own)]))]
+      : requested;
     const errors: { browser: BrowserId; error: string }[] = [];
     for (const browser of targets) {
       // 只删指向本应用的注册：别的数据目录（开发测试）或别的程序的同名注册不动
@@ -1049,7 +1079,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
   const commands: CommandMap = {
     browser_integration_status: () => status(),
     browser_register: (args) => register(parseBrowserList(args?.browsers)),
-    browser_unregister: (args) => unregister(parseBrowserList(args?.browsers)),
+    browser_unregister: (args) => unregister(parseBrowserList(args?.browsers), { fallback: args?.fallback === true }),
     browser_diagnostics: () => diagnostics(),
   };
 

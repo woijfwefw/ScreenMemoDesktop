@@ -1,6 +1,7 @@
 /**
- * 设置 › 浏览器 的纯逻辑：主进程 / 数据层返回值的防御性解析、连接状态推导、按网站排除失效的判断、
- * 清除范围、最近访问的网站、punycode → Unicode 显示。不碰 React，也不引用 desktop/shared（见 browserModel.test.ts）。
+ * 设置 › 浏览器 的纯逻辑：主进程 / 数据层返回值的防御性解析、连接状态推导、断开会牵连哪些浏览器、安装步骤的说法、
+ * 按网站排除失效的判断、清除范围、最近访问的网站、punycode → Unicode 显示；外加设置 › AI 浏览器信息组「显示着才刷新」的小工具。
+ * 不碰 React，也不引用 desktop/shared（见 browserModel.test.ts）。
  *
  * 这些命令和界面是同时开发的：命令缺失（旧主进程）或字段缺失都要能退回到「需要更新 ScreenMemo」这类状态，不能抛。
  */
@@ -78,7 +79,14 @@ export type SourceInfo = {
 export type BrowserStatus = {
   id: BrowserId;
   installed: boolean;
+  /** 浏览器按自己的查找顺序能找到本应用的注册（Windows 上 Edge 会退回读 Chromium / Chrome 的） */
   registered: boolean;
+  /** 自己的键 / 目录里有本应用的注册；旧主进程不给时当作和 registered 一样 */
+  ownRegistration: boolean;
+  /** 实际读到的是哪个浏览器的注册（不是自己时，行里说明用的是谁的连接信息）；不知道时 null */
+  via: BrowserId | null;
+  /** 要真的断开它得删哪些浏览器的注册（主进程按查找顺序算）；旧主进程不给时按 ownRegistration 推 */
+  unregisterKeys: BrowserId[];
   manifestOk: boolean;
   sources: SourceInfo[];
   state: ConnState;
@@ -94,6 +102,8 @@ export type GuardStatus = {
 
 export type IntegrationStatus = {
   browsers: BrowserStatus[];
+  /** Opera、Vivaldi 等不在上面四个里的浏览器的来源（借用 Chrome 等的注册连上来；只留有品牌、不是 anon- 的） */
+  otherSources: SourceInfo[];
   guard: GuardStatus | null;
   extensionId: string | null;
   devMode: boolean;
@@ -132,6 +142,10 @@ export function coerceSource(raw: unknown): SourceInfo | null {
   };
 }
 
+const isBrowserId = (value: unknown): value is BrowserId => BROWSER_IDS.includes(value as BrowserId);
+const coerceSources = (value: unknown): SourceInfo[] =>
+  Array.isArray(value) ? value.map(coerceSource).filter((s): s is SourceInfo => s !== null) : [];
+
 export function coerceIntegrationStatus(raw: unknown): IntegrationStatus | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
@@ -140,21 +154,29 @@ export function coerceIntegrationStatus(raw: unknown): IntegrationStatus | null 
   for (const item of r.browsers) {
     if (!item || typeof item !== "object") continue;
     const b = item as Record<string, unknown>;
-    if (!BROWSER_IDS.includes(b.id as BrowserId) || browsers.some((x) => x.id === b.id)) continue;
-    const sources = Array.isArray(b.sources) ? b.sources.map(coerceSource).filter((s): s is SourceInfo => s !== null) : [];
+    if (!isBrowserId(b.id) || browsers.some((x) => x.id === b.id)) continue;
+    const id = b.id;
+    const registered = b.registered === true;
+    const own = typeof b.ownRegistration === "boolean" ? b.ownRegistration : registered;
+    const registration = b.registration && typeof b.registration === "object" ? (b.registration as Record<string, unknown>) : null;
     browsers.push({
-      id: b.id as BrowserId,
+      id,
       installed: b.installed === true,
-      registered: b.registered === true,
+      registered,
+      ownRegistration: own,
+      via: registration && isBrowserId(registration.via) ? registration.via : null,
+      unregisterKeys: Array.isArray(b.unregisterKeys) ? [...new Set(b.unregisterKeys.filter(isBrowserId))] : own ? [id] : [],
       manifestOk: b.manifestOk === true,
-      sources,
-      state: STATES.includes(b.state as ConnState) ? (b.state as ConnState) : b.registered === true ? "disconnected" : "not_set_up",
+      sources: coerceSources(b.sources),
+      state: STATES.includes(b.state as ConnState) ? (b.state as ConnState) : registered ? "disconnected" : "not_set_up",
     });
   }
   browsers.sort((a, b) => BROWSER_IDS.indexOf(a.id) - BROWSER_IDS.indexOf(b.id));
   const g = r.guard && typeof r.guard === "object" ? (r.guard as Record<string, unknown>) : null;
   return {
     browsers,
+    // 主进程已经去掉了隐藏来源和四个已知浏览器；这里再防一遍（不然 Opera 会被当成「暂不支持」，#17 #22）
+    otherSources: visibleSources(coerceSources(r.otherSources)).filter((s) => !isBrowserId(s.browser)),
     guard: g
       ? {
           failed: g.failed === true,
@@ -199,21 +221,139 @@ export function extensionOutdated(s: SourceInfo, now: number): boolean {
   return sourceLive(s, now) && s.incognitoAllowed === null;
 }
 
+/** Opera、Vivaldi 等借用别的浏览器注册连上来的浏览器：按品牌归成一行，只读（没有自己的注册可断开） */
+export type OtherBrowser = { id: string; sources: SourceInfo[]; state: ConnState };
+
+/** 在线判断用主进程合并数据库和状态文件给的 live（和四个浏览器行的 state 同一套规则） */
+export function otherBrowsers(status: IntegrationStatus | null): OtherBrowser[] {
+  const groups = new Map<string, SourceInfo[]>();
+  for (const s of status?.otherSources ?? []) {
+    if (!s.browser) continue;
+    groups.set(s.browser, [...(groups.get(s.browser) ?? []), s]);
+  }
+  return [...groups].map(([id, sources]) => ({
+    id,
+    sources,
+    state: sources.some((s) => s.live === true && s.paused !== true)
+      ? "connected"
+      : sources.some((s) => s.live === true)
+        ? "paused"
+        : "disconnected",
+  }));
+}
+
+const isOn = (state: ConnState) => state === "connected" || state === "paused";
+
 /** 设置向导第几步做完了：1 连接本机（注册且清单完好）；2 拿到扩展（见过至少一个来源）；3 连上（有在线 / 暂停的浏览器） */
 export function setupProgress(status: IntegrationStatus | null): { registered: boolean; broken: boolean; seen: boolean; connected: boolean } {
   const list = status?.browsers ?? [];
   const reg = list.filter((b) => b.registered);
+  const others = otherBrowsers(status);
   return {
     registered: reg.length > 0 && reg.every((b) => b.manifestOk),
     broken: reg.some((b) => !b.manifestOk),
-    seen: list.some((b) => visibleSources(b.sources).length > 0),
-    connected: list.some((b) => b.state === "connected" || b.state === "paused"),
+    seen: list.some((b) => visibleSources(b.sources).length > 0) || others.length > 0,
+    connected: list.some((b) => isOn(b.state)) || others.some((o) => isOn(o.state)),
   };
 }
 
-/** 状态组里列哪些浏览器：装了的、注册过的、或者来过数据的 */
+/**
+ * 状态组里列哪些浏览器：装了的、或者来过数据的。只有注册不算：Windows 上一键连接会给四个浏览器都写注册，
+ * 没装的 Brave / Chromium 不该冒出来让人去装扩展（#24）。
+ */
 export function listedBrowsers(status: IntegrationStatus | null): BrowserStatus[] {
-  return (status?.browsers ?? []).filter((b) => b.installed || b.registered || visibleSources(b.sources).length > 0);
+  return (status?.browsers ?? []).filter((b) => b.installed || visibleSources(b.sources).length > 0);
+}
+
+/** 这一行能不能「断开」：浏览器现在读得到本应用的注册，而且主进程说得出要删哪些 */
+export const canDisconnect = (b: BrowserStatus): boolean => b.registered && b.unregisterKeys.length > 0;
+
+/**
+ * 断开 target（连同它会退回去读的注册一起删，#7 #10）会一起断开的其他浏览器：
+ * 它们要删的注册全在这次删除之内。只列界面上显示的浏览器（没装的 Chromium 不提）。
+ */
+export function alsoDisconnected(status: IntegrationStatus | null, target: BrowserId): BrowserId[] {
+  const self = status?.browsers.find((b) => b.id === target);
+  if (!self) return [];
+  const removed = new Set(self.unregisterKeys);
+  return listedBrowsers(status)
+    .filter((b) => b.id !== target && canDisconnect(b) && b.unregisterKeys.every((key) => removed.has(key)))
+    .map((b) => b.id);
+}
+
+/** browser_register / browser_unregister 回的 errors：写注册表失败的浏览器（不抛，跟着状态一起回来，#9） */
+export type ActionError = { browser: string; error: string };
+export function actionErrors(raw: unknown): ActionError[] {
+  if (!raw || typeof raw !== "object") return [];
+  const list = (raw as Record<string, unknown>).errors;
+  if (!Array.isArray(list)) return [];
+  const out: ActionError[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const browser = str((item as Record<string, unknown>).browser);
+    const error = str((item as Record<string, unknown>).error);
+    if (browser && error) out.push({ browser, error: error.replace(/\s+/g, " ") });
+  }
+  return out;
+}
+
+/* ---------------- 安装步骤 ---------------- */
+
+/**
+ * 安装步骤的展开状态（stepsOpen 是用户点出来的，null = 默认）：没连上时默认展开，连上后默认收起；
+ * 「安装步骤」开关在连上时、或用户动过时都在，展开的步骤总能再收起 / 打开（#25）。
+ */
+export function setupStepsView(stepsOpen: boolean | null, connected: boolean): { open: boolean; toggle: boolean } {
+  return { open: stepsOpen ?? !connected, toggle: connected || stepsOpen !== null };
+}
+
+/** 连上 / 掉线时回到默认：连着时收起过、掉线后修复步骤要重新出现（#25） */
+export function stepsOpenAfter(stepsOpen: boolean | null, wasConnected: boolean, connected: boolean): boolean | null {
+  return wasConnected === connected ? stepsOpen : null;
+}
+
+/**
+ * 第 2 步「获取扩展」给哪些浏览器什么说法（#11）：
+ *   stores 有商店详情页的（发行版）；unpacked 加载已解压的扩展（只在主进程给了扩展文件夹时：开发版且文件夹在）；
+ *   unavailable 两样都没有（发行版、扩展还没上架这个浏览器的商店）：只说还装不了，不让人去找不存在的文件夹。
+ */
+export function extensionHelpPlan(
+  targets: readonly BrowserId[],
+  devMode: boolean,
+  extensionDir: string | null,
+  storeUrls: Partial<Record<BrowserId, string>>,
+): { stores: BrowserId[]; unpacked: BrowserId[]; unavailable: BrowserId[] } {
+  const stores = devMode ? [] : targets.filter((id) => !!storeUrls[id]);
+  const rest = targets.filter((id) => !stores.includes(id));
+  return { stores, unpacked: extensionDir ? rest : [], unavailable: extensionDir ? [] : rest };
+}
+
+/* ---------------- 只在显示着时刷新 ---------------- */
+
+/**
+ * 只在显示着时刷新（设置 › AI 的浏览器信息组，#27）：刚变得可见（切回这个分类、窗口回到前台）立即刷新一次，
+ * 之后显示期间每 intervalMs 一次。check() 可以随便多调（定时器、visibilitychange、IntersectionObserver），
+ * 没到时间、也不是刚变可见时什么都不做；返回这次有没有刷新。
+ */
+export function visibilityRefresher(options: { isVisible: () => boolean; refresh: () => void; intervalMs: number; now?: () => number }): {
+  check: () => boolean;
+} {
+  const now = options.now ?? Date.now;
+  let shown = false;
+  let last = -Infinity;
+  return {
+    check() {
+      const visible = options.isVisible();
+      const at = now();
+      const due = visible && (!shown || at - last >= options.intervalMs);
+      shown = visible;
+      if (due) {
+        last = at;
+        options.refresh();
+      }
+      return due;
+    },
+  };
 }
 
 /* ---------------- 按网站排除失效（#22） ---------------- */
@@ -266,17 +406,19 @@ export type Unprotected = { family: string; supported: boolean };
  * 最近在前台出现过、却没有在线扩展会话的浏览器：排除列表对它们不生效（打开排除的网站照样截图）。
  * 暂停（录制停止 / 浏览器被排除）的会话算受保护：那时本来就不截图。
  * 认不出品牌的 Chromium 系扩展（browser = chromium）能配任何 Chromium 系进程，和 compatibleBrowser 一致。
+ * Opera、Vivaldi 等在 otherSources 里：它们连着时引擎守卫同样按品牌保护（compatibleBrowser("opera", "opera")），不能报成没保护（#17 #22）。
  */
 export function unprotectedBrowsers(status: IntegrationStatus | null, apps: readonly AppUse[], now: number): Unprotected[] {
   const live = new Set<string>();
   for (const b of status?.browsers ?? []) {
-    const rowLive = b.state === "connected" || b.state === "paused";
+    const rowLive = isOn(b.state);
     for (const s of b.sources) {
       if (!s.browser) continue;
       if (rowLive && (sourceLive(s, now) || s.paused === true)) live.add(s.browser);
     }
     if (rowLive && b.sources.length === 0) live.add(b.id);
   }
+  for (const o of otherBrowsers(status)) if (isOn(o.state)) live.add(o.id);
   const used = new Map<string, number>();
   for (const a of apps) {
     const family = browserFamily(a.appId);
