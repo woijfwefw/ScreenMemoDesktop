@@ -10,7 +10,7 @@
   "popupPausedDisabled": { "message": "已在 ScreenMemo › 设置 › 浏览器 里关闭「接收浏览器扩展的网页记录」，不会记录任何内容" },
   "popupPausedNotRecording": { "message": "ScreenMemo 现在没有在录制，浏览记录也一起暂停；开始录制后自动恢复。" },
   "popupPausedAppExcluded": { "message": "这个浏览器在 ScreenMemo › 设置 › 记录范围 里被排除，不会记录任何内容" },
-  "popupHostMissing": { "message": "ScreenMemo 还没有连接这个浏览器。请在 ScreenMemo 桌面应用里打开 设置 › 浏览器，在「连接」里点这个浏览器的「连接」，然后点这里的「重新连接」。" },
+  "popupHostMissing": { "message": "ScreenMemo 还没有连接这个浏览器。请在 ScreenMemo 桌面应用里打开 设置 › 浏览器，在「连接」里点这个浏览器的「立即连接」，然后点这里的「重新连接」。" },
   "popupHostForbidden": { "message": "ScreenMemo 不认识这份扩展。请在 ScreenMemo 桌面应用里打开 设置 › 浏览器，在「连接」里点这个浏览器的「修复」，然后点这里的「重新连接」。" },
   "popupHostFailed": { "message": "ScreenMemo 的浏览器助手启动失败，见 ScreenMemo › 设置 › 浏览器。" },
   "popupHostRuntimeOld": { "message": "ScreenMemo 的浏览器助手需要更新的运行环境。请更新 ScreenMemo，再看 ScreenMemo › 设置 › 浏览器。" },

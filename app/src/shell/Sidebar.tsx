@@ -169,7 +169,7 @@ export default function Sidebar({
   const recMeta = `${t("今日")} ${(stats?.todayCount ?? 0).toLocaleString("en-US")} ${t("帧")}${
     stats?.lastCapturedAt ? ` · ${t("最近")} ${fmtLast(stats.lastCapturedAt)}` : ""
   }`;
-  const recTitle = `${recLabel} · ${recMeta}\n${recording ? t("点击停止录制") : t("点击开始录制")}`;
+  const recTitle = `${recLabel} · ${recMeta}\n${recording ? t("点击停止录制（屏幕截图和浏览器记录都会暂停）") : t("点击开始录制")}`;
 
   const batchLabel = batch
     ? `${batch.cancelling ? "停止中" : batch.kind === "rebuild" ? "重建中" : "补全中"}${

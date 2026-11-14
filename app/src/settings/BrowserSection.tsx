@@ -711,7 +711,7 @@ function BrowserRow({
           </Button>
         ) : !b.registered && b.installed ? (
           <Button size="sm" onClick={onConnect} disabled={disabled}>
-            {t("连接")}
+            {t("立即连接")}
           </Button>
         ) : null}
         {b.registered && (
@@ -1139,7 +1139,7 @@ const SitesGroup = memo(function SitesGroup({
         setUndo(null);
         setOffer({ domain: res.domain, display: res.display });
       } catch (e) {
-        setInputError(isMissingCommand(e) ? t("需要更新 ScreenMemo 才能添加网站") : errorText(e));
+        setInputError(isMissingCommand(e) ? t("需要更新 ScreenMemo 才能添加网站") : t(errorText(e)));
       } finally {
         setAdding(false);
       }
