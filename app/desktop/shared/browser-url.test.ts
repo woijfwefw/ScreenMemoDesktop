@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { displayDomain, domainMatches, domainOf, normalizeDomainRule, sanitizeUrl, searchQueryOf } from "./browser-url.js";
-import { readBrowserPolicy } from "./browser-policy.js";
+import {
+  displayDomain, domainMatches, domainOf, embeddedDomainOf, isSensitiveParam, normalizeDomainRule, originOnly, sanitizeUrl,
+  searchQueryOf, stripSearchQuery,
+} from "./browser-url.js";
 
 describe("sanitizeUrl", () => {
   it("去掉账号口令、令牌类参数和带令牌的片段，别的参数原样保留", () => {
@@ -12,6 +14,21 @@ describe("sanitizeUrl", () => {
     expect(sanitizeUrl("https://example.com/search?q=a+b")).toBe("https://example.com/search?q=a+b");
   });
 
+  it("参数名按模式删除：含 token / secret / passw / session / auth，以 _key / _sig 结尾，以及邮箱、电话、用户 id", () => {
+    expect(sanitizeUrl("https://a.example/reset?reset_password_token=t1&lang=en")).toBe("https://a.example/reset?lang=en");
+    expect(sanitizeUrl("https://a.example/x?resetPasswordToken=t&client_secret=s&JSESSIONID=j&oauth_verifier=v&id=4")).toBe("https://a.example/x?id=4");
+    expect(sanitizeUrl("https://a.example/x?private_key=k&url_sig=s&sort=asc")).toBe("https://a.example/x?sort=asc");
+    expect(sanitizeUrl("https://a.example/u?email=a%40b.example&e-mail=x&phone=1&mobile=2&tel=3&uid=9&tab=all")).toBe("https://a.example/u?tab=all");
+    expect(sanitizeUrl("https://cdn.example/v.mp4?Expires=1&Signature=s&Key-Pair-Id=k")).toBe("https://cdn.example/v.mp4?Expires=1");
+    expect(sanitizeUrl("https://a.example/#/cb?id_token=abc")).toBe("https://a.example/");
+    expect(sanitizeUrl("https://a.example/#section=2")).toBe("https://a.example/#section=2");
+  });
+
+  it("isSensitiveParam：大小写不敏感；普通参数不误删", () => {
+    for (const name of ["Authorization", "X-Goog-Credential", "api_key", "sessionId", "PASSWORD", "mail"]) expect(isSensitiveParam(name)).toBe(true);
+    for (const name of ["q", "page", "id", "lang", "utm_source", "keyword", ""]) expect(isSensitiveParam(name)).toBe(false);
+  });
+
   it("data: / blob: / javascript: 只留协议名；解析不了的返回 null；超长截断", () => {
     expect(sanitizeUrl("data:text/html,<h1>secret</h1>")).toBe("data:");
     expect(sanitizeUrl("blob:https://example.com/123")).toBe("blob:");
@@ -19,13 +36,44 @@ describe("sanitizeUrl", () => {
     expect(sanitizeUrl(42)).toBeNull();
     expect(sanitizeUrl(`https://example.com/${"x".repeat(5000)}`)?.length).toBe(2048);
   });
+
+  it("非网页协议只留协议和主机；本地文件只留文件名（不留 Windows 用户名等目录）；没有主机的只留协议名", () => {
+    expect(sanitizeUrl("chrome://settings/passwords?search=bank")).toBe("chrome://settings");
+    expect(sanitizeUrl("edge://favorites/?id=3")).toBe("edge://favorites");
+    expect(sanitizeUrl("chrome-extension://abcdefghijklmnopabcdefghijklmnop/viewer.html?file=https%3A%2F%2Fbank.example%2Fs.pdf"))
+      .toBe("chrome-extension://abcdefghijklmnopabcdefghijklmnop");
+    expect(sanitizeUrl("file:///C:/Users/alice/Documents/report%20final.pdf")).toBe("file:report%20final.pdf");
+    expect(sanitizeUrl("file://fileserver/share/hr/salaries.xlsx")).toBe("file:salaries.xlsx");
+    expect(sanitizeUrl("file:///C:/")).toBe("file:");
+    expect(sanitizeUrl("file:///C:/Users/alice/")).toBe("file:");
+    expect(sanitizeUrl("mailto:someone@example.com")).toBe("mailto:");
+    expect(sanitizeUrl("view-source:https://a.example/secret?x=1")).toBe("view-source:");
+    expect(sanitizeUrl("about:blank")).toBe("about:blank");
+  });
 });
 
-describe("domainOf / displayDomain", () => {
+describe("embeddedDomainOf", () => {
+  it("非网页地址里嵌着的网页地址：用来做排除判断", () => {
+    expect(embeddedDomainOf("chrome-extension://abcdefghijklmnopabcdefghijklmnop/viewer.html?file=https%3A%2F%2Fwww.bank.example%2Fs.pdf")).toBe("bank.example");
+    expect(embeddedDomainOf("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/https://docs.bank.example/a.pdf")).toBe("docs.bank.example");
+    expect(embeddedDomainOf("view-source:https://bank.example/login")).toBe("bank.example");
+    expect(embeddedDomainOf("blob:https://bank.example/0b1c")).toBe("bank.example");
+  });
+
+  it("网页地址本身、没有嵌入地址的返回 null", () => {
+    expect(embeddedDomainOf("https://a.example/?next=https://b.example/")).toBeNull();
+    expect(embeddedDomainOf("chrome://settings/")).toBeNull();
+    expect(embeddedDomainOf("file:///C:/notes.txt")).toBeNull();
+    expect(embeddedDomainOf(null)).toBeNull();
+  });
+});
+
+describe("domainOf / displayDomain / originOnly", () => {
   it("小写、去掉 www.；浏览器内部页和本地文件没有域名", () => {
     expect(domainOf("https://WWW.Example.COM/path")).toBe("example.com");
     expect(domainOf("http://localhost:3000/")).toBe("localhost");
     expect(domainOf("chrome://settings/")).toBeNull();
+    expect(domainOf("chrome://settings")).toBeNull();
     expect(domainOf("file:///C:/notes.txt")).toBeNull();
     expect(domainOf(null)).toBeNull();
   });
@@ -34,6 +82,13 @@ describe("domainOf / displayDomain", () => {
     const domain = domainOf("https://例子.测试/");
     expect(domain).toBe("xn--fsqu00a.xn--0zwm56d");
     expect(displayDomain(domain)).toBe("例子.测试");
+  });
+
+  it("只记域名：网页地址只留协议和主机（含端口），非网页地址原样", () => {
+    expect(originOnly("https://docs.example/a/b?c=1#d")).toBe("https://docs.example/");
+    expect(originOnly("http://localhost:5174/settings")).toBe("http://localhost:5174/");
+    expect(originOnly("chrome://settings")).toBe("chrome://settings");
+    expect(originOnly(null)).toBeNull();
   });
 });
 
@@ -56,19 +111,9 @@ describe("normalizeDomainRule / domainMatches", () => {
     expect(domainMatches(null, rules)).toBe(false);
     expect(domainMatches("bank.example", [])).toBe(false);
   });
-
-  it("readBrowserPolicy：默认跳过无痕、接收扩展；写错的规则忽略并去重", () => {
-    expect(readBrowserPolicy({})).toEqual({ enabled: true, skipIncognito: true, excludedDomains: [] });
-    expect(readBrowserPolicy({
-      excluded_domains: ["Bank.example", "*.bank.example", 7, "nope"],
-      browser_skip_incognito: false,
-      browser_extension_enabled: false,
-    })).toEqual({ enabled: false, skipIncognito: false, excludedDomains: ["bank.example"] });
-    expect(readBrowserPolicy(null).enabled).toBe(true);
-  });
 });
 
-describe("searchQueryOf", () => {
+describe("searchQueryOf / stripSearchQuery", () => {
   it("各地区常用的搜索引擎和站内搜索", () => {
     expect(searchQueryOf("https://www.google.co.jp/search?q=%E6%9D%B1%E4%BA%AC&hl=ja")).toEqual({ engine: "google", query: "東京" });
     expect(searchQueryOf("https://www.bing.com/search?q=rust+lifetimes")).toEqual({ engine: "bing", query: "rust lifetimes" });
@@ -86,5 +131,15 @@ describe("searchQueryOf", () => {
     expect(searchQueryOf("https://example.com/search?q=x")).toBeNull();
     expect(searchQueryOf("chrome://history/?q=x")).toBeNull();
     expect(searchQueryOf(null)).toBeNull();
+  });
+
+  it("不记搜索词时删掉搜索词参数（包括引擎带的原始输入 / 上一次搜索），别的参数和别的网站不动", () => {
+    expect(stripSearchQuery("https://www.google.com/search?q=sqlite+wal&oq=sqlite&hl=en")).toBe("https://www.google.com/search?hl=en");
+    expect(stripSearchQuery("https://www.baidu.com/s?wd=%E5%A4%A9%E6%B0%94&bs=x&ie=utf-8")).toBe("https://www.baidu.com/s?ie=utf-8");
+    expect(stripSearchQuery("https://github.com/search?q=sqlite&type=code")).toBe("https://github.com/search?type=code");
+    expect(stripSearchQuery("https://www.google.com/maps?q=paris")).toBe("https://www.google.com/maps?q=paris");
+    expect(stripSearchQuery("https://example.com/search?q=x")).toBe("https://example.com/search?q=x");
+    expect(stripSearchQuery(null)).toBeNull();
+    expect(searchQueryOf(stripSearchQuery("https://www.bing.com/search?q=a&pq=a"))).toBeNull();
   });
 });

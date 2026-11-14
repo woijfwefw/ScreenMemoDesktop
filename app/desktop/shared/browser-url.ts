@@ -1,25 +1,68 @@
 /**
- * 浏览器扩展送来的网址在落库前统一过一遍：去掉账号口令、会话 / 令牌类参数、带令牌的片段，
- * 算出用于显示和按域名排除的域名，从搜索引擎的结果页网址里取出搜索词。
+ * 浏览器扩展送来的网址在落库前统一过一遍：去掉账号口令、会话 / 令牌 / 个人标识类参数、带这些参数的片段，
+ * 非网页协议只留协议和主机（本地文件只留文件名），算出用于显示和按域名排除的域名，从搜索结果页网址里取出搜索词。
  * 宿主（desktop/browser/host.ts）、采集引擎（按域名跳过截图）和数据层（抽屉显示）共用。
  */
 import { domainToASCII, domainToUnicode } from "node:url";
 
 const MAX_URL = 2048;
 
-/** 参数名命中就整个去掉：OAuth 回调、会话 id、签名链接、一次性票据 */
-const SENSITIVE_PARAM = new RegExp(
-  "^(access_token|id_token|refresh_token|token|auth|authorization|code|state|session|sessionid|session_id|sid|jsessionid|phpsessid"
-    + "|key|api_key|apikey|password|passwd|pwd|secret|client_secret|signature|sig|otp|ticket|nonce"
-    + "|x-amz-[a-z-]+|x-goog-[a-z-]+)$",
-  "i",
-);
-const SENSITIVE_FRAGMENT = /(^|[&#])(access_token|id_token|refresh_token|token|code)=/i;
+/** 参数名完全等于这些就去掉：OAuth 回调、会话 id、签名链接、一次性票据、个人标识 */
+const SENSITIVE_EXACT = new Set([
+  "code", "state", "sid", "phpsessid", "key", "apikey", "pwd", "signature", "sig", "otp", "ticket", "nonce", "jwt",
+  "csrf", "xsrf", "key-pair-id",
+  "email", "e-mail", "mail", "phone", "mobile", "tel", "uid", "userid", "user_id", "username",
+]);
+/** 名字里含这些（不分大小写）：access_token、resetPasswordToken、client_secret、JSESSIONID、oauth_verifier、Authorization… */
+const SENSITIVE_PART = /token|secret|passw|session|auth/;
+/** 以这些结尾：api_key、private_key、x_sig… */
+const SENSITIVE_SUFFIX = /(_key|_sig)$/;
+/** 云存储的签名参数整族：X-Amz-Signature、X-Goog-Credential… */
+const SENSITIVE_PREFIX = /^(x-amz-|x-goog-)/;
+
+/** 这个查询参数名是不是令牌、口令、会话或个人标识（落库前要删掉） */
+export function isSensitiveParam(name: string): boolean {
+  const n = name.trim().toLowerCase();
+  if (!n) return false;
+  return SENSITIVE_EXACT.has(n) || SENSITIVE_PART.test(n) || SENSITIVE_SUFFIX.test(n) || SENSITIVE_PREFIX.test(n);
+}
+
 const WEB_PROTOCOLS = new Set(["http:", "https:", "ftp:"]);
 /** 这些协议的网址本身就是内容（整页 HTML、二进制），只留协议名 */
 const OPAQUE_PROTOCOLS = new Set(["data:", "blob:", "javascript:"]);
 
-/** 落库前的网址：无法解析返回 null；data:/blob:/javascript: 只留协议名。 */
+function decodeOnce(value: string): string {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, " "));
+  } catch {
+    return value;
+  }
+}
+
+/** 片段里像查询串一样带了敏感参数（#access_token=…、#/cb?code=…）：整个片段都不要 */
+function sensitiveFragment(hash: string): boolean {
+  for (const match of hash.matchAll(/(?:^|[#&?;/])([^=&?#;/]+)=/g)) {
+    if (isSensitiveParam(decodeOnce(match[1]))) return true;
+  }
+  return false;
+}
+
+/** 非网页协议：只留协议加主机（chrome://settings、chrome-extension://<id>）；本地文件只留文件名；没有主机的只留协议名（about: 留页面名） */
+function reduceNonWeb(url: URL): string {
+  if (url.protocol === "file:") {
+    // 目录（以 / 结尾）的名字可能就是用户名（file:///C:/Users/alice/），只留协议
+    const name = url.pathname.endsWith("/") ? "" : url.pathname.split("/").filter(Boolean).pop() ?? "";
+    return `file:${name}`;
+  }
+  if (url.host) return `${url.protocol}//${url.host}`;
+  if (url.protocol === "about:" && /^[a-z0-9-]{1,40}$/i.test(url.pathname)) return `about:${url.pathname}`;
+  return url.protocol;
+}
+
+/**
+ * 落库前的网址：无法解析返回 null；data:/blob:/javascript: 只留协议名；其他非网页协议见 reduceNonWeb。
+ * 网页地址去掉 user:password@、敏感参数（isSensitiveParam）和带敏感参数的片段，超长截断。
+ */
 export function sanitizeUrl(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   let url: URL;
@@ -29,14 +72,26 @@ export function sanitizeUrl(raw: unknown): string | null {
     return null;
   }
   if (OPAQUE_PROTOCOLS.has(url.protocol)) return url.protocol;
+  if (!WEB_PROTOCOLS.has(url.protocol)) return reduceNonWeb(url).slice(0, MAX_URL);
   url.username = "";
   url.password = "";
   for (const name of [...new Set(url.searchParams.keys())]) {
-    if (SENSITIVE_PARAM.test(name)) url.searchParams.delete(name);
+    if (isSensitiveParam(name)) url.searchParams.delete(name);
   }
-  if (url.hash && SENSITIVE_FRAGMENT.test(url.hash)) url.hash = "";
+  if (url.hash && sensitiveFragment(url.hash)) url.hash = "";
   const text = url.href;
   return text.length > MAX_URL ? text.slice(0, MAX_URL) : text;
+}
+
+/** 只记域名（browser_url_detail = 'domain'）：网页地址只留「协议://主机/」，非网页地址 sanitizeUrl 已经缩短过，原样返回 */
+export function originOnly(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return WEB_PROTOCOLS.has(parsed.protocol) && parsed.host ? `${parsed.protocol}//${parsed.host}/` : url;
+  } catch {
+    return url;
+  }
 }
 
 /** 网页的域名（小写 ASCII，去掉 www.）；浏览器内部页、本地文件等返回 null。 */
@@ -51,6 +106,30 @@ export function domainOf(url: string | null | undefined): string | null {
   if (!WEB_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) return null;
   const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
   return host.startsWith("www.") ? host.slice(4) : host;
+}
+
+/**
+ * 非网页地址里嵌着的网页地址的域名，只用来做排除判断：
+ * chrome-extension://<PDF 查看器>/viewer.html?file=https%3A%2F%2Fbank.example%2Fa.pdf、view-source:https://…、blob:https://…。
+ * 网页地址本身、没有嵌入地址的返回 null。要传原始网址（清洗后路径已经没了）。
+ */
+export function embeddedDomainOf(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (WEB_PROTOCOLS.has(url.protocol)) return null;
+  let text = `${url.pathname}${url.search}${url.hash}`;
+  for (let round = 0; round < 3; round += 1) {
+    const decoded = decodeOnce(text);
+    if (decoded === text) break;
+    text = decoded;
+  }
+  const match = /(?:https?|ftp):\/\/[^\s"'<>\\^`{|}]+/i.exec(text);
+  return match ? domainOf(match[0]) : null;
 }
 
 /** 显示用：xn-- 形式的域名转回 Unicode（例如 中文.com） */
@@ -87,41 +166,44 @@ export function domainMatches(domain: string | null | undefined, rules: readonly
   return rules.some((rule) => host === rule || host.endsWith(`.${rule}`));
 }
 
-type SearchRule = { engine: string; host: RegExp; path: RegExp; params: readonly string[] };
+/**
+ * params：从前往后取第一个有值的作为搜索词；strip：「记录搜索词」关闭时要从网址里删掉的参数
+ * （除了搜索词本身，还有引擎自己带的「原始输入」「上一次搜索」这类同样是搜索词的参数）。
+ */
+type SearchRule = { engine: string; host: RegExp; path: RegExp; params: readonly string[]; strip?: readonly string[] };
 
 /**
  * 常见搜索引擎与站内搜索的结果页。面向全球用户：不只 Google / Bing，
  * 也有 Baidu、Yandex、Naver、Yahoo! JAPAN、Seznam、Qwant 等各地区常用的引擎。
  */
 const SEARCH_RULES: readonly SearchRule[] = [
-  { engine: "google", host: /(^|\.)google\.[a-z.]+$/, path: /^\/search$/, params: ["q"] },
-  { engine: "bing", host: /(^|\.)bing\.com$/, path: /^\/search$/, params: ["q"] },
+  { engine: "google", host: /(^|\.)google\.[a-z.]+$/, path: /^\/search$/, params: ["q"], strip: ["q", "oq", "as_q", "as_epq", "as_oq"] },
+  { engine: "bing", host: /(^|\.)bing\.com$/, path: /^\/search$/, params: ["q"], strip: ["q", "pq"] },
   { engine: "duckduckgo", host: /(^|\.)duckduckgo\.com$/, path: /^\/(html\/?)?$/, params: ["q"] },
-  { engine: "baidu", host: /(^|\.)baidu\.com$/, path: /^\/s$/, params: ["wd", "word"] },
+  { engine: "baidu", host: /(^|\.)baidu\.com$/, path: /^\/s$/, params: ["wd", "word"], strip: ["wd", "word", "oq", "bs"] },
   { engine: "yandex", host: /(^|\.)(yandex\.[a-z.]+|ya\.ru)$/, path: /^\/search\/?$/, params: ["text"] },
   { engine: "yahoo", host: /^search\.yahoo\.(com|co\.jp)$/, path: /^\/search/, params: ["p"] },
-  { engine: "naver", host: /^(m\.)?search\.naver\.com$/, path: /^\/search\.naver$/, params: ["query"] },
+  { engine: "naver", host: /^(m\.)?search\.naver\.com$/, path: /^\/search\.naver$/, params: ["query"], strip: ["query", "oquery"] },
   { engine: "ecosia", host: /(^|\.)ecosia\.org$/, path: /^\/search$/, params: ["q"] },
   { engine: "brave", host: /^search\.brave\.com$/, path: /^\/search$/, params: ["q"] },
   { engine: "startpage", host: /(^|\.)startpage\.com$/, path: /^\/(sp|do)\/search$/, params: ["query", "q"] },
   { engine: "qwant", host: /(^|\.)qwant\.com$/, path: /^\/$/, params: ["q"] },
-  { engine: "seznam", host: /^search\.seznam\.cz$/, path: /^\/$/, params: ["q"] },
-  { engine: "sogou", host: /(^|\.)sogou\.com$/, path: /^\/(web|sogou)$/, params: ["query"] },
-  { engine: "so360", host: /^(www\.)?so\.com$/, path: /^\/s$/, params: ["q"] },
+  { engine: "seznam", host: /^search\.seznam\.cz$/, path: /^\/$/, params: ["q"], strip: ["q", "oq"] },
+  { engine: "sogou", host: /(^|\.)sogou\.com$/, path: /^\/(web|sogou)$/, params: ["query"], strip: ["query", "oq"] },
+  { engine: "so360", host: /^(www\.)?so\.com$/, path: /^\/s$/, params: ["q"], strip: ["q", "pq"] },
   { engine: "kagi", host: /(^|\.)kagi\.com$/, path: /^\/search$/, params: ["q"] },
-  { engine: "youtube", host: /(^|\.)youtube\.com$/, path: /^\/results$/, params: ["search_query"] },
+  { engine: "youtube", host: /(^|\.)youtube\.com$/, path: /^\/results$/, params: ["search_query"], strip: ["search_query", "oq"] },
   { engine: "bilibili", host: /^search\.bilibili\.com$/, path: /^\/(all|video)?$/, params: ["keyword"] },
   { engine: "github", host: /^github\.com$/, path: /^\/search$/, params: ["q"] },
   { engine: "wikipedia", host: /(^|\.)wikipedia\.org$/, path: /^\/w\/index\.php$/, params: ["search"] },
-  { engine: "amazon", host: /(^|\.)amazon\.[a-z.]+$/, path: /^\/s\/?$/, params: ["k"] },
+  { engine: "amazon", host: /(^|\.)amazon\.[a-z.]+$/, path: /^\/s\/?$/, params: ["k"], strip: ["k", "field-keywords"] },
   { engine: "reddit", host: /(^|\.)reddit\.com$/, path: /^\/search\/?$/, params: ["q"] },
   { engine: "x", host: /^(x|twitter)\.com$/, path: /^\/search$/, params: ["q"] },
   { engine: "stackoverflow", host: /^stackoverflow\.com$/, path: /^\/search$/, params: ["q"] },
   { engine: "zhihu", host: /(^|\.)zhihu\.com$/, path: /^\/search$/, params: ["q"] },
 ];
 
-/** 结果页网址里的搜索词；不是已知的搜索页返回 null。 */
-export function searchQueryOf(url: string | null | undefined): { engine: string; query: string } | null {
+function searchPage(url: string | null | undefined): { parsed: URL; rule: SearchRule } | null {
   if (!url) return null;
   let parsed: URL;
   try {
@@ -131,12 +213,31 @@ export function searchQueryOf(url: string | null | undefined): { engine: string;
   }
   if (!WEB_PROTOCOLS.has(parsed.protocol)) return null;
   const host = parsed.hostname.toLowerCase();
-  for (const rule of SEARCH_RULES) {
-    if (!rule.host.test(host) || !rule.path.test(parsed.pathname)) continue;
-    for (const name of rule.params) {
-      const value = parsed.searchParams.get(name)?.replace(/\s+/g, " ").trim();
-      if (value) return { engine: rule.engine, query: value.slice(0, 500) };
-    }
+  const rule = SEARCH_RULES.find((r) => r.host.test(host) && r.path.test(parsed.pathname));
+  return rule ? { parsed, rule } : null;
+}
+
+/** 结果页网址里的搜索词；不是已知的搜索页返回 null。 */
+export function searchQueryOf(url: string | null | undefined): { engine: string; query: string } | null {
+  const hit = searchPage(url);
+  if (!hit) return null;
+  for (const name of hit.rule.params) {
+    const value = hit.parsed.searchParams.get(name)?.replace(/\s+/g, " ").trim();
+    if (value) return { engine: hit.rule.engine, query: value.slice(0, 500) };
   }
   return null;
+}
+
+/** 「记录搜索词」关闭时：从已知搜索结果页的网址里删掉搜索词参数；别的网址原样返回。 */
+export function stripSearchQuery(url: string | null): string | null {
+  const hit = searchPage(url);
+  if (!hit) return url;
+  let changed = false;
+  for (const name of hit.rule.strip ?? hit.rule.params) {
+    if (hit.parsed.searchParams.has(name)) {
+      hit.parsed.searchParams.delete(name);
+      changed = true;
+    }
+  }
+  return changed ? hit.parsed.href : url;
 }
