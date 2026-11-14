@@ -1,0 +1,842 @@
+/* =====================================================================
+   时间线页 · 帧卡片 · 帧详情对话框（E · 融合版）
+   参照 docs/redesign/e-hybrid.html 的 .body / .content / .hour / .frame / .dialog 段，
+   把 shadcn 裸名换成本应用的 token：
+     --background → --bg-window      --card / --popover → --bg-surface
+     --muted / --secondary / --thumb-bg → --bg-raised      --accent(底色) → --bg-accent
+     --foreground → --text-primary   --muted-foreground → --text-muted
+     --brand → --accent-fill         --brand-soft → --accent-soft     --overlay → --scrim
+   配色：页面体（活动条 + 网格）在档案画布 --bg-canvas 上，卡片 / 对话框是奶油纸 --bg-surface。
+   前缀：.tp-* 页面骨架 / .fc-* 帧卡片 / .vw-* 查看器。活动条与右栏在 timeline.css。
+   ===================================================================== */
+
+/* ---------------- 页面骨架：中间列 | 右栏 ---------------- */
+.tp-body {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--aside-w, 336px);
+  background: var(--bg-canvas);
+}
+.tp-body.aside-off { grid-template-columns: minmax(0, 1fr) 0px; }
+/* 首帧之后才开过渡：启动时按偏好收起右栏不会看到滑动 */
+.tp-body.ready { transition: grid-template-columns .2s ease; }
+@media (prefers-reduced-motion: reduce) { .tp-body.ready { transition: none; } }
+.tp-center { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.tp-aside-wrap { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+
+/* 搜索态：活动条换成同高的结果条（含 1px 底边线，和活动条一样高，右栏第一张卡的分隔线仍对齐） */
+.tp-searchbar {
+  flex: none;
+  height: var(--scrub-h, 60px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--border);
+  background: var(--scrub-bg, var(--bg-canvas));
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
+}
+.tp-searchbar > svg { width: 16px; height: 16px; flex: none; }
+.tp-searchbar-q { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); }
+.tp-searchbar b { color: var(--text-primary); font-weight: var(--fw-medium); }
+.tp-searchbar .dot { opacity: .6; }
+.tp-link {
+  flex: none;
+  height: 28px;
+  margin-left: 4px;
+  padding: 0 8px;
+  border-radius: var(--r-2);
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  transition: background-color .12s;
+}
+.tp-link:hover { background: var(--bg-accent); }
+
+/* position: relative —— 小时段的 offsetTop 以滚动容器为基准（跳转 / 滚动联动都靠它） */
+.tp-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  /* 不透明底：透明的合成滚动层里 Chromium 会把 ClearType 降成灰度抗锯齿 */
+  background: var(--bg-canvas);
+  /* 滚动条槽常驻：网格右边缘不随「内容够不够长」跳动，活动条（timeline.css .sc-in）按它对齐 */
+  scrollbar-gutter: stable;
+}
+.tp-inner { padding: 16px 24px 48px; }
+
+/* ---------------- 工具行：分段 tabs + 筛选 chips · 当日概况条 · 摘要 ----------------
+   概况条（.tp-stats）吃掉中间的全部剩余宽度（flex-basis 0），tabs / chips / 摘要都按自然宽度排，
+   概况条再窄也不挤它们；搜索 / 空的一天没有概况条，摘要靠 margin-left: auto 留在右端。 */
+.tp-bar { display: flex; align-items: center; gap: 16px; min-height: 32px; }
+.tp-bar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.tp-tabs {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 3px;
+  gap: 2px;
+  border-radius: var(--r-3);
+  background: var(--bg-raised);
+}
+.tp-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-muted-raised);   /* 压在 --bg-raised 槽上，见 theme.css */
+  white-space: nowrap;
+}
+.tp-tab:hover { color: var(--text-primary); }
+.tp-tab.active { background: var(--bg-segment-active); color: var(--text-primary); border-color: var(--border-segment-active); }
+.tp-tab .n { font-size: var(--text-xs); font-weight: var(--fw-regular); color: var(--text-muted-raised); font-variant-numeric: tabular-nums; }
+.tp-summary {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.tp-chips { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.tp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 240px;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-2);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.tp-chip .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tp-chip .lead { width: 14px; height: 14px; flex: none; color: var(--text-muted); }
+.tp-chip button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: var(--r-1);
+  color: var(--text-muted);
+}
+.tp-chip button:hover { background: var(--bg-accent); color: var(--text-primary); }
+.tp-chip button svg { width: 14px; height: 14px; }
+
+/* 当日概况条：「│ 记录时长 00:00–13:15 · 13 小时 16 分 │ 本机存储 1.31 GB · 今日 +74.9 MB」
+   和 tabs 同高（32）、同在画布上，不另起卡片：小号弱化标签 + 13px 等宽数字的主值 + 弱化的补充，
+   项与项之间一根 14px 细竖线（::before，跟着本项一起折行 / 隐藏，不会落单）。
+   第一项的竖线也画：负的左外边距把它拉回到 tabs 与第一项的正中（两侧各 12）。
+   兜底：flex-wrap + 定高 + overflow: hidden —— 放不下的整项折到第二行被裁掉，永远不会半截或撑出第二行。
+   逐级让位交给下面的容器查询（按概况条自己分到的宽度，已扣掉 tabs / chips / 摘要）。
+   应用数不在这里：在标题栏的应用筛选按钮上（shell.css .sh-select-btn）。 */
+.tp-stats {
+  container: tp-stats / inline-size;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 32px;
+  margin-left: -16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
+}
+/* 内容之间留 25 = 12 + 竖线 1 + 12 */
+.tp-stat {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin-left: 25px;
+}
+.tp-stat::before {
+  content: "";
+  position: absolute;
+  left: -13px;
+  top: 50%;
+  width: 1px;
+  height: 14px;
+  margin-top: -7px;
+  background: var(--border);
+}
+.tp-stat-v {
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.tp-stat-s { font-variant-numeric: tabular-nums; }
+.tp-stat-dash { margin: 0 1px; font-weight: var(--fw-regular); color: var(--text-muted); }
+
+/* 逐级让位（宽度 = 概况条自己分到的宽度，含每项前的 25px）。中文界面实测：时长项 211–218、存储项 205–215，
+   补充说明各约 80 / 103（「· 13 小时 16 分」「· 今日 +162.2 MB」），时长标签 54；阈值各留约 10px 余量，
+   英文（存储项 234、补充 126）也落在同一组阈值里。
+   顺序：存储的补充 → 时长的补充 → 整项存储 → 时长的标签 → 整条不显示 */
+@container tp-stats (max-width: 500px) {
+  .tp-stat-disk .tp-stat-s { display: none; }
+}
+@container tp-stats (max-width: 384px) {
+  .tp-stat-span .tp-stat-s { display: none; }
+}
+@container tp-stats (max-width: 300px) {
+  .tp-stat-disk { display: none; }
+}
+@container tp-stats (max-width: 166px) {
+  .tp-stat-span .tp-stat-l { display: none; }
+}
+@container tp-stats (max-width: 112px) {
+  .tp-stat-span { display: none; }
+}
+
+/* ---------------- 小时段：吸顶标题 + 网格 ---------------- */
+.tp-hour { margin-top: 8px; }
+.tp-hour-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  height: 52px;
+  margin: 0 -24px;
+  padding: 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  background: var(--bg-canvas);
+  /* 分数缩放（125% / 150%）下吸顶位置按设备像素取整，滚动到小数位置时上沿会漏出一像素滚过去的缩略图：
+     向上 2px 画布色盖住。吸顶时这 2px 在滚动区外被裁掉，静止时落在 .tp-hour 的 8px 上外边距里 */
+  box-shadow: 0 -2px 0 var(--bg-canvas);
+  user-select: none;
+}
+.tp-hour-head::after { content: ""; position: absolute; left: 24px; right: 24px; bottom: 0; height: 1px; background: var(--border); }
+.tp-hour-title { flex: none; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.tp-hour-range {
+  font-size: var(--text-base);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.tp-hour-range .to { color: var(--text-muted); font-weight: var(--fw-regular); }
+.tp-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-1);
+  background: var(--bg-accent);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.tp-icon-stack { display: inline-flex; align-items: center; }
+.tp-icon-stack > .fc-appicon { box-shadow: 0 0 0 2px var(--bg-canvas); }
+/* 图标自带透明留白：垫一层底色，叠在下面的那个图标不会从留白里透出来 */
+.tp-icon-stack > .fc-appicon.has-img { background: var(--bg-canvas); }
+.tp-icon-stack > .fc-appicon + .fc-appicon { margin-left: -4px; }
+.tp-more-apps { font-size: var(--text-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+/* 右侧：这一小时重叠最多的那条 AI 动态 */
+.tp-hour-event { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--text-sm); color: var(--text-muted); }
+.tp-hour-event > svg { width: 16px; height: 16px; flex: none; }
+.tp-hour-event .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); font-weight: var(--fw-medium); }
+.tp-hour-event .sep { flex: none; width: 1px; height: 12px; background: var(--border); }
+.tp-hour-event time { flex: none; font-size: var(--text-xs); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+.tp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; padding: 16px 0; }
+
+/* ---------------- 空状态 / 到底 / 增量加载哨兵 ---------------- */
+.tp-empty {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 64px 16px;
+  text-align: center;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+.tp-empty > svg { width: 24px; height: 24px; }
+.tp-empty b { font-size: var(--text-base); font-weight: var(--fw-medium); color: var(--text-primary); }
+.tp-empty .btn { margin-top: 8px; }
+.tp-end {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.tp-end::before, .tp-end::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.tp-more { padding: 24px 0 32px; text-align: center; font-size: var(--text-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+/* ---------------- 帧卡片 ---------------- */
+.fc-appicon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  user-select: none;
+}
+.fc-appicon.has-img { background: transparent; }
+.fc-appicon img { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+.fc-card {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .12s;
+}
+.fc-card:hover { border-color: var(--border-strong); }
+/* [tabindex] 抬高优先级：压过 theme.css 的全局 [tabindex]:focus-visible 外轮廓 */
+.fc-card[tabindex]:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+/* 活动条 / 右栏跳到某个 10 分钟格后，那几张卡轻闪一下（珊瑚描边 + 光晕，0.9s 退掉） */
+.fc-card.flash { animation: fc-flash .9s ease-out; }
+@keyframes fc-flash {
+  0%, 35% { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+  100% { border-color: var(--border); box-shadow: 0 0 0 3px transparent; }
+}
+@media (prefers-reduced-motion: reduce) { .fc-card.flash { animation-duration: .01s; } }
+.fc-thumb {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border);
+}
+.fc-thumb > img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+/* 星标：平时藏起来，卡片悬停 / 聚焦时出现；已收藏常驻并填成珊瑚色 */
+.fc-star {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity .12s, transform .12s, color .12s;
+}
+.fc-star svg { width: 15px; height: 15px; }
+.fc-card:hover .fc-star,
+/* 只在键盘焦点（:focus-visible）落在卡片或星标上时露出星标：关掉查看器后脚本把焦点还给卡片不算 */
+.fc-card:is(:focus-visible, :has(:focus-visible)) .fc-star { opacity: 1; transform: none; }
+.fc-star:hover { color: var(--text-primary); }
+.fc-star:focus-visible { opacity: 1; transform: none; outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.fc-card.is-starred .fc-star { opacity: 1; transform: none; color: var(--accent-fill); }
+.fc-card.is-starred .fc-star svg { fill: var(--accent-fill); }
+.fc-meta { display: grid; gap: 3px; min-width: 0; padding: 10px 12px 11px; user-select: none; }
+.fc-meta-top { display: flex; align-items: center; gap: 8px; min-width: 0; height: 20px; }
+.fc-app {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+}
+.fc-note-ind { flex: none; display: inline-grid; color: var(--text-muted); }
+.fc-note-ind svg { width: 13px; height: 13px; }
+.fc-time {
+  flex: none;
+  margin-left: auto;
+  padding-left: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.fc-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 18px;
+  line-height: 18px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+.fc-sub > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-sub > svg { width: 12px; height: 12px; flex: none; }
+.fc-sub.is-note { color: var(--text-secondary); }
+/* 隐私 / NSFW 已模糊：第二行不写窗口标题 / OCR，只给一个占位 */
+.fc-sub.is-concealed > svg { opacity: .8; }
+
+/* ---------------- 帧详情对话框 ---------------- */
+/* 上内边距让出标题栏：Windows 右上角的原生最小化 / 最大化 / 关闭（titleBarOverlay 永远在最上层）
+   和 macOS 红绿灯都在那 48px 里，对话框（尤其右上角的 ×）不能伸进去 */
+.vw-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dialog, 800);
+  display: grid;
+  place-items: center;
+  padding: calc(var(--titlebar-h, 48px) + 8px) 32px 32px;
+  background: var(--scrim);
+  animation: vw-fade .15s ease-out;
+  /* 遮罩盖住了标题栏的拖拽区：显式 no-drag，点遮罩才是「关闭」而不是拖窗口 */
+  -webkit-app-region: no-drag;
+}
+@keyframes vw-fade { from { opacity: 0; } to { opacity: 1; } }
+/* 对话框高度由截图决定：宽 = min(1600, 视口-64)，图宽 = 宽 - 侧板 - 左右留白 128，
+   高 = 图宽/1.6 + 上下留白 56 + 底栏 56；矮屏时至少 720（或撑满）。 */
+.vw-dialog {
+  --vw-panel: 384px;
+  --dlg-w: min(1600px, 100vw - 64px);
+  --vw-avail-h: calc(100vh - var(--titlebar-h, 48px) - 40px);
+  width: var(--dlg-w);
+  height: min(var(--vw-avail-h), max(min(720px, var(--vw-avail-h)), calc((var(--dlg-w) - var(--vw-panel) - 128px) / 1.6 + 112px)));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--vw-panel);
+  /* ClearType：对话框压在半透明遮罩上，所在的合成层不是不透明的；这时 Chromium 只有在字的正下方
+     是同一画层里的「直角」实色矩形时才肯用 LCD 抗锯齿。overflow: hidden 的圆角裁剪、带圆角的面板底色
+     都会让整块信息面板退回灰度抗锯齿（字发虚）。所以：不裁剪，圆角由对话框自己的底色画；
+     左栏的底色自带左侧圆角；右侧信息面板上下各让出一个圆角高度（--vw-r），用直角底色，
+     让出来的那截由对话框底色补上，竖分隔线改由 ::after 画满全高。版面位置与原来逐像素一致。 */
+  --vw-r: calc(var(--r-4) - 1px);
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: var(--r-4);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-dialog);
+  animation: vw-zoom .15s ease-out;
+}
+.vw-dialog::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(100% - var(--vw-panel));
+  width: 0;
+  border-left: 1px solid var(--border);
+  pointer-events: none;
+}
+.vw-dialog[tabindex]:focus, .vw-dialog[tabindex]:focus-visible { outline: none; }
+@keyframes vw-zoom { from { opacity: 0; transform: scale(.98); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .vw-overlay, .vw-dialog { animation: none; } }
+.vw-dialog svg { flex: none; }
+
+/* 左：舞台 */
+.vw-viewer { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-stage); border-radius: var(--vw-r) 0 0 var(--vw-r); isolation: isolate; }
+/* 放大后的截图仍要裁进左上圆角：只在舞台这一块裁（这里没有正文） */
+.vw-stage-wrap { position: relative; flex: 1; min-height: 0; overflow: hidden; border-top-left-radius: var(--vw-r); }
+/* grid + margin:auto：小图居中，放大后从左上角开始可滚动（拖拽平移） */
+.vw-stage {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  padding: 28px 64px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.vw-stage.pannable { cursor: grab; }
+/* 可滚动区域会被 Tab 选中（Chromium 的可聚焦滚动容器）：用应用自己的焦点环，不用系统默认的 outline:auto */
+.vw-stage:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: calc(-1 * var(--ring-w)); }
+.vw-stage.panning { cursor: grabbing; }
+.vw-imgwrap {
+  position: relative;
+  display: block;
+  margin: auto;
+  overflow: hidden;
+  line-height: 0;
+  border-radius: var(--r-2);
+  background: var(--bg-window);
+  box-shadow: 0 0 0 1px var(--border);
+}
+/* onLoad 量到原图尺寸之前不显示，免得先按错的比例闪一下 */
+.vw-imgwrap:not(.sized) { width: 1px; height: 1px; visibility: hidden; }
+.vw-img {
+  --media-brightness: 1;
+  --media-saturation: 1;
+  --media-blur: 0px;
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-drag: none;
+  transition: filter .16s ease, transform .16s ease;
+}
+/* 与缩略图同一套媒体保护（ui.css 的 .frame-thumbnail 规则）：暗色下压暗截图、隐私 / NSFW 模糊 */
+:root[data-theme="dark"][data-dim-screenshots="true"] .vw-img {
+  --media-brightness: .72;
+  --media-saturation: .86;
+  filter: brightness(var(--media-brightness)) saturate(var(--media-saturation)) blur(var(--media-blur));
+}
+/* 切到下一帧、新图 onLoad 之前：按上一帧的尺寸占位，但不显示（不然会被拉伸成旧比例） */
+.vw-img.pending { visibility: hidden; }
+.vw-img.concealed {
+  --media-blur: 18px;
+  filter: brightness(var(--media-brightness)) saturate(var(--media-saturation)) blur(var(--media-blur));
+  transform: scale(1.03);
+}
+.vw-stage-msg { margin: auto; font-size: var(--text-sm); color: var(--text-muted); }
+/* 搜索命中框：黄色专用 token，语义与珊瑚不同 */
+.vw-hitbox {
+  position: absolute;
+  border: 2px solid var(--hit-fill);
+  border-radius: var(--r-1);
+  background: var(--hit-tint);
+  box-shadow: 0 0 0 1px var(--hit-stroke), 0 0 12px rgb(255 212 0 / .35);
+  pointer-events: none;
+}
+.vw-guard {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 2;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.vw-guard svg { width: 14px; height: 14px; }
+.vw-guard button {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-2);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+}
+.vw-guard button:hover { background: var(--bg-accent); }
+.vw-nav {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  width: 36px;
+  height: 36px;
+  margin-top: -18px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  transition: background-color .12s;
+}
+.vw-nav:hover { background: var(--bg-accent); }
+.vw-nav:disabled { opacity: .4; pointer-events: none; }
+.vw-nav.prev { left: 20px; }
+.vw-nav.next { right: 20px; }
+.vw-nav svg { width: 16px; height: 16px; }
+
+.vw-foot {
+  flex: none;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+  border-bottom-left-radius: var(--vw-r);
+  user-select: none;
+}
+.vw-foot-l, .vw-foot-r {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+/* 与示意稿 .vf-right 一致：gap 8 + kbd 左右各 2 → ←/→ 间 12px，「切换」与 Esc 间 26px */
+.vw-foot-r { justify-content: flex-end; gap: 8px; }
+.vw-foot-r kbd { margin: 0 2px; }
+.vw-foot-r .gap { width: 8px; }
+.vw-foot-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.vw-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-1);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.vw-foot kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  font: 500 11px/1 var(--font-mono);
+  color: var(--text-muted-raised);
+}
+.vw-zoom {
+  flex: none;
+  display: inline-flex;
+  align-items: stretch;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+}
+.vw-zoom > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  white-space: nowrap;
+  transition: background-color .12s;
+}
+.vw-zoom > button + button { border-left: 1px solid var(--border); }
+.vw-zoom > button:first-child { border-radius: calc(var(--r-2) - 1px) 0 0 calc(var(--r-2) - 1px); }
+.vw-zoom > button:last-child { border-radius: 0 calc(var(--r-2) - 1px) calc(var(--r-2) - 1px) 0; }
+.vw-zoom > button:hover:not(:disabled) { background: var(--bg-accent); }
+.vw-zoom > button:disabled { color: var(--text-muted); opacity: .5; }
+.vw-zoom > button.square { width: 32px; padding: 0; justify-content: center; }
+.vw-zoom svg { width: 16px; height: 16px; color: var(--text-muted); }
+.vw-zoom-val { min-width: 56px; justify-content: center; font-variant-numeric: tabular-nums; }
+
+/* 右：信息面板 */
+/* 上下各让出 --vw-r（见 .vw-dialog 的注释）；描边换成透明的同宽边，分隔线由 .vw-dialog::after 画。
+   头部上内边距、底部下内边距、关闭按钮 top 都扣掉同样的 --vw-r，文字位置不变。 */
+.vw-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: var(--vw-r) 0; border-left: 1px solid transparent; background: var(--bg-surface); }
+.vw-head { position: relative; display: flex; align-items: flex-start; gap: 12px; padding: calc(20px - var(--vw-r)) 56px 0 20px; }
+.vw-head-icon { margin-top: 2px; border-radius: 7px; }
+.vw-head-text { min-width: 0; }
+.vw-appname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-lg);
+  font-weight: var(--fw-semibold);
+  line-height: 22px;
+  letter-spacing: -0.01em;
+}
+.vw-wtitle { margin-top: 2px; font-size: var(--text-sm); line-height: 20px; color: var(--text-muted); word-break: break-all; }
+.vw-close {
+  position: absolute;
+  top: calc(14px - var(--vw-r));
+  right: 14px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-2);
+  color: var(--text-muted);
+  transition: background-color .12s, color .12s;
+}
+.vw-close:hover { background: var(--bg-accent); color: var(--text-primary); }
+.vw-close svg { width: 16px; height: 16px; }
+.vw-time { display: flex; align-items: center; gap: 8px; padding: 12px 20px 0; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.vw-time > svg { width: 16px; height: 16px; color: var(--text-muted); }
+.vw-time .dot { margin: 0 6px; color: var(--text-muted); }
+.vw-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
+.vw-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  white-space: nowrap;
+  transition: background-color .12s, border-color .12s;
+}
+.vw-btn:hover:not(:disabled) { background: var(--bg-accent); }
+.vw-btn:disabled { color: var(--text-muted); opacity: .6; }
+.vw-btn.grow { flex: 1; }
+.vw-btn svg { width: 16px; height: 16px; color: var(--text-muted); }
+.vw-btn:hover:not(:disabled) svg { color: var(--text-primary); }
+.vw-btn.starred svg { color: var(--accent-fill); fill: var(--accent-fill); }
+.vw-tabs-wrap { padding: 12px 20px 0; }
+.vw-tabs { display: flex; align-items: center; height: 32px; padding: 3px; gap: 2px; border-radius: var(--r-3); background: var(--bg-raised); }
+.vw-tab {
+  flex: 1;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-muted-raised);
+  white-space: nowrap;
+}
+.vw-tab:hover { color: var(--text-primary); }
+.vw-tab.active { background: var(--bg-segment-active); color: var(--text-primary); border-color: var(--border-segment-active); }
+.vw-body { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px calc(20px - var(--vw-r)); background: var(--bg-surface); }
+.vw-field + .vw-field { margin-top: 20px; }
+.vw-field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+}
+.vw-field-label .l { display: inline-flex; align-items: center; gap: 6px; }
+.vw-field-label .l svg { width: 16px; height: 16px; color: var(--text-muted); }
+.vw-field-label .hint { font-size: var(--text-xs); font-weight: var(--fw-regular); color: var(--text-muted); }
+.vw-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  margin-right: -8px;
+  padding: 0 8px;
+  border-radius: var(--r-2);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+}
+.vw-btn-ghost:hover { background: var(--bg-accent); }
+.vw-btn-ghost svg { width: 14px; height: 14px; color: var(--text-muted); }
+.vw-textarea {
+  display: block;
+  width: 100%;
+  min-height: 76px;
+  max-height: 240px;
+  padding: 8px 10px;
+  resize: vertical;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  outline: none;
+  transition: border-color .12s, box-shadow .12s;
+}
+/* 光晕只跟 :focus-visible 走（键盘或鼠标直接点进输入框才画；挂载时自动聚焦不画，见 focusPolicy.ts） */
+.vw-textarea:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.vw-textarea::placeholder { color: var(--text-muted); }
+.vw-ai {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-inset);
+  font-size: var(--text-sm);
+  line-height: 1.7;
+}
+.vw-ai-text { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.vw-ai-src { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: var(--text-xs); line-height: 16px; color: var(--text-muted); }
+.vw-kv { display: grid; grid-template-columns: 72px minmax(0, 1fr); margin: 0; font-size: var(--text-sm); }
+.vw-kv dt, .vw-kv dd { margin: 0; padding: 8px 0; border-top: 1px solid var(--border); }
+.vw-kv dt { color: var(--text-muted); }
+.vw-kv dd { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; user-select: text; }
+.vw-kv dd.id, .vw-kv dd.concealed { color: var(--text-muted); }
+.vw-ocr {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-inset);
+  font: var(--fw-regular) 12.5px/1.75 var(--font-mono);
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.vw-mark { background: var(--hit-tint); color: inherit; border-radius: 2px; box-shadow: 0 0 0 1px rgb(255 212 0 / .55); }
+.vw-help { margin-top: 6px; font-size: var(--text-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.vw-ocr-empty { padding: 24px 0; text-align: center; font-size: var(--text-sm); color: var(--text-muted); }
+.vw-ocr-concealed { display: grid; justify-items: center; gap: 10px; }
+.vw-ocr-concealed > svg { width: 20px; height: 20px; }
+
+/* ---------------- 窄窗口 ---------------- */
+@media (max-width: 1280px) {
+  .vw-foot-r { display: none; }
+  .vw-foot-l { flex: 1 1 auto; }
+}
+/* 最小窗口 960×640：信息面板收到 320，舞台留白收窄 */
+@media (max-width: 1100px) {
+  .vw-overlay { padding: calc(var(--titlebar-h, 48px) + 8px) 24px 24px; }
+  .vw-dialog { --vw-panel: 320px; --dlg-w: calc(100vw - 48px); height: calc(100vh - var(--titlebar-h, 48px) - 32px); }
+  .vw-stage { padding: 24px 56px; }
+  .vw-nav.prev { left: 12px; }
+  .vw-nav.next { right: 12px; }
+  .vw-head { padding: calc(16px - var(--vw-r)) 52px 0 16px; }
+  .vw-time { padding: 10px 16px 0; }
+  .vw-actions { padding: 12px 16px; }
+  .vw-tabs-wrap { padding: 12px 16px 0; }
+  .vw-body { padding: 14px 16px calc(16px - var(--vw-r)); }
+}
+@media (max-height: 760px) {
+  .vw-head { padding-top: calc(16px - var(--vw-r)); }
+  .vw-actions { padding-top: 12px; padding-bottom: 12px; }
+}

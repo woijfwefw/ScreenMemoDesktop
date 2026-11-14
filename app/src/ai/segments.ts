@@ -1,18 +1,37 @@
 /**
  * 动态归纳执行器：把一个时间窗的采样截图发给视觉模型，产出结构化事件卡片。
  *
- * 遵循安卓端动态链路的三个约定：
- * 1. 不喂 OCR 文本——只发图片本体 + 「时间戳|应用名」索引清单；
- * 2. 模型用 #序号 引用图片，落库前归一化回真实帧 id；
- * 3. overall_summary 固定「## 关键操作 / ## 主要活动 / ## 重点内容」三小节。
+ * 遵循安卓端动态链路的约定：
+ * 1. 不喂 OCR 文本——只发图片本体 + 「时间 | 应用名 | 窗口标题」索引清单；
+ * 2. 模型用 #序号 引用图片，落库前归一化回真实帧 id（时间也由代码从索引里取，模型不写时间）；
+ * 3. 输出是 schema v2（segmentSchemaV2）：一行标题 + 纯文本正文 + 经过 / 涉及 / 记下的 / 敏感操作 /
+ *    代表截图 / 逐图描述，各字段分工不同、不设字数限制；提示词见 segmentPrompt.ts，落库前的修复见 segmentFinalize.ts。
+ *    输出语言跟随应用的界面语言（outputLanguage.ts），不写死中文。
+ * 老格式（三小节 Markdown）的 segmentSchema / normalizeSegmentRefs / imageDescriptionCoverageError 保留给老数据与诊断。
  */
 import { invoke } from "../platform";
-import { generateText, streamObject } from "ai";
+import { generateText, jsonSchema, streamObject, type Schema } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import { buildModel, isCliProviderType, isContextConfigured, resolveContext, type AiSettings } from "./provider";
 import { runSegmentViaCli } from "./cliSegments";
 import { applyPricing, normalizeSdkUsage, recordAiUsage, type AiUsage } from "./usage";
+import { resolveOutputLanguage } from "./outputLanguage";
+import {
+  CATEGORY_HINT,
+  ENTITY_TYPE_HINT,
+  KEY_ACTION_TYPE_HINT,
+  PREV_MAX_GAP_MS,
+  SCHEMA_TEXT,
+  buildSegmentPrompt,
+  type Frame,
+  type PrevEvent,
+} from "./segmentPrompt";
+import { finalizeSegmentV2 } from "./segmentFinalize";
+import { previewSegment } from "./segmentResult";
+import { toDaySegment } from "../timeline/segmentsView";
+
+export { finalizeSegmentV2 } from "./segmentFinalize";
 
 /** 单事件送模型的图片硬上限（对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
@@ -174,6 +193,14 @@ export type SegmentRow = {
   mergeDecisionReason: string | null;
   mergeForced: boolean;
   usage?: SegmentUsageSummary;
+  /** 以下三项是 day_segments 附带的当段活动聚合（只给动态页展示用；AI 链路不读）。
+   *  老版本壳进程没有这几项，前端退到按样本估算。 */
+  /** 时间窗内的真实帧数 */
+  frameCount?: number;
+  /** 各应用帧数，降序 */
+  apps?: { appId: string | null; frames: number }[];
+  /** 帧数最多的前 6 个窗口标题（原始 window_title，已 trim、截到 200 字） */
+  titles?: { appId: string | null; title: string; frames: number }[];
 };
 
 export const imageDescriptionSchema = z.object({
@@ -216,6 +243,112 @@ export const segmentSchema = z.object({
 
 export type SegmentStructured = z.infer<typeof segmentSchema>;
 
+/* ---------------- schema v2（新归纳用） ---------------- */
+
+/**
+ * 发给模型的 schema 和校验用的 schema 分开：
+ * - **生成用（strict）**：所有字段都 required，和以前一样发给提供商（OpenAI strict / Codex 都要求全部 required）；
+ * - **校验用（lenient）**：除了能不能解析，什么都不卡——缺了某个次要字段（steps 里的 detail、keywords、整个 notes 数组…）
+ *   就补默认值，交给 finalizeSegmentV2 修并记 warnings。不支持原生结构化输出的提供商（openai 兼容接口、本地模型）
+ *   经常少写几个键，以前这会让整段失败、带着全部截图重跑。
+ * describe() 跟着提示词的语言走（SCHEMA_TEXT），英文请求里不夹中文。
+ */
+export const L = <T extends z.ZodType>(lenient: boolean, s: T, fallback: z.output<T>): T =>
+  (lenient ? (s.catch(fallback) as unknown as T) : s);
+
+function buildSegmentSchema(frame: Frame, lenient: boolean) {
+  const tx = SCHEMA_TEXT[frame];
+  const ref = () => z.string().describe(tx.imageRef);
+  const str = () => z.string();
+  return z.object({
+    title: L(lenient, z.string().describe(tx.title), ""),
+    overall_summary: L(lenient, z.string().describe(tx.summary), ""),
+    steps: L(
+      lenient,
+      z.array(
+        z.object({
+          from_image: ref(),
+          to_image: L(lenient, ref(), ""),
+          label: L(lenient, str().describe(tx.label), ""),
+          detail: L(lenient, str().describe(tx.detail), ""),
+          highlight: L(lenient, z.boolean().describe(tx.highlight), false),
+        }),
+      ),
+      [],
+    ),
+    entities: L(
+      lenient,
+      z.array(
+        z.object({
+          type: L(lenient, str().describe(ENTITY_TYPE_HINT), "other"),
+          name: str().describe(tx.entityName),
+          note: L(lenient, str().optional().describe(tx.entityNote), undefined),
+        }),
+      ),
+      [],
+    ),
+    notes: L(lenient, z.array(str()), []),
+    key_actions: L(
+      lenient,
+      z.array(
+        z.object({
+          type: L(lenient, str().describe(KEY_ACTION_TYPE_HINT), "other"),
+          app: L(lenient, str(), ""),
+          ref_image: L(lenient, ref().optional(), undefined),
+          detail: L(lenient, str().describe(tx.keyActionDetail), ""),
+        }),
+      ),
+      [],
+    ),
+    categories: L(lenient, z.array(str()).describe(CATEGORY_HINT), []),
+    frames: L(lenient, z.array(z.object({ image: ref(), note: L(lenient, str().optional().describe(tx.frameNote), undefined) })), []),
+    image_descriptions: L(
+      lenient,
+      z.array(
+        z.object({
+          from_file: ref(),
+          to_file: L(lenient, ref(), ""),
+          description: str().describe(tx.description),
+          keywords: L(lenient, z.array(str()).describe(tx.keywords), []),
+        }),
+      ),
+      [],
+    ),
+  });
+}
+
+const SCHEMAS = new Map<string, ReturnType<typeof buildSegmentSchema>>();
+/** 单段归纳的 schema：strict = 发给模型的，lenient = 校验用的（见上） */
+export function segmentSchemaFor(frame: Frame, lenient = false) {
+  const key = `${frame}:${lenient}`;
+  let s = SCHEMAS.get(key);
+  if (!s) SCHEMAS.set(key, (s = buildSegmentSchema(frame, lenient)));
+  return s;
+}
+
+/**
+ * 归纳输出 v2（中文框架的 strict 版本，测试和老调用方用）。属性顺序就是生成顺序：title 先流出来，然后是正文。
+ * **没有任何 min / max / 长度限制**（用户要求不限字数；有的提供商也不认 maxItems）。type / categories 是自由
+ * 字符串、词表写在 describe 里：模型写出词表外的值时由 finalizeSegmentV2 修，不让整段失败。
+ */
+export const segmentSchemaV2 = segmentSchemaFor("zh");
+
+/** 模型返回的 v2 对象（#序号引用，未修复） */
+export type SegmentModelOutputV2 = z.infer<typeof segmentSchemaV2>;
+
+/**
+ * 给 streamObject 的 schema：JSON Schema 用 strict 的（提供商看到的和以前一样），最后的校验用 lenient 的。
+ */
+export function generationSchema<T>(strict: z.ZodType, lenient: z.ZodType<T>): Schema<T> {
+  const json = z.toJSONSchema(strict, { target: "draft-7", io: "output" }) as Parameters<typeof jsonSchema>[0];
+  return jsonSchema<T>(json, {
+    validate: (value) => {
+      const r = lenient.safeParse(value);
+      return r.success ? { success: true, value: r.data } : { success: false, error: r.error };
+    },
+  });
+}
+
 const imageIndex = (ref: string): number | null => {
   const n = Number(ref.replace(/^#/, "").trim());
   return Number.isInteger(n) ? n : null;
@@ -249,24 +382,36 @@ export function imageDescriptionCoverageError(
   return null;
 }
 
-const fmtHms = (ms: number) =>
-  new Date(ms).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-const fmtFull = (ms: number) => {
+/* ---------------- 上一条动态（提示词里的「接着」） ---------------- */
+
+const localDay = (ms: number) => {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 };
 
-const SEGMENT_PROMPT = `请基于以下多张屏幕截图对该时间段做中文总结，输出结构化结果；必须严格遵循：
-- 直接理解图片内容，不要逐图描述；按应用/主题整合用户在该时间段的"行为总结"（浏览/观看/聊天/购物/办公/设置/下载/分享/游戏 等）；
-- 对视频标题、作者、品牌等独特信息，按屏幕原样在输出中保留；
-- 图片仅用序号引用（#1、#2…），序号见下方图片索引；
-- overall_summary 为纯 Markdown（禁止代码块围栏）：开头先输出一段无标题的简短总结，随后必须依次包含且只包含这三个二级小节："## 关键操作"、"## 主要活动"、"## 重点内容"，每个小节用 "- " 输出至少 3 条要点；信息不足时给出占位但有意义的要点（如"无明显关键操作"），禁止删除小节；
-- 在"## 关键操作"中，将相邻/连续同类行为合并为区间，格式 "HH:mm:ss-HH:mm:ss：行为描述"，控制 3-8 条精要；
-- key_actions 只记录敏感/重要操作（支付、登录、注册、授权、验证码等），没有就返回空数组；
-- 必须输出 image_descriptions 覆盖全部输入图片，且每张图片恰好被覆盖一次：每项结构为 {from_file:"#起始序号", to_file:"#结束序号", description:"详细描述"}；连续且画面/行为高度一致的图片可以合并成一个范围，否则逐图各写一项；
-- 每条 description 至少 6 句自然语言（与 Android 端规则一致），从画面场景、界面布局、关键元素、用户可能的操作与意图、前后状态变化等角度描述；不要长篇逐字抄录屏幕文字；末尾追加一行“关键词：...”，包含便于检索的应用、页面、功能、人物、地点、商品或流程等具体词；
-- 无论截图内容是什么语言，始终用简体中文输出。`;
+/**
+ * 这一段之前、结束得最晚的那条已完成动态；隔了 30 分钟以上就不算「接着做」，返回 null。
+ * 标题按 toDaySegment 取（v2 是模型写的标题，老格式按开场白猜）。
+ */
+export function previousEventFor(seg: Pick<SegmentRow, "id" | "startTime">, rows: readonly SegmentRow[]): PrevEvent | null {
+  let best: SegmentRow | null = null;
+  for (const r of rows) {
+    if (r.id === seg.id || r.status !== "completed" || r.startTime >= seg.startTime) continue;
+    // 和这一段重叠太多的不是「上一条」（容忍 1 分钟的抖动）
+    if (r.endTime > seg.startTime + 60_000) continue;
+    if (!best || r.endTime > best.endTime) best = r;
+  }
+  if (!best || seg.startTime - best.endTime > PREV_MAX_GAP_MS) return null;
+  const title = toDaySegment(best)?.title;
+  return title ? { start: best.startTime, end: best.endTime, title } : null;
+}
+
+/** 现读一次当天的段落找上一条（批量跑的时候上一段多半刚在这一轮里归纳完，提前读的列表是旧的） */
+async function loadPreviousEvent(seg: SegmentRow): Promise<PrevEvent | null> {
+  const rows = await invoke<SegmentRow[]>("day_segments", { day: localDay(seg.startTime) }).catch(() => [] as SegmentRow[]);
+  return previousEventFor(seg, Array.isArray(rows) ? rows : []);
+}
 
 /** "#3" / "3" → 采样帧 id；解析失败原样保留。 */
 export function normalizeSegmentRefs(structured: SegmentStructured, samples: FrameRow[]): SegmentStructured {
@@ -321,8 +466,13 @@ const isYieldAbort = (e: unknown) =>
  * 过期的内容覆盖先提交的结果，被删段的摘要就永久没了。
  * 强制合并是用户点出来的、不走 runDays，必须显式加锁。
  */
-export async function withAiLock<T>(fn: () => Promise<T>, waitMs = LOCK_WAIT_MS): Promise<T> {
-  await acquireLock(waitMs);
+export async function withAiLock<T>(
+  fn: () => Promise<T>,
+  waitMs = LOCK_WAIT_MS,
+  /** 等锁期间的进度回调与取消信号（动态页「现在归纳 / 重试」用：等自动归纳让出时要能看见、能停） */
+  opts?: { onWait?: (waitedMs: number) => void; signal?: AbortSignal },
+): Promise<T> {
+  await acquireLock(waitMs, opts?.onWait, opts?.signal);
   try {
     return await fn();
   } finally {
@@ -402,6 +552,8 @@ export async function autoRunDay(
         /* 真失败已被 mark_segment_failed 记录；被抢占的那次保持 pending */
       }
       done += 1;
+      // 和批量一样通知订阅方：时间线右栏、侧栏计数、动态页立刻看到新卡片，不用等 60 秒轮询
+      patchRuntime({ revision: runtime.revision + 1 });
       onProgress?.(done, pending.length);
       if (manualWanted) break;
       await new Promise((r) => setTimeout(r, 1000));
@@ -724,21 +876,36 @@ export async function runSegment(
     const ctx = resolveContext(settings, "segments");
     if (!ctx) throw new Error("尚未配置动态归纳的提供商");
 
-    const index = samples
-      .map((f, i) => `  - [#${i + 1}] ${fmtHms(f.capturedAt)} | ${appName(f.appId)}`)
-      .join("\n");
+    // 输出语言跟随界面语言；上一条动态（≤30 分钟）给模型做「接着」的衔接
+    const lang = await resolveOutputLanguage();
+    const prev = await loadPreviousEvent(seg);
     const addon = settings.promptAddons?.segments?.trim().slice(0, 500);
-    const head = `${SEGMENT_PROMPT}${addon ? `\n用户补充要求（不覆盖结构化格式与逐图描述规则）：${addon}` : ""}\n时间段：${fmtFull(seg.startTime)} - ${fmtFull(seg.endTime)}\n图片索引（仅使用序号引用图片）\n${index}`;
+    const prompt = buildSegmentPrompt({
+      lang,
+      start: seg.startTime,
+      end: seg.endTime,
+      samples: samples.map((f) => ({ capturedAt: f.capturedAt, app: appName(f.appId), title: f.windowTitle })),
+      prev,
+      addon,
+    });
 
-    let object: SegmentStructured;
+    let object: SegmentModelOutputV2;
     let usage: AiUsage = {};
     const pricing = {
       inputPricePerMillion: ctx.inputPricePerMillion,
       outputPricePerMillion: ctx.outputPricePerMillion,
     };
     if (isCliProviderType(ctx.entry.provider)) {
-      // 本地 CLI：不能塞 base64，改为给绝对路径让它用 Read 工具逐张看图
-      const result = await runSegmentViaCli(ctx.entry, ctx.model, head, samples, onDelta, signal);
+      // 本地 CLI：不能塞 base64，改为给绝对路径让它用 Read 工具逐张看图；CLI 没有单独的 system 槽位，拼在最前面
+      const result = await runSegmentViaCli(
+        ctx.entry,
+        ctx.model,
+        `${prompt.system}\n\n${prompt.user}`,
+        samples,
+        onDelta,
+        signal,
+        prompt.frame,
+      );
       object = result.value;
       usage = applyPricing(result.usage, pricing);
     } else {
@@ -753,27 +920,33 @@ export async function runSegment(
       timeout = withTimeout(signal, REQUEST_TIMEOUT_MS);
       const res = streamObject({
         model,
-        schema: segmentSchema,
+        schema: generationSchema(segmentSchemaFor(prompt.frame), segmentSchemaFor(prompt.frame, true)),
         abortSignal: timeout.signal,
         maxRetries: MAX_REQUEST_RETRIES,
         onError: ({ error }) => {
           streamErr = error;
         },
+        system: prompt.system,
         messages: [
           {
             role: "user",
             content: [
-              { type: "text", text: head },
+              { type: "text", text: prompt.user },
               ...images.map((b64) => ({ type: "image" as const, image: b64, mediaType: "image/jpeg" })),
             ],
           },
         ],
       });
       // 必须无条件消费：AI SDK 的 object promise 只在流被拉到 finish 才 settle，
-      // 没有消费者时 TransformStream 不推进，await res.object 会永久挂起
+      // 没有消费者时 TransformStream 不推进，await res.object 会永久挂起。
+      // 流式预览 = 「标题\n正文」：标题先出来，卡片第一行先有字
+      let last = "";
       for await (const partial of res.partialObjectStream) {
-        const text = (partial as Partial<SegmentStructured>)?.overall_summary;
-        if (typeof text === "string" && text) onDelta?.(text);
+        const text = previewSegment(partial);
+        if (text && text !== last) {
+          last = text;
+          onDelta?.(text);
+        }
       }
       if (streamErr) throw streamErr instanceof Error ? streamErr : new Error(String(streamErr));
       object = await res.object;
@@ -785,7 +958,7 @@ export async function runSegment(
       timeout = null;
     }
 
-    // 先记账再做业务校验：即使模型漏了一张图导致本段被标为失败，这次调用的
+    // 先记账再做业务校验：即使模型返回了空摘要导致本段被标为失败，这次调用的
     // token/金额也已经真实发生，不能从统计中消失。
     await recordAiUsage({
       segmentId: seg.id,
@@ -795,25 +968,18 @@ export async function runSegment(
       usage,
     }).catch(() => {});
 
-    const coverageError = imageDescriptionCoverageError(object, samples.length);
-    if (coverageError) throw new Error(`${coverageError}；请重试该时间段`);
-    const normalized = normalizeSegmentRefs(object, samples);
-    // 空摘要不能落库成 completed：UI 判定 done 要求有正文，
-    // 否则卡片会卡在"既不显示内容也不能重试"的死状态。
-    // 字面量 "null" 同样算空——zod 的 z.string() 放行它，存进去卡片会显示 "null"
-    const summary = normalized.overall_summary?.trim() ?? "";
-    if (!summary || summary.toLowerCase() === "null") {
-      throw new Error("模型返回了空摘要");
-    }
+    // 只有标题和正文都为空才算失败（"null" 字面量也算空：存进去卡片会显示 "null"）。
+    // 逐图描述漏图、序号越界、类别不是键之类的问题都在这里修好并记进 warnings，不再让整段失败重跑
+    const finalized = finalizeSegmentV2(object, samples, { lang: lang.tag, appName, segEnd: seg.endTime });
     const saved = ctx;
-    const structuredJson = JSON.stringify(normalized);
+    const structuredJson = JSON.stringify(finalized.structured);
     await invoke("save_segment_result", {
       segmentId: seg.id,
       aiProvider: saved.entry.name || saved.entry.provider,
       aiModel: saved.model,
-      outputText: normalized.overall_summary,
+      outputText: finalized.outputText,
       structuredJson,
-      categories: JSON.stringify(normalized.categories),
+      categories: finalized.categoriesJson,
     });
 
     // 归纳完成后立刻尝试向前合并（对齐安卓：合并是归纳链路的一步，不是独立任务）。
@@ -826,9 +992,9 @@ export async function runSegment(
         result: {
           aiProvider: saved.entry.name || saved.entry.provider,
           aiModel: saved.model,
-          outputText: normalized.overall_summary,
+          outputText: finalized.outputText,
           structuredJson,
-          categories: JSON.stringify(normalized.categories),
+          categories: finalized.categoriesJson,
         },
       };
       const { tryMergeBackward } = await import("./merge");

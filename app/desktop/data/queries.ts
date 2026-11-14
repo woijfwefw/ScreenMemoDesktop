@@ -3,7 +3,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { openDatabase, searchIds } from "../shared/db.js";
 import { dataDir } from "../shared/paths.js";
 
-const FRAME_COLUMNS = "id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size";
+const FRAME_COLUMNS = "id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size, window_title";
+/** 不带 OCR 区域坐标（约占一行的 3/4）：时间线整天拉取用；命中框只在搜索结果里画，搜索走 search_frames */
+const FRAME_COLUMNS_NO_REGIONS = FRAME_COLUMNS.replace("ocr_regions", "NULL AS ocr_regions");
 const MESSAGE_COLUMNS = "id, role, content, parts_json, created_at";
 
 export function frameRow(row: any) {
@@ -18,6 +20,7 @@ export function frameRow(row: any) {
     note: row.note ?? null,
     ocrRegions: row.ocr_regions ?? null,
     fileSize: Number(row.file_size),
+    windowTitle: (row.window_title as string | null | undefined) ?? null,
   };
 }
 
@@ -68,6 +71,199 @@ function dayRange(day: string): [number, number] {
   return [start, start + 24 * 3600 * 1000];
 }
 
+/* ---------------- 应用详情页（app_detail）与按窗口筛选 ---------------- */
+
+/**
+ * 使用时长的估算：每一帧算到同一设备的下一帧为止，单次最多算这么久。
+ * 引擎按间隔截图、画面没变就不存（感知哈希去重），所以相邻两帧的间隔就是「这一屏停留了多久」；
+ * 离开电脑、锁屏、暂停录制时间隔会很长，封顶免得把离开的时间算进去。
+ * 本机实测（30 天 1.4 万帧）间隔 p95 ≈ 35 秒、p99 ≈ 2.3 分钟。
+ */
+export const USAGE_GAP_CAP_MS = 120_000;
+/** 应用详情的统计窗口：含今天的 30 个本地日 */
+const DETAIL_DAYS = 30;
+/** 常用窗口最多带回几个 */
+const DETAIL_WINDOWS = 40;
+/** 相关动态最多带回几条 */
+const DETAIL_SEGMENTS = 12;
+
+/** 不可见的方向 / 零宽字符：Telegram 这类窗口标题里夹着 U+200E，同一个聊天会被拆成看起来一样的两组 */
+const INVISIBLE_MARKS = /[​-‏‪-‮⁠-⁩﻿]/g;
+
+/**
+ * 窗口标题的分组键：去掉不可见字符、合并空白、去掉开头 / 结尾的未读计数
+ * （「(3) Inbox」「[2] 群聊」「聊天 @ 账号 (37085)」），截到 200 字。没有标题 = 空串。
+ * 应用详情的「常用窗口」按它聚合，点一行筛选截图时也按它匹配（注册成 SQL 函数 sm_title_key）。
+ */
+export function titleKey(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  let s = raw.replace(INVISIBLE_MARKS, "").replace(/\s+/g, " ").trim();
+  s = s.replace(/^[([]\d{1,6}\+?[)\]]\s*/, "").replace(/\s*\(\d{1,6}\+?\)$/, "").trim();
+  return s.length > 200 ? s.slice(0, 200) : s;
+}
+
+/** 在这个连接上注册 sm_title_key（每次 withDatabase 都是新连接） */
+function registerTitleKey(db: DatabaseSync) {
+  db.function("sm_title_key", { deterministic: true }, (raw) => titleKey(raw));
+}
+
+/** 按窗口筛选的条件：titleKey 是字符串时才筛（空串 = 没有窗口标题的帧） */
+function titleFilter(db: DatabaseSync, key: unknown): { sql: string; params: string[] } {
+  if (typeof key !== "string") return { sql: "", params: [] };
+  registerTitleKey(db);
+  return { sql: " AND sm_title_key(window_title) = ?", params: [key] };
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+/** 本地日期键 YYYY-MM-DD（与 SQLite date(..., 'localtime') 一致） */
+const localDay = (ms: number) => {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+};
+/** now 所在本地日往前 back 天的本地零点（逐日构造 Date，跨夏令时也对） */
+const localMidnight = (now: number, back = 0) => {
+  const d = new Date(now);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() - back).getTime();
+};
+
+type Usage = { frames: number; ms: number };
+const usage = (): Usage => ({ frames: 0, ms: 0 });
+
+/** 与 segments.ts 同义：没被合并进别的段（或合并目标已不存在）的根段、有能显示的归纳结果 */
+const ROOT_SEGMENT = `(s.merged_into_id IS NULL OR s.merged_into_id <= 0
+  OR NOT EXISTS (SELECT 1 FROM segments root WHERE root.id = s.merged_into_id))`;
+const USABLE_RESULT = `(
+  (r.output_text IS NOT NULL AND LOWER(TRIM(r.output_text)) NOT IN ('', 'null'))
+  OR (r.structured_json IS NOT NULL AND LOWER(TRIM(r.structured_json)) NOT IN ('', 'null'))
+)`;
+
+/**
+ * 应用详情页一次取齐（同一个读事务）：
+ * - total：全部历史的帧数 / 占用 / 首次 / 最近 / 活跃天数（覆盖索引 idx_screenshots_app_time）；
+ * - today / week / month、daily（近 30 天有记录的日子）、hours（近 30 天按小时）：帧数 + 估算的使用时长；
+ * - windows：近 30 天按窗口标题（titleKey）聚合，按时长降序；
+ * - related：这个应用占了一成以上画面的已归纳动态（最新在前）。
+ * 时长要「下一帧」：对这个应用近 30 天的每一帧，在 idx_screenshots_time (device_id, captured_at) 里找同设备的下一帧，
+ * 代价跟着这个应用的帧数走，不用把全部应用的帧都拉出来排一遍。
+ */
+function appDetail(db: DatabaseSync, appId: string, now: number) {
+  const since = localMidnight(now, DETAIL_DAYS - 1);
+  const weekStart = localMidnight(now, 6);
+  const todayStart = localMidnight(now);
+
+  const t = db.prepare(`
+    SELECT count(*) AS n, coalesce(sum(file_size),0) AS bytes, min(captured_at) AS first, max(captured_at) AS last,
+           count(DISTINCT date(captured_at/1000, 'unixepoch', 'localtime')) AS days
+    FROM screenshots WHERE app_id = ?
+  `).get(appId)!;
+
+  const today = usage();
+  const week = usage();
+  const month = usage();
+  const hours = Array.from({ length: 24 }, usage);
+  const daily = new Map<string, Usage>();
+  const windows = new Map<string, Usage & { lastAt: number }>();
+  const rows = db.prepare(`
+    SELECT s.captured_at AS t, s.window_title AS title,
+      (SELECT n.captured_at FROM screenshots n
+        WHERE n.device_id = s.device_id AND n.captured_at > s.captured_at
+        ORDER BY n.captured_at LIMIT 1) AS next
+    FROM screenshots s WHERE s.app_id = ? AND s.captured_at >= ? AND s.captured_at <= ?
+  `).iterate(appId, since, now);
+  for (const row of rows) {
+    const at = Number(row.t);
+    const next = row.next == null ? now : Number(row.next);
+    const ms = Math.min(USAGE_GAP_CAP_MS, Math.max(0, next - at));
+    const add = (u: Usage) => {
+      u.frames += 1;
+      u.ms += ms;
+    };
+    add(month);
+    if (at >= weekStart) add(week);
+    if (at >= todayStart) add(today);
+    add(hours[new Date(at).getHours()]);
+    const day = localDay(at);
+    let d = daily.get(day);
+    if (!d) daily.set(day, (d = usage()));
+    add(d);
+    const key = titleKey(row.title);
+    let w = windows.get(key);
+    if (!w) windows.set(key, (w = { ...usage(), lastAt: at }));
+    add(w);
+    if (at > w.lastAt) w.lastAt = at;
+  }
+
+  // 相关动态：从这个应用第一次出现以后的段里，按开始时间倒序找，够数就停
+  const related: {
+    id: number;
+    startTime: number;
+    endTime: number;
+    merged: boolean;
+    outputText: string | null;
+    structuredJson: string | null;
+    categories: string | null;
+    appFrames: number;
+    allFrames: number;
+  }[] = [];
+  if (t.first != null) {
+    const countAll = db.prepare(`
+      SELECT count(*) AS n FROM screenshots
+      WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ? AND captured_at < ?
+    `);
+    const segs = db.prepare(`
+      SELECT s.id, s.start_time, s.end_time, s.merged_flag, r.output_text, r.structured_json, r.categories,
+        (SELECT count(*) FROM screenshots x
+          WHERE x.app_id = ?1 AND x.captured_at >= s.start_time AND x.captured_at < s.end_time) AS app_frames
+      FROM segments s JOIN segment_results r ON r.segment_id = s.id
+      WHERE s.status = 'completed' AND s.end_time > ?2 AND ${ROOT_SEGMENT} AND ${USABLE_RESULT}
+      ORDER BY s.start_time DESC
+    `).iterate(appId, Number(t.first));
+    for (const s of segs) {
+      const appFrames = Number(s.app_frames);
+      if (appFrames < 2) continue;
+      const allFrames = Number(countAll.get(s.start_time, s.end_time)!.n);
+      if (allFrames > 0 && appFrames / allFrames < 0.1) continue;
+      related.push({
+        id: Number(s.id),
+        startTime: Number(s.start_time),
+        endTime: Number(s.end_time),
+        merged: Number(s.merged_flag) !== 0,
+        outputText: (s.output_text as string | null) ?? null,
+        structuredJson: (s.structured_json as string | null) ?? null,
+        categories: (s.categories as string | null) ?? null,
+        appFrames,
+        allFrames: Math.max(allFrames, appFrames),
+      });
+      if (related.length >= DETAIL_SEGMENTS) break;
+    }
+  }
+
+  const windowList = [...windows.entries()]
+    .map(([key, w]) => ({ key, ...w }))
+    .sort((a, b) => b.ms - a.ms || b.frames - a.frames || b.lastAt - a.lastAt);
+  return {
+    appId,
+    now,
+    sinceMs: since,
+    capMs: USAGE_GAP_CAP_MS,
+    total: {
+      frames: Number(t.n),
+      bytes: Number(t.bytes),
+      firstAt: t.first == null ? null : Number(t.first),
+      lastAt: t.last == null ? null : Number(t.last),
+      activeDays: Number(t.days),
+    },
+    today,
+    week,
+    month,
+    daily: [...daily.entries()].map(([day, u]) => ({ day, ...u })).sort((a, b) => a.day.localeCompare(b.day)),
+    hours,
+    windows: windowList.slice(0, DETAIL_WINDOWS),
+    windowCount: windowList.length,
+    related,
+  };
+}
+
 export const queryCommands: Record<string, (args: any) => any> = {
   home_stats: () => withDatabase((db) => {
     const today = new Date();
@@ -83,7 +279,11 @@ export const queryCommands: Record<string, (args: any) => any> = {
       SELECT date(captured_at/1000, 'unixepoch', 'localtime') AS day, count(*) AS count
       FROM screenshots GROUP BY day ORDER BY day DESC
     `).all().map((row) => ({ day: row.day, count: Number(row.count) }));
-    const usage = db.prepare("SELECT count(DISTINCT app_id) AS apps, coalesce(sum(file_size),0) AS bytes FROM screenshots").get()!;
+    const usage = db.prepare(`
+      SELECT count(DISTINCT app_id) AS apps, coalesce(sum(file_size),0) AS bytes,
+             coalesce(sum(starred <> 0),0) AS starred
+      FROM screenshots
+    `).get()!;
     return {
       totalCount: Number(total.count),
       todayCount: Number(todayCount.count),
@@ -93,6 +293,7 @@ export const queryCommands: Record<string, (args: any) => any> = {
       dayCount: days.length,
       appCount: Number(usage.apps),
       totalSize: Number(usage.bytes),
+      starredCount: Number(usage.starred),
     };
   }),
 
@@ -102,13 +303,16 @@ export const queryCommands: Record<string, (args: any) => any> = {
     FROM screenshots GROUP BY day ORDER BY day DESC LIMIT 30
   `).all().map((row) => ({ day: row.day, count: Number(row.count), bytes: Number(row.bytes) }))),
 
+  // all: true → 整天全部帧（活动条 / 右栏 / 小时分组要的是全天，不能停在 1000 行）；
+  // regions: false → 不带 OCR 区域坐标，整天拉取时把载荷压到约 1/4
   day_frames: (args) => withDatabase((db) => {
     const [start, end] = dayRange(args.day);
+    const columns = args.regions === false ? FRAME_COLUMNS_NO_REGIONS : FRAME_COLUMNS;
     return db.prepare(`
-      SELECT ${FRAME_COLUMNS} FROM screenshots
+      SELECT ${columns} FROM screenshots
       WHERE captured_at >= ? AND captured_at < ?
       ORDER BY captured_at DESC, id DESC LIMIT ? OFFSET ?
-    `).all(start, end, args.limit ?? 1000, args.offset ?? 0).map(frameRow);
+    `).all(start, end, args.all ? -1 : args.limit ?? 1000, args.offset ?? 0).map(frameRow);
   }),
 
   search_frames: (args) => withDatabase((db) => {
@@ -121,14 +325,21 @@ export const queryCommands: Record<string, (args: any) => any> = {
     `).all(...ids).map(frameRow);
   }),
 
+  // titleKey（可选，见 titleKey()）：只要这个窗口的帧
   frames_in_range: (args) => withDatabase((db) => {
     const appFilter = args.appId == null ? "" : " AND app_id = ?";
-    const params = args.appId == null
-      ? [args.startMs, args.endMs, args.limit ?? 2000, args.offset ?? 0]
-      : [args.startMs, args.endMs, args.appId, args.limit ?? 2000, args.offset ?? 0];
+    const title = titleFilter(db, args.titleKey);
+    const params = [
+      args.startMs,
+      args.endMs,
+      ...(args.appId == null ? [] : [args.appId]),
+      ...title.params,
+      args.limit ?? 2000,
+      args.offset ?? 0,
+    ];
     return db.prepare(`
       SELECT ${FRAME_COLUMNS} FROM screenshots
-      WHERE captured_at >= ? AND captured_at < ?${appFilter}
+      WHERE captured_at >= ? AND captured_at < ?${appFilter}${title.sql}
       ORDER BY captured_at ASC, id ASC LIMIT ? OFFSET ?
     `).all(...params).map(frameRow);
   }),
@@ -154,10 +365,67 @@ export const queryCommands: Record<string, (args: any) => any> = {
     lastCapturedAt: Number(row.last_captured_at),
   }))),
 
-  app_days: (args) => withDatabase((db) => db.prepare(`
-    SELECT date(captured_at/1000, 'unixepoch', 'localtime') AS day, count(*) AS count
-    FROM screenshots WHERE app_id = ? GROUP BY day ORDER BY day DESC
-  `).all(args.appId).map((row) => ({ day: row.day, count: Number(row.count) }))),
+  // 应用页一次往返取齐：每个应用的统计、近 30 天逐日帧数（sinceMs 起）、每个应用的最近一帧。
+  // 都走 idx_screenshots_app_time (app_id, captured_at, file_size)：统计与逐日是覆盖索引扫描（不回表），
+  // 最近一帧先在索引里求每个应用的 max(captured_at)，再按 (app_id, captured_at) 回表 K 次。
+  // 三条放进同一个读事务，拿到同一份快照。
+  app_overview: (args = {}) => withDatabase((db) => {
+    const sinceMs = Number(args.sinceMs) || 0;
+    db.exec("BEGIN");
+    try {
+      const apps = db.prepare(`
+        SELECT coalesce(app_id, '') AS app_id, count(*) AS count, coalesce(sum(file_size),0) AS total_size,
+               max(captured_at) AS last_captured_at, min(captured_at) AS first_captured_at,
+               count(DISTINCT date(captured_at/1000, 'unixepoch', 'localtime')) AS active_days
+        FROM screenshots GROUP BY app_id
+      `).all().map((row) => ({
+        appId: String(row.app_id),
+        count: Number(row.count),
+        totalSize: Number(row.total_size),
+        lastCapturedAt: Number(row.last_captured_at),
+        firstCapturedAt: Number(row.first_captured_at),
+        activeDays: Number(row.active_days),
+      }));
+      const daily = db.prepare(`
+        SELECT coalesce(app_id, '') AS app_id, date(captured_at/1000, 'unixepoch', 'localtime') AS day, count(*) AS count
+        FROM screenshots WHERE captured_at >= ? GROUP BY app_id, day
+      `).all(sinceMs).map((row) => ({ appId: String(row.app_id), day: String(row.day), count: Number(row.count) }));
+      // 同一毫秒有两帧时保留 id 大的那一帧
+      const latestBy = new Map<string, ReturnType<typeof frameRow>>();
+      for (const row of db.prepare(`
+        SELECT s.id, s.captured_at, s.file_path, s.app_id, s.ocr_text, s.device_id, s.starred, s.note,
+               NULL AS ocr_regions, s.file_size, s.window_title
+        FROM (SELECT app_id, max(captured_at) AS m FROM screenshots GROUP BY app_id) g
+        JOIN screenshots s ON s.app_id IS g.app_id AND s.captured_at = g.m
+      `).all()) {
+        const frame = frameRow(row);
+        const key = frame.appId ?? "";
+        const prev = latestBy.get(key);
+        if (!prev || frame.id > prev.id) latestBy.set(key, frame);
+      }
+      return { apps, daily, latest: [...latestBy.values()] };
+    } finally {
+      db.exec("COMMIT");
+    }
+  }),
+
+  // titleKey（可选）：只数这个窗口（titleKey 相同）的帧——应用详情页按窗口筛选截图
+  app_days: (args) => withDatabase((db) => {
+    const filter = titleFilter(db, args.titleKey);
+    return db.prepare(`
+      SELECT date(captured_at/1000, 'unixepoch', 'localtime') AS day, count(*) AS count
+      FROM screenshots WHERE app_id = ?${filter.sql} GROUP BY day ORDER BY day DESC
+    `).all(args.appId, ...filter.params).map((row) => ({ day: row.day, count: Number(row.count) }));
+  }),
+
+  app_detail: (args) => withDatabase((db) => {
+    db.exec("BEGIN");
+    try {
+      return appDetail(db, String(args.appId ?? ""), Number(args.now) || Date.now());
+    } finally {
+      db.exec("COMMIT");
+    }
+  }),
 
   set_star: (args) => withDatabase((db) => {
     const result = db.prepare("UPDATE screenshots SET starred = ? WHERE id = ?").run(args.starred ? 1 : 0, args.id);

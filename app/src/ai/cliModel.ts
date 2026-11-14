@@ -10,6 +10,8 @@ import { invoke, Channel } from "../platform";
 import type { LanguageModelV4, LanguageModelV4StreamPart, LanguageModelV4Usage } from "@ai-sdk/provider";
 import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";
+import { resolvedCliModel } from "./cliInfo";
+import { languageLabel, outputLanguage } from "./outputLanguage";
 
 /** 对话的无响应上限。带 4 张附件时首个增量前要「上传 + 看图」，
  *  给 4 分钟；纯文本对话正常十几秒就有响应，误杀不了。 */
@@ -283,7 +285,7 @@ export function buildCliModel(
     const context = await buildMemoryContext(question, appName, onFrames);
     return [
       "你是 ScreenMemo 的屏幕记忆助手。下面是从用户本机屏幕记录里检索到的相关片段（OCR 文本）。",
-      "请只依据这些片段回答。始终用简体中文回答。",
+      `请只依据这些片段回答。默认用「${languageLabel(outputLanguage())}」回答（用户当前的界面语言）；用户用别的语言提问或明确要求时跟随用户。`,
       "",
       "引用格式（重要）：关键结论后面必须写 [frame: 帧id] 标注出处，界面会把它渲染成可点击的截图。",
       "  · 正确：完成了提供商配置 [frame: 438]；多个来源写 [frame: 438] [frame: 264]",
@@ -324,7 +326,8 @@ export function buildCliModel(
   return {
     specificationVersion: "v4",
     provider: entry.provider,
-    modelId: modelId || "default",
+    // 用量记录里的模型名：跟随 CLI 配置时写 CLI 报告的默认模型（不知道就写 default，不编一个模型名）
+    modelId: resolvedCliModel(entry, modelId) || "default",
     supportedUrls: {},
 
     async doStream(options) {

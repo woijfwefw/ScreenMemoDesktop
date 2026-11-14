@@ -6,9 +6,10 @@
  */
 import { fetch as desktopFetch } from "../desktop-http";
 import type { ProviderEntry } from "./provider";
+import { hasPreset, presetOf } from "./presets";
 
 const URL = "https://models.dev/api.json";
-const CACHE_KEY = "screenmemo.models-dev.v1";
+const CACHE_KEY = "screenmemo.models-dev.v2";
 const CACHE_MS = 7 * 24 * 60 * 60 * 1_000;
 
 export type ModelCatalogMeta = {
@@ -27,6 +28,8 @@ export type ModelCatalogMeta = {
   contextTokens?: number;
   inputTokens?: number;
   outputTokens?: number;
+  /** models.dev 的 release_date（YYYY-MM-DD），排序用 */
+  releaseDate?: string;
 };
 
 type CompactModelRow = [
@@ -45,6 +48,7 @@ type CompactModelRow = [
   number | null,
   number | null,
   number | null,
+  string | null,
 ];
 type CatalogCache = { fetchedAt: number; models: CompactModelRow[] };
 
@@ -53,6 +57,20 @@ let fetchedAt = 0;
 let index = new Map<string, ModelCatalogMeta[]>();
 let allModels: ModelCatalogMeta[] = [];
 let loading: Promise<number> | null = null;
+/** 目录每更新一次加一：界面用 useSyncExternalStore 订阅，拿到上下文 / 价格后重绘 */
+let revision = 0;
+const catalogListeners = new Set<() => void>();
+export const catalogRevision = () => revision;
+export function subscribeCatalog(fn: () => void): () => void {
+  catalogListeners.add(fn);
+  return () => {
+    catalogListeners.delete(fn);
+  };
+}
+function bumpCatalog() {
+  revision += 1;
+  catalogListeners.forEach((fn) => fn());
+}
 
 const numberValue = (value: unknown): number | undefined => {
   const number = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
@@ -142,6 +160,7 @@ function parseProviders(input: unknown): number {
         contextTokens: numberValue(limits.context),
         inputTokens: numberValue(limits.input),
         outputTokens: numberValue(limits.output),
+        releaseDate: typeof model.release_date === "string" && model.release_date ? model.release_date : undefined,
       };
       addIndex(id, meta);
       addIndex(meta.name, meta);
@@ -170,6 +189,7 @@ function compactRow(meta: ModelCatalogMeta): CompactModelRow {
     meta.contextTokens ?? null,
     meta.inputTokens ?? null,
     meta.outputTokens ?? null,
+    meta.releaseDate ?? null,
   ];
 }
 
@@ -194,6 +214,7 @@ function parseCachedRows(rows: CompactModelRow[]) {
       contextTokens: numberValue(row[12]),
       inputTokens: numberValue(row[13]),
       outputTokens: numberValue(row[14]),
+      releaseDate: typeof row[15] === "string" && row[15] ? row[15] : undefined,
     };
     addIndex(meta.id, meta);
     addIndex(meta.name, meta);
@@ -231,6 +252,7 @@ export async function loadModelsDevCatalog(force = false): Promise<number> {
       const providers = await response.json();
       const count = parseProviders(providers);
       fetchedAt = Date.now();
+      bumpCatalog();
       if (typeof localStorage !== "undefined") {
         try {
           localStorage.setItem(
@@ -255,21 +277,44 @@ function providerHints(entry?: Pick<ProviderEntry, "provider" | "baseUrl" | "nam
   if (!entry) return [];
   const type: Record<string, string> = { openai: "openai", claude: "anthropic", gemini: "google" };
   const hints = [type[entry.provider] ?? entry.provider, entry.name];
+
   const host = entry.baseUrl.toLowerCase();
   if (host.includes("anthropic")) hints.unshift("anthropic");
   else if (host.includes("google") || host.includes("generativelanguage")) hints.unshift("google");
   else if (host.includes("deepseek")) hints.unshift("deepseek");
   else if (host.includes("openrouter")) hints.unshift("openrouter");
   else if (host.includes("openai")) hints.unshift("openai");
+  // 预设声明了 models.dev 的 provider id（如 qwen → alibaba-cn）：放在最前面
+  const devId = hasPreset(entry.provider) ? presetOf(entry.provider).modelsDevId : undefined;
+  if (devId) hints.unshift(devId);
   return [...new Set(hints.map((item) => item.trim().toLowerCase()).filter(Boolean))];
 }
+
+/** 查询结果缓存（含「查不到」）：模型表 / 选择器每次渲染都要查几百个 id，目录换了就清空 */
+let peekCache = new Map<string, ModelCatalogMeta | null>();
+let peekCacheIndex: Map<string, ModelCatalogMeta[]> | null = null;
+const PEEK_CACHE_MAX = 20_000;
 
 export function peekModelCatalog(
   model: string,
   entry?: Pick<ProviderEntry, "provider" | "baseUrl" | "name"> | null,
 ): ModelCatalogMeta | null {
   ensureLocalCache();
+  if (peekCacheIndex !== index) {
+    peekCacheIndex = index;
+    peekCache = new Map();
+  }
   const hints = providerHints(entry);
+  const cacheKey = `${hints.join(",")}\u0000${model}`;
+  const cached = peekCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const found = lookupCatalog(model, hints);
+  if (peekCache.size >= PEEK_CACHE_MAX) peekCache.clear();
+  peekCache.set(cacheKey, found);
+  return found;
+}
+
+function lookupCatalog(model: string, hints: string[]): ModelCatalogMeta | null {
   const choose = (rows?: ModelCatalogMeta[]) =>
     rows?.find((item) => hints.includes(item.providerId)) ?? rows?.[0] ?? null;
   const keys = lookupKeys(model);
@@ -277,13 +322,20 @@ export function peekModelCatalog(
     const found = choose(index.get(key));
     if (found) return found;
   }
-  // 中转站常在正式模型名后追加 -real/-thinking 等后缀，只做足够具体的安全前缀匹配。
+  // 中转站常在正式模型名后追加 -real/-thinking 等后缀，只做足够具体的安全前缀匹配：
+  // 候选 = 查询词在某个分隔符之前的前缀（至少 6 个字符），取最长的一个。
+  // 只按分隔符位置逐个查表，不再整表扫描（几百个中转 id 查不到时不卡）。
   let best: { key: string; meta: ModelCatalogMeta } | null = null;
   for (const query of keys) {
-    for (const [candidate, rows] of index) {
-      if (candidate.length < 6 || !query.startsWith(candidate) || !/[-_.:/]/.test(query[candidate.length] || "")) continue;
-      const meta = choose(rows);
-      if (meta && (!best || candidate.length > best.key.length)) best = { key: candidate, meta };
+    for (let at = query.length - 1; at >= 6; at -= 1) {
+      if (!/[-_.:/]/.test(query[at])) continue;
+      if (best && at <= best.key.length) break;
+      const candidate = query.slice(0, at);
+      const meta = choose(index.get(candidate));
+      if (meta) {
+        best = { key: candidate, meta };
+        break;
+      }
     }
   }
   return best?.meta ?? null;

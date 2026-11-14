@@ -478,7 +478,11 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement) return; // 输入框内不拦截按键
-      if (e.key === "Enter") next();
+      // 焦点在按钮 / 链接 / 文本框等可交互元素上时 Enter 由它自己处理（按钮是原生 click），这里再 next() 会连跳两步
+      const interactive =
+        e.target instanceof Element &&
+        e.target.closest("button, a[href], input, textarea, select, [role=button], [role=link], [contenteditable]") !== null;
+      if (e.key === "Enter" && !interactive) next();
       if (e.key === "ArrowLeft" || e.key === "Escape") back();
     };
     window.addEventListener("keydown", onKey);
@@ -652,7 +656,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                 <button className="ob-apps-action" onClick={selectAllVisible}>全选</button>
                 <button className="ob-apps-action" onClick={invertVisible}>反选</button>
               </div>
-              <div className="ob-apps-list">
+              <div className="ob-apps-list scroll-slim">
                 {apps === null ? (
                   <p className="ob-item-desc" style={{ padding: 16 }}>正在扫描已安装的应用…</p>
                 ) : (

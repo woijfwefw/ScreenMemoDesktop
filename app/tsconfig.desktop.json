@@ -12,5 +12,6 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["desktop/**/*.ts", "desktop/**/*.cts"]
+  "include": ["desktop/**/*.ts", "desktop/**/*.cts"],
+  "exclude": ["desktop/**/*.test.ts"]
 }

@@ -1,0 +1,380 @@
+/*
+ * 时间线部件：24h 活动条（Scrubber）+ 右栏（TodayAside）。
+ * 只放这两个部件的样式；页面骨架 / 卡片 / 小时段在 page.css。
+ * 全部走 theme.css 的 token，不出现裸色值。
+ * 前缀：sc-* 活动条、ta-* 右栏、tw-* 两者共用的小零件（应用图标）。
+ */
+
+/* ---------- 共用：应用图标 ---------- */
+.tw-icon {
+  display: block;
+  flex: none;
+  object-fit: contain;
+  -webkit-user-drag: none;
+  user-select: none;
+}
+.tw-icon-letter {
+  display: inline-grid;
+  place-items: center;
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+/* =====================================================================
+   活动条：144 个 10 分钟格。总高 --scrub-h（含 1px 底边线），只横跨中间内容列。
+   自身不建层叠上下文（不写 z-index）：提示框要压住下方滚动区的吸顶小时标题。
+   ===================================================================== */
+.sc {
+  position: relative;
+  flex: none;
+  height: var(--scrub-h, 60px);
+  border-bottom: 1px solid var(--border);
+  /* 与下面的网格同在档案画布上（--scrub-bg = --bg-canvas）；柱子颜色按它合成，见 theme.css */
+  background: var(--scrub-bg, var(--bg-canvas));
+  user-select: none;
+  outline: none;
+}
+.sc:focus-visible { box-shadow: inset 0 0 0 1px var(--ring), inset 0 0 0 4px var(--accent-soft); }
+
+/* 柱子 / 竖线的 z-index 关在 .sc-in 里，不和页面其他层比 */
+.sc-in { position: absolute; left: 24px; right: 24px; top: 0; bottom: 0; isolation: isolate; }
+/* 活动条是下面网格的缩略图，两边要对齐：网格所在的 .tp-scroll 常驻 12px 滚动条槽（page.css 的
+   scrollbar-gutter + theme.css 的滚动条宽度），这里右边多让 12px。macOS 是浮层滚动条，不占宽度。 */
+:root:not([data-platform="macos"]) .sc-in { right: 36px; }
+
+/* 正在看的小时：浅底带 + 基线下面一道深色短线 */
+.sc-band {
+  position: absolute; top: 6px; height: 31px;
+  border-radius: var(--r-1) var(--r-1) 0 0;
+  background: var(--scrub-band);
+  pointer-events: none;
+  transition: left .22s cubic-bezier(.3, .7, .2, 1);
+}
+/* 短线挂在 1px 基线（36px 处）正下方，2 个设备像素（--dp = 1 个设备像素），不再和柱子底部重叠：
+   墨色（灰度图标的应用）的柱子压在同色的短线上会连成一片，看不出柱子从哪开始 */
+.sc-seg {
+  position: absolute; z-index: 1; top: calc(36px + var(--dp, 1px)); height: calc(var(--dp, 1px) * 2);
+  background: var(--text-primary);
+  pointer-events: none;
+  transition: left .22s cubic-bezier(.3, .7, .2, 1);
+}
+
+.sc-bars {
+  position: absolute; z-index: 1; left: 0; right: 0; top: 10px; height: 26px;
+  pointer-events: none;
+  transition: opacity .12s;
+}
+/* 悬停一根柱子时其余柱子淡下去，悬停那根在上面一层（.sc-hv）原样画一遍：柱子全是彩色，光靠竖线认不出悬停的是哪根 */
+.sc-bars.dim { opacity: .4; }
+/* 一根柱子 = 自下而上的几段（column-reverse：第一段贴基线）。位置 / 宽 / 段高都由 Scrubber.tsx 按设备像素算好，
+   段间留一道底色空隙（--sc-gap = 2 个设备像素）：每个应用都有颜色以后，相邻两段在色盲眼里最少只差 ΔE ≈ 4，靠这道缝分开 */
+.sc-bar {
+  position: absolute; bottom: 0;
+  display: flex; flex-direction: column-reverse; gap: var(--sc-gap, 2px);
+}
+/* 方角：柱子只有 6 个设备像素宽，圆角的抗锯齿会在柱顶外面多画出两个「犄角」像素 */
+.sc-s { display: block; flex: none; background: var(--c); }
+/* 「其他」= 没颜色的应用 + 未知应用 + 借不起像素的碎段：退后一档的浅灰（--scrub-rest），不和明度相近的亮色段挤成一片；
+   筛选时命中的「其他」用深一档的灰，和上面的幽灵段分得开。幽灵段 = 筛选未命中 */
+.sc-s.o { background: var(--scrub-rest); }
+.sc-bars.filtered .sc-s.o { background: var(--scrub-bar); }
+.sc-s.g { background: var(--scrub-ghost); }
+
+/* 基线：已过去的实线 + 未来的虚线（只有今天有「未来」） */
+.sc-base { position: absolute; top: 36px; height: 1px; background: var(--border); pointer-events: none; }
+.sc-base.future { background: repeating-linear-gradient(90deg, var(--border) 0 2px, transparent 2px 5px); }
+
+.sc-ticks { position: absolute; inset: 0; pointer-events: none; }
+.sc-ticks i { position: absolute; top: 37px; width: 1px; height: 3px; background: var(--border); }
+.sc-ticks i.major { height: 4px; background: var(--border-strong); }
+
+/* 小时标签：无数据 muted、有数据前景色、正在看的加粗、当前小时珊瑚字 */
+.sc-axis {
+  position: absolute; left: 0; right: 0; top: 41px; height: 16px;
+  display: grid; grid-template-columns: repeat(24, minmax(0, 1fr));
+  pointer-events: none;
+}
+.sc-axis span {
+  text-align: center;
+  font-size: var(--text-xs, 12px);
+  line-height: 16px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.sc-axis span.on { color: var(--text-primary); }
+.sc-axis span.in { color: var(--text-primary); font-weight: var(--fw-semibold); }
+.sc-axis span.cur { color: var(--accent); }
+
+/* 「现在」压在柱子上方：left 已取整到设备像素；左右各 2 个设备像素的底色描边（--dp = 1 个设备像素），
+   贴着它的柱子也会被切开。细线用正文色、只有顶上的圆点是珊瑚：柱子按应用着色后 Claude 是珊瑚色，
+   珊瑚细线夹在珊瑚柱子中间会被看成又一根细柱子 */
+.sc-now {
+  --halo: var(--scrub-bg, var(--bg-canvas));
+  position: absolute; z-index: 2; top: 6px; height: 30px; width: var(--dp, 1px);
+  /* 正文色按活动条底色合成成不透明色：半透明的话压在柱子上会透出柱子的颜色 */
+  background: color-mix(in srgb, rgb(var(--ink)) calc(var(--a-primary) * 100%), var(--scrub-bg, var(--bg-canvas)));
+  box-shadow:
+    var(--dp, 1px) 0 0 var(--halo), calc(var(--dp, 1px) * 2) 0 0 var(--halo),
+    calc(var(--dp, 1px) * -1) 0 0 var(--halo), calc(var(--dp, 1px) * -2) 0 0 var(--halo);
+  pointer-events: none;
+}
+.sc-now.on-band { --halo: var(--scrub-band); }
+.sc-now::before {
+  content: ""; position: absolute; top: -2px; left: -2.5px;
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--accent-fill);
+  box-shadow: 0 0 0 2px var(--halo);
+}
+/* 暂停：弱化字的灰，但按活动条底色合成成不透明色（半透明的话圆点和竖线重叠处会叠出一截深色） */
+.sc-now.paused, .sc-now.paused::before {
+  background: color-mix(in srgb, rgb(var(--ink)) calc(var(--a-muted) * 100%), var(--scrub-bg, var(--bg-canvas)));
+}
+
+/* 悬停竖线：压在悬停那根柱子的正中一列（left 由 Scrubber.tsx 取整到设备像素），在柱子下面；空格子也有它 */
+.sc-cursor {
+  position: absolute; z-index: 0; top: 6px; height: 30px; width: 1px;
+  background: var(--text-primary); opacity: .3;
+  pointer-events: none;
+}
+.sc-hit { position: absolute; z-index: 3; left: 0; right: 0; top: 0; height: 58px; }
+.sc-hit.has { cursor: pointer; }
+
+/* 悬停提示：挂在活动条正下方，left / top 由 Scrubber.tsx 量完宽度后夹在两端之内，并取整到设备像素（不用 translate，字不发虚）。
+   ClearType：提示框压在合成的滚动区上面，自己也成了合成层；圆角底色不算「已知不透明」，层里的字会退成灰度抗锯齿。
+   所以字全放在 .sc-tip-in 这块直角的不透明底上，四周离 6px 圆角 2px（同 shell.css 的 .sh-pd-presets） */
+.sc-tip {
+  position: absolute; z-index: var(--z-tooltip, 1000);
+  top: calc(var(--scrub-h, 60px) + 2px); left: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+}
+.sc-tip-in {
+  margin: 2px;
+  padding: 4px 8px 5px;
+  min-width: 148px;
+  background: var(--bg-surface);
+  font-size: var(--text-xs, 12px);
+  line-height: 16px;
+  white-space: nowrap;
+}
+.sc-tip-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+.sc-tip-t1 { font-weight: var(--fw-medium); font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.sc-tip-total { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+/* 明细 = 柱子自下而上的每一段：色键（8×8 的小方块，和那一段同色）· 图标 · 应用名（次级字）· 帧数（主字，右对齐）。
+   帧太少、没单独画出来的应用：空心色键（一圈它的颜色，底下一行小字说明）。
+   最后一行「其他」：柱子里有灰色那段才给灰色色键（矮柱子整根用了一个应用的颜色时空着） */
+.sc-tip-rows {
+  list-style: none;
+  margin: 5px 0 0; padding: 5px 0 0;
+  border-top: 1px solid var(--border);
+  display: grid; grid-template-columns: 8px 14px minmax(0, 1fr) auto;
+  column-gap: 6px; row-gap: 3px; align-items: center;
+}
+.sc-tip-rows li { display: contents; }
+.sc-tip-key { display: block; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+.sc-tip-key.hollow { background: none; box-shadow: inset 0 0 0 1.5px var(--c); }
+.sc-tip-key.o { background: var(--scrub-rest); }
+.sc-tip-key.none { background: none; }
+.sc-tip-note { margin-top: 4px; font-size: 11px; line-height: 14px; color: var(--text-muted); }
+.sc-tip-noicon { display: block; width: 14px; height: 14px; }
+.sc-tip-name { max-width: 200px; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); }
+.sc-tip-n { padding-left: 12px; text-align: right; font-weight: var(--fw-medium); font-variant-numeric: tabular-nums; color: var(--text-primary); }
+
+/* =====================================================================
+   右栏：只有一张「今日动态」卡，撑满右栏高度（--bg-canvas 底 + 奶油纸细线卡片）。
+   右栏自己不滚；卡片标题固定，动态列表在卡片里滚。
+   卡片的标题分隔线 = 活动条底边线：padding-top 16 + 卡片上边框 1 + .ta-head 43 = 60。
+   ===================================================================== */
+.ta-wrap { position: relative; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
+.ta {
+  /* 列表高亮底：一层暖墨 hover，按卡片底色合成成不透明色（圆点要拿它当描边遮住时间线） */
+  --ta-hl: color-mix(in srgb, rgb(var(--ink)) calc(var(--a-hover) * 100%), var(--bg-surface));
+  box-sizing: border-box;
+  width: var(--aside-w, 336px);
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  border-left: 1px solid var(--border);
+  padding: 16px 16px 24px;
+  display: flex; flex-direction: column;
+}
+:root[data-theme="dark"] .ta {
+  --ta-hl: color-mix(in srgb, rgb(var(--ink)) calc(var(--a-active) * 100%), var(--bg-surface));
+}
+
+.ta button {
+  appearance: none; margin: 0; border: 0; background: none; padding: 0;
+  font: inherit; color: inherit; text-align: left; cursor: pointer;
+}
+.ta button:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 3px var(--accent-soft); }
+
+.ta-card {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex; flex-direction: column;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+}
+
+.ta-head {
+  flex: none;
+  display: flex; align-items: center; gap: 8px;
+  height: 43px;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+.ta-title {
+  font-size: var(--text-base, 14px);
+  font-weight: var(--fw-semibold);
+  line-height: 20px;
+  white-space: nowrap;
+}
+.ta-badge {
+  display: inline-flex; align-items: center;
+  height: 18px; padding: 0 5px;
+  border: 1px solid var(--border); border-radius: var(--r-1);
+  font-size: var(--text-xs, 12px); line-height: 1;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ta .ta-link {
+  margin-left: auto;
+  display: inline-flex; align-items: center; gap: 2px;
+  height: 24px; padding: 0 4px 0 8px;
+  border-radius: var(--r-1);
+  font-size: var(--text-xs, 12px);
+  color: var(--text-muted);
+  white-space: nowrap;
+  transition: background-color .12s, color .12s;
+}
+.ta .ta-link:hover { background: var(--ta-hl); color: var(--text-primary); }
+.ta-link svg { width: 14px; height: 14px; flex: none; }
+
+/* ---------- 动态：竖向时间线（细线串起圆点），正在看的小时对应的那条高亮 ----------
+   列表 = 右栏里唯一的滚动容器。合成的滚动层要有不透明底，层里的字才是 ClearType（同 .tp-scroll）；
+   底色随内容滚（local），左右 1px、下边 4px 改成外边距，直角的底色不碰卡片 7px 的内圆角（同 .sh-cmd-list）。
+   条目离卡片边仍是 8 = 外边距 1 + 内边距 7。 */
+.ta-ev-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  list-style: none;
+  margin: 0 1px 4px;
+  padding: 8px 7px 4px;
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: start;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-surface) local;
+}
+/* 滚动条平时隐身，悬停列表才出现（它和网格的滚动条挨得很近，两条常驻会显得吵）。
+   选择器带上 :root:not(macos)：要压过 theme.css 的全局滚动条规则（同一特异度、排在后面），
+   macOS 仍走系统的浮层滚动条。8px 槽常驻并顶替右内边距（thumb 视觉 4px）：溢出与否左右留白都是 8。 */
+:root:not([data-platform="macos"]) .ta-ev-list { scrollbar-gutter: stable; padding-right: 0; }
+:root:not([data-platform="macos"]) .ta-ev-list::-webkit-scrollbar { width: 8px; }
+:root:not([data-platform="macos"]) .ta-ev-list::-webkit-scrollbar-thumb { border-width: 2px; background-color: transparent; }
+:root:not([data-platform="macos"]) .ta-ev-list:hover::-webkit-scrollbar-thumb { background-color: var(--border-strong); }
+
+.ta .ta-ev {
+  position: relative; display: block; width: 100%;
+  padding: 8px 8px 9px 30px;
+  border-radius: var(--r-2);
+  transition: background-color .12s;
+}
+.ta .ta-ev:hover, .ta .ta-ev.active { background: var(--ta-hl); }
+.ta-ev::before {
+  content: ""; position: absolute; left: 14.5px; top: 0; bottom: 0; width: 1px;
+  background: var(--border);
+}
+.ta-ev-list > li:first-child > .ta-ev::before { top: 14px; }
+.ta-ev-list > li:last-child > .ta-ev::before { bottom: auto; height: 14px; }
+.ta-ev-list > li:only-child > .ta-ev::before { display: none; }
+.ta-ev-pt {
+  position: absolute; left: 11px; top: 13px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--bg-surface);
+  box-shadow: inset 0 0 0 1.5px var(--border-strong);
+  transition: background-color .12s, box-shadow .12s;
+}
+.ta-ev:hover .ta-ev-pt { box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+.ta-ev.active .ta-ev-pt { background: var(--text-primary); box-shadow: 0 0 0 3px var(--ta-hl); }
+.ta-ev-row { display: flex; align-items: center; gap: 8px; height: 18px; min-width: 0; }
+.ta-ev-when {
+  font-size: var(--text-xs, 12px);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ta-ev.active .ta-ev-when { color: var(--text-primary); }
+.ta-live {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 18px; padding: 0 6px 0 5px;
+  border: 1px solid var(--border); border-radius: var(--r-1);
+  background: var(--bg-surface);
+  font-size: var(--text-xs, 12px); line-height: 1;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.ta-live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-fill); }
+.ta-ev-icons { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; flex: none; }
+.ta-ev-icons > .tw-icon { border-radius: 3px; }
+/* 标题最多两行：右栏只剩这一张卡，单行截断会让大半张卡空着、标题又读不全（全文在悬停提示里） */
+.ta-ev-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 4px;
+  font-size: var(--text-sm, 13px);
+  line-height: 20px;
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;   /* 第二行不只剩一个字（「…实现说 / 明」） */
+}
+.ta-ev-sum {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 1px;
+  font-size: var(--text-xs, 12px);
+  line-height: 18px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* 空状态：在卡片正文里垂直居中，略往上提（下内边距大于上内边距），不缩在高栏顶端 */
+.ta-empty {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid; justify-items: center; align-content: center; gap: 4px;
+  padding: 24px 20px 12vh;
+  text-align: center;
+}
+.ta-empty-icon { margin-bottom: 6px; color: var(--text-muted); }
+.ta-empty-title { font-size: var(--text-sm, 13px); font-weight: var(--fw-medium); color: var(--text-primary); }
+.ta-empty-hint { max-width: 240px; font-size: var(--text-xs, 12px); line-height: 18px; color: var(--text-muted); }
+.ta .ta-empty-link { margin: 6px 0 0; }
+
+/* ---------- 响应式 ----------
+   ≤1700px 右栏收窄到 304px（--aside-w 在 theme.css 里跟着变）：左右内边距收一档；
+   顶部仍留 16px，保持和活动条底边线对齐。 */
+@media (max-width: 1700px) {
+  .ta { padding: 16px 12px 20px; }
+  .ta-head { padding-left: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sc-band, .sc-seg, .sc-bars { transition: none; }
+}

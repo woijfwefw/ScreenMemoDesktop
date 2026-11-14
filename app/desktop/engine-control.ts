@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -27,6 +27,8 @@ interface EngineProcess {
 let runtime: EngineRuntime | undefined;
 let starting: Promise<EngineStatus> | undefined;
 let child: ChildProcess | undefined;
+/** 正在按「关闭时停止录制」退出：不再拉起新引擎 */
+let quitRequested = false;
 
 export function configureEngine(options: EngineRuntime): void {
   const nodePath = isAbsolute(options.nodePath) || /[\\/]/.test(options.nodePath)
@@ -104,8 +106,11 @@ async function start(): Promise<EngineStatus> {
   const current = await runningEngine();
   if (current?.kind === "node") return status();
   if (current?.kind === "legacy") await stopLegacy(current);
+  if (quitRequested) throw new Error("ScreenMemo 正在退出，不再启动采集引擎");
   const directory = dataDir();
   mkdirSync(directory, { recursive: true });
+  // 马上要拉起新引擎，之前留下的停止请求都已过期（新引擎会保留写着自己 pid 的停止请求，不能让旧文件碰巧撞上）
+  rmSync(join(directory, "engine.stop"), { force: true });
   const log = openSync(join(directory, "engine.log"), "a");
   let failure: Error | undefined;
   let exited = false;
@@ -140,20 +145,86 @@ async function startEngine(): Promise<EngineStatus> {
   return starting;
 }
 
-async function stopEngine(): Promise<EngineStatus> {
-  if (starting) await starting;
-  const current = await runningEngine();
-  if (current === null) return status();
-  if (current.kind === "legacy") {
-    await stopLegacy(current);
-    return status();
-  }
+/** 停止请求：引擎只认写着自己 pid 的 engine.stop（见 engine/main.ts），写给别的 pid 也无害。 */
+function writeStopFile(pid: number): void {
   const path = join(dataDir(), "engine.stop");
   const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, String(current.pid));
+  writeFileSync(temporary, String(pid));
   renameSync(temporary, path);
-  while ((await runningEngine())?.pid === current.pid) await delay(100);
+}
+
+/** 写下停止控制文件并等引擎退出；signal 中止时不再等。 */
+async function requestStop(signal?: AbortSignal): Promise<"stopped" | "not-running"> {
+  // 启动失败不影响停止：照样去看还有没有引擎在跑
+  if (starting) await starting.catch(() => undefined);
+  if (signal?.aborted) throw signal.reason;
+  const current = await runningEngine();
+  if (current === null) return "not-running";
+  if (current.kind === "legacy") {
+    await stopLegacy(current);
+    return "stopped";
+  }
+  writeStopFile(current.pid);
+  while ((await runningEngine())?.pid === current.pid) {
+    if (signal?.aborted) throw signal.reason;
+    await delay(100);
+  }
+  return "stopped";
+}
+
+async function stopEngine(): Promise<EngineStatus> {
+  await requestStop();
   return status();
+}
+
+/**
+ * 不等进程身份核对（Windows 上每次都要起一个 PowerShell，可能很慢甚至卡住），马上把停止请求写给眼下的引擎：
+ * 本进程刚拉起、还没写 engine.pid 的子进程优先，否则用 engine.pid 里还活着的进程。返回写给了谁。
+ */
+function requestStopNow(): number | null {
+  const recorded = readNumber(join(dataDir(), "engine.pid"));
+  const booting = child?.pid !== undefined && child.exitCode === null && child.signalCode === null && child.pid !== recorded
+    ? child.pid : null;
+  const target = booting ?? (recorded !== null && processAlive(recorded) ? recorded : null);
+  if (target !== null) writeStopFile(target);
+  return target;
+}
+
+export type QuitStopOutcome = "stopped" | "not-running" | "timeout" | "failed";
+
+/**
+ * 退出 ScreenMemo 时停止引擎，从不抛错，最多等 timeoutMs，免得卡住或打断退出。
+ * 一进来就同步写下停止请求、并拒绝再拉起新引擎，所以即使等不到（超时）、或退出时引擎正在启动，
+ * 引擎也会在下一次检查时自己退出；随后的等待用的是和「停止录制」按钮相同的核对流程（兼顾旧版引擎）。
+ */
+export async function stopEngineForQuit(timeoutMs = 8000): Promise<QuitStopOutcome> {
+  if (!runtime) return "not-running";
+  quitRequested = true;
+  let target: number | null = null;
+  try { target = requestStopNow(); } catch (error) { console.warn("退出时写入引擎停止请求失败", error); }
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // 用 race 兜底：正在启动、或某次进程查询本身卡住时，也按时放行
+  const timeout = new Promise<QuitStopOutcome>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort(new Error("timeout"));
+      resolve("timeout");
+    }, timeoutMs);
+  });
+  const attempt = requestStop(controller.signal).then(
+    // 引擎在第一次核对前就已按停止请求退出
+    (outcome): QuitStopOutcome => (outcome === "not-running" && target !== null ? "stopped" : outcome),
+    (error): QuitStopOutcome => {
+      if (controller.signal.aborted) return "timeout";
+      console.warn("退出时停止采集引擎失败", error);
+      return "failed";
+    },
+  );
+  try {
+    return await Promise.race([attempt, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export const engineCommands: CommandMap = {

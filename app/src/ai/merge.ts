@@ -4,11 +4,19 @@
  * 移植自安卓 SegmentSummaryManager.tryCompareAndMergeBackward，保留它的四段式：
  *   找上一事件 → 硬限制预检 → AI 判定 same_event → 生成合并总结并落库 → 继续向前递归。
  *
+ * schema v2（prompt.md §7）：
+ * - 判定仍然看图（≤16 张），文字部分给两边的标题 / 正文 / 经过 / 类别（老格式的一边走 eventVM 适配），reason 用输出语言写；
+ * - 合并总结是**纯文字**调用：输入是展平后的每一段原始事件（已合并的一边只带它的 originals[]，不带合并后的正文，
+ *   以后再合并也不会「总结的总结」），不发图片；
+ * - 落库成 v2：originals[] 保留每一段的全部内容（标题、正文、经过、涉及、记下的、敏感操作…），经过的引用解析回原始事件的时间，
+ *   涉及 / 敏感操作由代码合并（不靠模型，敏感操作一条都不会丢），逐图描述从两边继承；正文里**不再**追加 `<!--sm:original-->`；
+ * - 合并总结那次调用失败或者什么都没写：用原始事件拼出一条（标题取最长的那段，正文按时间把每段的正文接起来，经过首尾相接），
+ *   merge.source = "fallback"——判定已经说是同一件事，内容一个字都不丢。
+ * 输出语言跟随界面语言（outputLanguage.ts），不写死中文。
+ *
  * 两条不能动的约定：
- * 1. **原始事件摘要必须保留**。合并会物理删除上一段，它的摘要只剩下当前段正文里
- *    用 `---` 分隔的那几段；丢了就再也找不回来（安卓踩过这个坑，有专门的回归测试）。
- * 2. **判定过程要留痕**。无论合并与否都写 merge_decision_*，否则用户问
- *    「为什么这两条没合并」时没有任何答案。
+ * 1. **原始事件必须保留**。合并会物理删除上一段，它的内容只剩下当前段的 originals[]；丢了就再也找不回来。
+ * 2. **判定过程要留痕**。无论合并与否都写 merge_decision_*，否则用户问「为什么这两条没合并」时没有任何答案。
  */
 import { invoke } from "../platform";
 import { streamObject } from "ai";
@@ -18,25 +26,57 @@ import { buildModel, isCliProviderType, resolveContext, type AiSettings } from "
 import { runViaCli } from "./cliSegments";
 import { applyPricing, normalizeSdkUsage, recordAiUsage, type AiCallResult } from "./usage";
 import {
+  L,
   MAX_REQUEST_RETRIES,
   REQUEST_TIMEOUT_MS,
-  imageDescriptionSchema,
-  normalizeSegmentRefs,
-  segmentSchema,
+  generationSchema,
   withTimeout,
   type SegmentRow,
   type SegmentStructured,
 } from "./segments";
+import { resolveOutputLanguage, type OutputLanguage } from "./outputLanguage";
+import {
+  CATEGORY_HINT,
+  SCHEMA_TEXT,
+  buildDecisionPrompt,
+  buildMergeSummaryPrompt,
+  type DecisionSide,
+  type Frame,
+  type MergeCandidate,
+  type MergeOriginalInput,
+} from "./segmentPrompt";
+import {
+  RESULT_VERSION,
+  composeOutputText,
+  foldKey,
+  normalizeCategories,
+  previewSegment,
+  readKeyActions,
+  readV2,
+  splitMergedParts,
+  type CategoryKey,
+  type EntityV2,
+  type FrameRefV2,
+  type ImageDescriptionV2,
+  type KeyActionV2,
+  type OriginalV2,
+  type SegmentResultV2,
+  type StepV2,
+} from "./segmentResult";
+import { appsBySamples, cleanLine, cleanNarrative, cleanTitleText } from "./segmentFinalize";
+import { redactSecrets } from "./redact";
+import { legacySteps, toEventVM, type StepVM } from "../pages/dynamics/eventVM";
+import { clockToMs, parseStructured as parseUiStructured, partSpanOf, segCategories } from "../pages/dynamics/model";
+import { segmentSections, splitHeadline, stripTitleRange } from "../timeline/segmentsView";
+
+export { splitMergedParts } from "./segmentResult";
 
 /** 单次请求送模型的图片硬上限（与归纳一致，对齐安卓 PROVIDER_IMAGE_HARD_LIMIT） */
 const IMAGE_HARD_LIMIT = 16;
 /** 向前递归的兜底上限：正常情况下跨度限制会先收敛，这里只防状态机意外自噬 */
 const MAX_MERGE_ROUNDS = 50;
-
-/** 合并总结不重新生成逐图描述；沿用两段已有结果，减少输出长度并避免丢描述。 */
-const mergeSummarySchema = segmentSchema.extend({
-  image_descriptions: z.array(imageDescriptionSchema).max(0),
-});
+/** 代表截图候选最多列多少张（每段原始事件的代表截图，按时间） */
+const MAX_CANDIDATES = 30;
 
 export type MergeLimits = {
   mergeEnabled?: boolean | null;
@@ -55,30 +95,9 @@ export type MergeOutcome =
 /** 合并链路的进度回调（UI 用它显示"正在判定/正在合并"） */
 export type MergeProgress = (stage: string, detail: string, segId: number) => void;
 
-/* ---------------- 摘要拼装：合并后仍要能还原出原始事件 ---------------- */
+const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
 
-/**
- * 合并总结与原始事件之间的分隔标记。
- *
- * 安卓用的是 `---`，但那同时是 Markdown 的水平分割线——模型在引言与
- * 第一个小节之间写一条 `---` 是极常见的写法，一旦命中就会被误判成
- * 「这段已经带着原始事件了」，于是上一段的摘要一个字都不写入，
- * 紧接着上一段就被物理删除，永久丢失。
- * 换成 HTML 注释：Markdown 渲染出来什么都没有，模型也不会自己产出。
- */
-const ORIGINAL_MARK = "<!--sm:original-->";
-const ORIGINAL_SEP = `\n\n${ORIGINAL_MARK}\n\n`;
-
-/** 按原始事件标记拆分：[合并后的总结, 原始事件1, 原始事件2, …] */
-export function splitMergedParts(summary: string): string[] {
-  const t = summary.trim();
-  if (!t || t.toLowerCase() === "null") return [];
-  return summary
-    .replace(/\r\n?/g, "\n")
-    .split(new RegExp(`^[ \\t]*${ORIGINAL_MARK}[ \\t]*$`, "m"))
-    .map((p) => p.trim())
-    .filter((p) => p && p.toLowerCase() !== "null");
-}
+/* ---------------- 老格式的读取（v1 行：三小节 Markdown、正文里用标记分隔原始事件） ---------------- */
 
 function parseStructured(json: string | null | undefined): Partial<SegmentStructured> | null {
   const t = json?.trim();
@@ -92,16 +111,16 @@ function parseStructured(json: string | null | undefined): Partial<SegmentStruct
 }
 
 /**
- * 安卓端合并策略：合并模型只负责新的整体摘要，图片描述从原事件继承。
- * 上一事件随后会被物理删除，因此这一步也是逐图描述不丢失的最后保障。
+ * 合并只从原事件继承逐图描述（合并总结不重新生成）。上一事件随后会被物理删除，
+ * 因此这一步也是逐图描述（v2 还带 keywords）不丢失的最后保障。
  */
 export function inheritedImageDescriptions(
   prevStructuredJson: string | null | undefined,
   curStructuredJson: string | null | undefined,
-): SegmentStructured["image_descriptions"] {
+): ImageDescriptionV2[] {
   const all = [prevStructuredJson, curStructuredJson].flatMap((raw) => {
     const value = parseStructured(raw)?.image_descriptions;
-    return Array.isArray(value) ? value : [];
+    return Array.isArray(value) ? (value as ImageDescriptionV2[]) : [];
   });
   const seen = new Set<string>();
   return all.filter((item) => {
@@ -121,8 +140,7 @@ function overallOf(structuredJson: string | null | undefined, fallbackText: stri
 }
 
 /**
- * 取一段的「原始事件摘要」列表。
- * 段本身可能已经是合并结果（正文含 `---`），这时第一段是合并后的总结、
+ * 老格式一段的「原始事件摘要」列表。段本身可能已经是合并结果（正文里有标记），这时第一段是合并后的总结、
  * 后面才是原始事件——只取后面的，否则每合并一次就把总结再嵌套一层。
  */
 export function originalPartsOf(outputText: string | null, structuredJson: string | null): string[] {
@@ -131,74 +149,132 @@ export function originalPartsOf(outputText: string | null, structuredJson: strin
   return parts.length > 1 ? parts.slice(1) : parts;
 }
 
-/** 把两段的原始摘要用 `---` 追加到合并总结之后（安卓 attachOriginalSummariesToMergedResult） */
-export function attachOriginals(
-  mergedText: string,
-  mergedStructured: string | null,
-  prevOriginals: string[],
-  curOriginals: string[],
-): { outputText: string; structuredJson: string | null } {
-  const originals = [...prevOriginals, ...curOriginals].map((s) => s.trim()).filter(Boolean);
-  if (originals.length === 0) return { outputText: mergedText, structuredJson: mergedStructured };
+/* ---------------- 原始事件：展平（v2 / 老格式 / 已合并 / 未合并都变成 OriginalV2[]） ---------------- */
 
-  const mergedObj = parseStructured(mergedStructured);
-  const mergedOverall = overallOf(mergedStructured, mergedText);
-  const mergedParts = splitMergedParts(mergedOverall);
-  // 已经带着原始事件了（重试/重入），再追加会翻倍
-  if (mergedParts.length > 1) return { outputText: mergedText, structuredJson: mergedStructured };
+const stepOf = (s: StepVM): StepV2 => ({ start_ms: s.start, end_ms: s.end, label: s.label, detail: s.detail, highlight: s.highlight });
 
-  const main = (mergedParts[0] ?? mergedOverall).trim();
-  const combined = [main || mergedOverall.trim(), ...originals].join(ORIGINAL_SEP);
-  if (mergedObj) {
-    return {
-      outputText: mergedText,
-      structuredJson: JSON.stringify({ ...mergedObj, overall_summary: combined }),
-    };
-  }
-  // structured 缺失时退化到正文里追加，前端照样能拆出原始事件
-  const head = mergedText.trim();
-  const body = head && head.toLowerCase() !== "null" ? head : main;
-  return { outputText: [body, ...originals].join(ORIGINAL_SEP), structuredJson: mergedStructured };
+/** 老格式合并事件里的一段原始事件（三小节 Markdown）：时间来自「关键操作」的首末条目 */
+function legacyPartOriginal(part: string, seg: SegmentRow): OriginalV2 {
+  const sec = segmentSections(part);
+  const span = partSpanOf(sec.keyActions);
+  const start = span ? clockToMs(span.from, seg.startTime) : NaN;
+  const end = span ? clockToMs(span.to, seg.startTime, true) : NaN;
+  const lead = stripTitleRange(sec.lead).trim();
+  const steps = legacySteps(sec.keyActions, seg.startTime, finite(end) ? end : seg.endTime)
+    .filter((s) => s.timed)
+    .map(stepOf);
+  return {
+    start_ms: start,
+    end_ms: end,
+    title: lead ? splitHeadline(lead)[0] : (steps[0]?.label ?? ""),
+    overall_summary: lead,
+    steps,
+    entities: [],
+    notes: sec.highlights,
+    key_actions: [],
+    categories: [],
+    frames: [],
+    lang: "zh-Hans",
+    v: 1,
+    legacy_markdown: part,
+  };
 }
 
-const uniqStrings = (a: string[], b: string[]) =>
-  [...new Set([...a, ...b].map((s) => s.trim()).filter(Boolean))];
-
-const listOf = (o: Partial<SegmentStructured> | null, key: "apps" | "categories"): string[] =>
-  Array.isArray(o?.[key]) ? (o![key] as string[]).map((s) => String(s).trim()).filter(Boolean) : [];
-
 /**
- * 不依赖模型的结构化兜底（安卓 buildTextFirstMergedResult）：
- * 模型返回的 structured 不可用时，直接把两段的结构拼起来，
- * 至少保住 categories / timeline / key_actions 不丢。
+ * 一段（普通 / 已合并、v2 / 老格式）→ 展平的原始事件（时间正序）。
+ * 已合并的 v2 段只给它的 originals[]（不带合并后的正文：以后的合并永远从原始事件写起）；
+ * 老格式合并事件按标记拆开；普通老格式段经 eventVM 适配成一段（原文 Markdown 留在 legacy_markdown 里）。
  */
-export function buildTextFirstMerged(
-  prev: { outputText: string | null; structuredJson: string | null },
-  cur: { outputText: string | null; structuredJson: string | null },
-): { outputText: string; structured: SegmentStructured } {
-  const p = parseStructured(prev.structuredJson);
-  const c = parseStructured(cur.structuredJson);
-  const prevOverall = overallOf(prev.structuredJson, prev.outputText);
-  const curOverall = overallOf(cur.structuredJson, cur.outputText);
-  // 用普通空行拼接而不是原始事件标记：这份文本是**合并总结本身**（模型没给，
-  // 只能拿两段原文顶上）。若用标记，下一轮 originalPartsOf 会把它的第一段
-  // 当成「合并总结」丢掉，prev 的摘要就没了——而 prev 那一行已经被删除。
-  const overall = [prevOverall, curOverall].filter(Boolean).join("\n\n");
-  const arr = <K extends "timeline" | "key_actions">(k: K) => [
-    ...(Array.isArray(p?.[k]) ? (p![k] as SegmentStructured[K]) : []),
-    ...(Array.isArray(c?.[k]) ? (c![k] as SegmentStructured[K]) : []),
-  ];
-  return {
-    outputText: overall,
-    structured: {
-      apps: uniqStrings(listOf(p, "apps"), listOf(c, "apps")),
-      categories: uniqStrings(listOf(p, "categories"), listOf(c, "categories")),
-      timeline: arr("timeline") as SegmentStructured["timeline"],
-      key_actions: arr("key_actions") as SegmentStructured["key_actions"],
-      image_descriptions: inheritedImageDescriptions(prev.structuredJson, cur.structuredJson),
-      overall_summary: overall,
+export function originalsOf(seg: SegmentRow, appName: (id: string | null) => string): OriginalV2[] {
+  const json = seg.result?.structuredJson ?? null;
+  const v2 = readV2(json);
+  if (v2) {
+    if (v2.originals?.length) return v2.originals.map((o) => ({ ...o }));
+    return [
+      {
+        id: seg.id,
+        start_ms: seg.startTime,
+        end_ms: seg.endTime,
+        title: v2.title,
+        overall_summary: v2.overall_summary,
+        steps: v2.steps,
+        entities: v2.entities,
+        notes: v2.notes,
+        key_actions: v2.key_actions,
+        categories: v2.categories,
+        frames: v2.frames,
+        lang: v2.lang,
+        v: 2,
+      },
+    ];
+  }
+  const parts = splitMergedParts(overallOf(json, seg.result?.outputText ?? null));
+  if (parts.length > 1) return parts.slice(1).map((p) => legacyPartOriginal(p, seg));
+  const structured = parseStructured(json);
+  const vm = seg.result ? toEventVM({ ...seg, status: "completed" }, appName) : null;
+  const text = parts[0] ?? "";
+  return [
+    {
+      id: seg.id,
+      start_ms: seg.startTime,
+      end_ms: seg.endTime,
+      title: vm?.title ?? (text ? splitHeadline(stripTitleRange(text))[0] : ""),
+      overall_summary: vm ? vm.narrative.join("\n\n") : text,
+      steps: (vm?.steps ?? []).filter((s) => s.timed).map(stepOf),
+      entities: [],
+      notes: vm?.notes ?? [],
+      key_actions: readKeyActions(structured?.key_actions),
+      categories: segCategories(seg, parseUiStructured(json)),
+      frames: (vm?.frames ?? []).map((f) => ({ frame: f.frameId })),
+      lang: "zh-Hans",
+      v: 1,
+      ...(text ? { legacy_markdown: text } : {}),
     },
-  };
+  ];
+}
+
+/** 一段的「敏感操作 / 涉及 / 应用」（整段的，已合并的 v2 段已经是并集） */
+function sideFacts(seg: SegmentRow): { keyActions: KeyActionV2[]; entities: EntityV2[]; apps: string[] } {
+  const json = seg.result?.structuredJson ?? null;
+  const v2 = readV2(json);
+  if (v2) return { keyActions: v2.key_actions, entities: v2.entities, apps: v2.apps };
+  const s = parseStructured(json);
+  const apps = Array.isArray(s?.apps) ? s!.apps.map((a) => String(a).trim()).filter(Boolean) : [];
+  return { keyActions: readKeyActions(s?.key_actions), entities: [], apps };
+}
+
+/** 一段在判定提示词里的样子：标题 / 正文 / 经过 / 类别（老格式走 eventVM） */
+export function decisionSideOf(seg: SegmentRow, appName: (id: string | null) => string): DecisionSide {
+  const json = seg.result?.structuredJson ?? null;
+  const v2 = readV2(json);
+  const base = { start: seg.startTime, end: seg.endTime };
+  if (v2) {
+    return {
+      ...base,
+      title: v2.title,
+      summary: v2.overall_summary,
+      steps: v2.steps.map((s) => ({ start: s.start_ms, label: s.label })),
+      categories: v2.categories,
+    };
+  }
+  const vm = seg.result ? toEventVM({ ...seg, status: "completed" }, appName) : null;
+  if (vm) {
+    return {
+      ...base,
+      title: vm.title,
+      summary: vm.narrative.join(" "),
+      steps: vm.steps.filter((s) => s.timed).map((s) => ({ start: s.start, label: s.label })),
+      categories: segCategories(seg, parseUiStructured(json)),
+    };
+  }
+  return { ...base, title: "", summary: overallOf(json, seg.result?.outputText ?? null), steps: [], categories: [] };
+}
+
+/** 一张卡片实际包含的原始事件数。普通卡片是 1；v2 合并卡片 = originals.length；老格式按标记数。 */
+export function sourceEventCount(seg: SegmentRow): number {
+  const v2 = readV2(seg.result?.structuredJson ?? null);
+  if (v2) return Math.max(1, v2.originals?.length ?? 0);
+  return Math.max(1, originalPartsOf(seg.result?.outputText ?? null, seg.result?.structuredJson ?? null).length);
 }
 
 /* ---------------- 图片取样 ---------------- */
@@ -219,118 +295,325 @@ export function mergeSamples(a: FrameRow[], b: FrameRow[]): FrameRow[] {
     .filter((f) => (seen.has(f.id) ? false : (seen.add(f.id), true)));
 }
 
-const fmtHms = (ms: number) =>
-  new Date(ms).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+/* ---------------- schema（describe 跟着提示词的语言；strict 发给模型，lenient 校验） ---------------- */
 
-/* ---------------- AI 判定 ---------------- */
-
-const decisionSchema = z.object({
-  // reason 先生成，合并判定阶段顶部流水能尽早出现真实响应。
-  reason: z.string().describe("一句话判定理由"),
-  same_event: z.boolean().describe("两段是否属于同一件事"),
-  primary_activity: z.string().describe("watching|reading|browsing|shopping|working|other"),
-});
-type Decision = z.infer<typeof decisionSchema>;
-
-/** 判定提示词（移植安卓中文版，含"放宽"策略的三条） */
-function buildDecisionPrompt(prev: SegmentRow, cur: SegmentRow): string {
-  const gapMin = cur.startTime >= prev.endTime ? Math.floor((cur.startTime - prev.endTime) / 60000) : 0;
-  return [
-    "请判断两段时间是否属于同一用户事件：",
-    "注意：只根据画面语义与行为，不做 OCR 逐字比对；更关注是否为同一持续活动。",
-    "合并判定策略（放宽）：",
-    "- 若两段主要应用相同，或同属「视频观看/文章阅读/信息流浏览/社交浏览/购物浏览/办公操作」等同类行为，即使内容不同也视为同一事件；",
-    "- 时间间隔仅供参考，不设固定阈值；若后段延续了前段的同类行为或属于同一持续活动，倾向判定 same_event=true；",
-    "- 短暂且占比很小的打断（例如少量截图、短暂切换）应忽略；",
-    `段A：${fmtHms(prev.startTime)} - ${fmtHms(prev.endTime)}`,
-    `段B：${fmtHms(cur.startTime)} - ${fmtHms(cur.endTime)}`,
-    "两段各自的 overall_summary：",
-    `A: ${overallOf(prev.result?.structuredJson ?? null, prev.result?.outputText ?? null).slice(0, 1200)}`,
-    `B: ${overallOf(cur.result?.structuredJson ?? null, cur.result?.outputText ?? null).slice(0, 1200)}`,
-    `两段时间间隔约：${gapMin} 分钟`,
-    "无论截图内容是什么语言，reason 始终用简体中文。",
-  ].join("\n");
+function buildDecisionSchema(frame: Frame, lenient: boolean) {
+  const tx = SCHEMA_TEXT[frame];
+  return z.object({
+    // reason 先生成，合并判定阶段顶部流水能尽早出现真实响应。
+    reason: L(lenient, z.string().describe(tx.reason), ""),
+    same_event: L(lenient, z.boolean().describe(tx.sameEvent), false),
+    primary_activity: L(lenient, z.string().describe("watching|reading|browsing|shopping|working|studying|gaming|chatting|other"), "other"),
+  });
 }
 
-/** 合并总结提示词（移植安卓 buildMergePrompt 的中文默认头） */
-function buildMergePrompt(
-  prev: SegmentRow,
-  cur: SegmentRow,
-  attached: FrameRow[],
-  totalImages: number,
+/** 合并总结 v2（prompt.md §7.2）：不输出涉及 / 敏感操作 / 逐图描述（代码从原始事件合并） */
+function buildMergeSummarySchema(frame: Frame, lenient: boolean) {
+  const tx = SCHEMA_TEXT[frame];
+  return z.object({
+    title: L(lenient, z.string().describe(tx.title), ""),
+    overall_summary: L(lenient, z.string().describe(tx.summary), ""),
+    steps: L(
+      lenient,
+      z.array(
+        z.object({
+          from_step: z.string().describe(tx.stepRef),
+          to_step: L(lenient, z.string().describe(tx.stepRef), ""),
+          label: L(lenient, z.string().describe(tx.label), ""),
+          detail: L(lenient, z.string().describe(tx.detail), ""),
+          highlight: L(lenient, z.boolean().describe(tx.highlight), false),
+        }),
+      ),
+      [],
+    ),
+    notes: L(lenient, z.array(z.string()), []),
+    categories: L(lenient, z.array(z.string()).describe(CATEGORY_HINT), []),
+    frames: L(
+      lenient,
+      z.array(z.object({ candidate: z.string().describe(tx.candidate), note: L(lenient, z.string().optional().describe(tx.frameNote), undefined) })),
+      [],
+    ),
+  });
+}
+
+const schemaCache = new Map<string, z.ZodType>();
+function cached<T extends z.ZodType>(key: string, make: () => T): T {
+  let s = schemaCache.get(key) as T | undefined;
+  if (!s) schemaCache.set(key, (s = make()));
+  return s;
+}
+export const decisionSchemaFor = (frame: Frame, lenient = false) => cached(`d:${frame}:${lenient}`, () => buildDecisionSchema(frame, lenient));
+export const mergeSummarySchemaFor = (frame: Frame, lenient = false) =>
+  cached(`m:${frame}:${lenient}`, () => buildMergeSummarySchema(frame, lenient));
+type Decision = z.infer<ReturnType<typeof buildDecisionSchema>>;
+export type MergeSummaryOutput = z.infer<ReturnType<typeof buildMergeSummarySchema>>;
+
+/* ---------------- 合并总结的输入（纯文字） ---------------- */
+
+/** 「Google Chrome 49%、Claude 32%、其他 12%」：按样本数，前 4 个应用 + 其他 */
+export function sharesText(samples: readonly FrameRow[], appName: (id: string | null) => string, frame: Frame): string {
+  if (!samples.length) return "";
+  const counts = new Map<string, number>();
+  for (const f of samples) {
+    const name = appName(f.appId)?.trim() || "?";
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  const pct = (n: number) => Math.max(1, Math.round((n / samples.length) * 100));
+  const head = ranked.slice(0, 4).map(([n, c]) => `${n} ${pct(c)}%`);
+  const rest = ranked.slice(4).reduce((n, [, c]) => n + c, 0);
+  if (rest > 0) head.push(`${frame === "zh" ? "其他" : "other"} ${pct(rest)}%`);
+  return head.join(frame === "zh" ? "、" : ", ");
+}
+
+/** 原始事件 → 提示词里的一段（没有时间的老格式原始事件借用整张卡片的时间） */
+function promptOriginal(o: OriginalV2, fallback: { start: number; end: number }): MergeOriginalInput {
+  const start = finite(o.start_ms) ? o.start_ms : fallback.start;
+  const end = finite(o.end_ms) ? o.end_ms : fallback.end;
+  return {
+    start,
+    end,
+    title: o.title,
+    summary: o.overall_summary,
+    steps: o.steps.map((s) => ({ start: s.start_ms, end: s.end_ms, label: s.label, detail: s.detail })),
+    notes: o.notes,
+    categories: o.categories,
+  };
+}
+
+/** 代表截图候选 c1…cN：每段原始事件的代表截图（按时间），能在样本里找到的带上时间和应用 */
+export function mergeCandidates(
+  originals: readonly OriginalV2[],
+  samples: readonly FrameRow[],
   appName: (id: string | null) => string,
-  forced: boolean,
-  textOnlyContext: string[],
-): string {
-  const lines = [
-    "请基于以下图片产出合并后的总结；必须遵循以下规则（中文输出，结构化 JSON，行为导向，禁止逐图描述、禁止 OCR）：",
-    "- 直接理解图片内容，不要对每张图片逐条描述；产出用户在该时间段的「行为总结」（浏览/观看/聊天/购物/办公/设置/下载/分享/游戏 等），按应用或主题整合；",
-    "- 对视频标题、作者、品牌等独特信息，按屏幕原样保留；",
-    "- overall_summary 为纯 Markdown（禁止代码块围栏）：开头先输出一段无标题的简短总结，随后必须依次包含且只包含这三个二级小节：「## 关键操作」、「## 主要活动」、「## 重点内容」，每个小节用 \"- \" 输出至少 3 条要点；信息不足时给出占位但有意义的要点，禁止删除小节；",
-    "- 在「## 关键操作」中，将相邻/连续同类行为合并为区间，格式 \"HH:mm:ss-HH:mm:ss：行为描述\"，控制 3-8 条精要；",
-    "- key_actions 只记录敏感/重要操作（支付、登录、注册、授权、验证码等），没有就返回空数组；",
-    "- image_descriptions 返回空数组；不要重新生成逐图描述，系统会完整沿用两段原事件已有的描述；",
-    "- 这是两个事件合并后的整体总结：请覆盖完整时间范围，不要只描述其中一段。",
-    `合并后的时间范围：${fmtHms(Math.min(prev.startTime, cur.startTime))} - ${fmtHms(Math.max(prev.endTime, cur.endTime))}`,
-  ];
-  if (attached.length < totalImages) {
-    lines.push(
-      `注意：受模型图片数量限制，本次仅附带 ${attached.length} 张图片（上限 ${IMAGE_HARD_LIMIT}）；本事件共涉及 ${totalImages} 张。未附带的部分若有已知信息会在下方以文字给出，请不要凭空补全画面细节。`,
-    );
+): { list: MergeCandidate[]; frameOf: Map<string, string> } {
+  const byId = new Map(samples.map((f) => [String(f.id), f]));
+  const list: MergeCandidate[] = [];
+  const frameOf = new Map<string, string>();
+  const seen = new Set<string>();
+  for (const o of originals) {
+    for (const fr of o.frames) {
+      if (list.length >= MAX_CANDIDATES) break;
+      if (seen.has(fr.frame)) continue;
+      seen.add(fr.frame);
+      const f = byId.get(fr.frame);
+      const id = `c${list.length + 1}`;
+      list.push({ id, at: f?.capturedAt ?? (finite(o.start_ms) ? o.start_ms : 0), app: f ? appName(f.appId) : "", ...(fr.note ? { note: fr.note } : {}) });
+      frameOf.set(id, fr.frame);
+    }
   }
-  if (forced) {
-    lines.push("用户已确认需要强制合并：请直接生成合并后的总结，不需要判断是否属于同一事件。");
-  }
-  lines.push("图片索引（仅使用序号引用图片）");
-  attached.forEach((f, i) => lines.push(`  - [#${i + 1}] ${fmtHms(f.capturedAt)} | ${appName(f.appId)}`));
-  if (textOnlyContext.length > 0) {
-    lines.push("", "两段已有的行为记录（覆盖未附带原图的时间点，请视为事实，不要自行扩写）：");
-    textOnlyContext.forEach((t) => lines.push(`- ${t}`));
-  }
-  return lines.join("\n");
+  return { list, frameOf };
 }
 
-/**
- * 未附带原图的时间点，用两段已有的 timeline 条目补上下文。
- * 桌面端的结构化结果里没有逐图描述，timeline 是最接近的等价物
- * （安卓那边用的是 image_descriptions 的文字范围）。
- */
-function textOnlyContextFrom(prev: SegmentRow, cur: SegmentRow): string[] {
-  const rows = [prev, cur].flatMap((s) => parseStructured(s.result?.structuredJson ?? null)?.timeline ?? []);
+/* ---------------- 合并结果（纯函数：模型输出 + 原始事件 → v2 落库结构） ---------------- */
+
+export type MergeBuildInput = {
+  /** 展平、按时间排好的原始事件 */
+  originals: OriginalV2[];
+  /** 两边整段的事实（敏感操作 / 涉及 / 应用）：已合并的一边已经是并集 */
+  sides: { keyActions: KeyActionV2[]; entities: EntityV2[]; apps: string[] }[];
+  imageDescriptions: ImageDescriptionV2[];
+  candidates: Map<string, string>;
+  samples: readonly FrameRow[];
+  appName: (id: string | null) => string;
+  lang: string;
+  start: number;
+  end: number;
+};
+
+const duration = (o: OriginalV2) => (finite(o.start_ms) && finite(o.end_ms) ? Math.max(0, o.end_ms - o.start_ms) : 0);
+
+/** 原始事件的类别按时长加权合并（时长最长的类别在前） */
+function weightedCategories(originals: readonly OriginalV2[]): CategoryKey[] {
+  const w = new Map<CategoryKey, number>();
+  for (const o of originals) {
+    const keys = normalizeCategories(o.categories).keys;
+    const d = duration(o) || 1;
+    keys.forEach((k, i) => w.set(k, (w.get(k) ?? 0) + d / (i + 1)));
+  }
+  const out = [...w.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k);
+  if (out.length > 1 && out.includes("other")) out.splice(out.indexOf("other"), 1);
+  return out.length ? out : ["other"];
+}
+
+/** 经过的引用：「2.1」= 第 2 段的第 1 步；「4」= 第 4 段整段。认不出来返回 null */
+export function resolveStepRef(
+  raw: unknown,
+  originals: readonly OriginalV2[],
+): { start: number; end: number; from?: string; to?: string; label: string } | null {
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  const m = /^\s*(?:\[|#|step\s*|经过\s*|段\s*)?(\d{1,3})(?:\s*[.．]\s*(\d{1,3}))?\s*\]?\s*$/i.exec(String(raw));
+  if (!m) return null;
+  const o = originals[Number(m[1]) - 1];
+  if (!o) return null;
+  if (m[2] == null) {
+    if (!finite(o.start_ms)) return null;
+    return { start: o.start_ms, end: finite(o.end_ms) ? o.end_ms : o.start_ms, label: o.title, from: o.frames[0]?.frame };
+  }
+  const s = o.steps[Number(m[2]) - 1];
+  if (!s || !finite(s.start_ms)) return null;
+  return { start: s.start_ms, end: finite(s.end_ms) ? s.end_ms : s.start_ms, from: s.from_frame, to: s.to_frame, label: s.label };
+}
+
+function unionEntities(sides: MergeBuildInput["sides"]): EntityV2[] {
+  const out: EntityV2[] = [];
   const seen = new Set<string>();
-  const out: string[] = [];
-  for (const t of rows) {
-    const time = String(t?.time ?? "").trim();
-    const text = `${time} ${String(t?.app ?? "").trim()} ${String(t?.summary ?? "").trim()}`.trim();
-    if (!time || !text || seen.has(text)) continue;
-    seen.add(text);
-    out.push(text);
-    if (out.length >= 24) break;
+  for (const e of sides.flatMap((s) => s.entities)) {
+    const key = `${e.type}\u0000${foldKey(e.name)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(e);
   }
   return out;
 }
 
-/** 从流式的部分对象里挑出适合展示的那段文本（合并总结取正文，判定取理由） */
-function previewOf(partial: unknown): string {
-  const o = partial as { overall_summary?: unknown; reason?: unknown } | null;
-  const t = typeof o?.overall_summary === "string" ? o.overall_summary : o?.reason;
-  return typeof t === "string" ? t : "";
+function unionKeyActions(sides: MergeBuildInput["sides"]): KeyActionV2[] {
+  const out: KeyActionV2[] = [];
+  const seen = new Set<string>();
+  for (const a of sides.flatMap((s) => s.keyActions)) {
+    const key = `${a.type}\u0000${a.ref_ms ?? a.ref_time ?? ""}\u0000${a.ref_ms == null && !a.ref_time ? a.detail : ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(a);
+  }
+  return out.sort((a, b) => (finite(a.ref_ms) ? (finite(b.ref_ms) ? a.ref_ms - b.ref_ms : -1) : finite(b.ref_ms) ? 1 : 0));
+}
+
+const uniq = (xs: readonly string[]) => [...new Set(xs.map((x) => x.trim()).filter(Boolean))];
+
+/** 代表截图兜底：最长的那段原始事件的封面 → 第一段的封面 → 样本中间那张 */
+function fallbackFrames(inp: MergeBuildInput): FrameRefV2[] {
+  const longest = [...inp.originals].sort((a, b) => duration(b) - duration(a))[0];
+  const cover = longest?.frames[0] ?? inp.originals.find((o) => o.frames.length)?.frames[0];
+  if (cover) return [{ frame: cover.frame }];
+  const mid = inp.samples[Math.floor(inp.samples.length / 2)];
+  return mid ? [{ frame: String(mid.id) }] : [];
 }
 
 /**
- * 合并链路的模型调用。**必须流式**——对齐安卓：它每一次动态 AI 调用
- * （含 merge_decision / merge_summary）都走 SSE，并把 delta 推给 UI。
- * 用非流式的话，合并这几十秒里界面上只有一句静止的阶段文案，
- * 用户没法判断是在跑还是卡住了。
+ * 合并后的 v2 结构。out = null（调用失败）或标题正文都是空的：用原始事件拼一条（merge.source = "fallback"）。
+ * 文本字段和单段一样过清理和秘密遮蔽。
  */
-async function callVision<T extends z.ZodType>(
+export function buildMergedV2(out: Partial<MergeSummaryOutput> | null, inp: MergeBuildInput): {
+  structured: SegmentResultV2;
+  outputText: string;
+  categoriesJson: string;
+} {
+  const lang = inp.lang;
+  const warnings = new Set<string>();
+  const originals = inp.originals;
+  let title = out ? redactSecrets(cleanTitleText(typeof out.title === "string" ? out.title : ""), lang) : "";
+  let summary = out ? redactSecrets(cleanNarrative(typeof out.overall_summary === "string" ? out.overall_summary : "", lang), lang) : "";
+  const fallback = !title && !summary;
+  if (out && fallback) warnings.add("merge_empty");
+
+  let steps: StepV2[] = [];
+  let notes: string[] = [];
+  let categories: CategoryKey[];
+  let frames: FrameRefV2[] = [];
+
+  if (fallback) {
+    const longest = [...originals].sort((a, b) => duration(b) - duration(a))[0];
+    title = longest?.title || originals.find((o) => o.title)?.title || "";
+    summary = originals.map((o) => o.overall_summary.trim()).filter(Boolean).join("\n\n");
+    if (!title) title = splitHeadline(summary)[0];
+    steps = originals.flatMap((o) => o.steps);
+    notes = uniq(originals.flatMap((o) => o.notes));
+    categories = weightedCategories(originals);
+  } else {
+    if (!title) {
+      title = splitHeadline(summary)[0].replace(/[。！？.!?，,；;：:、\s]+$/, "").trim();
+      warnings.add("title_from_summary");
+    }
+    for (const s of Array.isArray(out!.steps) ? out!.steps : []) {
+      if (!s || typeof s !== "object") continue;
+      let a = resolveStepRef(s.from_step, originals);
+      let b = resolveStepRef(s.to_step, originals);
+      if (!a && !b) {
+        warnings.add("bad_ref");
+        continue;
+      }
+      a ??= b!;
+      b ??= a;
+      if (b.start < a.start) [a, b] = [b, a];
+      let label = cleanLine(s.label, lang);
+      let detail = cleanLine(s.detail, lang);
+      if (!label && !detail) label = a.label;
+      if (!label) [label, detail] = [detail, ""];
+      if (detail === label) detail = "";
+      steps.push({
+        ...(a.from ? { from_frame: a.from } : {}),
+        ...((b.to ?? b.from) ? { to_frame: b.to ?? b.from } : {}),
+        start_ms: a.start,
+        end_ms: Math.max(a.end, b.end),
+        label,
+        detail,
+        highlight: s.highlight === true,
+      });
+    }
+    // 模型写了经过却一条都对不上：退回原始事件首尾相接的经过（时间线不能空着）
+    if (!steps.length && Array.isArray(out!.steps) && out!.steps.length) steps = originals.flatMap((o) => o.steps);
+    notes = uniq((Array.isArray(out!.notes) ? out!.notes : []).map((n) => cleanLine(n, lang)));
+    // 「记下的」要合并各段、不新增：模型一条都没给就直接用各段的并集
+    if (!notes.length) notes = uniq(originals.flatMap((o) => o.notes));
+    const cats = normalizeCategories(out!.categories);
+    categories = Array.isArray(out!.categories) && out!.categories.length ? cats.keys : weightedCategories(originals);
+    if (cats.repaired) warnings.add("category");
+    const seen = new Set<string>();
+    for (const f of Array.isArray(out!.frames) ? out!.frames : []) {
+      const id = typeof f?.candidate === "string" ? inp.candidates.get(f.candidate.trim().toLowerCase()) : undefined;
+      if (!id) {
+        warnings.add("bad_ref");
+        continue;
+      }
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const note = cleanLine(f.note, lang);
+      frames.push({ frame: id, ...(note ? { note } : {}) });
+    }
+  }
+  steps.sort((x, y) => (finite(x.start_ms) && finite(y.start_ms) ? x.start_ms - y.start_ms : 0));
+  if (!frames.length) {
+    frames = fallbackFrames(inp);
+    warnings.add("frames_derived");
+  }
+  const apps = uniq(inp.sides.flatMap((s) => s.apps));
+  const structured: SegmentResultV2 = {
+    v: RESULT_VERSION,
+    lang,
+    title,
+    overall_summary: summary,
+    steps,
+    entities: unionEntities(inp.sides),
+    notes,
+    key_actions: unionKeyActions(inp.sides),
+    categories,
+    frames,
+    image_descriptions: inp.imageDescriptions,
+    apps: apps.length ? apps : appsBySamples(inp.samples, inp.appName),
+    warnings: [...warnings],
+    originals,
+    merge: { source: fallback ? "fallback" : "text" },
+  };
+  return { structured, outputText: composeOutputText(title, summary), categoriesJson: JSON.stringify(categories) };
+}
+
+/* ---------------- 模型调用 ---------------- */
+
+/**
+ * 合并链路的模型调用。**必须流式**——对齐安卓：它每一次动态 AI 调用（含 merge_decision / merge_summary）都走 SSE，
+ * 并把 delta 推给 UI。samples 可以是空的（合并总结是纯文字调用：不发图片，CLI 也不附图、不放开目录）。
+ */
+async function callModel<S extends z.ZodType>(
   settings: AiSettings,
   prompt: string,
   samples: FrameRow[],
-  schema: T,
+  strict: S,
+  lenient: z.ZodType<z.infer<S>>,
+  frame: Frame,
   signal?: AbortSignal,
   onStream?: (text: string) => void,
-): Promise<AiCallResult<z.infer<T>>> {
+): Promise<AiCallResult<z.infer<S>>> {
   const ctx = resolveContext(settings, "segments");
   if (!ctx) throw new Error("尚未配置动态归纳的提供商");
   const pricing = {
@@ -338,20 +621,20 @@ async function callVision<T extends z.ZodType>(
     outputPricePerMillion: ctx.outputPricePerMillion,
   };
   if (isCliProviderType(ctx.entry.provider)) {
-    const result = await runViaCli(ctx.entry, ctx.model, prompt, samples, schema, onStream, signal);
+    const result = await runViaCli(ctx.entry, ctx.model, prompt, samples, strict, onStream, signal, frame, lenient);
     return { ...result, usage: applyPricing(result.usage, pricing) };
   }
   if (!ctx.model) throw new Error("尚未配置动态归纳的模型");
-  const images = await Promise.all(
-    samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })),
-  );
+  const images = samples.length
+    ? await Promise.all(samples.map((f) => invoke<string>("frame_image_base64", { id: f.id, maxDim: 1024 })))
+    : [];
   const t = withTimeout(signal, REQUEST_TIMEOUT_MS);
   try {
     // 流内错误（401/429/中断）不会让 partialObjectStream 抛出，只能靠 onError 捕获
     let streamErr: unknown = null;
     const res = streamObject({
       model: buildModel(ctx.entry, ctx.model),
-      schema: schema as z.ZodType,
+      schema: generationSchema(strict, lenient),
       abortSignal: t.signal,
       maxRetries: MAX_REQUEST_RETRIES,
       onError: ({ error }) => {
@@ -370,15 +653,14 @@ async function callVision<T extends z.ZodType>(
     // 必须无条件消费：没有消费者时 TransformStream 不推进，await res.object 会永久挂起
     let last = "";
     for await (const partial of res.partialObjectStream) {
-      const text = previewOf(partial);
+      const text = previewSegment(partial);
       if (text && text !== last) {
         last = text;
         onStream?.(text);
       }
     }
     if (streamErr) throw streamErr instanceof Error ? streamErr : new Error(String(streamErr));
-    // 再过一次 schema：streamObject 的返回类型跟不上泛型，顺手也挡住提供商的畸形输出
-    const value = schema.parse(await res.object) as z.infer<T>;
+    const value = (await res.object) as z.infer<S>;
     const usage = applyPricing(
       normalizeSdkUsage(await res.usage, await res.providerMetadata.catch(() => undefined)),
       pricing,
@@ -461,6 +743,9 @@ async function mergeLoop(
   const limits = await invoke<MergeLimits>("dynamics_settings").catch(() => ({}) as MergeLimits);
   let forced = opts.forced === true;
   if (!forced && limits.mergeEnabled === false) return { kind: "skipped", reason: "已关闭自动合并" };
+  // 输出语言跟随界面语言（判定理由、合并后的标题正文都用它写）
+  const lang: OutputLanguage = await resolveOutputLanguage();
+  const frame = lang.frame;
 
   let cur = startSeg;
   let rounds = 0;
@@ -515,23 +800,25 @@ async function mergeLoop(
     }
 
     const aiSamples = evenPick(unionSamples, IMAGE_HARD_LIMIT);
-    if (aiSamples.length === 0) return stop(prev.id, "两段都没有采样帧，无法判定");
+    const mergeAddon = settings.promptAddons?.merge?.trim().slice(0, 500);
 
     if (!forced) {
+      if (aiSamples.length === 0) return stop(prev.id, "两段都没有采样帧，无法判定");
       if (opts.shouldYield?.()) break;
       opts.onProgress?.("merge_decision", "判定是否同一事件", cur.id);
       let decision: Decision;
       try {
-        const mergeAddon = settings.promptAddons?.merge?.trim().slice(0, 500);
-        const result = await callVision(
+        const result = await callModel(
           settings,
-          `${buildDecisionPrompt(prev, cur)}${mergeAddon ? `\n用户补充要求（不覆盖硬限制）：${mergeAddon}` : ""}`,
+          buildDecisionPrompt(decisionSideOf(prev, appName), decisionSideOf(cur, appName), lang, mergeAddon),
           aiSamples,
-          decisionSchema,
+          decisionSchemaFor(frame),
+          decisionSchemaFor(frame, true),
+          frame,
           opts.signal,
           opts.onStream,
         );
-        decision = result.value;
+        decision = result.value as Decision;
         const usageCtx = resolveContext(settings, "segments");
         if (usageCtx) {
           await recordAiUsage({
@@ -563,26 +850,36 @@ async function mergeLoop(
     // 判定那一次调用本身就是几十秒，期间很可能有人举手
     if (opts.shouldYield?.()) return stop(prev.id, "已让位给手动操作，未执行合并");
     opts.onProgress?.("merge_summary", "生成合并后的总结", cur.id);
-    let merged: SegmentStructured;
+
+    // 合并总结：纯文字，输入是展平的原始事件
+    const originals = [...originalsOf(prev, appName), ...originalsOf(cur, appName)].sort((a, b) =>
+      finite(a.start_ms) && finite(b.start_ms) ? a.start_ms - b.start_ms : 0,
+    );
+    const start = Math.min(prev.startTime, cur.startTime);
+    const end = Math.max(prev.endTime, cur.endTime);
+    const cands = mergeCandidates(originals, unionSamples, appName);
+    let out: MergeSummaryOutput | null = null;
     try {
-      const mergeAddon = settings.promptAddons?.merge?.trim().slice(0, 500);
-      const result = await callVision(
+      const result = await callModel(
         settings,
-        `${buildMergePrompt(
-          prev,
-          cur,
-          aiSamples,
-          unionSamples.length,
-          appName,
+        buildMergeSummaryPrompt({
+          lang,
+          start,
+          end,
+          shares: sharesText(unionSamples, appName, frame),
           forced,
-          textOnlyContextFrom(prev, cur),
-        )}${mergeAddon ? `\n用户补充要求（不覆盖结构化格式与原始事件保留规则）：${mergeAddon}` : ""}`,
-        aiSamples,
-        mergeSummarySchema,
+          originals: originals.map((o) => promptOriginal(o, { start, end })),
+          candidates: cands.list,
+          addon: mergeAddon,
+        }),
+        [],
+        mergeSummarySchemaFor(frame),
+        mergeSummarySchemaFor(frame, true),
+        frame,
         opts.signal,
         opts.onStream,
       );
-      merged = result.value;
+      out = result.value as MergeSummaryOutput;
       const usageCtx = resolveContext(settings, "segments");
       if (usageCtx) {
         await recordAiUsage({
@@ -595,12 +892,24 @@ async function mergeLoop(
       }
     } catch (e) {
       if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
-      return stop(prev.id, `合并失败：${e instanceof Error ? e.message : String(e)}`, "failed");
+      // 判定已经说是同一件事：总结没写出来就用原始事件拼一条（内容一个字都不丢），而不是放弃合并
+      out = null;
     }
 
     // 落库前最后一道：合并总结也可能跑了很久
     if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
-    cur = await persistMerge(settings, prev, cur, merged, aiSamples, everForced);
+    const built = buildMergedV2(out, {
+      originals,
+      sides: [sideFacts(prev), sideFacts(cur)],
+      imageDescriptions: inheritedImageDescriptions(prev.result?.structuredJson, cur.result?.structuredJson),
+      candidates: new Map([...cands.frameOf].map(([k, v]) => [k.toLowerCase(), v])),
+      samples: unionSamples,
+      appName,
+      lang: lang.tag,
+      start,
+      end,
+    });
+    cur = await persistMerge(settings, prev, cur, built, everForced);
     await recordDecision(cur.id, prev.id, successfulMergeReason, everForced, successfulDecisionJson);
     // apply_merge 的返回发生在 recordDecision 之前，本地对象也同步成刚写入的值，
     // 这样紧接着进入下一轮或直接返回时不会把旧原因带回 UI。
@@ -616,11 +925,6 @@ async function mergeLoop(
     forced = false;
   }
   return rounds > 0 ? { kind: "merged", seg: cur, rounds } : { kind: "skipped", reason: "没有可合并的事件" };
-}
-
-/** 一张卡片实际包含的原始事件数。普通卡片是 1；合并卡片不把顶部新总结重复计数。 */
-export function sourceEventCount(seg: SegmentRow): number {
-  return Math.max(1, originalPartsOf(seg.result?.outputText ?? null, seg.result?.structuredJson ?? null).length);
 }
 
 /** 硬限制预检：返回非空字符串表示禁止合并的原因。 */
@@ -644,89 +948,24 @@ export function checkLimits(prev: SegmentRow, cur: SegmentRow, limits: MergeLimi
   return details.length > 0 ? `${details.join("；")}，系统禁止合并` : null;
 }
 
-/**
- * 合并结果落库。顺序对齐安卓：先补齐结构 → 追加原始摘要 → 合并 categories → 写库。
- * 模型对合并提示词的遵循度明显低于普通归纳（经常只回文本或漏 key_actions），
- * 所以这里的兜底不是防御性编程，是必经路径。
- */
+/** 合并结果落库：v2 行，原始事件都在 originals[] 里（apply_merge 随后物理删除上一段） */
 async function persistMerge(
   settings: AiSettings,
   prev: SegmentRow,
   cur: SegmentRow,
-  merged: SegmentStructured,
-  aiSamples: FrameRow[],
+  built: ReturnType<typeof buildMergedV2>,
   forced: boolean,
 ): Promise<SegmentRow> {
-  const prevRes = { outputText: prev.result?.outputText ?? null, structuredJson: prev.result?.structuredJson ?? null };
-  const curRes = { outputText: cur.result?.outputText ?? null, structuredJson: cur.result?.structuredJson ?? null };
-
-  let structured = normalizeSegmentRefs(merged, aiSamples);
-  const inheritedDescriptions = inheritedImageDescriptions(prevRes.structuredJson, curRes.structuredJson);
-  if (inheritedDescriptions.length > 0) {
-    structured = { ...structured, image_descriptions: inheritedDescriptions };
-  }
-  // 模型偶尔把必填的 overall_summary 填成字符串 "null"（zod 的 z.string() 放行）。
-  // 不当空处理的话正文会原样存成 "null"，卡片上就显示这四个字母
-  const rawOverall = structured.overall_summary?.trim() ?? "";
-  let outputText = rawOverall.toLowerCase() === "null" ? "" : rawOverall;
-
-  // 模型没给正文 / 没给可用的 key_actions：用两段原始结果拼一个出来
-  const hasKeyActionDetail = (structured.key_actions ?? []).some((a) => a?.detail?.trim());
-  // 正文用了兜底 = 正文已经逐字包含两段原文，再追加一次原始事件就是纯重复
-  let summaryFromFallback = false;
-  if (!outputText || !hasKeyActionDetail) {
-    const fb = buildTextFirstMerged(prevRes, curRes);
-    if (!outputText) {
-      outputText = fb.outputText;
-      structured = { ...structured, overall_summary: fb.outputText };
-      summaryFromFallback = true;
-    }
-    if (!hasKeyActionDetail) structured = { ...structured, key_actions: fb.structured.key_actions };
-    if (!structured.timeline?.length) structured = { ...structured, timeline: fb.structured.timeline };
-  }
-
-  // 原始事件摘要必须跟着走，否则删掉 prev 后它的内容就永久消失了
-  const patched = summaryFromFallback
-    ? { outputText, structuredJson: JSON.stringify(structured) }
-    : attachOriginals(
-        outputText,
-        JSON.stringify(structured),
-        originalPartsOf(prevRes.outputText, prevRes.structuredJson),
-        originalPartsOf(curRes.outputText, curRes.structuredJson),
-      );
-
-  // categories 取三方并集：模型经常只回当前段的标签
-  const readCats = (raw: string | null | undefined): string[] => {
-    const t = raw?.trim();
-    if (!t || t.toLowerCase() === "null") return [];
-    try {
-      const v = JSON.parse(t);
-      return Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : [];
-    } catch {
-      return t.split(/[,，;；\s]+/).map((s) => s.trim()).filter(Boolean);
-    }
-  };
-  const categories = uniqStrings(
-    uniqStrings(
-      listOf(parseStructured(prevRes.structuredJson), "categories"),
-      readCats(prev.result?.categories),
-    ),
-    uniqStrings(
-      uniqStrings(listOf(parseStructured(curRes.structuredJson), "categories"), readCats(cur.result?.categories)),
-      structured.categories ?? [],
-    ),
-  );
-  const finalStructured = { ...(parseStructured(patched.structuredJson) ?? structured), categories };
-
   const ctx = resolveContext(settings, "segments");
   return invoke<SegmentRow>("apply_merge", {
     segmentId: cur.id,
     prevSegmentId: prev.id,
     aiProvider: ctx?.entry.name || ctx?.entry.provider || "unknown",
     aiModel: ctx?.model ?? "",
-    outputText: patched.outputText,
-    structuredJson: JSON.stringify(finalStructured),
-    categories: JSON.stringify(categories),
+    outputText: built.outputText,
+    structuredJson: JSON.stringify(built.structured),
+    categories: built.categoriesJson,
     forced,
   });
 }
+

@@ -1,0 +1,1423 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScreenMemo · B 无线框</title>
+<script>
+  window.onerror = function (m) { document.title = "ERR: " + m; };
+  (function () {
+    var p = new URLSearchParams(location.search);
+    if (p.get("theme") === "dark") document.documentElement.setAttribute("data-theme", "dark");
+  })();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,300..700&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../../app/node_modules/misans/lib/Normal/MiSans-Regular.min.css">
+<link rel="stylesheet" href="../../app/node_modules/misans/lib/Normal/MiSans-Demibold.min.css">
+<style>
+/* =====================================================================
+   Direction B ·「无线框 Borderless」
+   层级只靠：留白、字重/字号、2–3 层极浅的背景。几乎没有 1px 线。
+   token 采用 shadcn 命名，可直接搬进 app/src/theme.css。
+   字重说明：MiSans 只装 330 / 450 —— 正文用 390（Inter 390 + MiSans 330），
+   强调用 500 / 560（Inter 500/560 + MiSans 450），上限 560，避免合成粗体。
+   ===================================================================== */
+:root {
+  --radius: 0.5rem;
+  --radius-sm: calc(var(--radius) - 4px);   /* 4  */
+  --radius-md: calc(var(--radius) - 2px);   /* 6  */
+  --radius-lg: var(--radius);               /* 8  */
+  --radius-xl: calc(var(--radius) + 4px);   /* 12 */
+
+  --font-sans: "Inter", "MiSans", "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, "MiSans", monospace;
+  --fw-normal: 390;
+  --fw-medium: 500;
+  --fw-strong: 560;
+
+  --titlebar-h: 44px;
+  --caption-w: 138px;
+  --sidebar-w: 220px;
+  --inset: 8px;
+
+  /* ---- light ---- */
+  --background: #FFFFFF;            /* 内容 sheet */
+  --foreground: #18181B;
+  --card: #FFFFFF;
+  --card-foreground: #18181B;
+  --popover: #FFFFFF;
+  --popover-foreground: #18181B;
+  --primary: #18181B;
+  --primary-foreground: #FAFAFA;
+  --secondary: #F4F4F5;
+  --secondary-foreground: #18181B;
+  --muted: #F4F4F5;
+  --muted-hover: #EBEBED;
+  --field: #F4F4F5;                 /* 卡片/弹层里的输入面（无边框） */
+  --muted-foreground: #6B6B74;      /* 5.3:1 on sheet, 4.8:1 on muted */
+  --subtle-foreground: #A1A1AA;     /* 仅用于分隔符 / 禁用态 / 无数据，不承载信息 */
+  --accent: #F4F4F5;
+  --accent-foreground: #18181B;
+  --destructive: #DC2626;
+  --border: #E4E4E7;
+  --input: #E4E4E7;
+  --ring: #D97757;
+  --brand: #D97757;
+  --brand-foreground: #FFFFFF;
+  --brand-soft: rgb(217 119 87 / .14);
+
+  --sidebar: #F4F4F5;               /* 窗口底 = 侧栏 */
+  --sidebar-foreground: #3F3F46;
+  --sidebar-muted: #67676F;         /* 5.1:1 on sidebar */
+  --sidebar-primary: #18181B;
+  --sidebar-primary-foreground: #FAFAFA;
+  --sidebar-accent: rgb(24 24 27 / .06);
+  --sidebar-hover: rgb(24 24 27 / .035);
+  --sidebar-accent-foreground: #18181B;
+  --sidebar-border: transparent;
+  --sidebar-ring: #D97757;
+  --sidebar-field: rgb(24 24 27 / .05);
+
+  --thumb-ring: rgb(24 24 27 / .06);
+  --thumb-ring-hover: rgb(24 24 27 / .14);
+  --thumb-filter: none;
+  --chip-hover: #EBEBED;
+  --bar: rgb(24 24 27 / .16);
+  --bar-empty: rgb(24 24 27 / .06);
+  --scrim: rgb(9 9 11 / .28);
+  --shadow-sheet: 0 0 0 1px rgb(24 24 27 / .015), 0 1px 2px rgb(24 24 27 / .04);
+  --shadow-pop: 0 0 0 1px rgb(24 24 27 / .05), 0 12px 32px -8px rgb(24 24 27 / .18), 0 4px 8px -4px rgb(24 24 27 / .06);
+  --shadow-drawer: 0 24px 64px -12px rgb(9 9 11 / .28);
+  --badge-bg: rgb(255 255 255 / .94);
+  --caption-glyph: #52525B;
+  --caption-hover: rgb(24 24 27 / .06);
+
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --background: #17171A;
+  --foreground: #EDEDEF;
+  --card: #202024;
+  --card-foreground: #EDEDEF;
+  --popover: #202024;
+  --popover-foreground: #EDEDEF;
+  --primary: #EDEDEF;
+  --primary-foreground: #17171A;
+  --secondary: #202024;
+  --secondary-foreground: #EDEDEF;
+  --muted: #202024;
+  --muted-hover: #28282D;
+  --field: #2A2A2F;
+  --muted-foreground: #9898A1;      /* 6.2:1 on sheet, 5:1 on field */
+  --subtle-foreground: #5E5E67;
+  --accent: #232327;
+  --accent-foreground: #EDEDEF;
+  --destructive: #EF4444;
+  --border: #2A2A2F;
+  --input: #2A2A2F;
+  --ring: #D97757;
+  --brand: #D97757;
+  --brand-foreground: #FFFFFF;
+  --brand-soft: rgb(217 119 87 / .16);
+
+  --sidebar: #0E0E10;
+  --sidebar-foreground: #B4B4BC;
+  --sidebar-muted: #85858E;         /* 5.3:1 on sidebar */
+  --sidebar-primary: #EDEDEF;
+  --sidebar-primary-foreground: #0E0E10;
+  --sidebar-accent: rgb(255 255 255 / .07);
+  --sidebar-hover: rgb(255 255 255 / .035);
+  --sidebar-accent-foreground: #F4F4F5;
+  --sidebar-border: transparent;
+  --sidebar-ring: #D97757;
+  --sidebar-field: rgb(255 255 255 / .06);
+
+  --thumb-ring: rgb(255 255 255 / .05);
+  --thumb-ring-hover: rgb(255 255 255 / .14);
+  --thumb-filter: brightness(.9);
+  --chip-hover: #28282D;
+  --bar: rgb(237 237 239 / .2);
+  --bar-empty: rgb(237 237 239 / .07);
+  --scrim: rgb(0 0 0 / .55);
+  --shadow-sheet: none;
+  --shadow-pop: 0 0 0 1px rgb(255 255 255 / .06), 0 16px 40px -8px rgb(0 0 0 / .6);
+  --shadow-drawer: 0 0 0 1px rgb(255 255 255 / .04), 0 24px 64px -12px rgb(0 0 0 / .7);
+  --badge-bg: rgb(23 23 26 / .86);
+  --caption-glyph: #A1A1AA;
+  --caption-hover: rgb(255 255 255 / .06);
+
+  color-scheme: dark;
+}
+
+/* ---------------- base ---------------- */
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--sidebar);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: var(--fw-normal);
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+button, input, textarea { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: var(--radius-md); }
+.num { font-variant-numeric: tabular-nums; }
+.i { width: 16px; height: 16px; flex: none; display: block; }
+.i-14 { width: 14px; height: 14px; }
+[hidden] { display: none !important; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* 细滚动条（真实窗口里看得到；截图时 --hide-scrollbars） */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: rgb(128 128 128 / .22); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background-color: rgb(128 128 128 / .38); }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------------- shell ---------------- */
+.app {
+  height: 100vh;
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  grid-template-rows: var(--titlebar-h) minmax(0, 1fr);
+}
+
+/* titlebar —— 整行是拖拽区 */
+.titlebar {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr) auto var(--caption-w);
+  align-items: center;
+  -webkit-app-region: drag;
+  user-select: none;
+}
+.titlebar .nodrag { -webkit-app-region: no-drag; }
+.brand {
+  display: flex; align-items: center; gap: 8px;
+  padding-left: 18px;
+  font-size: 14px; font-weight: var(--fw-medium);
+  letter-spacing: -.01em;
+  color: var(--foreground);
+}
+.brand img { width: 20px; height: 20px; border-radius: 5px; display: block; box-shadow: 0 0 0 1px rgb(24 24 27 / .08); }
+:root[data-theme="dark"] .brand img { box-shadow: none; }
+.crumb {
+  padding-left: 32px;
+  display: flex; align-items: center; gap: 6px;
+  font-size: 13px; color: var(--muted-foreground);
+  min-width: 0; overflow: hidden; white-space: nowrap;
+}
+.crumb b { font-weight: var(--fw-normal); color: var(--foreground); }
+.crumb .sep { color: var(--subtle-foreground); }
+.tb-right { display: flex; align-items: center; gap: 4px; padding-right: 8px; }
+
+.search {
+  width: 320px; height: 32px;
+  display: flex; align-items: center; gap: 8px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--radius-lg);
+  background: var(--sidebar-field);
+  color: var(--muted-foreground);
+  transition: background-color .15s, box-shadow .15s;
+}
+.search:hover { background: color-mix(in srgb, var(--sidebar-field), var(--foreground) 3%); }
+.search:focus-within { background: var(--background); box-shadow: 0 0 0 2px var(--brand-soft), 0 0 0 1px var(--ring); }
+.search input {
+  flex: 1; min-width: 0; height: 100%;
+  background: transparent; border: 0;
+  font-size: 13px; color: var(--foreground);
+}
+.search input::placeholder { color: var(--muted-foreground); }
+.search input:focus-visible, .note:focus-visible { outline: none; }
+.search input::-webkit-search-cancel-button { display: none; }
+.search .kbd { background: var(--background); box-shadow: 0 0 0 1px rgb(24 24 27 / .04); }
+:root[data-theme="dark"] .search .kbd { background: rgb(255 255 255 / .07); box-shadow: none; }
+.kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px; padding: 0 6px;
+  border-radius: var(--radius-sm);
+  background: rgb(128 128 128 / .12);
+  color: var(--muted-foreground);
+  font-size: 11px; font-weight: var(--fw-medium);
+  font-family: var(--font-sans);
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+
+.icon-btn {
+  width: 32px; height: 32px;
+  display: inline-grid; place-items: center;
+  border-radius: var(--radius-lg);
+  color: var(--muted-foreground);
+  transition: background-color .12s, color .12s;
+}
+.icon-btn:hover { background: var(--accent); color: var(--foreground); }
+.icon-btn:disabled { color: var(--subtle-foreground); opacity: .55; cursor: default; background: none; }
+.titlebar .icon-btn:hover { background: var(--sidebar-accent); }
+.icon-btn.sm { width: 28px; height: 28px; border-radius: var(--radius-md); }
+
+/* Win11 caption（真实应用里是原生 overlay，这里只为写实） */
+.caption { display: flex; height: var(--titlebar-h); align-self: start; position: relative; z-index: 90; }
+.caption span {
+  width: 46px; height: 100%;
+  display: grid; place-items: center;
+  color: var(--caption-glyph);
+}
+.caption span:hover { background: var(--caption-hover); }
+.caption span.close:hover { background: #C42B1C; color: #fff; }
+.caption svg { width: 10px; height: 10px; display: block; shape-rendering: crispEdges; }
+
+/* ---------------- sidebar ---------------- */
+.sidebar {
+  display: flex; flex-direction: column;
+  padding: 4px 12px 12px;
+  min-height: 0;
+  user-select: none;
+}
+.nav { display: flex; flex-direction: column; gap: 1px; }
+.group-label {
+  font-size: 12px; font-weight: var(--fw-normal);
+  color: var(--sidebar-muted);
+  padding: 0 8px;
+  height: 28px; display: flex; align-items: center;
+  margin-top: 16px;
+}
+.group-label:first-child { margin-top: 4px; }
+.nav-item {
+  height: 32px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  color: var(--sidebar-foreground);
+  font-size: 13px;
+  text-align: left;
+  width: 100%;
+  transition: background-color .12s, color .12s;
+}
+.nav-item .i { color: var(--sidebar-muted); transition: color .12s; }
+.nav-item:hover { background: var(--sidebar-hover); color: var(--sidebar-accent-foreground); }
+.nav-item.active { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); font-weight: var(--fw-medium); }
+.nav-item.active .i { color: var(--sidebar-accent-foreground); }
+.nav-item .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nav-item .trail { font-size: 12px; color: var(--sidebar-muted); font-weight: var(--fw-normal); font-variant-numeric: tabular-nums; }
+.nav-item .tag {
+  font-size: 12px; line-height: 18px; height: 18px;
+  padding: 0 6px; border-radius: 999px;
+  background: var(--sidebar-field);
+  color: var(--sidebar-muted);
+  font-weight: var(--fw-normal);
+}
+.sidebar-foot { margin-top: auto; display: flex; flex-direction: column; gap: 2px; }
+
+.rec {
+  display: grid;
+  grid-template-columns: 16px 1fr auto;
+  column-gap: 10px;
+  align-items: center;
+  padding: 8px;
+  border-radius: var(--radius-lg);
+  text-align: left;
+  width: 100%;
+  transition: background-color .12s;
+}
+.rec:hover { background: var(--sidebar-hover); }
+.rec .dot-wrap { display: grid; place-items: center; width: 16px; height: 16px; }
+.rec .dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-soft);
+}
+.rec .line1 { font-size: 13px; color: var(--sidebar-accent-foreground); font-weight: var(--fw-medium); white-space: nowrap; }
+.rec .line1 .n { color: var(--sidebar-muted); font-weight: var(--fw-normal); }
+.rec .line1, .rec .line2 { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rec .line2 { font-size: 12px; color: var(--sidebar-muted); white-space: nowrap; }
+.rec .act {
+  grid-column: 3; grid-row: 1 / 3;
+  width: 28px; height: 28px;
+  display: grid; place-items: center;
+  border-radius: var(--radius-md);
+  color: var(--sidebar-muted);
+  transition: background-color .12s, color .12s;
+}
+.rec .act .i { width: 14px; height: 14px; }
+.rec:hover .act { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); }
+.rec.paused .dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--sidebar-muted); }
+.rec.paused .line1 { color: var(--sidebar-foreground); }
+@media (prefers-reduced-motion: no-preference) {
+  .rec:not(.paused) .dot { animation: pulse 2.4s ease-in-out infinite; }
+}
+@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 3px var(--brand-soft); } 50% { box-shadow: 0 0 0 5px rgb(217 119 87 / .06); } }
+
+/* ---------------- sheet ---------------- */
+.sheet {
+  margin: 0 var(--inset) var(--inset) 0;
+  background: var(--background);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-sheet);
+  min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+.sheet-head { padding: 24px 32px 12px; flex: none; position: relative; z-index: 2; background: var(--background); transition: box-shadow .2s; }
+.sheet.scrolled .sheet-head { box-shadow: 0 1px 0 var(--thumb-ring); }
+.head-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
+.title {
+  margin: 0;
+  font-size: 24px; line-height: 32px;
+  font-weight: var(--fw-medium);
+  letter-spacing: -.015em;
+}
+.subtitle {
+  margin-top: 2px;
+  font-size: 13px; line-height: 20px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.subtitle .dotsep { margin: 0 6px; color: var(--subtle-foreground); }
+.head-tools { display: flex; align-items: center; gap: 4px; padding-bottom: 2px; }
+.head-tools .gap { width: 12px; }
+
+/* 迷你 24h 直方（点击跳到该小时） */
+.mini-hist { display: flex; flex-direction: column; gap: 4px; margin-right: 4px; }
+.mini-hist .bars { display: flex; align-items: flex-end; gap: 2px; height: 26px; }
+.mini-hist .bar {
+  width: 6px; border-radius: 1.5px;
+  background: var(--bar);
+  transition: background-color .12s;
+  position: relative;
+}
+.mini-hist .bar.empty { background: var(--bar-empty); cursor: default; }
+.mini-hist .bar:not(.empty):hover { background: var(--muted-foreground); }
+.mini-hist .bar.on { background: var(--foreground); }
+.mini-hist .axis { position: relative; height: 12px; font-size: 11px; line-height: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+/* 刻度落在小时分界（两根柱子之间的缝），0 左对齐、24 右对齐 */
+.mini-hist .axis span { position: absolute; top: 0; left: calc(var(--h) * 8px - 1px); transform: translateX(-50%); }
+.mini-hist .axis span:first-child { left: 0; transform: none; }
+.mini-hist .axis span:last-child { left: auto; right: 0; transform: none; }
+
+.btn-ghost {
+  height: 32px;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 0 10px;
+  border-radius: var(--radius-lg);
+  color: var(--muted-foreground);
+  font-size: 13px;
+  white-space: nowrap;
+  transition: background-color .12s, color .12s;
+}
+.btn-ghost:hover, .btn-ghost[aria-expanded="true"] { background: var(--accent); color: var(--foreground); }
+.btn-ghost .i-14 { opacity: .8; }
+
+/* filter chips */
+.filters { display: flex; align-items: center; gap: 12px; margin-top: 20px; }
+.chips { display: flex; gap: 6px; flex: 1; min-width: 0; overflow: hidden; }
+.chip {
+  flex: none;
+  height: 28px;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 0 12px 0 6px;
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--foreground);
+  font-size: 13px;
+  white-space: nowrap;
+  transition: background-color .12s, color .12s;
+}
+.chip.plain { padding: 0 12px; }
+.chip:hover { background: var(--chip-hover); }
+.chip .c { color: var(--muted-foreground); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chip.on { background: var(--primary); color: var(--primary-foreground); }
+.chip.on .c { color: var(--primary-foreground); opacity: .62; }
+.chip[hidden] { display: none; }
+.chip .sm-appicon { width: 16px !important; height: 16px !important; }
+:root[data-theme="dark"] .sm-appicon { box-shadow: inset 0 0 0 1px rgb(255 255 255 / .14); }
+
+/* ---------------- timeline ---------------- */
+.scroller { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 16px 32px 64px; scroll-padding-top: 16px; }
+.hour {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  column-gap: 28px;
+  padding-bottom: 56px;
+}
+.gutter-in { position: sticky; top: 0; padding-top: 0; }
+.hour-label {
+  font-size: 20px; line-height: 28px;
+  font-weight: 300;
+  letter-spacing: -.02em;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+.hour-count { font-size: 12px; color: var(--muted-foreground); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+.event {
+  display: flex; align-items: flex-start; gap: 10px;
+  margin-bottom: 16px;
+  padding-top: 2px;            /* 与左侧 20px 小时标签基线对齐 */
+  max-width: 880px;
+}
+.event .i { color: var(--muted-foreground); margin-top: 6px; }
+.event-title { font-size: 14px; line-height: 28px; font-weight: var(--fw-medium); color: var(--foreground); display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.event-time { font-size: 12px; font-weight: var(--fw-normal); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.event-sum { font-size: 13px; line-height: 20px; color: var(--muted-foreground); }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(216px, 1fr));
+  gap: 28px 20px;
+}
+.tile { min-width: 0; cursor: pointer; border-radius: var(--radius-lg); }
+.tile:focus-visible { outline-offset: 4px; }
+.thumb {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--muted);
+}
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; filter: var(--thumb-filter); transition: filter .2s; }
+.thumb::after {
+  content: ""; position: absolute; inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--thumb-ring);
+  pointer-events: none;
+  transition: box-shadow .15s;
+}
+.tile:hover .thumb::after, .tile.is-hover .thumb::after { box-shadow: inset 0 0 0 1px var(--thumb-ring-hover); }
+.tile:hover .thumb img, .tile.is-hover .thumb img { filter: none; }
+.star-btn {
+  position: absolute; top: 8px; right: 8px;
+  width: 26px; height: 26px;
+  display: grid; place-items: center;
+  border-radius: 999px;
+  background: var(--badge-bg);
+  color: var(--foreground);
+  opacity: 0;
+  transform: scale(.9);
+  transition: opacity .12s, transform .12s, color .12s;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .08);
+}
+.star-btn .i { width: 14px; height: 14px; }
+.tile:hover .star-btn, .tile.is-hover .star-btn, .star-btn:focus-visible { opacity: 1; transform: none; }
+.star-btn:hover { color: var(--brand); }
+.tile.is-starred .star-btn { opacity: 1; transform: none; color: var(--brand); }
+.tile.is-starred .star-btn svg { fill: currentColor; }
+
+.meta { padding: 8px 2px 0; }
+.meta-row { display: flex; align-items: center; gap: 6px; height: 20px; }
+.app-name { font-size: 13px; color: var(--foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.meta .note-ic { color: var(--muted-foreground); display: inline-flex; }
+.meta .note-ic .i { width: 14px; height: 14px; }
+.meta .time { margin-left: auto; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; flex: none; padding-left: 8px; }
+.win-title { margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-left: 20px; }
+.tile:hover .win-title, .tile.is-hover .win-title { color: var(--foreground); }
+
+mark { background: var(--brand-soft); color: inherit; border-radius: 3px; padding: 0 1px; }
+.chip.zero, .menu-item.zero { color: var(--muted-foreground); }
+.chip.zero .sm-appicon, .menu-item.zero .sm-appicon { opacity: .4; }
+.demo-note {
+  display: inline-flex; align-items: center; gap: 8px;
+  margin: 0 0 24px 100px;
+  height: 28px; padding: 0 12px;
+  border-radius: 999px;
+  background: var(--muted);
+  font-size: 12px; color: var(--muted-foreground);
+}
+.empty-state { padding: 120px 0; text-align: center; color: var(--muted-foreground); }
+.empty-state b { display: block; font-size: 16px; font-weight: var(--fw-medium); color: var(--foreground); margin-bottom: 6px; }
+
+/* ---------------- popovers ---------------- */
+.popover {
+  position: fixed; z-index: 70;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-pop);
+  opacity: 0; transform: translateY(-4px) scale(.985);
+  transform-origin: top right;
+  pointer-events: none;
+  transition: opacity .14s ease, transform .14s ease;
+  overflow: hidden;
+}
+.popover.open { opacity: 1; transform: none; pointer-events: auto; }
+.pop-sec { padding: 14px 16px; }
+.pop-foot {
+  background: var(--field);
+  padding: 10px 12px 10px 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  font-size: 12px; color: var(--muted-foreground);
+}
+.pop-label { font-size: 12px; font-weight: var(--fw-medium); color: var(--muted-foreground); display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.pop-label span:last-child { font-weight: var(--fw-normal); }
+
+.cal { width: 304px; }
+.cal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.cal-head b { font-size: 14px; font-weight: var(--fw-medium); }
+.cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); row-gap: 2px; }
+.cal-wd { height: 28px; display: grid; place-items: center; font-size: 12px; color: var(--muted-foreground); }
+.cal-d {
+  height: 36px; border-radius: var(--radius-lg);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  font-size: 13px; font-variant-numeric: tabular-nums;
+  color: var(--subtle-foreground);
+  cursor: default;
+}
+.cal-d i { width: 4px; height: 4px; border-radius: 50%; background: transparent; }
+.cal-d { color: color-mix(in srgb, var(--muted-foreground) 72%, var(--popover)); }   /* 无数据的日子：可读但退后 */
+.cal-d.out { opacity: .45; }
+.cal-d.has { color: var(--foreground); font-weight: var(--fw-medium); cursor: pointer; }
+.cal-d.has i { background: var(--muted-foreground); }
+.cal-d.has:hover { background: var(--accent); }
+.cal-d.today:not(.sel) { color: var(--brand); font-weight: var(--fw-medium); }
+.cal-d.sel { background: var(--primary); color: var(--primary-foreground); font-weight: var(--fw-medium); }
+.cal-d.sel i { background: var(--primary-foreground); opacity: .6; }
+.cal-d.sel:hover { background: var(--primary); }
+
+.hist { display: flex; align-items: flex-end; gap: 3px; height: 48px; }
+.hist .hb { flex: 1; border-radius: 2px; background: var(--bar); min-height: 3px; cursor: pointer; transition: background-color .12s; }
+.hist .hb.empty { background: var(--bar-empty); cursor: default; }
+.hist .hb:not(.empty):hover { background: var(--foreground); }
+.hist-axis { position: relative; height: 16px; margin-top: 8px; font-size: 11px; line-height: 16px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.hist-axis span { position: absolute; top: 0; left: calc((100% + 3px) * var(--h) / 24 - 1.5px); transform: translateX(-50%); }
+.hist-axis span:first-child { left: 0; transform: none; }
+.hist-axis span:last-child { left: auto; right: 0; transform: none; }
+
+.menu { width: 248px; padding: 6px; }
+.menu-label { font-size: 12px; color: var(--muted-foreground); padding: 6px 8px 4px; }
+.menu-item {
+  width: 100%; height: 32px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  font-size: 13px; text-align: left;
+}
+.menu-item:hover { background: var(--accent); }
+.menu-item .c { margin-left: auto; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.menu-item .chk { width: 16px; color: var(--foreground); display: grid; place-items: center; }
+.menu-item.disabled { color: var(--subtle-foreground); cursor: default; }
+.menu-item.disabled:hover { background: none; }
+.menu-gap { height: 6px; }
+
+/* ---------------- detail drawer ---------------- */
+.scrim {
+  position: fixed; inset: 0; z-index: 80;
+  background: var(--scrim);
+  opacity: 0; pointer-events: none;
+  transition: opacity .2s ease;
+}
+.drawer {
+  position: fixed; z-index: 81;
+  top: var(--titlebar-h); right: var(--inset); bottom: var(--inset);
+  width: clamp(560px, 45vw, 980px);
+  background: var(--card);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-drawer);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  opacity: 0; transform: translateX(24px);
+  pointer-events: none;
+  transition: opacity .2s ease, transform .26s cubic-bezier(.32,.72,0,1);
+}
+body.detail-open .scrim { opacity: 1; pointer-events: auto; }
+body.detail-open .drawer { opacity: 1; transform: none; pointer-events: auto; }
+body.no-anim .scrim, body.no-anim .drawer { transition: none; }
+
+.dr-head { height: 56px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 12px 0 20px; }
+.dr-app { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; font-weight: var(--fw-medium); }
+.dr-app .t { color: var(--muted-foreground); font-weight: var(--fw-normal); font-variant-numeric: tabular-nums; }
+.dr-tools { margin-left: auto; display: flex; align-items: center; gap: 2px; }
+.dr-count { font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; min-width: 58px; text-align: center; }
+.dr-tools .vsep { width: 12px; }
+.icon-btn.starred { color: var(--brand); }
+.icon-btn.starred svg { fill: currentColor; }
+
+.stage {
+  flex: none;
+  margin: 0 20px;
+  position: relative;
+  aspect-ratio: 16 / 10;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--field);
+}
+.stage .canvas { position: absolute; inset: 0; transition: transform .18s ease; }
+.stage img { width: 100%; height: 100%; display: block; object-fit: contain; }
+.stage::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--thumb-ring); pointer-events: none; }
+.zoom {
+  position: absolute; right: 12px; bottom: 12px; z-index: 2;
+  display: flex; align-items: center; gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--popover);
+  box-shadow: var(--shadow-pop);
+}
+.zoom .icon-btn { width: 28px; height: 28px; border-radius: 999px; }
+.zoom .pct { font-size: 12px; min-width: 42px; text-align: center; color: var(--foreground); font-variant-numeric: tabular-nums; }
+.stage-nav {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  width: 32px; height: 32px; border-radius: 999px;
+  display: grid; place-items: center;
+  background: var(--badge-bg); color: var(--foreground);
+  box-shadow: 0 1px 3px rgb(0 0 0 / .12);
+  opacity: 0; transition: opacity .15s;
+  z-index: 2;
+}
+.stage:hover .stage-nav { opacity: 1; }
+.stage-nav.prev { left: 12px; } .stage-nav.next { right: 12px; }
+.stage-nav:disabled { display: none; }
+
+.dr-body { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 20px; container-type: inline-size; }
+.dr-title { margin: 0; font-size: 20px; line-height: 28px; font-weight: var(--fw-medium); letter-spacing: -.01em; }
+.dr-meta { margin-top: 4px; font-size: 13px; color: var(--muted-foreground); display: flex; flex-wrap: wrap; column-gap: 14px; row-gap: 2px; font-variant-numeric: tabular-nums; }
+.dr-meta span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.dr-meta .i { width: 14px; height: 14px; opacity: .8; }
+.dr-cols { margin-top: 24px; display: grid; grid-template-columns: 1fr; gap: 24px; }
+@container (min-width: 700px) {
+  .dr-cols { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 32px; }
+}
+.sec + .sec { margin-top: 24px; }
+.sec-h { display: flex; align-items: center; gap: 8px; height: 28px; margin-bottom: 6px; }
+.sec-h .i { width: 14px; height: 14px; color: var(--muted-foreground); }
+.sec-h h3 { margin: 0; font-size: 12px; font-weight: var(--fw-medium); color: var(--muted-foreground); }
+.sec-h .sec-n { font-size: 12px; color: var(--muted-foreground); }
+.sec-h .act { margin-left: auto; height: 26px; padding: 0 8px; font-size: 12px; gap: 5px; }
+.note {
+  width: 100%; min-height: 84px; resize: none;
+  padding: 10px 12px;
+  border: 0; border-radius: var(--radius-lg);
+  background: var(--field);
+  font-size: 14px; line-height: 22px;
+  color: var(--foreground);
+  transition: box-shadow .15s, background-color .15s;
+  display: block;
+}
+.note::placeholder { color: var(--muted-foreground); }
+.note:focus { box-shadow: 0 0 0 1px var(--ring), 0 0 0 3px var(--brand-soft); background: var(--background); }
+.hint { margin-top: 8px; font-size: 12px; color: var(--muted-foreground); }
+.ai { margin: 0; font-size: 14px; line-height: 24px; color: var(--foreground); }
+.ai-meta { margin-top: 8px; font-size: 12px; color: var(--muted-foreground); }
+.ocr {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--field);
+  font-family: var(--font-mono);
+  font-size: 12px; line-height: 20px;
+  color: var(--foreground);
+  white-space: pre-wrap; word-break: break-word;
+  font-variant-ligatures: none;
+}
+.dr-foot {
+  flex: none; height: 44px;
+  display: flex; align-items: center; gap: 16px;
+  padding: 0 20px;
+  background: var(--field);
+  font-size: 12px; color: var(--muted-foreground);
+}
+.dr-foot .k { display: inline-flex; align-items: center; gap: 6px; }
+.dr-foot .kbd { background: var(--background); height: 20px; min-width: 20px; justify-content: center; }
+:root[data-theme="dark"] .dr-foot .kbd { background: rgb(255 255 255 / .07); }
+:root[data-theme="dark"] .note:focus { background: var(--field); }
+.dr-foot .grow { flex: 1; }
+.link-btn { color: var(--muted-foreground); font-size: 12px; display: inline-flex; align-items: center; gap: 4px; }
+.link-btn:hover { color: var(--foreground); }
+
+/* ---------------- responsive ---------------- */
+@media (max-width: 1500px) {
+  .search { width: 260px; }
+}
+@media (max-width: 1240px) {
+  .mini-hist { display: none; }
+}
+</style>
+</head>
+<body>
+<script src="shared/mock.js"></script>
+
+<div class="app">
+  <!-- ============ titlebar ============ -->
+  <header class="titlebar">
+    <div class="brand">
+      <img src="../../app/src/assets/logo.png" alt="">
+      <span>ScreenMemo</span>
+    </div>
+    <div class="crumb"><span id="crumbGroup">记忆</span><span class="sep">/</span><b id="crumbPage">时间线</b></div>
+    <div class="tb-right">
+      <label class="search nodrag" id="search">
+        <span data-icon="search"></span>
+        <input id="q" type="search" placeholder="搜索屏幕记忆…" autocomplete="off" spellcheck="false">
+        <span class="kbd">Ctrl K</span>
+      </label>
+      <button class="icon-btn nodrag" id="themeBtn" title="切换主题"><span data-icon="moon"></span></button>
+    </div>
+    <div class="caption nodrag" aria-hidden="true">
+      <span><svg viewBox="0 0 10 10"><path d="M0 5.5h10" stroke="currentColor" stroke-width="1"/></svg></span>
+      <span><svg viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1" shape-rendering="geometricPrecision"/></svg></span>
+      <span class="close"><svg viewBox="0 0 10 10" shape-rendering="geometricPrecision"><path d="M.6.6l8.8 8.8M9.4.6L.6 9.4" stroke="currentColor" stroke-width="1"/></svg></span>
+    </div>
+  </header>
+
+  <!-- ============ sidebar ============ -->
+  <aside class="sidebar">
+    <nav class="nav" id="nav">
+      <div class="group-label">记忆</div>
+      <button class="nav-item active" data-nav="时间线" data-group="记忆"><span data-icon="history"></span><span class="label">时间线</span></button>
+      <button class="nav-item" data-nav="应用" data-group="记忆"><span data-icon="grid"></span><span class="label">应用</span><span class="trail" id="navApps"></span></button>
+      <button class="nav-item" data-nav="收藏" data-group="记忆"><span data-icon="star"></span><span class="label">收藏</span><span class="trail" id="navStars"></span></button>
+      <button class="nav-item" data-nav="动态" data-group="记忆"><span data-icon="activity"></span><span class="label">动态</span><span class="trail" id="navEvents"></span></button>
+      <button class="nav-item" data-nav="AI 助手" data-group="记忆"><span data-icon="sparkles"></span><span class="label">AI 助手</span></button>
+      <div class="group-label">数据</div>
+      <button class="nav-item" data-nav="存储" data-group="数据"><span data-icon="drive"></span><span class="label">存储</span><span class="trail" id="navSize"></span></button>
+      <button class="nav-item" data-nav="手机导入" data-group="数据"><span data-icon="phone"></span><span class="label">手机导入</span><span class="tag">规划中</span></button>
+    </nav>
+    <div class="sidebar-foot">
+      <button class="rec" id="rec" title="暂停录制" aria-pressed="true">
+        <span class="dot-wrap"><span class="dot"></span></span>
+        <span class="line1"><span id="recText">录制中</span> <span class="n num" id="recCount"></span></span>
+        <span class="act" id="recAct" aria-hidden="true"></span>
+        <span class="line2 num" id="recSub"></span>
+      </button>
+      <button class="nav-item" data-nav="设置" data-group="通用"><span data-icon="settings"></span><span class="label">设置</span></button>
+    </div>
+  </aside>
+
+  <!-- ============ sheet ============ -->
+  <main class="sheet" id="sheet">
+    <div class="sheet-head">
+      <div class="head-row">
+        <div>
+          <h1 class="title" id="dayTitle">今天</h1>
+          <div class="subtitle num" id="daySub"></div>
+        </div>
+        <div class="head-tools">
+          <div class="mini-hist" id="miniHist" title="按小时跳转">
+            <div class="bars" id="miniBars"></div>
+            <div class="axis"><span>0</span><span style="--h:6">6</span><span style="--h:12">12</span><span style="--h:18">18</span><span>24</span></div>
+          </div>
+          <div class="gap"></div>
+          <button class="btn-ghost" id="todayBtn" hidden>今天</button>
+          <button class="icon-btn" id="prevDay" title="前一天"><span data-icon="chevL"></span></button>
+          <button class="icon-btn" id="nextDay" title="后一天"><span data-icon="chevR"></span></button>
+          <button class="btn-ghost" id="calBtn" aria-expanded="false" title="选择日期"><span data-icon="calendar"></span><span id="calBtnText">11 月 10 日</span><span data-icon="chevD" data-size="14"></span></button>
+        </div>
+      </div>
+      <div class="filters">
+        <div class="chips" id="chips"></div>
+        <button class="btn-ghost" id="devBtn" aria-expanded="false" title="设备"><span data-icon="monitor"></span><span>本机</span><span data-icon="chevD" data-size="14"></span></button>
+      </div>
+    </div>
+    <div class="scroller" id="scroller"></div>
+  </main>
+</div>
+
+<!-- popovers -->
+<div class="popover cal" id="calPop" role="dialog" aria-label="选择日期"></div>
+<div class="popover menu" id="appPop" role="menu"></div>
+<div class="popover menu" id="devPop" role="menu"></div>
+
+<!-- detail -->
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" role="dialog" aria-label="画面详情" aria-modal="true"></aside>
+
+<script>
+(function () {
+  "use strict";
+  const M = window.SM_MOCK;
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const params = new URLSearchParams(location.search);
+  const pad = (n) => String(n).padStart(2, "0");
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  if (params.get("zoom")) document.body.style.zoom = params.get("zoom");
+
+  /* ---------- lucide-style icons ---------- */
+  const P = {
+    search: '<circle cx="11" cy="11" r="7.5"/><path d="m20.5 20.5-4.2-4.2"/>',
+    history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+    grid: '<rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/>',
+    star: '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>',
+    activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+    sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/>',
+    drive: '<path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M6 16h.01"/><path d="M10 16h.01"/>',
+    phone: '<rect width="14" height="20" x="5" y="2" rx="2.5"/><path d="M12 18h.01"/>',
+    settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+    calendar: '<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>',
+    chevL: '<path d="m15 18-6-6 6-6"/>',
+    chevR: '<path d="m9 18 6-6-6-6"/>',
+    chevD: '<path d="m6 9 6 6 6-6"/>',
+    monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
+    moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+    x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    minus: '<path d="M5 12h14"/>',
+    fit: '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8h8"/><path d="M7 12h10"/><path d="M7 16h6"/>',
+    note: '<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/>',
+    more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+    refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    locate: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3"/><path d="M12 19v3"/><path d="M2 12h3"/><path d="M19 12h3"/><circle cx="12" cy="12" r="7"/>',
+    pause: '<path d="M9 5v14"/><path d="M15 5v14"/>',
+    play: '<path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z"/>',
+  };
+  const icon = (name, size) =>
+    `<svg class="i${size === 14 ? " i-14" : ""}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name] || ""}</svg>`;
+  const hydrateIcons = (root = document) =>
+    $$("[data-icon]", root).forEach((el) => { el.outerHTML = icon(el.dataset.icon, +el.dataset.size || 16); });
+
+  /* ---------- state ---------- */
+  const state = {
+    app: params.get("app") || "all",
+    query: params.get("q") || "",
+    dayIdx: params.get("day") ? Math.max(0, Math.min(M.days.length - 1, +params.get("day"))) : M.days.length - 1,
+    recording: M.stats.recording,
+    detail: null,     // {list, idx}
+    zoom: 1,
+    activeHour: null,
+  };
+  const WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const dayInfo = (d) => {
+    const [y, m, dd] = d.split("-").map(Number);
+    const dt = new Date(y, m - 1, dd);
+    return { y, m, d: dd, wd: WD[dt.getDay()], dt };
+  };
+  const hhmm = (t) => t.slice(0, 5);
+
+  /* ---------- static bits ---------- */
+  const starredCount = () => M.frames.filter((f) => f.starred).length;
+  function renderStatic() {
+    $("#navApps").textContent = M.stats.appCount;
+    $("#navStars").textContent = starredCount();
+    $("#navEvents").textContent = M.events.length;
+    $("#navSize").textContent = M.stats.totalSize;
+  }
+
+  function renderRec() {
+    const r = $("#rec");
+    r.classList.toggle("paused", !state.recording);
+    $("#recText").textContent = state.recording ? "录制中" : "已暂停";
+    $("#recCount").textContent = "· " + M.stats.todayCount + " 帧";
+    $("#recSub").textContent = state.recording ? "上次截图 " + M.stats.lastCaptured : "点击继续录制";
+    $("#recAct").innerHTML = icon(state.recording ? "pause" : "play");
+    r.title = state.recording ? "暂停录制" : "继续录制";
+    r.setAttribute("aria-pressed", String(state.recording));
+  }
+
+  /* ---------- filtering ---------- */
+  const matchQ = (f, q) => !q || (f.title + "\n" + f.ocr + "\n" + M.apps[f.appId].name + "\n" + (f.note || "")).toLowerCase().includes(q);
+  const queryList = () => { const q = state.query.trim().toLowerCase(); return M.frames.filter((f) => matchQ(f, q)); };
+  function filtered() {
+    return queryList().filter((f) => state.app === "all" || f.appId === state.app);
+  }
+  /* 搜索词高亮（先转义再包 <mark>） */
+  function hl(text) {
+    const e = esc(text), q = state.query.trim();
+    if (!q) return e;
+    const re = new RegExp(esc(q).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    return e.replace(re, (m) => `<mark>${m}</mark>`);
+  }
+
+  /* ---------- header ---------- */
+  function renderHeader(list) {
+    const day = M.days[state.dayIdx];
+    const info = dayInfo(day.day);
+    const isToday = state.dayIdx === M.days.length - 1;
+    const rel = isToday ? "今天" : state.dayIdx === M.days.length - 2 ? "昨天" : `${info.m} 月 ${info.d} 日`;
+    $("#dayTitle").textContent = rel;
+    $("#calBtnText").textContent = `${info.m} 月 ${info.d} 日`;
+    const parts = [];
+    parts.push(isToday || rel === "昨天" ? `${info.m} 月 ${info.d} 日 ${info.wd}` : info.wd);
+    if (isToday) {
+      const n = list.length;
+      if (state.query) parts.push(`匹配“${esc(state.query)}” ${n} 帧`);
+      else if (state.app !== "all") parts.push(`${esc(M.apps[state.app].name)} ${n} 帧`);
+      else parts.push(`${n} 帧`);
+      if (n) {
+        const a = hhmm(list[list.length - 1].time), b = hhmm(list[0].time);
+        parts.push(a === b ? a : `${a} – ${b}`);
+      }
+    } else {
+      parts.push(`${day.count} 帧`);
+    }
+    $("#daySub").innerHTML = parts.join('<span class="dotsep">·</span>');
+    $("#prevDay").disabled = state.dayIdx === 0;
+    $("#nextDay").disabled = isToday;
+    $("#todayBtn").hidden = isToday;
+  }
+
+  /* ---------- mini histogram ---------- */
+  function renderMiniHist(list) {
+    const bins = M.hourBins(list || M.frames);
+    const max = Math.max(1, ...bins);
+    $("#miniBars").innerHTML = bins.map((c, h) =>
+      `<span class="bar${c ? "" : " empty"}" data-hour="${h}" style="height:${c ? Math.max(5, Math.round(Math.sqrt(c / max) * 26)) : 3}px" title="${pad(h)}:00 · ${c} 帧"></span>`
+    ).join("");
+  }
+  function markActiveHour(h) {
+    if (state.activeHour === h) return;
+    state.activeHour = h;
+    $$("#miniBars .bar").forEach((b) => b.classList.toggle("on", +b.dataset.hour === h));
+  }
+
+  /* ---------- chips ---------- */
+  /* 计数跟随搜索词；顺序固定按今天的总帧数，避免输入时胶囊跳来跳去 */
+  function appCounts() {
+    const c = {}; const base = queryList();
+    base.forEach((f) => (c[f.appId] = (c[f.appId] || 0) + 1));
+    return { c, total: base.length };
+  }
+  function renderChips() {
+    const top = M.topApps();
+    const { c, total } = appCounts();
+    let h = `<button class="chip plain${state.app === "all" ? " on" : ""}" data-app="all">全部 <span class="c">${total}</span></button>`;
+    top.forEach((a) => {
+      const n = c[a.appId] || 0;
+      h += `<button class="chip${state.app === a.appId ? " on" : ""}${n ? "" : " zero"}" data-app="${a.appId}">${M.appIcon(a.appId, 16)}<span>${esc(a.name)}</span><span class="c">${n}</span></button>`;
+    });
+    h += `<button class="chip plain" id="chipMore" aria-expanded="false" hidden></button>`;
+    $("#chips").innerHTML = h;
+    fitChips();
+  }
+  function fitChips() {
+    const row = $("#chips");
+    const chips = $$(".chip[data-app]", row);
+    const more = $("#chipMore");
+    chips.forEach((c) => (c.hidden = false));
+    more.hidden = true;
+    if (row.scrollWidth <= row.clientWidth) return;
+    more.hidden = false;
+    let hiddenN = 0;
+    const setMore = () => { more.innerHTML = `更多 <span class="c">${hiddenN}</span>${icon("chevD", 14)}`; };
+    setMore();
+    for (let i = chips.length - 1; i > 0 && row.scrollWidth > row.clientWidth; i--) {
+      if (chips[i].classList.contains("on")) continue;
+      chips[i].hidden = true; hiddenN++; setMore();
+    }
+  }
+
+  /* ---------- timeline ---------- */
+  const eventForHour = (h) => M.events.find((e) => +e.start.slice(0, 2) === h);
+  function tileHTML(f) {
+    const a = M.apps[f.appId];
+    return `<div class="tile${f.starred ? " is-starred" : ""}" data-id="${f.id}" role="button" tabindex="0" aria-label="${esc(a.name)} ${f.time}">
+      <div class="thumb"><img src="${M.thumbURL(f)}" alt="" draggable="false">
+        <button class="star-btn" data-star="${f.id}" title="${f.starred ? "取消收藏" : "收藏"}" tabindex="-1">${icon("star")}</button>
+      </div>
+      <div class="meta">
+        <div class="meta-row">${M.appIcon(f.appId, 14)}<span class="app-name">${hl(a.name)}</span>${f.note ? `<span class="note-ic" title="有备注">${icon("note")}</span>` : ""}<span class="time">${f.time}</span></div>
+        <div class="win-title" title="${esc(f.title)}">${hl(f.title)}</div>
+      </div>
+    </div>`;
+  }
+  function renderTimeline() {
+    const list = filtered();
+    renderHeader(list);
+    renderMiniHist(list);
+    const sc = $("#scroller");
+    if (!list.length) {
+      sc.innerHTML = `<div class="empty-state"><b>没有找到匹配的画面</b>换个关键词，或清除应用筛选再试试</div>`;
+      return;
+    }
+    const groups = M.groupsByHour(list);
+    const notToday = state.dayIdx !== M.days.length - 1;
+    sc.innerHTML = (notToday ? `<div class="demo-note">${icon("info", 14)}<span>原型的示例数据只有今天，下面仍显示今天的画面</span></div>` : "") + groups.map((g) => {
+      const ev = eventForHour(g.hour);
+      return `<section class="hour" id="h-${g.hour}" data-hour="${g.hour}">
+        <div class="gutter"><div class="gutter-in"><div class="hour-label">${g.label}</div><div class="hour-count">${g.frames.length} 帧</div></div></div>
+        <div>
+          ${ev ? `<div class="event">${icon("sparkles")}<div><div class="event-title">${esc(ev.title)}<span class="event-time">${ev.start} – ${ev.end}</span></div><div class="event-sum">${esc(ev.summary)}</div></div></div>` : ""}
+          <div class="grid">${g.frames.map(tileHTML).join("")}</div>
+        </div>
+      </section>`;
+    }).join("");
+    state.activeHour = null;
+    pinnedHour = null;
+    onScroll();
+  }
+  /* 点直方图跳转后锁定高亮：末尾几个小时滚不到顶部，按位置推算会落到相邻小时 */
+  let pinnedHour = null;
+  function onScroll() {
+    const sc = $("#scroller");
+    $("#sheet").classList.toggle("scrolled", sc.scrollTop > 4);
+    if (pinnedHour !== null) { markActiveHour(pinnedHour); return; }
+    const secs = $$(".hour", sc);
+    if (!secs.length) return;
+    const top = sc.getBoundingClientRect().top;
+    let cur = +secs[0].dataset.hour;
+    for (const s of secs) { if (s.getBoundingClientRect().top - top <= 40) cur = +s.dataset.hour; }
+    markActiveHour(cur);
+  }
+  function jumpToHour(h) {
+    const sc = $("#scroller");
+    let target = $("#h-" + h, sc);
+    if (!target) {
+      // 最近的有数据的小时
+      const secs = $$(".hour", sc);
+      target = secs.reduce((best, s) => (!best || Math.abs(+s.dataset.hour - h) < Math.abs(+best.dataset.hour - h) ? s : best), null);
+    }
+    if (!target) return;
+    pinnedHour = +target.dataset.hour;
+    markActiveHour(pinnedHour);
+    sc.scrollTo({ top: target.offsetTop - sc.offsetTop, behavior: "smooth" });
+  }
+
+  /* ---------- popovers ---------- */
+  let openPop = null;
+  function placePop(pop, anchor, align = "right") {
+    const r = anchor.getBoundingClientRect();
+    pop.style.top = Math.round(r.bottom + 6) + "px";
+    if (align === "right") { pop.style.left = ""; pop.style.right = Math.round(window.innerWidth - r.right) + "px"; pop.style.transformOrigin = "top right"; }
+    else {
+      const w = pop.offsetWidth || 248;
+      pop.style.right = "";
+      pop.style.left = Math.round(Math.min(r.left, window.innerWidth - w - 16)) + "px";
+      pop.style.transformOrigin = "top left";
+    }
+  }
+  function showPop(pop, anchor, align) {
+    if (openPop && openPop.pop === pop) return closePop();
+    closePop();
+    placePop(pop, anchor, align);
+    pop.classList.add("open");
+    anchor.setAttribute("aria-expanded", "true");
+    openPop = { pop, anchor };
+  }
+  function closePop() {
+    if (!openPop) return;
+    openPop.pop.classList.remove("open");
+    openPop.anchor.setAttribute("aria-expanded", "false");
+    openPop = null;
+  }
+
+  function renderCal() {
+    const sel = M.days[state.dayIdx].day;
+    const has = new Map(M.days.map((d) => [d.day, d.count]));
+    const first = new Date(2026, 10, 1);
+    const startOffset = (first.getDay() + 6) % 7; // 周一开头
+    const start = new Date(2026, 10, 1 - startOffset);
+    let cells = "";
+    ["一", "二", "三", "四", "五", "六", "日"].forEach((w) => (cells += `<div class="cal-wd">${w}</div>`));
+    for (let i = 0; i < 42; i++) {
+      const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+      const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      const cls = ["cal-d"];
+      if (d.getMonth() !== 10) cls.push("out");
+      if (has.has(key)) cls.push("has");
+      if (key === M.today) cls.push("today");
+      if (key === sel) cls.push("sel");
+      const t = has.has(key) ? ` title="${d.getMonth() + 1} 月 ${d.getDate()} 日 · ${has.get(key)} 帧" data-day="${key}"` : "";
+      cells += `<div class="${cls.join(" ")}"${t}>${d.getDate()}<i></i></div>`;
+    }
+    const bins = M.hourBins();
+    const max = Math.max(...bins);
+    const bars = bins.map((c, h) => `<span class="hb${c ? "" : " empty"}" data-hour="${h}" style="height:${c ? Math.max(6, Math.round(Math.sqrt(c / max) * 48)) : 3}px" title="${pad(h)}:00 · ${c} 帧"></span>`).join("");
+    const isToday = state.dayIdx === M.days.length - 1;
+    $("#calPop").innerHTML = `
+      <div class="pop-sec">
+        <div class="cal-head"><b>2026 年 11 月</b><span style="display:flex;gap:2px"><button class="icon-btn sm" disabled>${icon("chevL")}</button><button class="icon-btn sm" disabled>${icon("chevR")}</button></span></div>
+        <div class="cal-grid">${cells}</div>
+      </div>
+      <div class="pop-sec" style="padding-top:4px">
+        <div class="pop-label"><span>按小时跳转</span><span class="num">${M.stats.todayCount} 帧</span></div>
+        <div class="hist" id="calHist">${bars}</div>
+        <div class="hist-axis"><span>00</span><span style="--h:6">06</span><span style="--h:12">12</span><span style="--h:18">18</span><span>24</span></div>
+      </div>
+      <div class="pop-foot">
+        <span class="num">共 ${M.stats.dayCount} 天 · ${M.stats.totalCount} 帧 · ${M.stats.totalSize}</span>
+        <button class="link-btn" id="calToday"${isToday ? ' style="visibility:hidden"' : ""}>回到今天</button>
+      </div>`;
+  }
+
+  function renderAppMenu() {
+    const top = M.topApps();
+    const { c, total } = appCounts();
+    const chk = (on) => `<span class="chk">${on ? icon("check", 14) : ""}</span>`;
+    let h = `<div class="menu-label">按应用筛选</div>`;
+    h += `<button class="menu-item" data-app="all">${chk(state.app === "all")}<span>全部应用</span><span class="c">${total}</span></button>`;
+    top.forEach((a) => {
+      h += `<button class="menu-item${c[a.appId] ? "" : " zero"}" data-app="${a.appId}">${chk(state.app === a.appId)}${M.appIcon(a.appId, 16)}<span>${esc(a.name)}</span><span class="c">${c[a.appId] || 0}</span></button>`;
+    });
+    $("#appPop").innerHTML = h;
+  }
+  function renderDevMenu() {
+    $("#devPop").innerHTML = `
+      <div class="menu-label">设备</div>
+      <button class="menu-item"><span class="chk">${icon("check", 14)}</span>${icon("monitor")}<span>本机</span><span class="c">DESKTOP-46</span></button>
+      <button class="menu-item"><span class="chk"></span><span style="width:16px"></span><span>所有设备</span></button>
+      <div class="menu-gap"></div>
+      <div class="menu-item disabled"><span class="chk"></span>${icon("phone")}<span>手机</span><span class="c" style="color:inherit">规划中</span></div>`;
+  }
+
+  function setApp(app) {
+    state.app = app;
+    $$(".chip[data-app]").forEach((c) => c.classList.toggle("on", c.dataset.app === app));
+    fitChips();
+    renderTimeline();
+    $("#scroller").scrollTop = 0;
+  }
+
+  /* ---------- detail ---------- */
+  function openDetail(frameId, instant) {
+    const list = filtered();
+    let idx = list.findIndex((f) => f.id === frameId);
+    let src = list;
+    if (idx < 0) { src = M.frames; idx = M.frames.findIndex((f) => f.id === frameId); }
+    state.detail = { list: src, idx };
+    state.zoom = 1;
+    renderDetail();
+    if (instant) document.body.classList.add("no-anim");
+    document.body.classList.add("detail-open");
+    if (instant) requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.remove("no-anim")));
+    closePop();
+  }
+  function closeDetail() {
+    document.body.classList.remove("detail-open");
+    state.detail = null;
+    if (location.hash === "#detail") history.replaceState(null, "", location.pathname + location.search);
+  }
+  function renderDetail() {
+    const { list, idx } = state.detail;
+    const f = list[idx];
+    const a = M.apps[f.appId];
+    const info = dayInfo(M.today);
+    const words = f.ocr.replace(/\s+/g, "").length;
+    $("#drawer").innerHTML = `
+      <div class="dr-head">
+        <div class="dr-app">${M.appIcon(f.appId, 18)}<span>${esc(a.name)}</span><span class="t">${f.time}</span></div>
+        <div class="dr-tools">
+          <button class="icon-btn" data-act="prev" title="上一帧（←）"${idx <= 0 ? " disabled" : ""}>${icon("chevL")}</button>
+          <span class="dr-count">${idx + 1} / ${list.length}</span>
+          <button class="icon-btn" data-act="next" title="下一帧（→）"${idx >= list.length - 1 ? " disabled" : ""}>${icon("chevR")}</button>
+          <span class="vsep"></span>
+          <button class="icon-btn${f.starred ? " starred" : ""}" data-act="star" title="${f.starred ? "取消收藏" : "收藏"}（S）">${icon("star")}</button>
+          <button class="icon-btn" data-act="more" title="更多">${icon("more")}</button>
+          <button class="icon-btn" data-act="close" title="关闭（Esc）">${icon("x")}</button>
+        </div>
+      </div>
+      <div class="stage" id="stage">
+        <div class="canvas" id="canvas" style="transform:scale(${state.zoom})"><img src="${M.thumbURL(f)}" alt="截图"></div>
+        <button class="stage-nav prev" data-act="prev" title="上一帧"${idx <= 0 ? " disabled" : ""}>${icon("chevL")}</button>
+        <button class="stage-nav next" data-act="next" title="下一帧"${idx >= list.length - 1 ? " disabled" : ""}>${icon("chevR")}</button>
+        <div class="zoom">
+          <button class="icon-btn" data-act="zout" title="缩小">${icon("minus")}</button>
+          <span class="pct" id="pct">${Math.round(state.zoom * 100)}%</span>
+          <button class="icon-btn" data-act="zin" title="放大">${icon("plus")}</button>
+          <button class="icon-btn" data-act="zfit" title="适应窗口">${icon("fit")}</button>
+        </div>
+      </div>
+      <div class="dr-body">
+        <h2 class="dr-title">${esc(f.title)}</h2>
+        <div class="dr-meta">
+          <span>${icon("clock", 14)}${info.y} 年 ${info.m} 月 ${info.d} 日 ${info.wd} ${f.time}</span>
+          <span>${icon("monitor", 14)}DESKTOP-46</span>
+          <span>${f.size} · #${f.id}</span>
+        </div>
+        <div class="dr-cols">
+          <div>
+            <div class="sec">
+              <div class="sec-h">${icon("note", 14)}<h3>备注</h3></div>
+              <textarea class="note" id="note" placeholder="写点什么，方便以后搜到这一刻…">${esc(f.note || "")}</textarea>
+              <div class="hint">备注会进入全文检索</div>
+            </div>
+            <div class="sec">
+              <div class="sec-h">${icon("sparkles", 14)}<h3>AI 描述</h3><button class="btn-ghost act">${icon("refresh", 14)}重新生成</button></div>
+              <p class="ai">${esc(f.aiDescription)}</p>
+            </div>
+          </div>
+          <div class="sec">
+            <div class="sec-h">${icon("scan", 14)}<h3>OCR 文字</h3><span class="sec-n num">${words} 字</span><button class="btn-ghost act" data-act="copy">${icon("copy", 14)}复制</button></div>
+            <pre class="ocr">${esc(f.ocr)}</pre>
+          </div>
+        </div>
+      </div>
+      <div class="dr-foot">
+        <span class="k"><span class="kbd">←</span><span class="kbd">→</span>切换</span>
+        <span class="k"><span class="kbd">S</span>收藏</span>
+        <span class="k"><span class="kbd">Esc</span>关闭</span>
+        <span class="grow"></span>
+        <button class="link-btn" data-act="locate">${icon("locate", 14)}在时间线中定位</button>
+      </div>`;
+    $("#note").addEventListener("input", (e) => { f.note = e.target.value || null; });
+  }
+  function stepDetail(d) {
+    if (!state.detail) return;
+    const n = state.detail.idx + d;
+    if (n < 0 || n >= state.detail.list.length) return;
+    state.detail.idx = n; state.zoom = 1;
+    renderDetail();
+  }
+  function setZoom(z) {
+    state.zoom = Math.min(3, Math.max(0.5, Math.round(z * 100) / 100));
+    $("#canvas").style.transform = `scale(${state.zoom})`;
+    $("#pct").textContent = Math.round(state.zoom * 100) + "%";
+  }
+  function toggleStar(id) {
+    const f = M.frames.find((x) => x.id === id);
+    if (!f) return;
+    f.starred = !f.starred;
+    const t = $(`.tile[data-id="${id}"]`);
+    if (t) { t.classList.toggle("is-starred", f.starred); $(".star-btn", t).title = f.starred ? "取消收藏" : "收藏"; }
+    $("#navStars").textContent = starredCount();
+    if (state.detail && state.detail.list[state.detail.idx].id === id) renderDetail();
+  }
+
+  /* ---------- theme ---------- */
+  function syncThemeBtn() {
+    const dark = document.documentElement.getAttribute("data-theme") === "dark";
+    $("#themeBtn").innerHTML = icon(dark ? "sun" : "moon");
+    $("#themeBtn").title = dark ? "切换到浅色" : "切换到深色";
+  }
+
+  /* ---------- events ---------- */
+  function bind() {
+    $("#nav").addEventListener("click", navClick);
+    $(".sidebar-foot").addEventListener("click", navClick);
+    function navClick(e) {
+      const b = e.target.closest(".nav-item");
+      if (!b) return;
+      $$(".nav-item").forEach((x) => x.classList.toggle("active", x === b));
+      $("#crumbGroup").textContent = b.dataset.group;
+      $("#crumbPage").textContent = b.dataset.nav;
+    }
+    $("#rec").addEventListener("click", () => { state.recording = !state.recording; renderRec(); });
+    $("#themeBtn").addEventListener("click", () => {
+      const r = document.documentElement;
+      if (r.getAttribute("data-theme") === "dark") r.removeAttribute("data-theme"); else r.setAttribute("data-theme", "dark");
+      syncThemeBtn();
+    });
+
+    $("#chips").addEventListener("click", (e) => {
+      const c = e.target.closest(".chip");
+      if (!c) return;
+      if (c.id === "chipMore") { renderAppMenu(); showPop($("#appPop"), c, "left"); return; }
+      setApp(c.dataset.app);
+    });
+    $("#appPop").addEventListener("click", (e) => {
+      const m = e.target.closest("[data-app]");
+      if (!m) return;
+      closePop(); setApp(m.dataset.app);
+    });
+    $("#devBtn").addEventListener("click", (e) => { renderDevMenu(); showPop($("#devPop"), e.currentTarget, "right"); });
+    $("#devPop").addEventListener("click", (e) => { if (e.target.closest(".menu-item:not(.disabled)")) closePop(); });
+
+    $("#calBtn").addEventListener("click", (e) => { renderCal(); showPop($("#calPop"), e.currentTarget, "right"); });
+    $("#calPop").addEventListener("click", (e) => {
+      const d = e.target.closest("[data-day]");
+      if (d) { state.dayIdx = M.days.findIndex((x) => x.day === d.dataset.day); closePop(); renderTimeline(); return; }
+      const hb = e.target.closest(".hb:not(.empty)");
+      if (hb) { closePop(); if (state.dayIdx !== M.days.length - 1) { state.dayIdx = M.days.length - 1; renderTimeline(); } jumpToHour(+hb.dataset.hour); return; }
+      if (e.target.closest("#calToday")) { state.dayIdx = M.days.length - 1; closePop(); renderTimeline(); }
+    });
+    $("#prevDay").addEventListener("click", () => { if (state.dayIdx > 0) { state.dayIdx--; renderTimeline(); } });
+    $("#nextDay").addEventListener("click", () => { if (state.dayIdx < M.days.length - 1) { state.dayIdx++; renderTimeline(); } });
+    $("#todayBtn").addEventListener("click", () => { state.dayIdx = M.days.length - 1; renderTimeline(); });
+    $("#miniBars").addEventListener("click", (e) => { const b = e.target.closest(".bar:not(.empty)"); if (b) jumpToHour(+b.dataset.hour); });
+
+    const sc = $("#scroller");
+    sc.addEventListener("scroll", onScroll, { passive: true });
+    const unpin = () => { if (pinnedHour !== null) { pinnedHour = null; onScroll(); } };
+    ["wheel", "pointerdown", "keydown", "touchstart"].forEach((t) => sc.addEventListener(t, unpin, { passive: true }));
+    sc.addEventListener("click", (e) => {
+      const s = e.target.closest("[data-star]");
+      if (s) { e.stopPropagation(); toggleStar(+s.dataset.star); return; }
+      const t = e.target.closest(".tile");
+      if (t) openDetail(+t.dataset.id);
+    });
+    sc.addEventListener("keydown", (e) => {
+      const t = e.target.closest(".tile");
+      if (t && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDetail(+t.dataset.id); }
+    });
+
+    const q = $("#q");
+    let qt;
+    q.addEventListener("input", () => {
+      clearTimeout(qt);
+      qt = setTimeout(() => { state.query = q.value; renderChips(); renderTimeline(); $("#scroller").scrollTop = 0; }, 120);
+    });
+
+    $("#scrim").addEventListener("click", closeDetail);
+    $("#drawer").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-act]");
+      if (!b || b.disabled) return;
+      const act = b.dataset.act;
+      if (act === "close") closeDetail();
+      else if (act === "prev") stepDetail(-1);
+      else if (act === "next") stepDetail(1);
+      else if (act === "star") toggleStar(state.detail.list[state.detail.idx].id);
+      else if (act === "zin") setZoom(state.zoom + 0.25);
+      else if (act === "zout") setZoom(state.zoom - 0.25);
+      else if (act === "zfit") setZoom(1);
+      else if (act === "copy") { try { navigator.clipboard.writeText(state.detail.list[state.detail.idx].ocr); } catch (_) {} b.lastChild.textContent = "已复制"; }
+      else if (act === "locate") {
+        const id = state.detail.list[state.detail.idx].id;
+        closeDetail();
+        const t = $(`.tile[data-id="${id}"]`);
+        if (t) { t.scrollIntoView({ block: "center", behavior: "smooth" }); t.focus({ preventScroll: true }); }
+      }
+    });
+
+    document.addEventListener("click", (e) => {
+      if (openPop && !openPop.pop.contains(e.target) && !openPop.anchor.contains(e.target)) closePop();
+    });
+    document.addEventListener("keydown", (e) => {
+      const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement && document.activeElement.tagName);
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); q.focus(); q.select(); return; }
+      if (e.key === "Escape") {
+        if (openPop) { closePop(); return; }
+        if (state.detail) { closeDetail(); return; }
+        if (document.activeElement === q) { if (q.value) { q.value = ""; state.query = ""; renderChips(); renderTimeline(); } q.blur(); }
+        return;
+      }
+      if (state.detail && !typing) {
+        if (e.key === "ArrowLeft") stepDetail(-1);
+        else if (e.key === "ArrowRight") stepDetail(1);
+        else if (e.key.toLowerCase() === "s") toggleStar(state.detail.list[state.detail.idx].id);
+      }
+    });
+    let rt;
+    window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { fitChips(); closePop(); }, 80); });
+  }
+
+  /* ---------- boot ---------- */
+  hydrateIcons();
+  renderStatic();
+  renderRec();
+  renderMiniHist();
+  renderChips();
+  if (state.query) $("#q").value = state.query;
+  renderTimeline();
+  syncThemeBtn();
+  bind();
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitChips);
+
+  if (location.hash === "#detail") openDetail(M.frames[0].id, true);
+  const op = params.get("open");
+  const openFromParam = () => {
+    if (op === "cal") $("#calBtn").click();
+    if (op === "dev") $("#devBtn").click();
+    if (op === "apps" && !$("#chipMore").hidden) $("#chipMore").click();
+  };
+  if (op) (document.fonts ? document.fonts.ready : Promise.resolve()).then(() => setTimeout(openFromParam, 50));
+  if (params.get("hover")) { const t = $$(".tile")[+params.get("hover")]; if (t) t.classList.add("is-hover"); }
+  if (params.get("scroll")) { $("#scroller").scrollTop = +params.get("scroll"); onScroll(); }
+  if (params.get("focus") === "search") $("#q").focus();
+  if (params.get("paused")) { state.recording = false; renderRec(); }
+})();
+</script>
+</body>
+</html>

@@ -62,7 +62,9 @@ export function Checkbox({
           checked ? "checked" : indeterminate ? "indeterminate" : "unchecked"
         }
         className={cn(
-          "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border-2 outline-none transition-colors duration-200",
+          // p-0：Tailwind preflight 只在 .beui-scope 里，外面的 <button> 留着 UA 的 1px 6px 内边距，
+          // 14–15px 的行内复选框会被挤到内容宽 ~1px，对勾直接看不见。圆角用小控件档 --r-1。
+          "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-(--r-1) border-2 p-0 outline-none transition-colors duration-200",
           "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
           "disabled:cursor-not-allowed disabled:opacity-60",
           showMark
@@ -74,8 +76,8 @@ export function Checkbox({
           {showMark ? (
             <motion.svg
               key={indeterminate ? "indeterminate" : "checked"}
-              width="12"
-              height="12"
+              // 跟着框的内容区缩放：默认 20px 框（内容 16px）仍是 12px，14–15px 的行内框随之变小
+              className="size-[75%] shrink-0"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"

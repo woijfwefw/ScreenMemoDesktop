@@ -1,11 +1,8 @@
 import { useMemo } from "react";
+import { Star } from "lucide-react";
 import type { FrameRow } from "../types";
 import { useIncrementalGrid } from "../hooks";
-import { fmtSize } from "../format";
-import { FrameThumbnail } from "../ui/FrameThumbnail";
-
-const fmtTime = (ms: number) =>
-  new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+import { FrameCard } from "../timeline/FrameCard";
 
 const fmtDate = (ms: number) => {
   const d = new Date(ms);
@@ -45,13 +42,15 @@ export default function Favorites({
 
   if (frames && frames.length === 0) {
     return (
-      <div className="hm-empty">
-        <p style={{ fontWeight: 500, marginBottom: 6 }}>还没有收藏</p>
-        <p className="hm-sub">
-          在时间线里把鼠标移到某一帧上点 ☆，或在查看器里收藏并写备注。
+      // 与时间线的空状态同一套样式（timeline/page.css 的 .tp-empty）
+      <div className="tp-empty">
+        <Star aria-hidden />
+        <b>还没有收藏</b>
+        <span>
+          在时间线里把鼠标移到某一帧上点右上角的星标，或在查看器里收藏并写备注。
           <br />
           备注会进入全文检索——给重要画面留一句话，以后搜得到。
-        </p>
+        </span>
       </div>
     );
   }
@@ -66,30 +65,16 @@ export default function Favorites({
           </div>
           <div className="hm-grid">
             {list.map((f) => (
-              <div className="hm-card fav-card" key={f.id} onClick={() => onOpen(f)} role="button" tabIndex={0}>
-                <FrameThumbnail frame={f} maxDim={480} />
-                <button
-                  className="hm-star on"
-                  title="取消收藏"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onUnstar(f);
-                  }}
-                >
-                  ★
-                </button>
-                {f.note && <span className="fav-note">{f.note}</span>}
-                <span className="hm-card-meta">
-                  <span className="hm-card-app" title={appName(f.appId)}>
-                    {f.appId && icons[f.appId] ? (
-                      <img className="hm-card-appicon" src={`data:image/png;base64,${icons[f.appId]}`} alt="" />
-                    ) : (
-                      <span className="hm-card-appletter">{appName(f.appId).charAt(0)}</span>
-                    )}
-                  </span>
-                  <span>{fmtSize(f.fileSize)} · {fmtTime(f.capturedAt)}</span>
-                </span>
-              </div>
+              // 第二行显示备注：收藏的意义多半就在那句备注里
+              <FrameCard
+                key={f.id}
+                frame={f}
+                appName={appName}
+                icon={f.appId ? icons[f.appId] : undefined}
+                onOpen={onOpen}
+                onToggleStar={onUnstar}
+                showNote
+              />
             ))}
           </div>
         </section>

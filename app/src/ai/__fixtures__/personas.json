@@ -1,0 +1,399 @@
+{
+  "_about": "Hand-written v2 outputs for very different people, written to the rules in ../prompt.md. NOT model output. Each case has the input the model would see (image index with window titles, previous entry) and the output object exactly as the model would return it (#n refs, no times). The gamer case is a merged event: its originals are full v2 outputs (times already resolved, as stored), and merge_output is what the text-only merge call (prompt.md §7.2) would return. check.mjs validates every case and prints the merge-summary input text built from the originals.",
+  "cases": [
+    {
+      "id": "student",
+      "persona": "University student in an online linear-algebra class (Tencent Meeting + OneNote + 学习通), Chinese UI",
+      "ui_lang": "zh",
+      "input": {
+        "date": "2026-11-12", "start": "09:40:00", "end": "09:45:00",
+        "prev": { "start": "09:35", "end": "09:40", "title": "线性代数网课：特征值的定义" },
+        "index": [
+          "09:40:00|腾讯会议|腾讯会议", "09:40:20|腾讯会议|腾讯会议", "09:40:40|腾讯会议|腾讯会议",
+          "09:41:00|OneNote|线性代数 - 第7讲 特征值与特征向量", "09:41:20|OneNote|线性代数 - 第7讲 特征值与特征向量",
+          "09:41:40|腾讯会议|腾讯会议", "09:42:00|腾讯会议|腾讯会议", "09:42:20|微信|微信",
+          "09:42:40|腾讯会议|腾讯会议", "09:43:00|腾讯会议|腾讯会议",
+          "09:43:20|Google Chrome|学习通 - 作业：第七章习题", "09:43:40|Google Chrome|学习通 - 作业：第七章习题",
+          "09:44:00|腾讯会议|腾讯会议", "09:44:20|OneNote|线性代数 - 第7讲 特征值与特征向量", "09:44:40|OneNote|线性代数 - 第7讲 特征值与特征向量"
+        ]
+      },
+      "output": {
+        "title": "线性代数网课：求特征值的例题",
+        "overall_summary": "接着上线性代数网课。王老师在共享的课件上讲第 7 讲的例题，用特征多项式 det(A−λI)=0 求一个 3×3 矩阵的特征值，又讲了代数重数和几何重数的区别，边听边在 OneNote 里抄推导步骤。中途在学习通上看了第七章作业的要求，回到课上后把例题的结论补进笔记。",
+        "steps": [
+          { "from_image": "#1", "to_image": "#10", "label": "听例题讲解并记笔记", "detail": "课件第 12 页的 3×3 矩阵，结论 λ₁=2（二重）、λ₂=5", "highlight": false },
+          { "from_image": "#11", "to_image": "#12", "label": "查看第七章作业要求", "detail": "", "highlight": true },
+          { "from_image": "#13", "to_image": "#15", "label": "回到课堂补完例题笔记", "detail": "", "highlight": false }
+        ],
+        "entities": [
+          { "type": "course", "name": "线性代数 第7讲 特征值与特征向量", "note": "腾讯会议直播" },
+          { "type": "person", "name": "王老师", "note": "主讲" },
+          { "type": "page", "name": "学习通 - 作业：第七章习题", "note": "看了要求" }
+        ],
+        "notes": ["第七章作业共 8 题，11 月 15 日 23:59 截止", "会议聊天区里老师提醒：期中考试范围到第 8 章"],
+        "key_actions": [],
+        "categories": ["study"],
+        "frames": [ { "image": "#2", "note": "课件上的特征值例题" }, { "image": "#11", "note": "学习通作业页" } ],
+        "image_descriptions": [
+          { "from_file": "#1", "to_file": "#3", "description": "腾讯会议共享屏幕，课件标题「第7讲 特征值与特征向量」，正在讲一个 3×3 矩阵求特征值的例题，右侧参会者列表里主讲人显示为「王老师」。", "keywords": ["腾讯会议", "线性代数", "特征值", "课件", "网课"] },
+          { "from_file": "#4", "to_file": "#5", "description": "OneNote 笔记页「线性代数 - 第7讲 特征值与特征向量」，正在输入特征多项式的展开步骤，比上一页多了三行推导。", "keywords": ["OneNote", "笔记", "特征多项式"] },
+          { "from_file": "#6", "to_file": "#7", "description": "回到腾讯会议，课件翻到下一页，开始讲代数重数。", "keywords": ["腾讯会议", "代数重数"] },
+          { "from_file": "#8", "to_file": "#8", "description": "微信聊天列表，点开一条未读消息看了一眼后切回，没有回复。", "keywords": ["微信", "未读消息"] },
+          { "from_file": "#9", "to_file": "#10", "description": "腾讯会议课件讲代数重数与几何重数的区别；会议聊天区有老师的提醒消息。", "keywords": ["几何重数", "会议聊天", "期中考试"] },
+          { "from_file": "#11", "to_file": "#12", "description": "Chrome 里的学习通作业页「第七章习题」，列出 8 道题和截止时间 11 月 15 日 23:59。", "keywords": ["学习通", "作业", "第七章", "截止时间"] },
+          { "from_file": "#13", "to_file": "#13", "description": "腾讯会议，课件停在例题页，老师在总结。", "keywords": ["腾讯会议", "例题"] },
+          { "from_file": "#14", "to_file": "#15", "description": "OneNote 里补上例题结论 λ=2（二重）和 λ=5，并加了一个小标题。", "keywords": ["OneNote", "特征值", "结论"] }
+        ]
+      }
+    },
+    {
+      "id": "designer",
+      "persona": "Product designer working in Figma (English UI), Dribbble and Slack; Chinese UI in ScreenMemo",
+      "ui_lang": "zh",
+      "input": {
+        "date": "2026-11-12", "start": "15:10:00", "end": "15:15:00",
+        "index": [
+          "15:10:00|Figma|Checkout v3 – Mobile – Figma", "15:10:20|Figma|Checkout v3 – Mobile – Figma", "15:10:40|Figma|Checkout v3 – Mobile – Figma", "15:11:00|Figma|Checkout v3 – Mobile – Figma",
+          "15:11:20|Google Chrome|Payment form inspiration – Dribbble", "15:11:40|Google Chrome|Payment form inspiration – Dribbble",
+          "15:12:00|Figma|Checkout v3 – Mobile – Figma", "15:12:20|Figma|Checkout v3 – Mobile – Figma", "15:12:40|Figma|Checkout v3 – Mobile – Figma", "15:13:00|Figma|Checkout v3 – Mobile – Figma",
+          "15:13:20|Slack|design-review (Channel) - Acme - Slack", "15:13:40|Slack|design-review (Channel) - Acme - Slack",
+          "15:14:00|Figma|Checkout v3 – Mobile – Figma", "15:14:20|Figma|Checkout v3 – Mobile – Figma", "15:14:40|Figma|Checkout v3 – Mobile – Figma"
+        ]
+      },
+      "output": {
+        "title": "调整结账页按钮与支付表单",
+        "overall_summary": "在 Figma 的「Checkout v3 – Mobile」里改结账页：按 Mia Chen 的评论统一了主按钮的圆角，参考 Dribbble 上的支付表单重排了银行卡信息的输入区。改完在 Slack 的 #design-review 频道发了原型链接请大家看，之后回到 Figma 调整按钮的禁用态。",
+        "steps": [
+          { "from_image": "#1", "to_image": "#4", "label": "按评论统一主按钮圆角", "detail": "圆角从 8 改为 12，与卡片一致", "highlight": true },
+          { "from_image": "#5", "to_image": "#6", "label": "在 Dribbble 找支付表单参考", "detail": "参考把卡号、有效期、CVC 放进同一组的写法", "highlight": false },
+          { "from_image": "#7", "to_image": "#10", "label": "重排卡片信息输入区", "detail": "卡号单独一行，有效期与 CVC 并排，间距统一为 16", "highlight": false },
+          { "from_image": "#11", "to_image": "#12", "label": "在 #design-review 发原型链接", "detail": "请大家明天中午前留言", "highlight": true },
+          { "from_image": "#13", "to_image": "#15", "label": "调整按钮禁用态", "detail": "", "highlight": false }
+        ],
+        "entities": [
+          { "type": "project", "name": "Checkout v3 – Mobile", "note": "Figma 文件" },
+          { "type": "person", "name": "Mia Chen", "note": "评论者" },
+          { "type": "page", "name": "Payment form inspiration – Dribbble", "note": "参考" },
+          { "type": "group", "name": "#design-review", "note": "Slack 频道" }
+        ],
+        "notes": ["禁用态按钮改用 #9AA5FF，白字对比度 4.6:1"],
+        "key_actions": [ { "type": "share", "app": "Slack", "ref_image": "#11", "detail": "在频道里分享 Figma 原型链接" } ],
+        "categories": ["design", "chat"],
+        "frames": [ { "image": "#9", "note": "重排后的支付表单" }, { "image": "#11", "note": "频道里的原型链接" } ],
+        "image_descriptions": [
+          { "from_file": "#1", "to_file": "#4", "description": "Figma 打开「Checkout v3 – Mobile」，选中主按钮，右侧属性面板的圆角从 8 改成 12；画布上有 Mia Chen 的评论气泡。", "keywords": ["Figma", "结账页", "按钮圆角", "评论"] },
+          { "from_file": "#5", "to_file": "#6", "description": "Chrome 打开 Dribbble 页面「Payment form inspiration」，浏览几种支付表单的排版。", "keywords": ["Dribbble", "支付表单", "设计参考"] },
+          { "from_file": "#7", "to_file": "#10", "description": "回到 Figma，把卡号、有效期、CVC 三个输入框重新排版，有效期与 CVC 改为并排。", "keywords": ["Figma", "输入框", "排版", "银行卡表单"] },
+          { "from_file": "#11", "to_file": "#12", "description": "Slack 的 #design-review 频道，发出一条带 Figma 原型链接的消息，下面有一个表情回应。", "keywords": ["Slack", "design-review", "原型链接"] },
+          { "from_file": "#13", "to_file": "#15", "description": "Figma 中调整按钮禁用态的填充色，并打开对比度检查插件，显示 4.6:1。", "keywords": ["Figma", "禁用态", "对比度"] }
+        ]
+      }
+    },
+    {
+      "id": "office",
+      "persona": "Office worker reconciling expenses in Excel and replying in Outlook, Chinese UI",
+      "ui_lang": "zh",
+      "input": {
+        "date": "2026-11-12", "start": "10:20:00", "end": "10:25:00",
+        "index": [
+          "10:20:00|Excel|10月报销汇总.xlsx - Excel", "10:20:20|Excel|10月报销汇总.xlsx - Excel", "10:20:40|Excel|10月报销汇总.xlsx - Excel", "10:21:00|Excel|10月报销汇总.xlsx - Excel",
+          "10:21:20|Excel|10月报销汇总.xlsx - Excel", "10:21:40|Excel|10月报销汇总.xlsx - Excel", "10:22:00|Excel|10月报销汇总.xlsx - Excel",
+          "10:22:20|Excel|10月报销汇总.xlsx - Excel", "10:22:40|Excel|10月报销汇总.xlsx - Excel",
+          "10:23:00|Outlook|RE: 10月报销单据缺失 - 李娜 - Outlook", "10:23:20|Outlook|RE: 10月报销单据缺失 - 李娜 - Outlook", "10:23:40|Outlook|RE: 10月报销单据缺失 - 李娜 - Outlook",
+          "10:24:00|Outlook|RE: 10月报销单据缺失 - 李娜 - Outlook", "10:24:20|Outlook|收件箱 - Outlook", "10:24:40|Outlook|收件箱 - Outlook"
+        ]
+      },
+      "output": {
+        "title": "核对 10 月报销汇总并回复财务",
+        "overall_summary": "在 Excel 的「10月报销汇总.xlsx」里核对差旅明细，补录了两张漏掉的出租车票，把差旅合计改为 12,480 元。随后在 Outlook 回复财务李娜的邮件「RE: 10月报销单据缺失」，附上更新后的表格，说明差额来自补交的票据。",
+        "steps": [
+          { "from_image": "#1", "to_image": "#7", "label": "补录两张出租车票", "detail": "11 月 3 日和 11 月 5 日，共 186 元", "highlight": false },
+          { "from_image": "#8", "to_image": "#9", "label": "修正差旅合计", "detail": "原来是 12,294 元", "highlight": true },
+          { "from_image": "#10", "to_image": "#13", "label": "回复财务邮件并附上表格", "detail": "抄送部门经理王强", "highlight": true },
+          { "from_image": "#14", "to_image": "#15", "label": "回到收件箱", "detail": "", "highlight": false }
+        ],
+        "entities": [
+          { "type": "file", "name": "10月报销汇总.xlsx" },
+          { "type": "message", "name": "RE: 10月报销单据缺失", "note": "已回复" },
+          { "type": "person", "name": "李娜", "note": "财务" },
+          { "type": "person", "name": "王强", "note": "抄送" }
+        ],
+        "notes": ["差旅超出预算 6%，按邮件要求需要部门经理补签"],
+        "key_actions": [ { "type": "upload", "app": "Outlook", "ref_image": "#13", "detail": "把更新后的报销表作为附件发出" } ],
+        "categories": ["office", "email"],
+        "frames": [ { "image": "#8", "note": "修正后的差旅合计" }, { "image": "#12", "note": "回复财务的邮件" } ],
+        "image_descriptions": [
+          { "from_file": "#1", "to_file": "#7", "description": "Excel 打开「10月报销汇总.xlsx」的差旅工作表，在末尾新增两行出租车票记录；表格里有一列收款银行账号（未抄录）。", "keywords": ["Excel", "报销汇总", "差旅", "出租车票"] },
+          { "from_file": "#8", "to_file": "#9", "description": "差旅合计单元格从 12,294 更新为 12,480，旁边批注提示超预算 6%。", "keywords": ["Excel", "差旅合计", "超预算"] },
+          { "from_file": "#10", "to_file": "#13", "description": "Outlook 中回复「RE: 10月报销单据缺失」，正文说明补交了两张票据，附件栏出现「10月报销汇总.xlsx」，抄送一栏有王强。", "keywords": ["Outlook", "邮件回复", "附件", "报销单据"] },
+          { "from_file": "#14", "to_file": "#15", "description": "Outlook 收件箱，刚发出的回复出现在已发送提示里，没有打开新的邮件。", "keywords": ["Outlook", "收件箱"] }
+        ]
+      }
+    },
+    {
+      "id": "video",
+      "persona": "Someone watching a full-screen travel video on Bilibili in the evening, Chinese UI",
+      "ui_lang": "zh",
+      "input": {
+        "date": "2026-11-12", "start": "22:30:00", "end": "22:35:00",
+        "prev": { "start": "22:25", "end": "22:30", "title": "看京都红叶散步视频" },
+        "index": [
+          "22:30:00|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili", "22:30:20|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili",
+          "22:30:40|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili", "22:31:00|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili",
+          "22:31:20|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili", "22:31:40|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili",
+          "22:32:00|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili", "22:32:20|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili",
+          "22:32:40|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili", "22:33:00|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili",
+          "22:33:20|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili", "22:33:40|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili",
+          "22:34:00|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili", "22:34:20|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili",
+          "22:34:40|Google Chrome|【4K】京都红叶散步 Kyoto Autumn Walk_哔哩哔哩_bilibili"
+        ]
+      },
+      "output": {
+        "title": "看京都红叶散步视频",
+        "overall_summary": "接着在哔哩哔哩全屏看「【4K】京都红叶散步 Kyoto Autumn Walk」，进度从约 12 分钟走到 17 分钟，画面是岚山一带的街道和红叶，中间没有切到别的窗口。",
+        "steps": [],
+        "entities": [ { "type": "media", "name": "【4K】京都红叶散步 Kyoto Autumn Walk", "note": "哔哩哔哩 · 看到 17:05" } ],
+        "notes": [],
+        "key_actions": [],
+        "categories": ["video"],
+        "frames": [ { "image": "#8", "note": "岚山街道的红叶" } ],
+        "image_descriptions": [
+          { "from_file": "#1", "to_file": "#15", "description": "哔哩哔哩播放器全屏播放京都街景视频，画面是岚山附近的街道和红叶，底部进度条从 12:10 走到 17:05，没有弹幕和其他窗口。", "keywords": ["哔哩哔哩", "京都", "红叶", "旅行视频", "全屏播放"] }
+        ]
+      }
+    },
+    {
+      "id": "english",
+      "persona": "Product manager in an English-speaking team: Zoom call, Google Docs, Slack; English UI",
+      "ui_lang": "en",
+      "input": {
+        "date": "2026-11-12", "start": "14:00:00", "end": "14:05:00",
+        "index": [
+          "14:00:00|Zoom|Zoom Meeting", "14:00:20|Zoom|Zoom Meeting", "14:00:40|Zoom|Zoom Meeting", "14:01:00|Zoom|Zoom Meeting",
+          "14:01:20|Zoom|Zoom Meeting", "14:01:40|Zoom|Zoom Meeting", "14:02:00|Zoom|Zoom Meeting", "14:02:20|Zoom|Zoom Meeting",
+          "14:02:40|Google Chrome|Q4 Roadmap – draft v2 - Google Docs", "14:03:00|Google Chrome|Q4 Roadmap – draft v2 - Google Docs", "14:03:20|Google Chrome|Q4 Roadmap – draft v2 - Google Docs",
+          "14:03:40|Slack|product-design (Channel) - Northwind - Slack", "14:04:00|Slack|product-design (Channel) - Northwind - Slack",
+          "14:04:20|Slack|product-design (Channel) - Northwind - Slack", "14:04:40|Slack|product-design (Channel) - Northwind - Slack"
+        ]
+      },
+      "output": {
+        "title": "Q4 roadmap review with the design team",
+        "overall_summary": "Reviewed the Q4 roadmap on a Zoom call while Priya Raman shared \"Q4 Roadmap – draft v2\". The onboarding revamp launch moved to January 14, with Alex Kim as the new owner. After the call, left two comments in the doc and posted the decision in #product-design.",
+        "steps": [
+          { "from_image": "#1", "to_image": "#8", "label": "Roadmap review on Zoom", "detail": "Most of the call was on the onboarding revamp and analytics milestones", "highlight": false },
+          { "from_image": "#9", "to_image": "#11", "label": "Comment on the roadmap doc", "detail": "Both comments question the analytics milestone dates", "highlight": false },
+          { "from_image": "#12", "to_image": "#15", "label": "Post the decision in #product-design", "detail": "", "highlight": true }
+        ],
+        "entities": [
+          { "type": "file", "name": "Q4 Roadmap – draft v2", "note": "Google Docs" },
+          { "type": "person", "name": "Priya Raman", "note": "presenter" },
+          { "type": "person", "name": "Alex Kim", "note": "new owner" },
+          { "type": "group", "name": "#product-design", "note": "Slack" }
+        ],
+        "notes": ["The analytics milestone is still waiting on legal review"],
+        "key_actions": [],
+        "categories": ["meeting", "writing", "chat"],
+        "frames": [ { "image": "#3", "note": "Shared roadmap on Zoom" }, { "image": "#13", "note": "Decision posted in Slack" } ],
+        "image_descriptions": [
+          { "from_file": "#1", "to_file": "#8", "description": "Zoom meeting with screen sharing: Priya Raman presents the \"Q4 Roadmap – draft v2\" document; the gallery strip shows five participants and the onboarding section is highlighted.", "keywords": ["Zoom", "Q4 roadmap", "onboarding revamp", "screen share"] },
+          { "from_file": "#9", "to_file": "#11", "description": "Google Docs with \"Q4 Roadmap – draft v2\" open; two new comments appear next to the analytics milestone table.", "keywords": ["Google Docs", "comments", "analytics milestone"] },
+          { "from_file": "#12", "to_file": "#15", "description": "Slack channel #product-design; a new message says the onboarding revamp launch is now January 14 with Alex Kim as owner, and two teammates react.", "keywords": ["Slack", "product-design", "launch date", "decision"] }
+        ]
+      }
+    },
+    {
+      "id": "developer",
+      "persona": "Developer multitasking: VS Code, terminal, docs, GitHub settings, Feishu chat; Chinese UI",
+      "ui_lang": "zh",
+      "input": {
+        "date": "2026-11-12", "start": "16:40:00", "end": "16:45:00",
+        "index": [
+          "16:40:00|Windows Terminal|npm run dev", "16:40:20|Google Chrome|localhost:3000/api/auth/callback/github", "16:40:40|Google Chrome|localhost:3000/api/auth/callback/github",
+          "16:41:00|Google Chrome|Errors | NextAuth.js", "16:41:20|Google Chrome|Errors | NextAuth.js", "16:41:40|Google Chrome|Errors | NextAuth.js",
+          "16:42:00|飞书|前端小组",
+          "16:42:20|Google Chrome|Developer applications", "16:42:40|Google Chrome|Developer applications", "16:43:00|Google Chrome|Developer applications",
+          "16:43:20|Visual Studio Code|callback.ts — web-app", "16:43:40|Visual Studio Code|callback.ts — web-app",
+          "16:44:00|Google Chrome|Authorize application", "16:44:20|Google Chrome|web-app", "16:44:40|Google Chrome|web-app"
+        ]
+      },
+      "output": {
+        "title": "排查 GitHub 登录回调报错，穿插回复飞书消息",
+        "overall_summary": "在 web-app 项目里排查 GitHub 登录回调报错 redirect_uri_mismatch：先在终端重启开发服务器复现，再查 NextAuth.js 的错误说明，发现 GitHub OAuth 应用里登记的回调地址少了 /api 前缀。到 GitHub 的应用设置里改好地址，又在 callback.ts 里加了错误日志，重新登录后回调成功。中途在飞书「前端小组」里回复了一条发版时间的消息。",
+        "steps": [
+          { "from_image": "#1", "to_image": "#3", "label": "在终端重启服务并复现报错", "detail": "点「Sign in with GitHub」后跳到报错页", "highlight": false },
+          { "from_image": "#4", "to_image": "#6", "label": "查 NextAuth.js 错误说明", "detail": "", "highlight": false },
+          { "from_image": "#7", "to_image": "#7", "label": "在「前端小组」回复发版时间", "detail": "回复周四晚上发版", "highlight": false },
+          { "from_image": "#8", "to_image": "#10", "label": "修改 GitHub OAuth 应用的回调地址", "detail": "", "highlight": true },
+          { "from_image": "#11", "to_image": "#12", "label": "在 callback.ts 加错误日志", "detail": "", "highlight": false },
+          { "from_image": "#13", "to_image": "#15", "label": "重新登录验证回调", "detail": "授权后回到首页并显示头像", "highlight": true }
+        ],
+        "entities": [
+          { "type": "project", "name": "web-app" },
+          { "type": "file", "name": "callback.ts" },
+          { "type": "page", "name": "Errors | NextAuth.js", "note": "查报错" },
+          { "type": "group", "name": "前端小组", "note": "飞书" },
+          { "type": "other", "name": "redirect_uri_mismatch", "note": "报错，已解决" }
+        ],
+        "notes": ["本地开发的回调地址必须是 http://localhost:3000/api/auth/callback/github"],
+        "key_actions": [
+          { "type": "account_change", "app": "Google Chrome", "ref_image": "#9", "detail": "修改 GitHub OAuth 应用的回调地址" },
+          { "type": "oauth_authorize", "app": "Google Chrome", "ref_image": "#13", "detail": "在 GitHub 授权页同意授权本地应用" }
+        ],
+        "categories": ["coding", "chat"],
+        "frames": [ { "image": "#9", "note": "GitHub OAuth 应用设置" }, { "image": "#2", "note": "redirect_uri_mismatch 报错页" }, { "image": "#14", "note": "登录成功后的首页" } ],
+        "image_descriptions": [
+          { "from_file": "#1", "to_file": "#1", "description": "Windows Terminal 里运行 npm run dev，输出显示服务在 3000 端口启动。", "keywords": ["终端", "npm run dev", "开发服务器"] },
+          { "from_file": "#2", "to_file": "#3", "description": "Chrome 打开本地回调地址，页面显示 GitHub 的错误 redirect_uri_mismatch。", "keywords": ["redirect_uri_mismatch", "GitHub 登录", "回调报错"] },
+          { "from_file": "#4", "to_file": "#6", "description": "NextAuth.js 文档的 Errors 页面，滚动到 OAuth 回调地址不匹配的说明。", "keywords": ["NextAuth.js", "文档", "OAuth", "回调地址"] },
+          { "from_file": "#7", "to_file": "#7", "description": "飞书群「前端小组」，发出一条关于周四晚上发版的回复。", "keywords": ["飞书", "前端小组", "发版"] },
+          { "from_file": "#8", "to_file": "#10", "description": "GitHub 的 Developer applications 设置页，编辑 OAuth 应用的 Authorization callback URL 并保存；页面上的 Client secret 只显示为部分遮盖（未抄录）。", "keywords": ["GitHub", "OAuth App", "callback URL", "设置"] },
+          { "from_file": "#11", "to_file": "#12", "description": "VS Code 打开 web-app 项目的 callback.ts，在异常分支加了一行 console.error 日志。", "keywords": ["VS Code", "callback.ts", "错误日志"] },
+          { "from_file": "#13", "to_file": "#13", "description": "GitHub 的 Authorize application 授权页，列出本地应用请求的权限，点击了授权按钮。", "keywords": ["GitHub", "授权", "OAuth"] },
+          { "from_file": "#14", "to_file": "#15", "description": "回到本地 web-app 首页，右上角显示 GitHub 头像，说明登录成功。", "keywords": ["web-app", "登录成功", "首页"] }
+        ]
+      }
+    },
+    {
+      "id": "idle",
+      "persona": "Anyone away from the computer: lock screen for the whole window, Chinese UI",
+      "ui_lang": "zh",
+      "input": {
+        "date": "2026-11-12", "start": "12:05:00", "end": "12:10:00",
+        "index": [
+          "12:05:00|LockApp|Windows 默认锁屏界面", "12:05:20|LockApp|Windows 默认锁屏界面", "12:05:40|LockApp|Windows 默认锁屏界面",
+          "12:06:00|LockApp|Windows 默认锁屏界面", "12:06:20|LockApp|Windows 默认锁屏界面", "12:06:40|LockApp|Windows 默认锁屏界面",
+          "12:07:00|LockApp|Windows 默认锁屏界面", "12:07:20|LockApp|Windows 默认锁屏界面", "12:07:40|LockApp|Windows 默认锁屏界面",
+          "12:08:00|LockApp|Windows 默认锁屏界面", "12:08:20|LockApp|Windows 默认锁屏界面", "12:08:40|LockApp|Windows 默认锁屏界面",
+          "12:09:00|LockApp|Windows 默认锁屏界面", "12:09:20|LockApp|Windows 默认锁屏界面", "12:09:40|LockApp|Windows 默认锁屏界面"
+        ]
+      },
+      "output": {
+        "title": "离开电脑",
+        "overall_summary": "屏幕一直停在锁屏界面，这段时间没有操作。",
+        "steps": [],
+        "entities": [],
+        "notes": [],
+        "key_actions": [],
+        "categories": ["idle"],
+        "frames": [ { "image": "#1" } ],
+        "image_descriptions": [
+          { "from_file": "#1", "to_file": "#15", "description": "Windows 锁屏界面，显示时间和日期，整段画面没有变化。", "keywords": ["锁屏", "离开电脑"] }
+        ]
+      }
+    },
+    {
+      "id": "shopper",
+      "persona": "Shopping for headphones on Amazon.co.jp (Japanese-language site), Chinese UI",
+      "ui_lang": "zh",
+      "input": {
+        "date": "2026-11-12", "start": "20:10:00", "end": "20:15:00",
+        "index": [
+          "20:10:00|Google Chrome|Amazon.co.jp: ソニー ワイヤレスノイズキャンセリングヘッドホン WH-1000XM5", "20:10:20|Google Chrome|Amazon.co.jp: ソニー ワイヤレスノイズキャンセリングヘッドホン WH-1000XM5",
+          "20:10:40|Google Chrome|Amazon.co.jp: カスタマーレビュー: ソニー WH-1000XM5", "20:11:00|Google Chrome|Amazon.co.jp: カスタマーレビュー: ソニー WH-1000XM5",
+          "20:11:20|Google Chrome|Amazon.co.jp: カスタマーレビュー: ソニー WH-1000XM5",
+          "20:11:40|Google Chrome|Amazon.co.jp: Bose QuietComfort Ultra Headphones", "20:12:00|Google Chrome|Amazon.co.jp: Bose QuietComfort Ultra Headphones",
+          "20:12:20|Google Chrome|Amazon.co.jp: Bose QuietComfort Ultra Headphones", "20:12:40|Google Chrome|Amazon.co.jp: Bose QuietComfort Ultra Headphones",
+          "20:13:00|Google Chrome|Amazon.co.jp: ソニー ワイヤレスノイズキャンセリングヘッドホン WH-1000XM5", "20:13:20|Google Chrome|Amazon.co.jp ショッピングカート",
+          "20:13:40|Google Chrome|Amazon.co.jp ショッピングカート", "20:14:00|Google Chrome|Amazon.co.jp 注文の確定",
+          "20:14:20|Google Chrome|Amazon.co.jp 注文の確定", "20:14:40|Google Chrome|Amazon.co.jp 注文済み"
+        ]
+      },
+      "output": {
+        "title": "在亚马逊日本比较降噪耳机并下单",
+        "overall_summary": "在 Amazon.co.jp 比较两款降噪耳机：ソニー WH-1000XM5（¥41,800）和 Bose QuietComfort Ultra Headphones（¥54,000），看了索尼的买家评价后选了索尼，加入购物车，在「注文の確定」页确认收货地址和付款方式后下了单。",
+        "steps": [
+          { "from_image": "#1", "to_image": "#5", "label": "看 WH-1000XM5 的详情和评价", "detail": "评分 4.3，约 2,100 条评价", "highlight": false },
+          { "from_image": "#6", "to_image": "#9", "label": "对比 Bose QuietComfort Ultra", "detail": "", "highlight": false },
+          { "from_image": "#10", "to_image": "#12", "label": "把索尼加入购物车", "detail": "", "highlight": false },
+          { "from_image": "#13", "to_image": "#15", "label": "确认订单并下单", "detail": "预计 11 月 14 日送达", "highlight": true }
+        ],
+        "entities": [
+          { "type": "product", "name": "ソニー ワイヤレスノイズキャンセリングヘッドホン WH-1000XM5", "note": "已下单" },
+          { "type": "product", "name": "Bose QuietComfort Ultra Headphones", "note": "对比后没买" }
+        ],
+        "notes": [],
+        "key_actions": [ { "type": "purchase", "app": "Google Chrome", "ref_image": "#14", "detail": "在亚马逊日本下单购买 WH-1000XM5" } ],
+        "categories": ["shopping"],
+        "frames": [ { "image": "#1", "note": "WH-1000XM5 商品页" }, { "image": "#15", "note": "下单完成页" } ],
+        "image_descriptions": [
+          { "from_file": "#1", "to_file": "#2", "description": "Amazon.co.jp 的 WH-1000XM5 商品页，价格 ¥41,800，评分 4.3。", "keywords": ["亚马逊日本", "WH-1000XM5", "降噪耳机", "价格"] },
+          { "from_file": "#3", "to_file": "#5", "description": "WH-1000XM5 的买家评价页（日文），向下滚动浏览了几条关于降噪和佩戴感的评价。", "keywords": ["买家评价", "降噪", "佩戴感"] },
+          { "from_file": "#6", "to_file": "#9", "description": "Bose QuietComfort Ultra Headphones 商品页，价格 ¥54,000，查看了颜色选项和规格。", "keywords": ["Bose", "QuietComfort Ultra", "商品对比"] },
+          { "from_file": "#10", "to_file": "#12", "description": "回到索尼商品页点了加入购物车，随后打开购物车，里面只有这一件商品。", "keywords": ["购物车", "WH-1000XM5"] },
+          { "from_file": "#13", "to_file": "#14", "description": "「注文の確定」页显示收货地址、付款方式和预计送达日 11 月 14 日；地址与卡号不抄录。点击了下单按钮。", "keywords": ["确认订单", "下单", "送达日期"] },
+          { "from_file": "#15", "to_file": "#15", "description": "「注文済み」页面显示订单已受理。", "keywords": ["下单完成", "订单"] }
+        ]
+      }
+    },
+    {
+      "id": "gamer",
+      "persona": "Gamer playing ELDEN RING for about 20 minutes with a friend on Discord voice; four 5-minute windows merged; Chinese UI",
+      "ui_lang": "zh",
+      "merged": true,
+      "range": { "date": "2026-11-12", "start": "21:00:00", "end": "21:20:00", "minutes": 20, "shares": "ELDEN RING 93%、Discord 7%" },
+      "originals": [
+        {
+          "id": 9101, "start": "21:00:00", "end": "21:05:00",
+          "title": "艾尔登法环：在盖利德探索",
+          "overall_summary": "在《ELDEN RING》的盖利德地区骑马探索，捡了几个道具，到赐福点「龙之焦痕」休息并升到 87 级。",
+          "steps": [
+            { "start": "21:00:00", "end": "21:03:20", "label": "骑马探索盖利德", "detail": "", "highlight": false },
+            { "start": "21:03:20", "end": "21:05:00", "label": "在赐福点升级", "detail": "升到 87 级，加点在力气", "highlight": false }
+          ],
+          "entities": [ { "type": "game", "name": "ELDEN RING", "note": "Steam" }, { "type": "place", "name": "盖利德", "note": "游戏内地区" } ],
+          "notes": [], "categories": ["gaming"],
+          "frames": [ { "frame": "c1", "time": "21:01:40", "app": "ELDEN RING", "note": "盖利德的红色荒原" } ]
+        },
+        {
+          "id": 9102, "start": "21:05:00", "end": "21:10:00",
+          "title": "艾尔登法环：挑战熔炉骑士",
+          "overall_summary": "进入地下墓地，开始挑战 BOSS「熔炉骑士」，前两次都在第二阶段倒下。Discord 语音一直开着，和阿杰在聊。",
+          "steps": [
+            { "start": "21:05:00", "end": "21:06:40", "label": "进入地下墓地", "detail": "", "highlight": false },
+            { "start": "21:06:40", "end": "21:10:00", "label": "挑战熔炉骑士", "detail": "两次都在第二阶段失败", "highlight": true }
+          ],
+          "entities": [ { "type": "game", "name": "ELDEN RING" }, { "type": "person", "name": "阿杰", "note": "Discord 语音" } ],
+          "notes": [], "categories": ["gaming"],
+          "frames": [ { "frame": "c2", "time": "21:08:20", "app": "ELDEN RING", "note": "熔炉骑士的 BOSS 战" } ]
+        },
+        {
+          "id": 9103, "start": "21:10:00", "end": "21:15:00",
+          "title": "艾尔登法环：换大盾继续挑战",
+          "overall_summary": "换成大盾举盾的打法继续挑战熔炉骑士，第四次尝试时把 BOSS 打到只剩一点血。",
+          "steps": [
+            { "start": "21:10:00", "end": "21:11:00", "label": "换装大盾", "detail": "", "highlight": false },
+            { "start": "21:11:00", "end": "21:15:00", "label": "再次挑战熔炉骑士", "detail": "第四次打到 BOSS 残血", "highlight": false }
+          ],
+          "entities": [ { "type": "game", "name": "ELDEN RING" } ],
+          "notes": [], "categories": ["gaming"],
+          "frames": [ { "frame": "c3", "time": "21:13:00", "app": "ELDEN RING", "note": "BOSS 残血" } ]
+        },
+        {
+          "id": 9104, "start": "21:15:00", "end": "21:20:00",
+          "title": "艾尔登法环：击败熔炉骑士",
+          "overall_summary": "第五次尝试击败了熔炉骑士，拿到道具后回到赐福点整理背包。",
+          "steps": [
+            { "start": "21:15:00", "end": "21:17:20", "label": "击败熔炉骑士", "detail": "第五次尝试", "highlight": true },
+            { "start": "21:17:20", "end": "21:20:00", "label": "回赐福点整理背包", "detail": "", "highlight": false }
+          ],
+          "entities": [ { "type": "game", "name": "ELDEN RING" } ],
+          "notes": ["获得道具「熔炉骑士的回忆」"], "categories": ["gaming"],
+          "frames": [ { "frame": "c4", "time": "21:16:40", "app": "ELDEN RING", "note": "击败 BOSS 的画面" } ]
+        }
+      ],
+      "merge_output": {
+        "title": "艾尔登法环：击败熔炉骑士",
+        "overall_summary": "玩了约 20 分钟《ELDEN RING》。先在盖利德骑马探索并升到 87 级，随后进入地下墓地挑战 BOSS「熔炉骑士」：前几次都在第二阶段倒下，换成大盾举盾的打法后，第五次尝试击败了它，之后回到赐福点整理背包。整段时间 Discord 语音一直开着，和阿杰在聊。",
+        "steps": [
+          { "from_step": "1.1", "to_step": "1.2", "label": "在盖利德探索并升级", "detail": "升到 87 级", "highlight": false },
+          { "from_step": "2.1", "to_step": "3.2", "label": "反复挑战熔炉骑士", "detail": "前四次失败，第三段起换成大盾举盾", "highlight": true },
+          { "from_step": "4.1", "to_step": "4.1", "label": "击败熔炉骑士", "detail": "第五次尝试", "highlight": true },
+          { "from_step": "4.2", "to_step": "4.2", "label": "回赐福点整理背包", "detail": "", "highlight": false }
+        ],
+        "notes": ["获得道具「熔炉骑士的回忆」"],
+        "categories": ["gaming"],
+        "frames": [ { "candidate": "c4", "note": "击败 BOSS 的画面" }, { "candidate": "c1", "note": "盖利德的红色荒原" } ]
+      }
+    }
+  ]
+}

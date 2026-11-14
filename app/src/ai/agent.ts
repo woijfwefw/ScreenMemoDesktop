@@ -18,6 +18,7 @@ import {
   type AiSettings,
 } from "./provider";
 import { buildCliModel } from "./cliModel";
+import { languageLabel, outputLanguage } from "./outputLanguage";
 import { applyPricing, normalizeSdkUsage, recordAiUsage } from "./usage";
 import {
   enabledMcpTools,
@@ -97,6 +98,8 @@ type ImageMetaSearchResult = {
     startTime: number;
     endTime: number;
     description: string;
+    /** v2 的逐图关键词（老主进程 / 老数据没有） */
+    keywords?: string[];
     frameIds: number[];
     apps: string[];
     aiProvider?: string | null;
@@ -120,7 +123,7 @@ export function buildChatAgent(
 
   const instructions = [
     "你是 ScreenMemo 的屏幕记忆助手。用户的电脑会定期截屏、OCR，并把连续画面归纳成动态事件。",
-    "无论检索内容是什么语言，始终使用简体中文回答；除非用户明确要求其他语言。",
+    `回答语言：默认用「${languageLabel(outputLanguage())}」（用户当前的界面语言）；用户用别的语言提问或明确要求时跟随用户。检索到的内容是什么语言不影响回答语言。`,
     `当前本地时间：${fmtLocal(Date.now())}。回答“今天/昨天/上周”等相对时间必须以此为准。`,
     "检索与工具规则：",
     "- 涉及用户本地记录、活动或画面的问题必须先用工具核实，不得凭空猜测。",
@@ -167,7 +170,9 @@ export function buildChatAgent(
 
     search_segments: tool({
       description:
-        "搜索或列出本地动态事件（AI 摘要）。query 可空；支持本地时间、应用名、offset 分页。适合先了解一段时间做了什么。",
+        "搜索或列出本地动态事件（AI 摘要）。query 可空；支持本地时间、应用名、offset 分页。适合先了解一段时间做了什么。" +
+          "summary 依次为标题、正文、经过（时间 + 标签）、涉及的名称、记下的要点（老数据只有正文）；" +
+          "categories 为固定英文键（coding, writing, office, design, study, reading, research, browsing, social, chat, email, meeting, video, music, gaming, shopping, finance, travel, files, system, idle, other），老数据可能是中文标签。按类别找时用英文键，必要时再用中文同义词。",
       inputSchema: z.object({
         query: z.string().optional().describe("可选关键词；留空即按时间列出动态"),
         start_local: z.string().optional().describe("可选本地开始时间"),
@@ -212,7 +217,8 @@ export function buildChatAgent(
     }),
 
     get_segment_result: tool({
-      description: "按 segment_id 获取动态事件的完整 AI 结果与结构化时间线。",
+      description:
+        "按 segment_id 获取动态事件的完整 AI 结果。structured_json 为 v2（含 \"v\": 2）时有 title / overall_summary / steps（start_ms, end_ms, label, detail）/ entities / notes / key_actions / originals（合并前的每一段）；老数据是三小节 Markdown。",
       inputSchema: z.object({
         segment_id: z.number().int().positive(),
         max_chars: z.number().int().min(500).max(30_000).optional(),
@@ -313,7 +319,7 @@ export function buildChatAgent(
 
     search_ai_image_meta: tool({
       description:
-        "搜索动态归纳产生的逐图语义描述。OCR 找不到、用户按画面含义/场景找图时使用；返回可引用的 frame id。",
+        "搜索动态归纳产生的逐图语义描述与关键词。OCR 找不到、用户按画面含义/场景找图时使用；返回可引用的 frame id 和 keywords。",
       inputSchema: z.object({
         query: z.string().optional().describe("画面语义关键词；可空以列出最近描述"),
         start_local: z.string().optional(),
@@ -350,6 +356,7 @@ export function buildChatAgent(
               end_local: fmtLocal(item.endTime),
               apps: item.apps,
               description: item.description,
+              ...(item.keywords?.length ? { keywords: item.keywords } : {}),
               frame_ids: item.frameIds,
             })),
           };
@@ -419,7 +426,7 @@ export function buildChatAgent(
       }),
       execute: async ({ prompt, count, aspect_ratio, quality, output_format }, { abortSignal }) =>
         timed(async () => {
-          if (!isContextConfigured(settings, "images")) throw new Error("尚未在 AI 提供商中配置图片生成模型");
+          if (!isContextConfigured(settings, "images")) throw new Error("尚未选择图片生成模型：请到 设置 → AI → 用途模型 → 图片生成 选择");
           const ctx = resolveContext(settings, "images")!;
           const ratio = aspect_ratio === "portrait" ? "2:3" : aspect_ratio === "landscape" ? "3:2" : "1:1";
           const result = await generateImage({
@@ -431,7 +438,7 @@ export function buildChatAgent(
             abortSignal,
             providerOptions: {
               [ctx.entry.provider === "openai" ? "openai" : ctx.entry.provider]: {
-                quality: quality ?? "medium",
+                ...(quality ? { quality } : {}),
                 outputFormat: output_format ?? "png",
               },
             },
@@ -714,7 +721,7 @@ export function buildChatAgent(
             const child = new ToolLoopAgent({
               model: buildModel(ctx.entry, ctx.model),
               instructions: [
-                "你是 ScreenMemo 主代理委派的子代理。只完成分配给你的独立任务，并用简体中文返回紧凑、可合并的结果。",
+                `你是 ScreenMemo 主代理委派的子代理。只完成分配给你的独立任务，并用「${languageLabel(outputLanguage())}」返回紧凑、可合并的结果。`,
                 "可以使用屏幕记忆、Skill 与 MCP 工具核实信息；引用截图必须沿用 [frame: id]。",
                 "不要创建子代理，不要修改主代理 TODO。",
                 `角色：${task.role}`,

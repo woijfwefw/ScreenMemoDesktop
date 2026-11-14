@@ -1,0 +1,54 @@
+{
+ "name": "E · 融合版（A 的 Zinc 细线 + C 的 24h 活动条 + D 的右侧栏）",
+ "tagline": "整页沿用 A 的 shadcn/zinc 细线语言；C 的 24 小时活动条放在标题栏下方，当作网格的缩略导航；D 的今日概况、今日动态、应用分布收进一条可收起的右栏；截图网格从 y≈216 开始。",
+ "principles": [
+  "基底完全是 A：zinc 色板、1px 细线、0.5rem 圆角、Geist + MiSans、等宽数字，珊瑚色只用在录制点、“现在”竖线、焦点环和收藏。C 和 D 的部件都换成 A 的 token 重画，没有引入新的视觉语言。",
+  "C 的活动条只横跨中间内容列，相当于网格的缩略图：灰柱表示普通时段，深柱是正在看的小时，幽灵柱是被筛选掉的部分，悬停时换成应用色。点击跳转、滚动联动和应用筛选都只作用于这一列。",
+  "D 的右栏用 A 侧栏的镜像样式：--sidebar 底色加白卡片，border-left 细线，自带滚动。第一张卡的标题分隔线与活动条底边线落在同一像素行。",
+  "A 顶部的统计卡、直方图和应用分布整块删掉，信息拆进活动条和右栏的 2×2 概况。A 侧栏的「今天的时段」也删掉，避免和「今日动态」重复。",
+  "响应式：1700px 以下右栏收窄到 304px；1500px 以下左右两栏互斥展开（右栏开时左侧栏收成 56px 图标栏），1366 宽时网格仍有 4 列。"
+ ],
+ "strengths": [
+  "网格从 y≈216 开始，A 原来要到约 470px。在 1920×1080 下首屏能看到 3 行共 15 张卡。",
+  "活动条、右栏动态和网格三处联动：点柱子、点小时刻度、点动态、在活动条上按 ←/→/Home/End 都能平滑滚到对应小时，并同时高亮活动条窗口和右栏动态，被点中的那 10 分钟的卡片会轻闪一下。",
+  "筛选语义统一：应用筛选（标题栏下拉或右栏应用分布）、搜索、收藏和备注页签都会让活动条上不命中的部分变淡，摘要显示「命中 N 帧」，筛选条件以可清除的 chip 显示。",
+  "右栏能收起（标题栏按钮、Ctrl Alt B、?panel=0/1）。宽屏和窄屏的偏好分开记在 localStorage，读写都包了 try/catch。",
+  "在 1920、1600、1536、1366、1280 五个宽度下：没有横向溢出，没有元素进入右上角 138px 原生按钮区，网格保持 3–6 列。",
+  "深色模式、详情对话框和弹层都完整继承 A，原有的 URL 调试参数全部可用。"
+ ],
+ "tradeoffs": [
+  "在 1920×1080 下右栏内容约 1185px 高，可用高度 1032px，「应用分布」只露出标题和前三行，其余要在右栏内滚动。",
+  "活动条在 00–08 和 15–23 大段为空，这是真实数据形态，但横向空间利用率不高。",
+  "1500px 以下左右两栏互斥：想同时看完整左侧栏和右栏，至少需要 1500px 宽。",
+  "「今日帧数 112」和「最近 14:32:06」在侧栏录制卡和今日概况里各出现一次，这是需求本身要求的。"
+ ],
+ "checks_passed": [
+  "启动检查：标题是「ScreenMemo · E 融合版」，没有 ERR:；112 张卡片；112 张缩略图全部解码成功（naturalWidth>0）；VS Code 图标 31 处都显示「</>」，终端图标显示「>_」；dump-dom 计数正确。",
+  "活动条：144 个格子；“现在”竖线在 left=60.556%，像素换算正好是 14:32（872 分钟）。悬停提示是「14:20–14:30 · 27 帧 · VS Code」，柱子变成应用色 #0E7AD8，提示框不超出活动条两端；正在录的格子显示到 14:30–14:32；未来格子和移出时都不显示提示。",
+  "活动条点击：点 10:00 的柱子会平滑滚到 10 点段，窗口和右栏动态同时切到 10，对应卡片闪烁；点小时刻度 13 跳到 13 点；←、End 键也正确。用真实鼠标在 1920、1600、1366、1280 四个尺寸都验证过。",
+  "右栏：6 条动态，「进行中」只出现在 14:05–14:32 那一条；点 11:03 的动态会跳到 11 点并高亮；真实滚轮滚动时，活动条窗口和右栏动态跟随吸顶小时；当前动态不在右栏可视范围时会自动滚进来。",
+  "应用分布：按帧数降序，第一条 100%；点 Claude 筛到 28 帧，chip、下拉按钮和摘要同步更新，活动条有 20 格变淡；再点一次取消筛选。底部全局统计显示 5 天 · 19 个 · 2,428 帧；2×2 概况数字正确。",
+  "右栏收起：按钮能收起和展开（宽度 0 ↔ 336，aria-pressed 和 inert 同步），Ctrl Alt B 也可以；localStorage 写入 0 或 1，换 profile 重新加载后保持收起；?panel=1 能覆盖已存的 0 且不写入；窄屏偏好单独记录；1366 下点 Ctrl B 时右栏让位、侧栏展开，再点右栏按钮又恢复互斥。",
+  "标题栏：日期弹层有 42 个日历格、5 个有记录日期，且不出视口，点外部会关闭；切到昨天时显示「回到今天」，“现在”线和「进行中」隐藏，标题改成「当日…」；应用下拉打开后焦点在搜索框，输入 vs 只剩 1 项，选中后筛出 23 帧；Ctrl K 聚焦搜索，Esc 失焦；搜索 SQLite 命中 4 帧；录制开关的暂停和恢复、主题切换和 ?theme=dark、侧栏导航与面包屑、卡片收藏都正常。",
+  "详情：#detail 打开 frames[0]，显示 1 / 112 和 VS Code，此时上一帧按钮禁用；下一帧、→、←、上一帧都正确；OCR 页签和放大到 125% 正常；Esc 关闭并清掉 hash；点卡片能打开对应帧，关闭按钮可用。",
+  "布局：在 1920×1080、1600×900、1536×864、1366×768、1280×720 下，分别测了默认、panel=0、panel=1、深色+日期弹层、应用弹层五种状态。scrollWidth 都不超过 innerWidth，内容区和标题栏都不溢出，标题栏最右元素都在原生按钮区左侧至少 12px，原生按钮区里没有元素。网格列数依次是 5、4、4、4、3 列，收起右栏时分别是 6、5、5、4、4 列。活动条底边线和右栏第一张卡的分隔线在所有尺寸都对齐在 y=107（底边 108）。",
+  "截图：五张都已用新的 profile 重新生成并逐张查看，light、dark、detail、nopanel 是 1920×1080，small 是 1366×768。"
+ ],
+ "fixes_made": [
+  "修了滚动联动在滚到底部时不更新的问题。最早的小时段（09 点）永远顶不到吸顶线，所以以前滚到底时活动条和右栏一直停在 10 点，09:14 那条动态没法靠滚动亮起。现在 syncActiveHour 在滚到底时直接选最后一段：D:\\abc\\Rust\\ScreenMemoDesktop\\docs\\redesign\\e-hybrid.html 里 syncActiveHour() 新增一行 `if (secs.length > 1 && sc.scrollTop > 0 && sc.scrollTop >= sc.scrollHeight - sc.clientHeight - 2) inView = +secs[secs.length - 1].dataset.hour;`。用真实滚轮在 4 个尺寸都验证过，滚到顶部仍是 14 点。",
+  "重新生成了 shots\\e-hybrid-light.png、e-hybrid-dark.png、e-hybrid-detail.png、e-hybrid-small.png，并新增 shots\\e-hybrid-nopanel.png（?panel=0，1920×1080）。",
+  "清理了临时文件：页面测试副本 _qa-e-hybrid.html 和各个临时 Chrome profile 都已删除，redesign 目录里没有留下 QA 文件。"
+ ],
+ "remaining_issues": [
+  "在 1920×1080 下右栏约 1185px 高、可用 1032px，「应用分布」只露出三行。想一屏放下，要么砍掉动态摘要的第二行，要么压缩 2×2 概况。",
+  "滚到底时，吸顶标题还显示 10:00，活动条和右栏已经高亮 09。这是常见的 scroll-spy 约定，但两处会有短暂不一致。",
+  "在很短的筛选结果里（例如只看 VS Code），中间的小时（11 点）既顶不到吸顶线、又不是最后一段，滚动联动会从 13 直接跳到 09。点击和 ←/→ 仍然能到 11。",
+  "正在录的 14:30–14:40 那根柱子居中在“现在”线右侧，C 也有这个现象。",
+  "mock 只有今天的数据，切到其他日期时右栏和网格仍显示今天的数字，页面已提示「示意稿只含今天的截图」。",
+  "页面头部同步加载 Google Fonts 样式表，网络慢时主脚本会晚执行，页面初始化跟着变慢。这只影响 HTML 示意稿，应用里字体是本地打包的。",
+  "页面里包了一层 M.appIcon 去转义字形，但 mock.js 现在已经自己转义了，这层包装不再起作用，无害，移植时直接去掉即可。",
+  "index.html 还没有链接到 E。",
+  "遗留的杂项文件 D:\\abc\\Rust\\ScreenMemoDesktop\\docs\\redesign\\shots${NAME}.png 来自早先一条出错的 shell 命令，我没有删除，留给你决定是否删掉。"
+ ],
+ "porting_notes": "theme.css: copy the e-hybrid tokens into Tailwind v4's @theme inline. On top of A's tokens, add --aside-w (336px, 304px at ≤1700px) and --scrub-h (60px), plus --scrub-bar / --scrub-bar-in / --scrub-ghost / --scrub-band for light and dark (zinc-400/800/200/100 and zinc-600/200/800/#151517). Change light-mode --muted-foreground to #6b6b73 so grey-on-grey text reaches 4.5:1.\n\nApp.tsx layout: keep A's shell (grid: sidebar | main). Inside main, put the titlebar (padding-right = 138px + 12px to match Electron titleBarOverlay), then .body as grid `minmax(0,1fr) var(--aside-w)`. Collapsing the right column only switches it to `... 0px`, with a 0.2s transition that is enabled only after the first frame. .body holds two columns: .center (Scrubber + scroll container) and the right column (it scrolls by itself, overscroll-behavior: contain, inert when collapsed).\n\n<Scrubber>: build the 144 ten-minute bins with a SQL GROUP BY on (hour*6 + minute/10) returning count and dominant app. Bar height = 4 + √(count/max)·22px. Under a filter, compute a second series for the current list; the solid fill height = hit/all and the rest stays a ghost bar. Hit-test by x position (Math.floor(x/width·144)); on hover show the tooltip and switch the bar to the app colour. Clicking a bar jumps to that 10-minute slot; clicking the axis area (y>38) jumps to the hour. Make it focusable (tabIndex=0) with ←/→/Home/End. Draw the \"now\" line above the bars with a 1px background-colour halo on each side, and hide it on days other than today.\n\nScroll-spy: keep the existing scroll handler (or switch to IntersectionObserver). Before any jump, set pinnedHour so the highlight does not flicker during the smooth scroll, and clear it on wheel, pointerdown or keydown. Add the bottom rule: when scrolled to the bottom, select the last section. Store activeHour in a shared store; the Scrubber band and the right column's active event both subscribe to it.\n\nRight column: three shadcn Cards (2×2 overview / event timeline / app distribution with a muted footer dl). The ac-head height of 43px keeps the first card's divider aligned with the scrubber's bottom line. The event list is an ol > li > button; the timeline line is drawn with ::before and the dot with .pt. Clicking an app in the distribution calls the same setAppFilter as the titlebar filter.\n\nState: store screenmemo.asideOpen and asideOpenNarrow separately (try/catch). Below 1500px use narrowBoth = isNarrow && panelOpen to force the sidebar into icon mode; when the sidebar is in icon mode, Ctrl B gives up the right column instead. Shortcuts: Ctrl K for search, Ctrl B for the sidebar, Ctrl Alt B for the right column."
+}

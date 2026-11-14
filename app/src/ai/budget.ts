@@ -13,14 +13,7 @@ import { buildCliModel, isCliProvider } from "./cliModel";
 import { catalogPromptCap } from "./catalog";
 import type { ProviderEntry } from "./provider";
 
-/** 常见模型的上下文上限（token）；匹配不到走 FALLBACK_CAP */
-const MODEL_CAPS: [RegExp, number][] = [
-  [/gpt-5|gpt-4\.1|o[34]/i, 272_000],
-  [/claude/i, 200_000],
-  [/gemini-2\.5|gemini-1\.5/i, 1_000_000],
-  [/deepseek/i, 128_000],
-  [/qwen|glm|kimi|moonshot/i, 128_000],
-];
+/** 上游（列表 / CLI / models.dev）都没说上下文多大时的保守上限：通用值，不按模型名猜 */
 const FALLBACK_CAP = 272_000;
 /** 中文输入按字节/4 估算偏低，收紧有效窗口（安卓 CJK 默认值） */
 const CJK_SAFETY = 1.2;
@@ -36,11 +29,16 @@ export function estimateTokens(text: string): number {
   return Math.ceil(new TextEncoder().encode(text).length / 4);
 }
 
-export function capForModel(model: string, entry?: Pick<ProviderEntry, "provider" | "baseUrl" | "name"> | null): number {
-  const catalogCap = catalogPromptCap(model, entry);
+export function capForModel(
+  model: string,
+  entry?: (Pick<ProviderEntry, "provider" | "baseUrl" | "name"> & Partial<Pick<ProviderEntry, "models">>) | null,
+): number {
+  // 上游列表明确声明了上下文长度（OpenRouter、Gemini 等）：以它为准
+  const declared = entry?.models?.find((m) => m.id === model)?.caps?.contextTokens;
+  if (declared && declared > 0) return Math.floor(declared / CJK_SAFETY);
+  const catalogCap = model ? catalogPromptCap(model, entry) : undefined;
   if (catalogCap && catalogCap > 0) return Math.floor(catalogCap / CJK_SAFETY);
-  const hit = MODEL_CAPS.find(([re]) => re.test(model));
-  return Math.floor((hit?.[1] ?? FALLBACK_CAP) / CJK_SAFETY);
+  return Math.floor(FALLBACK_CAP / CJK_SAFETY);
 }
 
 const messageText = (m: any): string =>
@@ -81,7 +79,7 @@ export function messagesTokens(messages: any[]): number {
 export function needsCompaction(
   messages: any[],
   model: string,
-  entry?: Pick<ProviderEntry, "provider" | "baseUrl" | "name"> | null,
+  entry?: (Pick<ProviderEntry, "provider" | "baseUrl" | "name"> & Partial<Pick<ProviderEntry, "models">>) | null,
 ): boolean {
   return messagesTokens(messages) > capForModel(model, entry) * COMPACT_RATIO;
 }

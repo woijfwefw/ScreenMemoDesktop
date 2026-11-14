@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScreenMemo 重设计</title>
+<link rel="stylesheet" href="../../app/node_modules/misans/lib/Normal/MiSans-Regular.min.css">
+<link rel="stylesheet" href="../../app/node_modules/misans/lib/Normal/MiSans-Demibold.min.css">
+<style>
+  :root {
+    --background: #ffffff; --foreground: #09090b; --muted: #f4f4f5; --muted-foreground: #71717a;
+    --border: #e4e4e7; --card: #ffffff; --accent: #D97757; --radius: 10px;
+  }
+  :root[data-theme="dark"] {
+    --background: #09090b; --foreground: #fafafa; --muted: #18181b; --muted-foreground: #a1a1aa;
+    --border: #27272a; --card: #0c0c0e;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--background); color: var(--foreground); }
+  body { font: 400 14px/1.6 "Segoe UI", MiSans, "Microsoft YaHei UI", "PingFang SC", sans-serif; -webkit-font-smoothing: antialiased; }
+  .wrap { max-width: 1480px; margin: 0 auto; padding: 40px 32px 80px; }
+  header.top { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; padding-bottom: 24px; border-bottom: 1px solid var(--border); }
+  h1 { font-size: 24px; font-weight: 520; margin: 0 0 4px; letter-spacing: -.01em; }
+  .sub { color: var(--muted-foreground); margin: 0; }
+  .btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); font: inherit; font-size: 13px; cursor: pointer; text-decoration: none; }
+  .btn:hover { background: var(--muted); }
+  .btn.primary { background: var(--foreground); color: var(--background); border-color: var(--foreground); }
+  .btn.primary:hover { opacity: .9; }
+  .seg { display: inline-flex; padding: 3px; border-radius: 9px; background: var(--muted); gap: 2px; }
+  .seg button { height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: var(--muted-foreground); font: inherit; font-size: 13px; cursor: pointer; }
+  .seg button.on { background: var(--background); color: var(--foreground); box-shadow: 0 0 0 1px var(--border); }
+  .dir { padding: 40px 0; border-bottom: 1px solid var(--border); }
+  .dir-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; margin-bottom: 16px; }
+  .dir-tag { display: inline-flex; align-items: center; gap: 8px; color: var(--muted-foreground); font-size: 12px; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+  .dir-tag i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+  h2 { font-size: 20px; font-weight: 520; margin: 0; }
+  .tagline { color: var(--muted-foreground); margin: 4px 0 0; max-width: 760px; }
+  .actions { display: flex; gap: 8px; align-items: center; flex: none; }
+  .shot { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--muted); aspect-ratio: 16 / 9; }
+  .shot img { width: 100%; height: 100%; object-fit: cover; object-position: top left; display: block; }
+  .cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; margin-top: 20px; }
+  .cols h3 { font-size: 12px; font-weight: 520; color: var(--muted-foreground); margin: 0 0 8px; }
+  .cols ul { margin: 0; padding-left: 18px; }
+  .cols li { margin: 2px 0; }
+  .cols li::marker { color: var(--muted-foreground); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1>ScreenMemo 重设计 · 方向对比</h1>
+      <p class="sub">同一份假数据（今天 112 帧）、同一个页面（时间线），四种现代扁平方向。点「打开交互稿」可以点击、切换主题、打开详情。</p>
+    </div>
+    <div class="actions">
+      <div class="seg" id="globalView">
+        <button data-v="light" class="on">亮色</button>
+        <button data-v="dark">暗色</button>
+        <button data-v="detail">详情</button>
+        <button data-v="small">1366</button>
+      </div>
+      <button class="btn" id="themeBtn">切换本页主题</button>
+    </div>
+  </header>
+  <div id="list"></div>
+</div>
+<script>
+const DIRS = [{"key":"e-hybrid","name":"融合版 · A 风格 + C 活动条 + D 右栏","tagline":"整页沿用 A 的 shadcn/zinc 细线语言；C 的 24 小时活动条放在标题栏下方，当作网格的缩略导航；D 的今日概况、今日动态、应用分布收进一条可收起的右栏；截图网格从 y≈216 开始。","principles":["基底完全是 A：zinc 色板、1px 细线、0.5rem 圆角、Geist + MiSans、等宽数字，珊瑚色只用在录制点、“现在”竖线、焦点环和收藏。C 和 D 的部件都换成 A 的 token 重画，没有引入新的视觉语言。","C 的活动条只横跨中间内容列，相当于网格的缩略图：灰柱表示普通时段，深柱是正在看的小时，幽灵柱是被筛选掉的部分，悬停时换成应用色。点击跳转、滚动联动和应用筛选都只作用于这一列。","D 的右栏用 A 侧栏的镜像样式：--sidebar 底色加白卡片，border-left 细线，自带滚动。第一张卡的标题分隔线与活动条底边线落在同一像素行。","A 顶部的统计卡、直方图和应用分布整块删掉，信息拆进活动条和右栏的 2×2 概况。A 侧栏的「今天的时段」也删掉，避免和「今日动态」重复。","响应式：1700px 以下右栏收窄到 304px；1500px 以下左右两栏互斥展开（右栏开时左侧栏收成 56px 图标栏），1366 宽时网格仍有 4 列。"],"strengths":["网格从 y≈216 开始，A 原来要到约 470px。在 1920×1080 下首屏能看到 3 行共 15 张卡。","活动条、右栏动态和网格三处联动：点柱子、点小时刻度、点动态、在活动条上按 ←/→/Home/End 都能平滑滚到对应小时，并同时高亮活动条窗口和右栏动态，被点中的那 10 分钟的卡片会轻闪一下。","筛选语义统一：应用筛选（标题栏下拉或右栏应用分布）、搜索、收藏和备注页签都会让活动条上不命中的部分变淡，摘要显示「命中 N 帧」，筛选条件以可清除的 chip 显示。","右栏能收起（标题栏按钮、Ctrl Alt B、?panel=0/1）。宽屏和窄屏的偏好分开记在 localStorage，读写都包了 try/catch。","在 1920、1600、1536、1366、1280 五个宽度下：没有横向溢出，没有元素进入右上角 138px 原生按钮区，网格保持 3–6 列。","深色模式、详情对话框和弹层都完整继承 A，原有的 URL 调试参数全部可用。"],"tradeoffs":["在 1920×1080 下右栏内容约 1185px 高，可用高度 1032px，「应用分布」只露出标题和前三行，其余要在右栏内滚动。","活动条在 00–08 和 15–23 大段为空，这是真实数据形态，但横向空间利用率不高。","1500px 以下左右两栏互斥：想同时看完整左侧栏和右栏，至少需要 1500px 宽。","「今日帧数 112」和「最近 14:32:06」在侧栏录制卡和今日概况里各出现一次，这是需求本身要求的。"]},{"key":"a-zinc","name":"Zinc 细线","tagline":"标准的 shadcn/ui new-york 风格：白底、zinc 灰阶、1px 细线分隔，珊瑚色只用作点缀，一打开就能看清今天做了什么。","principles":["所有区域只用 1px 细线（深色模式为 zinc-800）分隔，没有阴影也没有渐变；只有弹层和对话框带一层很浅的阴影","层级靠字重、明暗和留白区分：选中项是浅灰底加中等字重，不再是整块橙色","珊瑚色只用在四处：录制中的圆点、当前小时的柱子、已收藏的星标、焦点环","页面从上到下：今日概况 → 全天活动分布（可跳转） → 按小时分组的截图网格；侧栏底部的「今天的时段」把 AI 动态做成当天目录","数字和时间统一用等宽数字；中文只用 MiSans 的两档字重（Regular / Demibold），不会被浏览器合成粗体"],"strengths":["最接近 shadcn 官方 sidebar 和 dashboard 模板，token 命名也一致，可以直接搬进现有的 Tailwind v4 + shadcn 组件，迁移成本最低","信息层级清楚：标题栏只放面包屑、日期、应用筛选和搜索，录制状态移到侧栏底部，全局统计降到存储卡片的说明行","每张截图卡片都显示应用图标、应用名、窗口标题和时间，扫一眼就知道是什么；文件大小挪到了详情里","看得出一天的节奏：24 小时柱状图（筛选时只把命中的部分画实，其余变成浅色）、每个小时的吸顶标题带 AI 动态标题，侧栏还有当天的时段目录，点哪里跳哪里","详情对话框的高度按截图比例算，1920 下图宽约 1088px；支持缩放、拖动平移和 Ctrl+滚轮；右侧是备注、AI 描述、OCR 文本和元数据","深色模式单独调过（zinc-950 底、zinc-800 线），1366×768 下第一行卡片也能完整显示"],"tradeoffs":["风格偏「标准后台」，比较克制，个性和品牌感不如更大胆的方向","顶部的概况卡片和活动图占了大约 470px 高度，截图网格要往下才看得到；想一打开就满屏截图的用户可能嫌重","细线很多，看久了会觉得有点「表格感」；不加线的方向会更轻","截图本身多为浅色界面，在深色主题里缩略图会显得偏亮"]},{"key":"b-borderless","name":"无线框","tagline":"界面里几乎不画线，层级靠三层很浅的背景、留白和字重来区分；内容面板像一张纸，浮在窗口底色上。","principles":["三层背景代替分隔线：窗口底兼侧栏（#F4F4F5 / #0E0E10）、圆角 12 的内容面板（#FFF / #17171A）、弹层和抽屉（#FFF / #202024）。整个界面只有滚动后页头下方一条 6% 透明度的细线。","信息分主次：今日帧数、上次截图时间和录制状态放在侧栏底部，是一行很安静的字。全局统计降成导航右侧的灰色数字，以及日历弹层底部的一行字。","时间线按“一天在做什么”来组织：每个小时开头是一条 AI 动态摘要，左边是吸顶的大号小时标签。每张截图下面写应用名、时间和窗口标题，不再显示文件大小。","珊瑚色只用在四处：录制圆点、收藏星标、焦点环、搜索命中高亮。选中态统一用前景色，深色模式下就是白色胶囊。","深色模式是专门设计的一套三层灰阶，不是把浅色反转过来。所有正文和次要文字的对比度都不低于 4.5:1。"],"strengths":["最安静、最像 Linear 和 Raycast：没有边框，截图本身是视觉主体，界面不跟内容抢注意力。","一天的脉络很清楚：小时摘要、页头的 24 小时迷你直方图（点一下跳到该小时，滚动时跟着高亮）、日历里标出有数据的日子，回忆起来很快。","顶栏只放面包屑、搜索、主题切换三样，左边的 logo 和面包屑兼作拖拽区，解决了原来顶栏挤满东西的问题。","应用筛选胶囊的计数会跟着搜索词变化，没有匹配的胶囊会变暗，搜索词在窗口标题里有高亮。窗口变窄时，放不下的胶囊自动收进“更多 N”。","详情是右侧抽屉，打开后时间线仍在背景里看得到。抽屉里依次是大图、备注、AI 描述、OCR 文字，支持 ← → 切换、S 收藏、Esc 关闭。"],"tradeoffs":["没有线框，边界全靠背景色差。浅色模式下面板和窗口底的差别很小（白色对 #F4F4F5），在低质量显示器上可能分不清。","深色模式下截图本身多是亮色，虽然压暗到 90%，和深色界面放在一起仍然偏亮、偏跳。","应用胶囊每个都带彩色图标，一排 11 个会有点花。录制控制只是一行字加一个暂停图标，不像原来的开关那样一眼就认出能点。","页头加胶囊大约占 150px 高，在 768 高的屏幕上，时间线的可视区域会被压缩。"]},{"key":"c-inspector","name":"三栏工作台","tagline":"像 IDE 一样的三栏工作台：左边是图标栏，中间是活动刻度条加截图网格，右边一直显示帧详情，点一下就能看到全部信息。","principles":["结构先行：左边 56px 图标栏，中间是工具栏、一天的活动刻度条和小时分组的网格，右边是常驻的帧详情面板，底部 24px 是 IDE 式状态栏","统计往下放：5 天 / 19 应用 / 2428 帧 / 638.6 MB 和设备名都放进底部状态栏，顶栏只留标题、日期、视图切换、应用筛选和搜索","石色中性色，1px 细线，8px 圆角，不用渐变也不用重阴影；只有弹层带一层很淡的阴影","珊瑚色只用在四处：正在录制、现在、选中、收藏。导航选中项是浅底加 2px 竖条，不再是整块填色","按小时浏览：刻度条把一天分成 144 段，每段 10 分钟，颜色是该时段主要应用的颜色；小时标题会吸顶，还会接上那个时段的 AI 动态标题"],"strengths":["连续查看最快：单击卡片，右侧就显示备注、AI 描述、OCR 和相邻的帧；方向键可以一帧一帧往下看，按 Enter 打开大图","一眼能看出一天是怎么过的：刻度条显示什么时候在用什么应用，点一下就跳到那个小时","信息分得清楚：卡片上直接写应用名、时间和窗口标题，文件大小这类技术信息放到列表视图和属性里","深色模式是单独设计的：截图在深色下会稍微压暗，选中或悬停时恢复原亮度，弹层和各个面板的层次也都单独调过","对应得上 shadcn：token 用的就是 shadcn 的命名，控件是 Button、Toggle、Popover、Command 这些现成组件的样子"],"tradeoffs":["右侧面板一直占着 340–380px，网格在 1920 宽下是 6 列，在 1366 宽下只剩 4 列","1366×768 下右侧面板要往下滚才能看到 OCR 和同时段的帧","单击是选中，双击、按 Enter 或点预览图才打开全屏大图，和以前点一下就弹出大图的习惯不一样","刻度条显示整整 24 小时，帧都集中在少数几个小时的话，夜里和还没到的时间会空出一大段","信息密度高，更适合经常回看的重度用户；只是偶尔翻一下的人可能会觉得界面偏「工具」"]},{"key":"d-geist","name":"Geist 顶部导航","tagline":"参照 Vercel 控制台：去掉侧栏，导航收进顶部两行，纯黑白配 1px 细线，截图网格占满主区，右栏讲清「今天做了什么」。","principles":["无侧栏：第一行兼作标题栏（Logo / 设备 / 录制状态 / 搜索），第二行是细线下划线标签页，把横向空间全部留给截图网格","纯单色：白底或黑底，层级只靠 1px 细线和灰阶文字区分；珊瑚色只用在录制圆点和收藏星标两处","按重要性分层：主区放「小时分组 + 帧卡片」；右栏放「今日动态」时间轴和「今日使用」；全局统计降到右栏卡片底部的小字页脚","数字一律用 Geist Mono 等宽字体（时间、帧数、大小）；中文用 MiSans，正文 330、标题 450，不让浏览器假加粗","每张卡片只放用户关心的信息：应用图标和名称、窗口标题、截图时间；去掉文件大小，收藏星标悬停时出现"],"strengths":["截图区域在各方向里最大：1920 宽时 6 列，1366 宽时 4 列，没有侧栏占地方","原顶栏一行里挤的东西被拆开了：标题栏、标签页、页面标题、日期和筛选控件各占一层，主次清楚","右栏把一天串了起来：AI 动态时间轴加 24 小时柱状图，点动态条目或柱条就跳到对应小时","深浅两套主题都做完整了：深色用纯黑底配 #0A0A0A 卡片，弹层、详情弹窗、应用图标描边都单独调过","变量按 shadcn 命名，能直接搬进 theme.css；控件都对应现成的 shadcn 组件（Tabs、Popover、Command、Dialog、Switch）"],"tradeoffs":["没有侧栏，导航项只能横排；以后页面变多，标签行会挤，到时得把部分页面收进「更多」","纯黑白比较克制。浅色模式下白色网页截图放在白卡片上，主要靠细线分开，整体偏素","右栏固定占约 300px。屏幕矮时右栏要单独滚动，「今日使用」卡片的下半部分在首屏以下","Vercel 风格偏工程感，信息密度高，没有温度；品牌色只剩两个小点"]}];
+const list = document.getElementById("list");
+function render(view) {
+  list.innerHTML = DIRS.map((d, i) => `
+    <section class="dir" id="${d.key}">
+      <div class="dir-head">
+        <div>
+          <div class="dir-tag"><i></i>方向 ${d.key[0].toUpperCase()} · ${d.key}${d.key==="e-hybrid"?" · 最新":""}</div>
+          <h2>${d.name}</h2>
+          <p class="tagline">${d.tagline}</p>
+        </div>
+        <div class="actions">
+          <a class="btn" href="${d.key}.html?theme=dark" target="_blank">暗色交互稿</a>
+          <a class="btn primary" href="${d.key}.html" target="_blank">打开交互稿 ↗</a>
+        </div>
+      </div>
+      <a class="shot" href="${d.key}.html${view === "dark" ? "?theme=dark" : view === "detail" ? "#detail" : ""}" target="_blank" style="display:block">
+        <img src="shots/${d.key}-${view}.png" alt="${d.name} ${view}" loading="lazy">
+      </a>
+      <div class="cols">
+        <div><h3>设计思路</h3><ul>${d.principles.map((p) => `<li>${p}</li>`).join("")}</ul></div>
+        <div><h3>优点</h3><ul>${d.strengths.map((p) => `<li>${p}</li>`).join("")}</ul></div>
+        <div><h3>取舍</h3><ul>${d.tradeoffs.map((p) => `<li>${p}</li>`).join("")}</ul></div>
+      </div>
+    </section>`).join("");
+}
+let view = new URLSearchParams(location.search).get("view") || "light";
+document.querySelectorAll("#globalView button").forEach((b) => {
+  b.classList.toggle("on", b.dataset.v === view);
+  b.onclick = () => {
+    view = b.dataset.v;
+    document.querySelectorAll("#globalView button").forEach((x) => x.classList.toggle("on", x === b));
+    render(view);
+  };
+});
+document.getElementById("themeBtn").onclick = () => {
+  const r = document.documentElement;
+  r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark";
+};
+render(view);
+</script>
+</body>
+</html>

@@ -7,8 +7,6 @@
  */
 import { describe, expect, it } from "vitest";
 import {
-  attachOriginals,
-  buildTextFirstMerged,
   checkLimits,
   evenPick,
   inheritedImageDescriptions,
@@ -87,89 +85,6 @@ describe("originalPartsOf", () => {
   it("structured 优先于 output_text（两者可能不一致，前者才带原始事件）", () => {
     const structured = JSON.stringify({ overall_summary: `新${SEP}旧` });
     expect(originalPartsOf("只有新的", structured)).toEqual(["旧"]);
-  });
-});
-
-describe("attachOriginals", () => {
-  it("把两段原始摘要追加到合并总结之后，写进 structured", () => {
-    const r = attachOriginals("合并后", JSON.stringify({ overall_summary: "合并后" }), ["原A"], ["原B"]);
-    expect(JSON.parse(r.structuredJson!).overall_summary).toBe(`合并后${SEP}原A${SEP}原B`);
-  });
-
-  it("重复调用不会把原始事件翻倍", () => {
-    const once = attachOriginals("合并后", JSON.stringify({ overall_summary: "合并后" }), ["原A"], []);
-    const twice = attachOriginals("合并后", once.structuredJson, ["原A"], []);
-    expect(twice.structuredJson).toBe(once.structuredJson);
-  });
-
-  it("structured 缺失时退化到正文里追加，原始摘要照样不丢", () => {
-    const r = attachOriginals("合并后", null, ["原A"], ["原B"]);
-    expect(splitMergedParts(r.outputText)).toEqual(["合并后", "原A", "原B"]);
-  });
-
-  it("合并总结里带 Markdown 水平线时，原始摘要照样要追加（否则上一段被删就没了）", () => {
-    const withRule = "看视频。\n\n---\n\n## 关键操作\n- 浏览";
-    const r = attachOriginals(withRule, JSON.stringify({ overall_summary: withRule }), ["原A"], []);
-    expect(JSON.parse(r.structuredJson!).overall_summary).toContain("原A");
-    expect(splitMergedParts(JSON.parse(r.structuredJson!).overall_summary)).toEqual([withRule, "原A"]);
-  });
-
-  it("没有原始摘要时原样返回", () => {
-    const r = attachOriginals("合并后", null, [], []);
-    expect(r).toEqual({ outputText: "合并后", structuredJson: null });
-  });
-});
-
-describe("buildTextFirstMerged", () => {
-  it("模型不给结构时，用两段原始结果拼出可用的兜底", () => {
-    const prev = {
-      outputText: "A 摘要",
-      structuredJson: JSON.stringify({
-        apps: ["微信"],
-        categories: ["聊天"],
-        timeline: [{ time: "10:00:00", app: "微信", action: "聊天", summary: "聊天" }],
-        key_actions: [{ type: "other", app: "微信", detail: "发消息" }],
-        overall_summary: "A 摘要",
-      }),
-    };
-    const cur = {
-      outputText: "B 摘要",
-      structuredJson: JSON.stringify({ apps: ["微信", "Safari"], categories: ["浏览"], overall_summary: "B 摘要" }),
-    };
-    const r = buildTextFirstMerged(prev, cur);
-    expect(r.structured.apps).toEqual(["微信", "Safari"]);
-    expect(r.structured.categories).toEqual(["聊天", "浏览"]);
-    expect(r.structured.key_actions).toHaveLength(1);
-    // 兜底文本是「合并总结」本身，不能带原始事件标记：带了的话下一轮
-    // originalPartsOf 会把 A 摘要当成合并总结丢掉，而 A 那一段已被删除
-    expect(r.outputText).toBe("A 摘要\n\nB 摘要");
-    expect(splitMergedParts(r.outputText)).toEqual(["A 摘要\n\nB 摘要"]);
-  });
-
-  it("模型兜底合并时继承两边的逐图描述", () => {
-    const prev = {
-      outputText: "A",
-      structuredJson: JSON.stringify({
-        overall_summary: "A",
-        image_descriptions: [{ from_file: "101", to_file: "101", description: "图 A" }],
-      }),
-    };
-    const cur = {
-      outputText: "B",
-      structuredJson: JSON.stringify({
-        overall_summary: "B",
-        image_descriptions: [{ from_file: "202", to_file: "203", description: "图 B" }],
-      }),
-    };
-    expect(buildTextFirstMerged(prev, cur).structured.image_descriptions).toEqual([
-      { from_file: "101", to_file: "101", description: "图 A" },
-      { from_file: "202", to_file: "203", description: "图 B" },
-    ]);
-  });
-
-  it("一边完全为空时不产生多余分隔线", () => {
-    const r = buildTextFirstMerged({ outputText: null, structuredJson: null }, { outputText: "B", structuredJson: null });
-    expect(r.outputText).toBe("B");
   });
 });
 

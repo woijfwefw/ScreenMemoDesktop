@@ -16,6 +16,7 @@ import {
   type InputHTMLAttributes,
   type ReactNode,
 } from "react";
+import { FOCUS_RING_EVENT } from "@/focusPolicy";
 import { cn } from "@/lib/utils";
 
 export type InputClassNames = {
@@ -95,6 +96,18 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
     );
   }, [hasError, reduce]);
 
+  // 焦点策略静默补上 / 去掉焦点环时（不触发 focus/blur），重新读取聚焦态（见 src/focusPolicy.ts）
+  useEffect(() => {
+    const field = fieldRef.current;
+    if (!field) return;
+    const sync = (event: Event) => {
+      const el = event.target;
+      if (el instanceof HTMLElement && el.matches("input")) setFocused(el.matches(":focus-visible"));
+    };
+    field.addEventListener(FOCUS_RING_EVENT, sync);
+    return () => field.removeEventListener(FOCUS_RING_EVENT, sync);
+  }, []);
+
   const handleChange = (next: string) => {
     if (!controlled) setInternal(next);
     onChange?.(next);
@@ -130,7 +143,9 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
         className={cn(
           "relative h-11 overflow-hidden rounded-full border transition-colors duration-200",
           "border-border",
-          focused && !hasError && "border-foreground/40 ring-2 ring-ring/40",
+          // 聚焦环由 CSS 的 :focus-visible 驱动（不依赖 React 状态，焦点策略静默切换焦点环时也准确）
+          !hasError &&
+            "has-[input:focus-visible]:border-foreground/40 has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-ring/40",
           hasError && "border-destructive ring-2 ring-destructive/25",
           disabled && "opacity-60",
           classNames?.field,
@@ -158,7 +173,8 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
           {...rest}
           onChange={(e) => handleChange(e.target.value)}
           onFocus={(event) => {
-            setFocused(true);
+            // data-state 只在 :focus-visible 时算 focused：挂载时脚本自动聚焦不算（见 src/focusPolicy.ts）
+            setFocused(event.currentTarget.matches(":focus-visible"));
             onFocus?.(event);
           }}
           onBlur={(event) => {

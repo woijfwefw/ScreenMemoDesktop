@@ -1,0 +1,1002 @@
+/* =====================================================================
+   动态页（Dynamics.tsx + dynamics/JournalCard.tsx · Drawer.tsx · EventStrip.tsx）
+   吸顶的头（当天动态条 + 工具栏）→ 按小时分组的列表（小时标题吸顶）。
+   每段一张日记卡片：时间槽 | 标题 + 正文 + 时间节点 + 敏感操作 | 代表截图拼贴；收起 / 待归纳 / 失败 = 一行。
+   点任何一段，右侧打开详情抽屉：一整条侧栏，从画布顶到底（工具栏那一行也归它）；
+   宽时并排（工具栏 + 列表变窄），窄时盖在右侧。抽屉左边一条普通分隔线；选中的卡片只是 1px 强调色描边，不伸过去接抽屉。
+   只用 theme.css 的 token；前缀 dy-。焦点环只写 :focus-visible / :has(:focus-visible)（见 src/focusPolicy.ts）。
+   ⚠️ 这个文件随 App → Dynamics 的 import 排在 ui.css 之前：和 ui.css 里保留的 .dy-* 规则
+   （设置入口 / 流水条 / 进度条）同优先级时 ui.css 赢，所以覆盖它们的规则都带 .dy-bar 前缀。
+   ===================================================================== */
+
+.dy-page {
+  --bar-h: 114px; /* 吸顶的头（活动条 + 工具栏）实测高（ResizeObserver 写回内联样式）；小时标题吸在它下面 */
+  --dy-c-done: color-mix(in srgb, var(--text-primary) 80%, transparent);
+  --dy-c-pend: var(--scrub-bar);
+  --dy-c-fail: var(--danger);
+  /* 归纳中用信息蓝 + 空心圆点 / 呼吸指示条：珊瑚色是 Claude 的应用色，红是失败，靠形状而不只靠色相区分 */
+  --dy-c-run: var(--info);
+  --dy-recess: color-mix(in srgb, var(--bg-surface) 55%, var(--bg-canvas));
+  /* 并排时左栏（工具栏 + 列表）和抽屉之间留的缝，和画布左内边距一样宽 */
+  --dy-gutter: var(--sp-6);
+  container: dy / inline-size;
+  max-width: 1800px;
+  margin: 0 auto;
+  padding: 0 0 24px;
+}
+/* 详情开着：左栏 + 抽屉占满内容区（抽屉贴到窗口右边）；页面压进画布的下内边距，抽屉一直吸到滚动区最底下 */
+.dy-page.has-drawer { max-width: none; padding-bottom: 0; margin-bottom: calc(-1 * var(--sp-12)); }
+
+/* ---------------- 吸顶的头：当天动态条 + 工具栏 ----------------
+   和时间线一样：动态条（外形同时间线的活动条 .sc，每段动态一块）贴着标题栏，横跨整个左栏（抵掉画布左内边距 / 右边的内边距或抽屉前的缝），
+   柱子区左右各留 24px，和下面的列表对齐。日期控件在标题栏。
+   封口用 2px 画布色上边框（同应用页 .ap-th），不用 --sticky-seal 阴影：阴影画在不透明底之外，
+   吸顶合成层就不算不透明，125% 缩放下层里的字全部丢掉 ClearType。边框在 border-box 之内，层仍不透明；
+   margin-top / top 各多 -2px 抵掉边框。--bar-h = 这个头的实测高（Dynamics.tsx 写回），小时标题吸在它下面。 */
+.dy-head {
+  position: sticky;
+  top: calc(-1 * var(--canvas-pad-top, 0px) - 2px);
+  z-index: 5;
+  margin-top: calc(-1 * var(--canvas-pad-top, 0px) - 2px);
+  border-top: 2px solid var(--bg-canvas);
+  background: var(--bg-canvas);
+}
+/* --dy-bleed：宽窗口不开详情时页面最宽 1800、居中，动态条再多伸出这么多才到画布两边（Dynamics.tsx 量出来写上） */
+.dy-head > .sc { margin-inline: calc(-1 * var(--sp-6) - var(--dy-bleed, 0px)); }
+/* 横轴和下面的列表对齐。时间线的 .sc-in 右边多让 12px 给网格自己的滚动条；动态页的滚动条在画布外面，两边一样 */
+.dy-page .dy-head > .sc > .sc-in { left: calc(var(--sp-6) + var(--dy-bleed, 0px)); right: calc(var(--sp-6) + var(--dy-bleed, 0px)); }
+/* 动态条（EventStrip.tsx）：横轴、刻度、基线、现在线、浅底带、提示框都是时间线活动条的 .sc-*，这里只加「每段动态一块」的状态。
+   待归纳 / 排队中 / 归纳中 / 失败的块是淡的（还不是一条写好的动态）；悬停时上面那层原样画一遍（不淡） */
+.ev-b.pale { opacity: 0.42; }
+/* 基线下面的短线（同时间线「正在看」那道 .sc-seg 的位置）：失败红、归纳中蓝（呼吸）、右侧详情正在看的那一段深色 */
+.ev-mark { position: absolute; z-index: 1; top: calc(36px + var(--dp, 1px)); height: calc(var(--dp, 1px) * 2); pointer-events: none; }
+.ev-mark.fail { background: var(--danger); }
+.ev-mark.run { background: var(--dy-c-run); }
+.ev-mark.sel { background: var(--text-primary); }
+@media (prefers-reduced-motion: no-preference) {
+  .ev-mark.run { animation: dy-ev-pulse 1.6s ease-in-out infinite; }
+}
+@keyframes dy-ev-pulse { 50% { opacity: 0.35; } }
+.ev-tip-title {
+  max-width: 300px;
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+}
+.dy-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  height: 52px;
+}
+.dy-note {
+  flex: 0 0 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  cursor: default;
+}
+/* 弹性空白：负外边距抵掉它带来的那一个 gap（0 宽的 flex 项也占 gap） */
+.dy-bar-sp { flex: 1 1 0; min-width: 0; margin-left: -12px; }
+/* 这一天的概况（N 段 · N 帧）：同时间线工具栏右边的 .tp-summary */
+.dy-daymeta {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+/* 设置入口：放不下时只让模型名省略（图标 · 时间窗 · 箭头不缩） */
+.dy-set { flex: 0 1 auto; min-width: min-content; display: inline-flex; }
+.dy-set > * { max-width: 100%; }
+.dy-bar .dy-settings-trigger { min-width: 0; max-width: 100%; }
+.dy-bar .dy-toolbar-actions { flex: none; }
+.dy-bar .dy-ticker { flex: 1 1 0; min-width: 0; padding: 0 4px; }
+.dy-bar .dy-progress-wrap .dy-progress { width: 140px; }
+.dy-bar .dy-run { flex: none; display: inline-flex; align-items: center; gap: 8px; }
+
+/* 状态 tabs：同时间线 .tp-tabs */
+.dy-tabs {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 3px;
+  gap: 2px;
+  border-radius: var(--r-3);
+  background: var(--bg-raised);
+}
+.dy-tab {
+  appearance: none;
+  margin: 0;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  background: none;
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-muted-raised);
+  white-space: nowrap;
+  transition: color var(--dur-1) var(--ease);
+}
+.dy-tab:hover { color: var(--text-primary); }
+.dy-tab.active { background: var(--bg-segment-active); color: var(--text-primary); border-color: var(--border-segment-active); }
+.dy-tab .n { font-size: var(--text-xs); font-weight: var(--fw-regular); color: var(--text-muted-raised); font-variant-numeric: tabular-nums; }
+.dy-tab .n.bad { color: var(--danger); }
+.dy-tab:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.dy-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dy-c-pend); }
+.dy-dot.done { background: var(--dy-c-done); }
+.dy-dot.fail { background: var(--dy-c-fail); }
+.dy-dot.run { background: none; box-shadow: inset 0 0 0 1.5px var(--dy-c-run); }
+
+/* 小图标按钮（全部收起开关 / 删除） */
+.dy-ib {
+  appearance: none;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.dy-ib:hover { background: var(--bg-active); color: var(--text-primary); }
+.dy-view[aria-pressed="true"] { background: var(--bg-active); color: var(--text-primary); }
+
+/* 文字按钮（重试 / 归纳 / 收起 / 删除确认里的两个） */
+.dy-link {
+  appearance: none;
+  flex: none;
+  font: inherit;
+  cursor: pointer;
+  border: 0;
+  background: none;
+  margin: 0;
+  padding: 0 4px;
+  height: 24px;
+  border-radius: var(--r-2);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.dy-link:hover { background: var(--accent-soft); }
+.dy-link.quiet { color: var(--text-secondary); }
+.dy-link.quiet:hover { background: var(--bg-active); }
+.dy-link.danger { color: var(--danger); }
+.dy-link.danger:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+
+/* 报错横幅：在工具栏下面，不吸顶 */
+.dy-mcol > .dy-banner { margin: 4px 0 8px; }
+
+/* ---------------- 小时分组 ---------------- */
+.dy-hour { margin-top: 8px; }
+/* 封口同工具栏：2px 画布色上边框（不是阴影），吸顶时边框藏在工具栏下面 */
+.dy-hh {
+  position: sticky;
+  top: calc(var(--bar-h) - var(--canvas-pad-top, 0px) - 4px);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  margin-top: -2px;
+  padding: 0 4px;
+  border-top: 2px solid var(--bg-canvas);
+  background: var(--bg-canvas);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  user-select: none;
+  min-width: 0;
+}
+.dy-hr { flex: none; font-size: 15px; font-weight: var(--fw-semibold); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.dy-hr .to { font-weight: var(--fw-regular); color: var(--text-muted); }
+.dy-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-1);
+  background: var(--bg-accent);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dy-hmeta { flex: none; font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dy-stack { flex: none; display: inline-flex; align-items: center; }
+.dy-stack > .tw-icon { border-radius: 4px; box-shadow: 0 0 0 1.5px var(--bg-canvas); background: var(--bg-canvas); }
+/* 没有图标的应用（不少游戏、UWP 应用）是字母块：保留它自己的底和描边，否则看起来像一串散落的字母 */
+.dy-stack > .tw-icon-letter { background: var(--bg-raised); box-shadow: 0 0 0 1.5px var(--bg-canvas), inset 0 0 0 1px var(--border); }
+.dy-stack > .tw-icon + .tw-icon { margin-left: -4px; }
+.dy-hh .dy-more { flex: none; }
+.dy-hstat { flex: none; display: inline-flex; align-items: center; gap: 12px; margin-left: auto; font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dy-hstat > span { display: inline-flex; align-items: center; gap: 5px; }
+
+.dy-ib:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.dy-ib:disabled { opacity: 0.35; cursor: default; background: none; }
+
+
+/* ---------------- 左栏（工具栏 + 列表）+ 详情抽屉 ----------------
+   一个格子行：左栏在第 1 列，抽屉在第 2 列，行高 = 左栏整个列表的高，抽屉在里面吸顶 */
+.dy-cols {
+  --dy-dw: 520px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+.dy-page.has-drawer .dy-cols { grid-template-columns: minmax(0, 1fr) var(--dy-dw); }
+@container dy (min-width: 1500px) { .dy-cols { --dy-dw: 580px; } }
+@container dy (max-width: 1149px) { .dy-cols { --dy-dw: 440px; } }
+/* 左栏：工具栏的让位按它的宽度（容器 dym），详情打开时它变窄，工具栏跟着收 / 折行 */
+.dy-mcol { container: dym / inline-size; grid-area: 1 / 1; min-width: 0; }
+.dy-page.has-drawer .dy-mcol { padding-right: var(--dy-gutter); }
+/* 列表列：卡片的分档按它的宽度（容器查询），详情打开时它变窄，卡片跟着换档 */
+.dy-lcol { container: dyl / inline-size; position: relative; min-width: 0; }
+.dy-page.has-drawer .dy-lcol { padding-bottom: calc(var(--sp-12) + 24px); }
+/* 窄：抽屉盖在右侧（和左栏同一个格子，吸顶），左栏宽度不变 */
+.dy-page.overlay .dy-cols { grid-template-columns: minmax(0, 1fr); }
+.dy-page.overlay .dy-mcol { padding-right: 0; }
+
+/* 抽屉：一整条侧栏。上边抵掉画布的上内边距、吸在滚动区最顶上，高 = 滚动区可见高度（--dy-vh 由页面量出来），
+   右边贴到窗口边（抵掉画布的右内边距）。左边一条普通的 1px 分隔线 */
+.dy-drawer {
+  position: sticky;
+  top: calc(-1 * var(--canvas-pad-top, 0px));
+  z-index: 3;
+  grid-area: 1 / 2;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: var(--dy-vh, 100vh);
+  margin-top: calc(-1 * var(--canvas-pad-top, 0px));
+  margin-right: calc(-1 * var(--sp-6));
+  overflow: hidden;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border);
+  outline: none;
+  cursor: auto;
+}
+.dy-page.overlay .dy-drawer {
+  grid-area: 1 / 1;
+  justify-self: end;
+  /* 盖在工具栏（5）和定位胶囊（6）上面 */
+  z-index: 7;
+  width: min(480px, calc(100% - 64px));
+  /* 盖在左栏上时才要浮起来的阴影；并排时抽屉和列表是同一个平面，一条分隔线就够 */
+  box-shadow: var(--shadow-pop);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .dy-drawer { animation: dy-drawer-in 160ms var(--ease); }
+}
+@keyframes dy-drawer-in {
+  from { transform: translateX(16px); opacity: 0; }
+}
+.dy-dr-hd {
+  flex: none;
+  padding: 12px 18px 14px 22px;
+  border-bottom: 1px solid var(--border);
+}
+.dy-dr-top { display: flex; align-items: center; gap: 4px; height: 28px; min-width: 0; }
+.dy-dr-time {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  margin: 0 4px 0 -7px;
+  padding: 0 8px 0 7px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  font: inherit;
+  font-size: 14px;
+  font-weight: var(--fw-semibold);
+  color: var(--accent);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.dy-dr-time:hover { background: var(--accent-soft); }
+.dy-dr-time:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.dy-dr-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.dy-dr-top .sp { flex: 1 1 0; min-width: 4px; }
+.dy-dr-pos { flex: none; margin-right: 4px; font-size: var(--text-xs); color: var(--text-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dy-dr-top .dy-ib { width: 26px; height: 26px; color: var(--text-secondary); }
+.dy-dr-title {
+  margin: 6px 0 0;
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: var(--fw-semibold);
+  color: var(--text-primary);
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.dy-dr-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; min-width: 0; }
+.dy-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  max-width: 100%;
+  padding: 0 7px;
+  border-radius: var(--r-1);
+  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  color: var(--text-muted-raised);
+  font-size: var(--text-xs);
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 浅色下 --warn 字压在 9% 的底上仍 ≥4.5:1 */
+.dy-tag.warn { background: color-mix(in srgb, var(--warn) 9%, transparent); color: var(--warn); }
+.dy-tag.legacy { background: none; box-shadow: inset 0 0 0 1px var(--border-strong); }
+.dy-tag.st.bad { background: color-mix(in srgb, var(--danger) 9%, transparent); color: var(--danger); }
+.dy-dr-tags .dy-icons { margin-left: 2px; }
+
+.dy-dr-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 22px 28px 22px;
+}
+.dy-sec { padding-top: 18px; }
+.dy-sec > h3,
+.dy-raw > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 18px;
+  font-weight: var(--fw-semibold);
+  color: var(--text-secondary);
+}
+.dy-sec > h3 .c,
+.dy-raw > summary .c { font-weight: var(--fw-regular); color: var(--text-faint); }
+/* 长抽屉里一节一节分得开：正文之后的每一节上面一条分隔线 */
+.dy-sec + .dy-sec { margin-top: 8px; padding-top: 18px; border-top: 1px solid var(--separator); }
+.dy-sec.dy-nar-full + .dy-sec { margin-top: 4px; }
+.dy-sec > h3 .sp,
+.dy-raw > summary .sp { flex: 1 1 0; }
+.dy-nar-full p { margin: 0; font-size: 14px; line-height: 1.8; color: var(--text-primary); text-wrap: pretty; overflow-wrap: anywhere; }
+.dy-nar-full p + p { margin-top: 8px; }
+.dy-nar-full .dy-lang { font-size: var(--text-xs); line-height: 18px; color: var(--text-muted); }
+.dy-nar-full.is-stream p { color: var(--text-secondary); }
+
+/* 经过：左边时间列，中间一条竖线和节点（标了关键的节点实心强调色 = 卡片上的时间节点），右边要点 / 补充 / 这一步的截图 */
+/* 竖线和节点列共用这几个量：节点列 17px（奇数）、节点 9px → 节点左边离列边整 4px，1px 竖线正好压在节点正中，不落在半像素上 */
+.dy-steps {
+  --st-t: 58px;
+  --st-gap: 6px;
+  --st-d: 17px;
+  --st-dot: 9px;
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.dy-steps::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--st-t) + var(--st-gap) + (var(--st-d) - var(--st-dot)) / 2 + (var(--st-dot) - 1px) / 2);
+  top: 10px;
+  bottom: 14px;
+  width: 1px;
+  background: var(--separator);
+}
+.dy-st {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--st-t) var(--st-d) minmax(0, 1fr);
+  column-gap: var(--st-gap);
+  padding: 4px 0 10px;
+  border-radius: var(--r-2);
+  transition: background-color var(--dur-3, 240ms) var(--ease);
+  scroll-margin-top: 12px;
+}
+.dy-st.focus { background: color-mix(in srgb, var(--accent-fill) 9%, transparent); }
+.dy-st-t { padding-top: 1px; text-align: right; line-height: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dy-st-t time { display: block; font-size: 12.5px; color: var(--text-secondary); }
+.dy-st-t span { display: block; font-size: 11.5px; color: var(--text-faint); }
+.dy-st-t em { display: block; font-size: 11.5px; font-style: normal; color: var(--text-muted); }
+.dy-st-d {
+  position: relative;
+  z-index: 1;
+  width: var(--st-dot);
+  height: var(--st-dot);
+  margin: 5px auto 0;
+  border-radius: 50%;
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 1.5px var(--text-muted);
+}
+.dy-st.hl .dy-st-d { background: var(--accent-fill); box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 3px var(--accent-fill); }
+.dy-st-b { min-width: 0; }
+.dy-st-b .lb { font-size: 13.5px; line-height: 19px; font-weight: var(--fw-medium); color: var(--text-primary); overflow-wrap: anywhere; }
+.dy-st-b .fl { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; font-size: 11.5px; font-weight: var(--fw-regular); color: var(--text-muted); vertical-align: 1px; white-space: nowrap; }
+/* 警示色只给真正有风险的操作（付款 / 删除 / 授权 / 改账户 / 安装）；下载、上传、分享、登录是日常操作 */
+.dy-st-b .fl.risky { color: var(--warn); }
+.dy-st-b p { margin: 2px 0 0; font-size: 13px; line-height: 19px; color: var(--text-secondary); overflow-wrap: anywhere; }
+/* 四格 + 「+k」：抽屉窄时格子跟着缩（不横向溢出） */
+.dy-st-shots { display: grid; grid-template-columns: repeat(3, minmax(0, 76px)) min-content; align-items: center; gap: 5px; margin-top: 7px; }
+.dy-st-shots.n5 { grid-template-columns: repeat(5, minmax(0, 76px)) min-content; }
+.dy-st-shots .dy-ph { width: auto; height: auto; aspect-ratio: 76 / 47; border-radius: 4px; }
+.dy-st-shots .more { margin-left: 2px; font-size: var(--text-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+/* 涉及 / 窗口：一个个小块（类型图标 + 名字 + 浅色备注） */
+.dy-ents { display: flex; flex-direction: column; list-style: none; margin: 0; padding: 0; }
+.dy-ent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-primary);
+}
+.dy-ent + .dy-ent { border-top: 1px solid var(--separator); }
+.dy-ent > svg { flex: none; color: var(--text-muted); }
+.dy-ent > .tw-icon { flex: none; border-radius: 3px; }
+.dy-ent .nm { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dy-ent .nt { flex: 0 1 auto; max-width: 45%; margin-left: auto; padding-left: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--text-muted); text-align: right; }
+
+.dy-notes { list-style: none; margin: 0; padding: 0; }
+.dy-notes li { position: relative; padding-left: 14px; font-size: 13.5px; line-height: 1.7; color: var(--text-primary); overflow-wrap: anywhere; }
+.dy-notes li::before { content: ""; position: absolute; left: 2px; top: 0.72em; width: 5px; height: 5px; border-radius: 50%; background: var(--accent-fill); }
+.dy-notes li + li { margin-top: 4px; }
+
+.dy-keys { list-style: none; margin: 0; padding: 0; }
+.dy-keys li { display: grid; grid-template-columns: 44px auto minmax(0, 1fr) auto; column-gap: 10px; align-items: baseline; padding: 2px 0; font-size: 13px; line-height: 20px; }
+.dy-keys time { font-size: 12.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.dy-keys .ty { font-size: var(--text-xs); color: var(--text-secondary); white-space: nowrap; }
+.dy-keys .ty.risky { color: var(--warn); }
+.dy-keys .dt { min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.dy-keys .ap { max-width: 10em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--text-muted); }
+
+.dy-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.dy-grid .dy-ph { width: auto; height: auto; aspect-ratio: 16 / 10; border-radius: 4px; }
+.dy-sec.dim .dy-grid { opacity: 0.55; }
+.dy-grid-more { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; }
+.dy-grid-more .note { font-size: var(--text-xs); color: var(--text-muted); }
+
+/* 由 N 段合并：原始事件的开始时间一排（←→ 切换），下面是选中那段的时间、标题、正文；再下面是合并原因 */
+.dy-origs { display: flex; flex-wrap: wrap; gap: 4px; }
+.dy-og {
+  appearance: none;
+  height: 24px;
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: var(--bg-field);
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.dy-og:hover { color: var(--text-primary); }
+.dy-og[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-on-soft); font-weight: var(--fw-medium); }
+.dy-og:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.dy-og-p { margin-top: 10px; padding: 10px 12px; border-radius: var(--r-3); background: var(--bg-inset); }
+.dy-og-p > b { display: block; font-size: 13px; line-height: 20px; font-weight: var(--fw-semibold); color: var(--text-primary); overflow-wrap: anywhere; }
+.dy-og-p > b span { margin-right: 8px; font-weight: var(--fw-regular); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.dy-og-p > p { margin: 3px 0 0; font-size: 13px; line-height: 1.7; color: var(--text-secondary); overflow-wrap: anywhere; }
+.dy-og-p .dy-md { margin-top: 6px; }
+.dy-why { margin: 10px 0 0; font-size: 12.5px; line-height: 1.7; color: var(--text-muted); overflow-wrap: anywhere; }
+.dy-why > b { display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; font-weight: var(--fw-medium); color: var(--text-secondary); }
+.dy-sec .dy-why + .dy-btn { margin-top: 10px; }
+
+/* 原始归纳（老格式）：默认折叠 */
+.dy-raw > summary { margin: 0; list-style: none; cursor: pointer; }
+.dy-raw > summary::-webkit-details-marker { display: none; }
+.dy-raw > summary .dy-link { height: 20px; }
+.dy-raw > summary .op { display: none; }
+.dy-raw[open] > summary .cl { display: none; }
+.dy-raw[open] > summary .op { display: inline; }
+.dy-raw > summary:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 2px; border-radius: var(--r-1); }
+.dy-md { font-size: var(--text-sm); }
+.dy-md > :first-child { margin-top: 0; }
+.dy-raw .dy-md { margin-top: 10px; }
+.dy-dec > .dy-why { margin-top: 10px; }
+.dy-dec > .dy-btn { margin-top: 10px; }
+
+/* 没有正文时的说明（失败 / 空摘要 / 待归纳） */
+.dy-sec.dy-callout {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 10px 10px 10px 12px;
+  border-radius: var(--r-3);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+.dy-callout > p { flex: 1 1 auto; min-width: 0; margin: 0; font-size: var(--text-sm); line-height: 1.6; color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dy-callout > p > b { display: block; font-weight: var(--fw-semibold); color: var(--text-primary); }
+.dy-callout.bad > p > b { color: var(--danger); }
+
+/* 页脚：应用占比条 + 图例 · 时间 · 模型与用量（存着的字符串）· 操作 */
+.dy-dr-ft { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border); }
+.dy-sharebar { display: flex; gap: 2px; height: 6px; border-radius: 3px; overflow: hidden; }
+.dy-sharebar > i { display: block; flex-basis: 0; min-width: 2px; height: 100%; }
+.dy-sharelg { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; font-size: var(--text-xs); line-height: 18px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.dy-sharelg > span { display: inline-flex; align-items: center; min-width: 0; white-space: nowrap; }
+.dy-sharelg i { flex: none; width: 7px; height: 7px; margin-right: 5px; border-radius: 2px; }
+.dy-sharelg .nm { max-width: 12em; margin-right: 4px; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); }
+.dy-usage { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: var(--text-xs); line-height: 18px; color: var(--text-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.dy-usage > svg, .dy-usage > img { flex: none; }
+.dy-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+
+/* 小按钮（立即归纳 / 重试 / 显示全部 / 复制 / 删除 …） */
+.dy-btn {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  margin: 0;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dy-btn > svg { flex: none; color: var(--text-secondary); }
+.dy-btn:hover:not(:disabled) { background: var(--bg-active); }
+.dy-btn:disabled { opacity: 0.45; cursor: default; }
+.dy-btn.primary { border-color: transparent; background: var(--accent-solid); color: var(--on-accent); box-shadow: var(--hilite-top); }
+.dy-btn.primary:hover:not(:disabled) { background: var(--accent-solid-hover); }
+.dy-btn.danger { color: var(--danger); }
+.dy-btn.danger > svg { color: currentColor; }
+.dy-btn:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+
+/* 删除确认：浮在卡片右上（不改布局）；页脚里跟着按钮排 */
+.dy-confirm {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  padding: 0 4px 0 12px;
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-3);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: default;
+}
+.dy-confirm.inline { position: static; box-shadow: none; }
+.dy-confirm .q { margin-right: 6px; color: var(--text-primary); }
+.dy-confirm .q .k { margin-left: 6px; color: var(--text-muted); }
+.dy-link:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+
+/* 选中的卡片滚出视野：顶上 / 底下浮一个「定位」胶囊（吸在列表列里，点它滚回去） */
+.dy-locate-wrap { position: sticky; z-index: 6; height: 0; pointer-events: none; }
+.dy-locate-wrap.up { top: calc(var(--bar-h) - var(--canvas-pad-top, 0px) + 40px); }
+.dy-locate-wrap.down { bottom: 16px; }
+.dy-locate {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(520px, calc(100% - 32px));
+  height: 28px;
+  padding: 0 12px 0 10px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 1.5px var(--accent), var(--shadow-pop);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: var(--fw-medium);
+  color: var(--accent);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dy-locate-wrap.down .dy-locate { top: auto; bottom: 0; }
+.dy-locate > svg, .dy-locate > time { flex: none; font-variant-numeric: tabular-nums; }
+.dy-locate > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary); }
+.dy-locate:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 2px; }
+
+/* ---------------- 小时分组 ---------------- */
+.dy-hcard { list-style: none; margin: 0; padding: 0; }
+.dy-li { list-style: none; margin: 0; padding: 0; }
+/* 一段一个独立的块，块与块之间露出画布 12px */
+.dy-list.journal .dy-li + .dy-li { margin-top: 12px; }
+.dy-hour + .dy-hour { margin-top: calc(var(--sp-5, 20px) + 2px); }
+.dy-hh { margin-bottom: 4px; }
+
+/* ---------------- 日记卡片 ---------------- */
+.dy-card {
+  --g-w: 108px;
+  --s-w: 372px;
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--g-w) minmax(0, 1fr) var(--s-w) 44px;
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-2);
+  line-height: var(--lh-ui);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  scroll-margin-top: calc(var(--bar-h) + 40px);
+  scroll-margin-bottom: 12px;
+  transition: border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+}
+.dy-card:hover { border-color: var(--border-strong); }
+/* 点卡片会打开右侧详情：悬停时整张卡片浅浅地染一点强调色，告诉人「整张都能点」 */
+.dy-card:hover:not(.is-selected, .is-pending, .is-queued, .is-fold, .sk) { background: color-mix(in srgb, var(--accent-fill) 3%, var(--bg-surface)); }
+.dy-card.is-open { padding: 18px 0; }
+/* 离屏的卡片不排版、不绘制（排过一次浏览器记住实际高度）。选中的那张一直排着：它伸到抽屉边上、带阴影 */
+.dy-card.is-open:not(.is-selected) { content-visibility: auto; contain-intrinsic-size: auto 220px; }
+/* 按钮默认按内容收缩（display: block 也一样）：显式占满所在的列，正文才在列里折行 */
+.dy-card .dy-main {
+  appearance: none;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+/* 焦点环画在整张卡片 / 整行上（下面），按钮自己不画（压过 theme.css 的全局按钮焦点环） */
+.dy-card .dy-main:focus-visible { outline: none; }
+/* 键盘焦点在这一段上：卡片外面隔 3px 一圈焦点环。和「选中」（浅强调色底 + 强调色描边 + 接到抽屉上）是两种样子，
+   详情开着时 Tab 到别的卡片上，也不会有两张都像是被选中 */
+.dy-card:has(> .dy-body > .dy-main:focus-visible, > .dy-main:focus-visible) { outline: 2px solid var(--ring); outline-offset: 3px; }
+
+/* 时间槽：开始（大）/ 结束 / 时长 / 应用 / 合并 N 段 */
+.dy-gut { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; padding: 0 12px 0 20px; white-space: nowrap; }
+.dy-t0 { font-size: 17px; line-height: 24px; font-weight: var(--fw-semibold); color: var(--text-primary); }
+.dy-t1 { margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--text-muted); }
+.dy-dur { margin-top: 2px; font-size: var(--text-xs); line-height: 18px; color: var(--text-muted); }
+.dy-gut > .dy-icons { margin-top: 12px; }
+.dy-icons { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.dy-icons > .tw-icon { flex: none; border-radius: 4px; }
+.dy-more { flex: none; margin-left: 2px; font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dy-mg {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin: 10px 0 0 -4px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--r-1);
+  background: none;
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.dy-mg > svg { flex: none; color: var(--text-muted); }
+.dy-mg > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 窄时间槽（详情开着的 1536 等）：图标和字挨紧一点，英文「9 merged」也放得下 */
+@container dyl (max-width: 819px) { .dy-mg { gap: 3px; padding: 2px 3px; } }
+.dy-mg:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+/* 正文列：标题（一行，标签先让位）· 正文最多 4 行 · 时间节点最多两排 · 敏感操作一行 */
+.dy-body { min-width: 0; padding: 0 24px; border-left: 1px solid var(--border); }
+/* 标题优先：标题按自己的宽度排（太长才省略），标签只吃剩下的地方（放不下先省略、再整个让掉） */
+/* 放不下的标签整个换到看不见的第二行（不会被截成半个字母）；标签在详情头部都还在 */
+.dy-hd { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 12px; row-gap: 0; min-width: 0; height: 24px; overflow: hidden; }
+.dy-ttl { flex: 0 0 auto; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; line-height: 24px; font-weight: var(--fw-semibold); color: var(--text-primary); }
+.dy-tags { flex: none; white-space: nowrap; font-size: var(--text-xs); color: var(--text-muted); }
+.dy-nar {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+  max-width: 46em;
+  margin-top: 6px;
+  font-size: 14px;
+  line-height: 1.75;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.dy-nar.is-stream { color: var(--text-muted); }
+.dy-chips { position: relative; display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; margin-top: 12px; }
+.dy-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  height: 24px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: var(--bg-field);
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dy-chip > time { flex: none; font-size: var(--text-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.dy-chip > .x { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dy-chip:hover { background: var(--bg-active); color: var(--text-primary); }
+.dy-chip.more { padding: 0 4px; background: none; color: var(--text-muted); }
+.dy-chip.more:hover { color: var(--text-primary); background: var(--bg-hover); }
+.dy-flags {
+  position: relative;
+  display: flex;
+  align-items: center;
+  column-gap: 6px;
+  min-width: 0;
+  margin-top: 10px;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  line-height: 18px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.dy-flags > * { flex: none; }
+/* 第一条放不下时自己省略（它总在）；其余放不下就折成「· +N」 */
+.dy-flags > .lb + .fi { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dy-flags[data-measuring] > *,
+.dy-flags[data-measuring] > .lb + .fi { flex-shrink: 0; }
+.dy-flags .lb { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); }
+.dy-flags.risky .lb { color: var(--warn); }
+.dy-flags .lb b { font-weight: var(--fw-medium); }
+.dy-flags time { margin-right: 4px; color: var(--text-secondary); }
+.dy-flags .sep, .dy-flags .more { color: var(--text-faint); }
+.dy-chips > [hidden], .dy-flags > [hidden] { display: none !important; }
+.dy-mini { display: none; gap: 4px; margin-top: 12px; }
+.dy-mini .dy-ph { width: 64px; height: 40px; border-radius: 4px; }
+
+/* 代表截图：封面 + 两张小的（「+N」= 还有多少张） */
+.dy-shots { display: flex; align-items: flex-start; justify-content: flex-end; gap: 6px; min-width: 0; }
+.dy-ph {
+  position: relative;
+  display: block;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-raised);
+  box-shadow: 0 0 0 1px var(--border);
+  cursor: zoom-in;
+}
+.dy-ph img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top left; }
+.dy-ph:hover { box-shadow: 0 0 0 1px var(--accent-fill); }
+.dy-ph:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 2px; }
+.dy-shots .cover { width: 244px; height: 152px; }
+.dy-side { display: flex; flex-direction: column; gap: 6px; }
+.dy-side .dy-ph { width: 122px; height: 73px; }
+.dy-ph .plus {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  display: grid;
+  place-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 9px;
+  /* 压在截图上的小胶囊：三层遮罩（--scrim）叠出足够的深度。截图本身不随主题变，所以字两种主题都是白的 */
+  background: linear-gradient(var(--scrim), var(--scrim)), linear-gradient(var(--scrim), var(--scrim)), var(--scrim);
+  color: white;
+  font-size: 11px;
+  font-weight: var(--fw-medium);
+  font-variant-numeric: tabular-nums;
+}
+.dy-ph .plus.c { display: none; }
+
+/* 收起 / 展开 · 删除（悬停或键盘聚焦在这一段里才出，位置常驻） */
+.dy-ctl { display: flex; flex-direction: column; align-items: center; gap: 4px; padding-right: 8px; }
+.dy-chev { color: var(--text-muted); }
+.dy-chev svg { transition: transform var(--dur-2) var(--ease); }
+.dy-card.is-open .dy-chev svg { transform: rotate(180deg); }
+.dy-del,
+.dy-open { opacity: 0; }
+.dy-card:is(:hover, :has(:focus-visible)) :is(.dy-del, .dy-open),
+.dy-del.on,
+.dy-open.on { opacity: 1; }
+.dy-open.on { color: var(--accent); }
+.dy-del:hover, .dy-del.on { color: var(--danger); }
+.dy-spin { display: inline-flex; flex: none; color: var(--info); }
+
+/* 一行（收起的已归纳段 / 待归纳 / 排队中 / 失败 / 空摘要 / 连续待归纳的折叠） */
+.dy-card.is-row { grid-template-columns: var(--g-w) minmax(0, 1fr) auto auto; align-items: center; min-height: 62px; padding: 10px 0; }
+.dy-card.is-row .dy-t0 { font-size: 14px; line-height: 20px; }
+.dy-card.is-row .dy-t1 { margin: 0; font-size: var(--text-xs); line-height: 17px; }
+.dy-card.is-row > .dy-main { display: flex; flex-direction: column; justify-content: center; gap: 2px; align-self: stretch; padding: 0 16px 0 24px; border-left: 1px solid var(--border); }
+.dy-cl1 { display: flex; align-items: baseline; gap: 10px; min-width: 0; white-space: nowrap; font-size: 14px; line-height: 20px; }
+.dy-cl1 .dy-ttl { flex: 0 1 auto; max-width: 60%; font-size: 14px; line-height: 20px; }
+.dy-cl1 .s { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 13px; color: var(--text-muted); }
+.dy-cl1 .s.err { color: var(--text-secondary); }
+.dy-cl1 .m { flex: none; font-size: var(--text-xs); color: var(--text-muted); }
+.dy-cl2 { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); line-height: 17px; color: var(--text-muted); }
+.dy-cl2 .warn { color: var(--warn); }
+/* 离开电脑（锁屏 / 屏保）：默认一行、字色淡一档、不放截图——和真正的活动分开，不抢位置 */
+.dy-card.is-idle .dy-ttl { color: var(--text-secondary); font-weight: var(--fw-medium); }
+.dy-card.is-idle.is-row .dy-minis { display: none; }
+.dy-shares .p { color: var(--text-faint); }
+.dy-minis { display: flex; align-items: center; justify-content: flex-end; gap: 4px; padding-right: 8px; }
+.dy-minis .dy-ph { width: 64px; height: 40px; border-radius: 4px; }
+.dy-card.is-row .dy-ctl { flex-direction: row; gap: 4px; padding-right: 12px; }
+.dy-stl { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: var(--fw-semibold); color: var(--text-secondary); }
+.dy-stl > i { flex: none; width: 8px; height: 8px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+.dy-stl.fail { color: var(--danger); }
+.dy-stl.fail > i { box-shadow: inset 0 0 0 1.5px var(--danger); }
+.dy-stl.pend.q > i { box-shadow: inset 0 0 0 1.5px var(--dy-c-run); }
+/* 待归纳 / 排队中 / 折叠：凹一档的虚线卡片（还没有内容） */
+.dy-card:is(.is-pending, .is-queued, .is-fold) { background: var(--dy-recess); border-style: dashed; border-color: var(--border-strong); box-shadow: none; }
+/* 失败 / 归纳中不在卡片左边加竖条：状态由卡片里的文字（红色「归纳失败」/ 转圈的「归纳中」）说明 */
+.dy-caret { display: inline-block; width: 2px; height: 12px; margin-left: 3px; vertical-align: -1px; background: var(--dy-c-run); animation: dy-caret 1s steps(2, start) infinite; }
+@keyframes dy-caret { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .dy-caret { animation: none; } }
+.dy-card.flash { animation: dy-flash 1.2s var(--ease); }
+@keyframes dy-flash {
+  0%, 35% { background-color: var(--bg-active); }
+}
+
+/* 连续待归纳展开后的小标题 */
+.dy-foldbar { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px 0 20px; font-size: var(--text-xs); color: var(--text-muted); }
+.dy-foldbar .dy-stl { font-size: var(--text-xs); margin-right: 4px; }
+
+/* ---------------- 选中的卡片 ----------------
+   1px 强调色描边 + 开始时间变强调色，底色不变。抽屉是独立的整条侧栏，卡片不伸过去接它（并排 / 盖住都一样） */
+.dy-card.is-selected {
+  z-index: 2;
+  border-color: var(--accent);
+  box-shadow: var(--shadow-3);
+}
+.dy-card.is-selected .dy-t0 { color: var(--accent); }
+/* 详情开着：选中的卡片只留 2 行正文（全文就在旁边），按住 ↓ 一条条翻时一屏能看到更多段 */
+.dy-page.has-drawer .dy-nar { -webkit-line-clamp: 2; }
+@container dy (min-width: 1500px) {
+  .dy-page.has-drawer .dy-nar { -webkit-line-clamp: 3; }
+}
+
+/* ---------------- 卡片按列表列宽分档（容器查询：打开详情 / 侧栏开合都对） ----------------
+   T1 ≥1000   封面 244×152 + 两张 122×73
+   T2 820–999 封面 180×112 + 两张 86×53
+   T3 620–819 只放封面 168×105（「+N」在封面上）
+   T4 <620    不放拼贴：节点下面一排三张 64×40 小图 */
+@container dyl (min-width: 1300px) {
+  .dy-card { --s-w: 492px; }
+  .dy-shots .cover { width: 320px; height: 200px; }
+  .dy-side .dy-ph { width: 160px; height: 97px; }
+  .dy-nar { max-width: 52em; }
+}
+@container dyl (max-width: 999px) {
+  .dy-card { --g-w: 100px; --s-w: 272px; }
+  .dy-shots .cover { width: 180px; height: 112px; }
+  .dy-side .dy-ph { width: 86px; height: 53px; }
+}
+@container dyl (max-width: 819px) {
+  .dy-card { --g-w: 100px; --s-w: 168px; }
+  .dy-gut { padding: 0 8px 0 18px; }
+  .dy-body { padding: 0 20px; }
+  .dy-card.is-row > .dy-main { padding-left: 20px; }
+  .dy-shots .cover { width: 168px; height: 105px; }
+  .dy-side { display: none; }
+  .dy-ph .plus.c { display: grid; }
+  .dy-minis .dy-ph:nth-child(n + 3) { display: none; }
+}
+@container dyl (max-width: 619px) {
+  .dy-card { --g-w: 84px; --s-w: 0px; grid-template-columns: var(--g-w) minmax(0, 1fr) 0 36px; }
+  .dy-card.is-row { grid-template-columns: var(--g-w) minmax(0, 1fr) auto auto; }
+  .dy-gut { padding: 0 8px 0 16px; }
+  .dy-body { padding: 0 16px; }
+  .dy-card.is-row > .dy-main { padding: 0 12px 0 16px; }
+  .dy-t0 { font-size: 15px; }
+  .dy-shots { display: none; }
+  .dy-mini { display: flex; }
+  .dy-minis .dy-ph { display: none; }
+}
+
+/* ---------------- 空 / 读取中 / 页尾 ---------------- */
+.dy-page .hm-empty { max-width: 520px; margin: 0 auto; }
+.dy-nomatch { margin: 24px 0; text-align: center; font-size: var(--text-sm); color: var(--text-muted); }
+.dy-nomatch .dy-link { margin-left: 6px; font-size: var(--text-sm); }
+.dy-skb { display: block; height: 12px; border-radius: 4px; background: var(--bg-inset); }
+.dy-card.sk { cursor: default; box-shadow: none; }
+.dy-card.sk:hover { border-color: var(--border); }
+.dy-card.sk .dy-gut,
+.dy-card.sk .dy-main { gap: 6px; }
+@media (prefers-reduced-motion: no-preference) {
+  .dy-hour.sk .dy-skb { animation: dy-sk 1.4s ease-in-out infinite; }
+}
+@keyframes dy-sk { 50% { opacity: 0.5; } }
+.dy-page .dy-load-more { min-height: 48px; font-variant-numeric: tabular-nums; }
+.dy-foot { margin: 14px 2px 0; font-size: var(--text-xs); line-height: var(--lh-ui); color: var(--text-muted); text-align: center; }
+.dy-foot kbd {
+  font: inherit;
+  padding: 0 4px;
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  color: var(--text-muted-raised);
+}
+.dy-foot > span + span::before { content: " · "; }
+
+/* ---------------- 工具栏按内容宽度让位（容器查询 dym = 左栏：侧栏开合、详情开合都对） ----------------
+   先按一行排：tabs / 状态 · 全部收起 ⟷ 概况 · 设置 · 补全 / 重建（跑着时：tabs · 全部收起 · 流水条 · 进度 · 停止）。
+   放不下时先收掉 tabs 的圆点和模型名（.dy-bar[data-tight]），还不够就自然折成两行（.dy-bar[data-wrap]，Dynamics.tsx 量出来写上）。 */
+@container dym (max-width: 1239px) {
+  .dy-bar .dy-settings-model { display: none; }
+  .dy-bar .dy-settings-meta { border-left: 0; padding-left: 0; }
+  .dy-tabs .dy-dot { display: none; }
+}
+.dy-bar[data-tight] .dy-settings-model,
+.dy-bar[data-tight] .dy-tabs .dy-dot { display: none; }
+.dy-bar[data-wrap] { flex-wrap: wrap; height: auto; row-gap: 6px; padding-block: 8px; align-content: center; }
+.dy-bar[data-wrap] .dy-note { flex: 0 1 auto; }
+.dy-bar[data-wrap] .dy-ticker { flex: 1 1 160px; padding: 0 0 0 4px; }
+.dy-bar[data-wrap] .dy-run { margin-left: auto; }
+.dy-bar[data-wrap] .dy-progress-wrap .dy-progress { width: 72px; }
+.dy-bar[data-wrap] .dy-set { margin-left: auto; }
+@container dym (max-width: 1049px) {
+  .dy-hh { height: 36px; }
+  .dy-hour { margin-top: 6px; }
+}
+@container dym (max-width: 760px) {
+  .dy-hh .dy-stack > .tw-icon:nth-child(n + 4), .dy-hh .dy-more { display: none; }
+  /* 小时标题只留例外状态（失败 / 归纳中）：已归纳 / 待归纳的计数顶栏 tabs 里已经有了 */
+  .dy-hstat > .hs-done, .dy-hstat > .hs-pending { display: none; }
+  .dy-bar .dy-settings-meta { display: none; }
+  .dy-bar .dy-settings-trigger { gap: 4px; padding-left: 8px; }
+}

@@ -1,0 +1,937 @@
+/* =====================================================================
+   外壳（E · 融合版）：左侧栏 | 主列（48px 标题栏 + 页面）
+   参照 docs/redesign/e-hybrid.html 的 .app / .sidebar / .titlebar / .pop。
+   只用 theme.css 的 token（--bg-* / --text-* / --border* / --accent* / --sidebar-*），
+   新 token 带兜底值，theme.css 未就位时也不至于塌。
+   配色是改版前的暖色：标题栏 / 侧栏 = 奶油 --bg-window，侧栏选中项 = --accent-solid 珊瑚实心胶囊。
+   类名统一 sh- 前缀，避免和 ui.css 的旧类、时间线页的 tp-/vw- 类撞名。
+   ===================================================================== */
+
+/* macOS 没有右上角原生按钮（红绿灯在左上），标题栏右侧不用留位 */
+:root[data-platform="macos"] { --caption-w: 0px; }
+
+/* 按钮基线：零优先级（:where），后面每个类自己的样式一定压得住 */
+:where(.sh-team, .sh-item, .sh-btn, .sh-btn-icon, .sh-btn-group > button, .sh-cmd-item,
+  .sh-preset, .sh-cal-day, .sh-switch, .sh-rec-mini) {
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+:where(.sh-sidebar, .sh-titlebar) button:disabled { cursor: default; }
+
+/* ---------- 外框 ---------- */
+.sh-app {
+  display: grid;
+  grid-template-columns: var(--sidebar-w, 240px) minmax(0, 1fr);
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg-window);
+}
+/* 首帧后才开过渡：启动时按窗口宽度把侧栏收成图标栏不会看到滑动 */
+.sh-app.ready { transition: grid-template-columns .2s ease; }
+.sh-app.sb-collapsed { grid-template-columns: var(--sidebar-w-icon, 56px) minmax(0, 1fr); }
+
+.sh-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-window);
+}
+/* 标题栏以下的页面体（.hm-canvas / .page-canvas / 时间线页）吃满剩余高度，自己滚动 */
+.sh-main > :not(.sh-titlebar) { flex: 1 1 0%; min-height: 0; min-width: 0; }
+
+/* ---------- 左侧栏 ---------- */
+/* 不设 z-index：不要建层叠上下文，设备弹层（z = popover）才能盖过标题栏 */
+.sh-sidebar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  color: var(--sidebar-fg, var(--text-secondary));
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sh-sb-header {
+  position: relative;
+  flex: none;
+  height: var(--titlebar-h, 48px);
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+.sh-team-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.sh-team {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 40px;
+  padding: 0 8px 0 4px;
+  border-radius: var(--r-2);
+  text-align: left;
+  transition: background-color .12s;
+}
+.sh-team:hover, .sh-team.open { background: var(--sidebar-accent, var(--bg-hover)); }
+.sh-team:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.sh-logo {
+  display: block;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  box-shadow: 0 0 0 1px rgb(var(--ink) / .06);
+}
+:root[data-theme="dark"] .sh-logo { box-shadow: none; }
+.sh-team-text { display: grid; flex: 1; min-width: 0; line-height: 1.25; }
+.sh-team-name {
+  font-size: var(--text-base, 14px);
+  font-weight: var(--fw-semibold);
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.sh-team-sub {
+  font-size: var(--text-xs, 12px);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sh-team-chev { flex: none; color: var(--text-muted); }
+
+.sh-sb-content {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 4px 8px 8px;
+  /* 滚动容器铺不透明底：透明的合成滚动层里，Chromium 会把 ClearType 降成灰度抗锯齿（字发虚） */
+  background: var(--bg-sidebar);
+}
+.sh-sb-group + .sh-sb-group { margin-top: 16px; }
+.sh-sb-label {
+  height: 32px;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-medium);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.sh-sb-menu {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+.sh-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-2);
+  font-size: var(--text-sm, 13px);
+  line-height: 1.2;
+  color: var(--sidebar-fg, var(--text-secondary));
+  white-space: nowrap;
+  text-align: left;
+  transition: background-color .12s, color .12s;
+}
+.sh-item svg { flex: none; color: var(--text-secondary); }
+.sh-item:hover { background: var(--sidebar-accent, var(--bg-hover)); color: var(--text-primary); }
+.sh-item:hover svg { color: var(--text-primary); }
+.sh-item:active { background: var(--bg-active); }
+/* 选中项是实心珊瑚胶囊（旧版 .nav-item.on）。必须用 --accent-solid：
+   13px 白字压在 #D97757 上只有 3.12:1，压 #BD5530 才是 4.66:1。图标栏里同样处理。 */
+.sh-item.active {
+  background: var(--accent-solid);
+  color: var(--on-accent);
+  font-weight: var(--fw-medium);
+  box-shadow: var(--hilite-top);
+  transition-duration: var(--dur-0);   /* 高亮进入瞬时，不做淡入 */
+}
+.sh-item.active svg { color: currentColor; }
+/* 胶囊上的计数 / 徽标用不透明的 --on-accent：--accent-solid 本来就是为了让白字到 4.66:1（暗色 6.04:1），
+   再叠 .75 透明度只剩 3.3:1。层级靠字号与描边区分，不靠变淡 */
+.sh-item.active .sh-count { color: var(--on-accent); }
+.sh-item.active .sh-badge-outline {
+  border-color: color-mix(in srgb, var(--on-accent) 45%, transparent);
+  color: var(--on-accent);
+}
+.sh-item:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.sh-item.active:focus-visible { box-shadow: inset 0 0 0 1px var(--accent-solid), inset 0 0 0 2px var(--on-accent); }
+.sh-item.soon:not(.active) { color: var(--text-muted); }
+.sh-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sh-count {
+  flex: none;
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-regular);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sh-badge-outline {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-1);
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-regular);
+  line-height: 1;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.sh-sb-footer { flex: none; display: grid; gap: 4px; padding: 8px; }
+.sh-running { color: var(--text-secondary); }
+.sh-spin {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--text-primary);
+  animation: sh-spin .7s linear infinite;
+}
+@keyframes sh-spin { to { transform: rotate(360deg); } }
+
+/* 录制卡：侧栏底上的一张细线卡，珊瑚脉冲点 = 正在录 */
+.sh-rec {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-window);
+}
+.sh-rec-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sh-rec-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm, 13px);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+}
+.sh-rec-meta {
+  padding-left: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sh-rec-dot {
+  position: relative;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-fill);
+}
+.sh-rec-dot::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: var(--accent-fill);
+  opacity: .22;
+  animation: sh-pulse 2s ease-out infinite;
+}
+@keyframes sh-pulse {
+  0% { transform: scale(.6); opacity: .35; }
+  70% { transform: scale(1.35); opacity: 0; }
+  100% { opacity: 0; }
+}
+.sh-rec:not(.paused) .sh-rec-label { color: var(--accent); }
+.sh-rec.paused .sh-rec-dot { background: var(--text-muted); }
+.sh-rec.paused .sh-rec-dot::after { display: none; }
+/* 图标栏里录制卡缩成一个点，整块可点（切换录制） */
+.sh-rec-mini {
+  place-items: center;
+  width: 100%;
+  padding: 12px 0;
+  transition: border-color .12s;
+}
+.sh-rec-mini:hover { border-color: var(--border-strong); }
+.sh-rec-mini:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sh-rec-mini:disabled { opacity: .6; }
+
+/* shadcn 式开关：32×18，开 = 主实心 --accent-solid（珊瑚，和旧版开关轨一致）；
+   关 = 旧版 / 设置页 beUI 开关的轨道色（bg-muted-foreground/60）：--border-strong 在奶油卡片上只有 1.3:1，几乎看不见 */
+.sh-switch {
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 18px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-muted) 60%, transparent);
+  transition: background-color .15s;
+}
+.sh-switch::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--bg-window);   /* = beUI 开关旋钮的 bg-background */
+  box-shadow: 0 1px 2px rgb(var(--shadow-rgb) / .14);
+  transition: transform .15s, background-color .15s;
+}
+/* 只改「关」的旋钮：带上 :not 才不会压过下面「开」的 --on-accent（否则暗色下白钮落在白轨上看不见） */
+:root[data-theme="dark"] .sh-switch:not([aria-checked="true"])::after { background: var(--text-primary); }
+.sh-switch[aria-checked="true"] { background: var(--accent-solid); }
+.sh-switch[aria-checked="true"]::after { transform: translateX(14px); background: var(--on-accent); }
+.sh-switch:disabled { opacity: .5; }
+.sh-switch:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+.sh-sb-row { display: flex; align-items: center; gap: 4px; }
+.sh-sb-row .sh-item { flex: 1; min-width: 0; }
+
+/* 图标栏（56px）：只留图标，文字 / 计数 / 徽标藏起来，分组标题变成一道细线 */
+.sh-sidebar.collapsed .sh-team-text,
+.sh-sidebar.collapsed .sh-team-chev,
+.sh-sidebar.collapsed .sh-label,
+.sh-sidebar.collapsed .sh-count,
+.sh-sidebar.collapsed .sh-badge-outline,
+.sh-sidebar.collapsed .sh-theme-btn { display: none; }
+.sh-sidebar.collapsed .sh-team { justify-content: center; padding: 0; }
+.sh-sidebar.collapsed .sh-item { justify-content: center; padding: 0; }
+.sh-sidebar.collapsed .sh-sb-label {
+  display: block;
+  height: 1px;
+  margin: 8px;
+  padding: 0;
+  font-size: 0;
+  overflow: hidden;
+  background: var(--border);
+}
+.sh-sidebar.collapsed .sh-sb-group:first-child .sh-sb-label { display: none; }
+
+/* macOS：红绿灯在侧栏顶部左侧，侧栏头部让出 --traffic-inset；
+   图标栏放不下红绿灯 + logo，logo 让位，标题栏左侧补上红绿灯伸出来的那截 */
+:root[data-platform="macos"] .sh-sb-header { padding-left: var(--traffic-inset, 84px); }
+:root[data-platform="macos"] .sh-sidebar.collapsed .sh-sb-header { padding-left: 8px; }
+:root[data-platform="macos"] .sh-sidebar.collapsed .sh-team-wrap { visibility: hidden; }
+:root[data-platform="macos"] .sh-app.sb-collapsed .sh-titlebar {
+  padding-left: max(12px, calc(var(--traffic-inset, 84px) - var(--sidebar-w-icon, 56px) + 8px));
+}
+
+/* ---------- 标题栏 ---------- */
+/* 右侧留出 Windows 原生按钮区：取 --caption-w 与 Window Controls Overlay 实测宽度中较大的那个 */
+.sh-titlebar {
+  container: sh-titlebar / inline-size;
+  position: relative;
+  z-index: var(--z-header, 200);
+  flex: none;
+  height: var(--titlebar-h, 48px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 calc(12px + max(var(--caption-w, 138px), 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw))) 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-window);
+  color: var(--text-primary);
+  font-size: var(--text-sm, 13px);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+/* 控件一律不换行、不被压扁（否则窄窗口会被挤进原生按钮区）；只有搜索框和面包屑允许收窄 */
+.sh-titlebar > * { flex: none; -webkit-app-region: no-drag; app-region: no-drag; }
+.sh-titlebar > .sh-drag,
+.sh-titlebar > .sh-sep-v,
+.sh-titlebar > .sh-breadcrumb { -webkit-app-region: drag; app-region: drag; }
+.sh-titlebar > .sh-drag { flex: 1 1 0; align-self: stretch; min-width: 16px; }
+/* 空间不够时先压搜索框（到 132px 为止），再轮到面包屑（收缩系数极小 = 排在最后） */
+.sh-titlebar > .sh-search { flex: 0 1 auto; min-width: 132px; }
+.sh-titlebar > .sh-breadcrumb { flex: 0 0.01 auto; min-width: 0; }
+
+.sh-sep-v { width: 1px; height: 16px; flex: none; background: var(--border); }
+
+.sh-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: var(--text-sm, 13px);
+}
+.sh-crumb { color: var(--text-muted); }
+.sh-crumb.current {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+  font-weight: var(--fw-medium);
+}
+.sh-crumb-chev { flex: none; color: var(--text-muted); opacity: .7; }
+
+/* 按钮 */
+.sh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  font-size: var(--text-sm, 13px);
+  font-weight: var(--fw-medium);
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--text-primary);
+  transition: background-color .12s, border-color .12s, color .12s;
+}
+.sh-btn svg { flex: none; color: var(--text-muted); }
+.sh-btn-outline { border-color: var(--border); background: var(--bg-window); }
+.sh-btn-outline:hover, .sh-btn-outline.open, .sh-btn-ghost:hover { background: var(--bg-accent); }
+.sh-btn-outline:hover svg, .sh-btn-ghost:hover svg { color: var(--text-primary); }
+
+.sh-btn-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  color: var(--text-muted);
+  transition: background-color .12s, color .12s;
+}
+.sh-btn-icon:hover { background: var(--bg-accent); color: var(--text-primary); }
+.sh-btn-icon.sm { width: 28px; height: 28px; }
+/* 不叫 .outline：那是 Tailwind 的工具类名（outline-style: solid），会给按钮常驻画一圈深色线框 */
+.sh-btn-icon.sh-outline { border-color: var(--border); background: var(--bg-window); }
+.sh-btn-icon:disabled { opacity: .45; pointer-events: none; }
+
+.sh-btn-group {
+  display: inline-flex;
+  align-items: stretch;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-window);
+}
+.sh-btn-group > button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  font-size: var(--text-sm, 13px);
+  font-weight: var(--fw-medium);
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--text-primary);
+  transition: background-color .12s;
+}
+.sh-btn-group > button + button { border-left: 1px solid var(--border); }
+.sh-btn-group > button:first-child { border-radius: calc(var(--r-2) - 1px) 0 0 calc(var(--r-2) - 1px); }
+.sh-btn-group > button:last-child { border-radius: 0 calc(var(--r-2) - 1px) calc(var(--r-2) - 1px) 0; }
+.sh-btn-group > button:hover:not(:disabled),
+.sh-btn-group > button.open { background: var(--bg-accent); }
+.sh-btn-group > button:disabled { color: var(--text-muted); opacity: .5; }
+.sh-btn-group > .sh-square { width: 32px; padding: 0; justify-content: center; }
+.sh-btn-group svg { flex: none; color: var(--text-muted); }
+
+.sh-btn:focus-visible,
+.sh-btn-icon:focus-visible,
+.sh-btn-group > button:focus-visible {
+  z-index: 1;
+  outline: none;
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.sh-btn-group > button:focus-visible { box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 3px var(--accent-soft); }
+
+/* 日期标签：今天 · 11月10日 周二 */
+.sh-date-label { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.sh-dot-sep { color: var(--text-muted); }
+.sh-sub { color: var(--text-muted); font-weight: var(--fw-regular); }
+
+/* 应用筛选按钮：没筛选时「◐◑◒ 全部应用 10 ⌄」（叠放当天帧数最多的 3 个应用 + 弱化的应用数，
+   数字写法同时间线「全部 444」tab），筛选中「◐ 应用名 ⌄」。
+   叠放图标每个描一圈按钮底色，叠在一起才分得开；带图的图标再垫一层同色底，透明留白里不透出下面那个。
+   悬停 / 打开时按钮底是 --bg-accent（半透明暖墨）：描边圈换成它压在 --bg-window 上合成出的不透明色。 */
+.sh-select-btn { max-width: 220px; gap: 8px; padding: 0 10px; }
+.sh-val { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sh-val-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sh-val-n {
+  flex: none;
+  margin-left: -1px;
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-regular);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+/* 悬停 / 打开时按钮底是 --bg-accent：深色下 --text-muted 只剩 4.4:1，换成凸起面上的弱化字（同 .tp-tab .n） */
+.sh-select-btn:is(:hover, .open) .sh-val-n { color: var(--text-muted-raised); }
+.sh-chev { margin-left: 2px; }
+.sh-app-stack { --stack-ring: var(--bg-window); flex: none; display: inline-flex; align-items: center; }
+.sh-select-btn:hover .sh-app-stack,
+.sh-select-btn.open .sh-app-stack { --stack-ring: color-mix(in srgb, rgb(var(--ink)) calc(var(--a-hover) * 100%), var(--bg-window)); }
+.sh-app-stack > .sh-appicon { box-shadow: 0 0 0 2px var(--stack-ring); transition: box-shadow .12s; }
+.sh-app-stack > .sh-appicon:has(img) { background: var(--stack-ring); transition: box-shadow .12s, background-color .12s; }
+.sh-app-stack > .sh-appicon + .sh-appicon { margin-left: -4px; }
+.sh-select-btn .sh-app-glyph { display: none; }
+@media (prefers-reduced-motion: reduce) { .sh-app-stack > .sh-appicon { transition: none; } }
+/* 筛选中的应用名可能很长（按钮最宽 220px）：空间不够时先让应用名自己省略（按钮最窄 112px），
+   不去挤搜索框、面包屑 —— flex-shrink 给到 1000，收缩量几乎全落在这里；全名在 .tp-bar 的筛选胶囊和悬停提示里。
+   只剩图标的那几档（下面的媒体 / 容器查询）按钮本来就窄，恢复不收缩。 */
+.sh-titlebar > .sh-appwrap { display: flex; }
+.sh-titlebar > .sh-appwrap:has(> .sh-select-btn.active) { flex: 0 1000 auto; min-width: 112px; }
+.sh-appwrap > .sh-select-btn { min-width: 0; }
+
+/* 输入框 / 搜索 */
+.sh-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-window);
+  cursor: text;
+  transition: border-color .12s, box-shadow .12s;
+}
+.sh-input svg { flex: none; color: var(--text-muted); }
+.sh-input input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  color: var(--text-primary);
+  text-overflow: ellipsis;   /* 窄窗口 / 英文占位符放不下时以省略号收尾，不从字中间截断 */
+  user-select: text;
+  -webkit-user-select: text;
+}
+.sh-input input::placeholder { color: var(--text-muted); }
+/* 光晕只跟 :focus-visible 走（键盘或鼠标直接点进输入框才画；挂载时自动聚焦不画，见 focusPolicy.ts） */
+.sh-input:has(:focus-visible) { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sh-search { width: clamp(200px, 15vw, 272px); }
+
+.sh-kbd {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  font: 500 11px/1 var(--font-mono);
+  letter-spacing: .01em;
+  color: var(--text-muted-raised);   /* 凸起面上的弱化字，见 theme.css */
+  white-space: nowrap;
+}
+
+/* 应用图标（16px，没有图标时首字母 + 中性灰底） */
+.sh-appicon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+}
+.sh-appicon:has(img) { background: none; }
+.sh-appicon img { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+/* ---------- 弹层 / 命令列表 ---------- */
+.sh-popwrap { position: relative; }
+.sh-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  z-index: var(--z-popover, 600);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--text-sm, 13px);
+  font-weight: var(--fw-regular);
+  text-align: left;
+  cursor: default;
+  animation: sh-pop-in .12s ease-out;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+@keyframes sh-pop-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+.sh-pop-end { right: 0; }
+.sh-pop-label { font-size: var(--text-xs, 12px); font-weight: var(--fw-medium); color: var(--text-muted); }
+/* 344：名称列约 160px，「Windows Terminal Host」这类常见名不被细条挤成省略号 */
+.sh-pop-app { width: 344px; }
+/* 应用分布兼作图例：一天十五六个应用也尽量不用滚动就全看到（窗口矮了照样滚） */
+.sh-pop-app .sh-cmd-list { max-height: min(560px, calc(100vh - 150px)); }
+.sh-pop-device { left: 0; top: calc(100% + 4px); width: 100%; min-width: 224px; }
+/* ClearType：弹层压在合成的滚动区上面，自己也成了合成层；它的圆角底色不算「已知不透明」，
+   层里的字就退成灰度抗锯齿（发虚）。Chromium 按绘制块判断字下面是否已有不透明底（字的范围按所在块的边框盒算），
+   所以日期弹层给文字所在的块各铺一层直角的不透明底色：贴着弹层边的两栏只铺内容盒（离 8px 圆角足够远），
+   .sh-pd-total 排在列表之后、单独成块，铺整个盒子。圆角与描边仍由 .sh-pop 画，看上去没有任何变化。
+   另见 .sh-cmd-list（滚动列表）、.sh-cal-head 的翻月按钮、.sh-cal-day 的变淡写法。 */
+.sh-pd-presets,
+.sh-pd-cal { background: var(--bg-surface); background-clip: content-box; }
+.sh-pd-total { background: var(--bg-surface); }
+
+/* 应用筛选弹层的 ClearType（实测，125%）：只要弹层里有 <input>，整个弹层层里的字都退成灰度抗锯齿，
+   给输入框 / 占位符 / 各行铺不透明底都没用。把搜索行单独提成一层（will-change: opacity，不改外观），
+   列表就回到 ClearType；搜索行自己再铺一层直角不透明底（只铺内容盒，左右 12px 内边距离弹层 8px 圆角够远，
+   做法同 .sh-pd-presets），里面的占位符 / 输入的字也是 ClearType。 */
+.sh-cmd-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  background-clip: content-box;
+  will-change: opacity;
+}
+.sh-cmd-search svg { flex: none; color: var(--text-muted); }
+.sh-cmd-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  color: var(--text-primary);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.sh-cmd-search input::placeholder { color: var(--text-muted); }
+/* 列表长到要滚动时会成为单独的合成滚动层：自带不透明底（随内容滚动，local），层里的字才有 ClearType。
+   列表盒左右各收 1px、下边 4px 改成外边距，不透明底不碰弹层圆角；条目位置不变 */
+.sh-cmd-list {
+  max-height: 360px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0 1px 4px;
+  padding: 4px 3px 0;
+  background: var(--bg-surface) local;
+}
+.sh-cmd-group-label {
+  padding: 6px 8px 4px;
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-medium);
+  color: var(--text-muted);
+}
+.sh-cmd-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-1);
+  font-size: var(--text-sm, 13px);
+  text-align: left;
+  color: var(--text-primary);
+}
+/* 菜单高亮项（键盘 / 指针所在行）= 一层暖墨（E 的 --bg-accent，也就是旧版 beUI 下拉的 bg-muted 悬停），
+   不用珊瑚实底：珊瑚 = 「选中」（侧栏胶囊），选中行由对勾标出。
+   应用筛选的指针移动会改写 .hl，所以那里只认 .hl，避免同时亮两行 */
+.sh-cmd-item.hl, .sh-pop-device .sh-cmd-item:hover { background: var(--bg-accent); }
+.sh-cmd-item:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.sh-cmd-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-cmd-cnt { flex: none; font-size: var(--text-xs, 12px); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.sh-cmd-ic { flex: none; color: var(--text-muted); }
+.sh-check { flex: none; color: var(--text-primary); visibility: hidden; }
+.sh-cmd-item.selected .sh-check { visibility: visible; }
+.sh-all-ic {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-muted);
+}
+/* 横向负外边距 = 列表的左右内边距（3px），分隔线贴满列表盒，不撑出横向滚动条 */
+.sh-cmd-sep { height: 1px; margin: 4px -3px; background: var(--border); }
+.sh-cmd-empty { padding: 16px 8px; text-align: center; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+
+/* 应用筛选弹层 = 当天的应用分布（原右栏「应用分布」卡）：名称 · 按帧数比例的细条 · 帧数 · 选中对勾。
+   细条按当天帧数最多的应用归一；正在筛选时其余应用的条退成浅色，一眼看出选的是哪个。
+   帧数列定宽右对齐，「全部应用」那一行（没有细条）的数字也落在同一列。
+   细条只用不透明的实色、不用 opacity / 动画层：列表里任何单独的绘制层都会让后面的字退成灰度抗锯齿（见 .sh-cmd-list）。 */
+.sh-cmd-group-label { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.sh-cmd-group-n { font-weight: var(--fw-regular); font-variant-numeric: tabular-nums; }
+.sh-pop-app .sh-cmd-cnt { min-width: 36px; text-align: right; }
+.sh-dist-track { flex: none; width: 56px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--bg-raised); }
+/* 细条兼作活动条的图例：= 应用在活动条里的颜色（AppFilter.tsx 写进 --c，正常每个应用都有自己的颜色）；
+   没颜色的（还没登记的新应用、一天超过 16 个应用时名次最靠后的）= 活动条「其他」段的浅灰（AppFilter 写进 --c）；
+   搜索时没有活动条，细条一律中性灰 */
+.sh-dist-fill { display: block; height: 100%; border-radius: 2px; background: var(--c, var(--scrub-bar)); }
+/* 图例色键：8×8 的小方块（同活动条提示框的 .sc-tip-key）：比 6px 宽的柱子还大一点，十几种颜色也对得上；
+   不随帧数缩成小点；行首，和图标之间收紧一点。「全部应用」那行放一个空的占位，图标仍对齐 */
+.sh-dist-key { flex: none; display: block; width: 8px; height: 8px; margin-right: -2px; border-radius: 2px; background: var(--c, var(--scrub-rest)); }
+.sh-dist-key.blank { background: none; }
+.sh-cmd-list.filtering .sh-cmd-item:not(.selected) .sh-dist-fill { background: var(--border-strong); }
+.sh-cmd-list.filtering .sh-cmd-item.selected .sh-cmd-name { font-weight: var(--fw-medium); }
+/* 底部「查看全部应用 ›」：和搜索行一样单独提成一层（will-change: opacity，不改外观），只在内容盒铺不透明底，离弹层圆角够远。
+   不单独成层时它和 .sh-cmd-list 同在一层，Chromium 每层只记一块「已知不透明」区域（取列表那块大的），
+   这里的字就退成灰度抗锯齿（实测 125%） */
+.sh-cmd-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 4px 4px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+  background-clip: content-box;
+  will-change: opacity;
+}
+.sh-cmd-foot-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border-radius: var(--r-1);
+  font-size: var(--text-xs, 12px);
+  color: var(--text-muted);
+}
+.sh-cmd-foot-link:hover { background: var(--bg-accent); color: var(--text-primary); }
+.sh-cmd-foot-link:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.sh-cmd-foot-link svg { flex: none; }
+
+/* 日期弹层：左「有记录的日期」+ 右月历 */
+.sh-pop-date { width: 456px; }
+.sh-pd-top { display: grid; grid-template-columns: 184px minmax(0, 1fr); }
+/* contain: size —— 左栏不参与撑高，行高由月历决定；日期多了在左栏里自己滚 */
+.sh-pd-presets {
+  contain: size;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  padding: 12px 8px 10px;
+  border-right: 1px solid var(--border);
+}
+.sh-pd-presets .sh-pop-label { flex: none; padding: 0 8px 6px; }
+.sh-pd-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.sh-pd-empty { padding: 4px 8px; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sh-preset {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-1);
+  font-size: var(--text-sm, 13px);
+  text-align: left;
+  color: var(--text-primary);
+}
+.sh-preset:hover { background: var(--bg-accent); }
+.sh-preset.selected { background: var(--bg-accent); font-weight: var(--fw-medium); }
+.sh-preset:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.sh-preset-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-preset-wd { color: var(--text-muted); font-weight: var(--fw-regular); }
+.sh-preset-cnt { flex: none; font-size: var(--text-xs, 12px); font-weight: var(--fw-regular); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.sh-pd-total {
+  flex: none;
+  margin-top: auto;
+  padding: 8px 8px 0;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sh-pd-cal { padding: 12px; }
+/* 翻月按钮里的 SVG 图标会切出单独的绘制块；让按钮最后画（定位 + z-index），
+   月份标题和日期格就和 .sh-pd-cal 的不透明底留在同一块里，保住 ClearType */
+.sh-cal-head .sh-btn-icon { position: relative; z-index: 1; }
+.sh-cal-head { display: flex; align-items: center; justify-content: space-between; height: 28px; margin-bottom: 8px; }
+.sh-cal-title { font-size: var(--text-sm, 13px); font-weight: var(--fw-medium); font-variant-numeric: tabular-nums; }
+.sh-cal-grid { display: grid; grid-template-columns: repeat(7, 34px); justify-content: space-between; row-gap: 2px; }
+.sh-cal-wd { display: grid; place-items: center; height: 28px; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sh-cal-day {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 34px;
+  border-radius: var(--r-2);
+  font-size: var(--text-sm, 13px);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.sh-cal-day:hover:not(:disabled) { background: var(--bg-accent); }
+/* 变淡一律用带透明度的颜色，不用 opacity：每个 opacity 都会把格子切成单独的绘制块，
+   排在它后面的日期就判不出「字下有不透明底」，整片退成灰度抗锯齿（见 .sh-pd-cal 那条注释）。
+   视觉与原来的 opacity .45（无记录）/ .3（非本月）一致。 */
+.sh-cal-day:disabled { color: color-mix(in srgb, var(--text-muted) 45%, transparent); }
+.sh-cal-day.outside { color: color-mix(in srgb, var(--text-primary) 30%, transparent); }
+.sh-cal-day.outside:disabled { color: color-mix(in srgb, var(--text-muted) 30%, transparent); }
+.sh-cal-day.outside:hover:not(:disabled) { background: color-mix(in srgb, var(--bg-accent) 30%, transparent); }
+.sh-cal-day.outside.has::after { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+.sh-cal-day.has::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.sh-cal-day.today { font-weight: var(--fw-semibold); box-shadow: inset 0 0 0 1px var(--accent); }
+.sh-cal-day.outside.today:not(.selected):not(:focus-visible) { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); }
+.sh-cal-day.selected {
+  background: var(--accent-solid);
+  color: var(--on-accent);
+  font-weight: var(--fw-medium);
+  box-shadow: var(--hilite-top);
+}
+.sh-cal-day.selected:hover:not(:disabled) { background: var(--accent-solid-hover, var(--accent-solid)); }
+.sh-cal-day.has.selected::after { background: color-mix(in srgb, var(--on-accent) 70%, transparent); }
+.sh-cal-day.selected:active:not(:disabled) { background: var(--accent-solid-press, var(--accent-solid)); }
+.sh-cal-day:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 3px var(--accent-soft); }
+
+/* ---------- 窄窗口 ----------
+   与示意稿同一组视口断点（1366 / 1280 下的样子一致）：
+   ≤1500 日期去掉星期；≤1280 日期只留「今天」（非今天只留日期）、面包屑去掉分组；
+   ≤1100 搜索框收窄并去掉快捷键提示、应用筛选只留图标（没筛选时是叠放的应用图标）+ ⌄。 */
+@media (max-width: 1500px) {
+  .sh-titlebar .sh-wd { display: none; }
+}
+@media (max-width: 1280px) {
+  .sh-titlebar .sh-dot-sep, .sh-titlebar .sh-sub { display: none; }
+  .sh-titlebar.tl .sh-crumb-root, .sh-titlebar.tl .sh-crumb-chev { display: none; }
+}
+@media (max-width: 1100px) {
+  .sh-search { width: 148px; }
+  .sh-search .sh-kbd { display: none; }
+  .sh-select-btn .sh-val-text, .sh-select-btn .sh-val-n { display: none; }
+  .sh-select-btn { gap: 4px; padding: 0 8px; }
+  .sh-titlebar > .sh-appwrap:has(> .sh-select-btn.active) { flex: none; min-width: 0; }
+}
+/* 视口断点只认窗口宽度，不知道侧栏是 240 还是 56（比如 1280 下按 Ctrl B 展开侧栏、
+   或 960–1200 的小窗口）。再按标题栏实际可用宽度（容器内容盒，已扣掉原生按钮区）兜底，
+   保证到 960px 最小窗口也不挤进原生按钮区。面包屑的分组名只在时间线（.tl，控件多）上让位。 */
+@container sh-titlebar (max-width: 1000px) {
+  .sh-wd, .sh-dot-sep, .sh-sub { display: none; }
+  .sh-titlebar.tl .sh-crumb-root, .sh-titlebar.tl .sh-crumb-chev { display: none; }
+}
+@container sh-titlebar (max-width: 820px) {
+  .sh-search { width: 148px; }
+  .sh-search .sh-kbd { display: none; }
+  .sh-select-btn .sh-val-text, .sh-select-btn .sh-val-n { display: none; }
+  .sh-select-btn { gap: 4px; padding: 0 8px; }
+  .sh-titlebar > .sh-appwrap:has(> .sh-select-btn.active) { flex: none; min-width: 0; }
+}
+/* 「回到今天」只留图标：中文最挤处（侧栏展开 + 过去某天 + 网格图标）要容器 ≥660 才放得下，留 8px 余量 */
+@container sh-titlebar (max-width: 668px) {
+  .sh-today-btn { width: 32px; padding: 0; }
+  .sh-today-text { display: none; }
+}
+@container sh-titlebar (max-width: 640px) {
+  .sh-sep-v { display: none; }
+  /* 960 最小窗口 + 侧栏展开 + 非今天 + 应用筛选：让搜索框多让出一点，面包屑不再参与收缩 ——
+     0.01 的收缩系数也会分到零点几像素，「时间线」就被截成「时间…」。最窄（容器 558px）时仍放得下。 */
+  .sh-titlebar > .sh-search { min-width: 112px; }
+  .sh-titlebar > .sh-breadcrumb { flex-shrink: 0; }
+}
+/* 应用筛选（没筛选时）逐级让位，按标题栏容器宽度：
+   ≤860 先去掉弱化的应用数；≤820 只剩图标（上面那条）；叠放图标（3 个 = 80px 宽的按钮，网格图标 = 56px）再
+   先只留 2 个（68px），再换回网格图标（和筛选中的单个应用图标一样宽）。
+   只剩 1 个应用图标会被看成「已经筛选了这个应用」，所以不退到 1 个。 */
+@container sh-titlebar (max-width: 860px) {
+  .sh-select-btn .sh-val-n { display: none; }
+}
+@container sh-titlebar (max-width: 760px) {
+  .sh-app-stack > .sh-appicon:nth-child(n + 3) { display: none; }
+}
+@container sh-titlebar (max-width: 720px) {
+  .sh-select-btn .sh-app-stack { display: none; }
+  .sh-select-btn .sh-app-glyph { display: block; }
+}
+/* 英文界面 + 过去某天：「Back to today」比「回到今天」宽 33px，「Timeline」「Yesterday」也比中文宽，
+   上面几档按中文定的阈值不够，英文提前让位（header 的 data-lang 来自 Titlebar.tsx；只有中文的那几档不受影响）。
+   阈值来自侧栏展开时的宽度扫描（「昨天」与更早的日期两种日期标签都量过），余量 6–15px：
+   ≤1048 面包屑分组 / 日期副标题（容器 ≥1025 才放得下「全部应用 + 应用数」）；
+   ≤880 应用数（两位数的应用数要 ≥868）；≤856 「All apps」（要 ≥849）；
+   ≤736 「Back to today」只留图标（带文字时叠放 2 个要 ≥721、网格图标要 ≥709）。 */
+@container sh-titlebar (max-width: 1048px) {
+  .sh-titlebar[data-lang="en"]:has(.sh-today-btn) :is(.sh-wd, .sh-dot-sep, .sh-sub) { display: none; }
+  .sh-titlebar.tl[data-lang="en"]:has(.sh-today-btn) :is(.sh-crumb-root, .sh-crumb-chev) { display: none; }
+}
+@container sh-titlebar (max-width: 880px) {
+  .sh-titlebar[data-lang="en"]:has(.sh-today-btn) .sh-select-btn .sh-val-n { display: none; }
+}
+@container sh-titlebar (max-width: 856px) {
+  .sh-titlebar[data-lang="en"]:has(.sh-today-btn) .sh-select-btn .sh-val-text { display: none; }
+  .sh-titlebar[data-lang="en"]:has(.sh-today-btn) .sh-select-btn { gap: 4px; padding: 0 8px; }
+  .sh-titlebar[data-lang="en"]:has(.sh-today-btn) > .sh-appwrap:has(> .sh-select-btn.active) { flex: none; min-width: 0; }
+}
+@container sh-titlebar (max-width: 736px) {
+  .sh-titlebar[data-lang="en"] .sh-today-btn { width: 32px; padding: 0; }
+  .sh-titlebar[data-lang="en"] .sh-today-text { display: none; }
+}
+@container sh-titlebar (max-width: 480px) {
+  .sh-breadcrumb { display: none; }
+}

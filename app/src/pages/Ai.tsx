@@ -5,7 +5,7 @@
  * 「对话」「动态归纳」「图片生成」三个用途各自绑定提供商与模型。
  * 对话经 Vercel AI SDK 的 DirectChatTransport 纯前端跑工具循环。
  */
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FC } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FC } from "react";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Button } from "../ui/Button";
 import { convertFileSrc, invoke } from "../platform";
@@ -20,12 +20,10 @@ import type { FrameRow } from "../types";
 import { FrameThumbnail } from "../ui/FrameThumbnail";
 import { AiProviderLogo } from "../ui/AiProviderLogo";
 import { buildChatAgent } from "../ai/agent";
-import { fetchModels, sortModels } from "../ai/models";
 import { compactMessages, estimateTokens, messagesTokens, capForModel, needsCompaction } from "../ai/budget";
 import { Chart, parseChart, renderAppMarkers } from "../ai/render";
-import { Combo, Select } from "../ui/Select";
+import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
-import { detectCliAgents, verifyCliAgent, type CliAgentInfo } from "../ai/cliModel";
 import { applyPricing, normalizeSdkUsage, recordAiUsage, type AiUsage } from "../ai/usage";
 // beUI（beui.dev）—— 原样搬进来的 shadcn registry 源码，一行没改。
 // 布局尺度按 assistant-ui 的 base demo：正文栏 44rem、消息间距 24px、
@@ -63,34 +61,20 @@ import { Image as AuiImage } from "@/components/assistant-ui/elements/image";
 import { ThreadListItems, ThreadListNew, ThreadListRoot, ThreadListSearch } from "@/components/assistant-ui/elements/thread-list.aui";
 import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
 import { ContextBreakdown } from "@/components/assistant-ui/elements/context-breakdown";
-import {
-  Select as BeSelect,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-} from "@/components/motion/select";
-import {
-  EFFORT_OPTIONS,
-  PROVIDER_PRESETS,
-  emptySettings,
-  entryReady,
-  isCliProviderType,
-  isContextConfigured,
-  presetOf,
-  resolveContext,
-  type AiSettings,
-  type ContextSel,
-  type ProviderEntry,
-} from "../ai/provider";
+import { isContextConfigured, resolveContext, runtimeKey, type AiSettings } from "../ai/provider";
+import { fillMissingPrices, getAiSettingsSnapshot, requestEditService, useAiSettings } from "../ai/settingsStore";
+import { ModelPicker } from "../ai/ModelPicker";
+import { AiServicesSection } from "../settings/ai/AiServicesSection";
+import { t, useT } from "../i18n";
+import { cliMetaRevision, resolvedCliModel, subscribeCliMeta } from "../ai/cliInfo";
+import { modelLabelFor } from "../settings/ai/util";
 import {
   loadAiIntegrations,
   type AiIntegrations,
   type AiSkillMetadata,
   type McpServerConfig,
 } from "../ai/integrations";
-import { loadModelsDevCatalog, peekModelCatalog } from "../ai/catalog";
-
-const saveSettings = (s: AiSettings) => invoke("save_ai_settings", { settings: s }).catch(() => {});
+import { loadModelsDevCatalog } from "../ai/catalog";
 
 type Conversation = { id: number; title: string; model: string | null; updatedAt: number; messageCount: number };
 type StoredMessage = { id: number; role: string; content: string; partsJson: string | null; createdAt: number };
@@ -151,367 +135,43 @@ const messageFingerprint = (message: StoredMessage) =>
 const databaseMessageId = (message: any, records: Map<string, StoredMessage>) =>
   records.get(String(message.id))?.id ?? Number(String(message.id).match(/^db_(\d+)$/)?.[1] ?? 0);
 
-/* ---------------- 模型选择（按提供商拉取列表，可手动输入） ---------------- */
+/* ---------------- 首次设置（对话还没选好模型时） ---------------- */
 
 /**
- * 拉当前提供商的模型列表。原本只长在 ModelSelect 里，现在 composer 的模型下拉
- * （beUI PromptInput 的 Select）也要同一份，抽出来共用，避免两处各拉一次。
+ * AI 页的首次设置：和设置 → AI 是同一套组件（用途模型 + 模型服务 + 编辑框），下面再放 Skills / MCP。
+ * 对话一旦能用，「开始对话」就亮起来；用户还在编辑框里时不会自动跳走。
  */
-export function useProviderModels(entry: ProviderEntry | null) {
-  const [models, setModels] = useState<string[] | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState(false);
-
-  useEffect(() => {
-    setModels(null);
-    setErr(false);
-    if (!entry || !entryReady(entry)) return;
-    // 本地 CLI 没有 /models 接口：用预设别名当建议，留空则用 CLI 默认模型
-    if (isCliProviderType(entry.provider)) {
-      setModels(presetOf(entry.provider).models);
-      return;
-    }
-    let cancelled = false;
-    setLoading(true);
-    const t = setTimeout(() => {
-      fetchModels(entry)
-        .then((ids) => !cancelled && setModels(sortModels(ids)))
-        .catch(() => !cancelled && setErr(true))
-        .finally(() => !cancelled && setLoading(false));
-    }, 400);
-    return () => {
-      cancelled = true;
-      clearTimeout(t);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entry?.id, entry?.apiKey, entry?.baseUrl, entry?.provider]);
-
-  return { models, loading, err };
-}
-
-export function ModelSelect({
-  entry,
-  value,
-  onChange,
-  placeholder,
-}: {
-  entry: ProviderEntry | null;
-  value: string;
-  onChange: (m: string) => void;
-  placeholder?: string;
-}) {
-  const { models, loading, err } = useProviderModels(entry);
-
-  return (
-    <Combo
-      value={value}
-      onChange={onChange}
-      suggestions={models ?? []}
-      loading={loading}
-      placeholder={err ? "拉取失败，手动填模型 ID" : (placeholder ?? "模型 ID，可直接输入")}
-    />
-  );
-}
-
-/* ---------------- 提供商编辑表单 ---------------- */
-
-function ProviderForm({
-  initial,
-  onSave,
-  onCancel,
-}: {
-  initial: ProviderEntry;
-  onSave: (e: ProviderEntry) => void;
-  onCancel: () => void;
-}) {
-  const [draft, setDraft] = useState<ProviderEntry>(initial);
-  const [showKey, setShowKey] = useState(false);
-  const [detected, setDetected] = useState<CliAgentInfo[] | null>(null);
-  const [cliErr, setCliErr] = useState<string | null>(null);
-  const preset = presetOf(draft.provider);
-  const isCli = isCliProviderType(draft.provider);
-  const set = (patch: Partial<ProviderEntry>) => setDraft((d) => ({ ...d, ...patch }));
-
-  // 选到 CLI 类型时自动探测本机安装
-  useEffect(() => {
-    if (!isCli) return;
-    setCliErr(null);
-    let cancelled = false;
-    detectCliAgents()
-      .then((list) => {
-        if (cancelled) return;
-        setDetected(list);
-        const want = draft.provider === "claude-cli" ? "claude" : "codex";
-        const hit = list.find((a) => a.kind === want);
-        // 未填路径时自动填入探测结果
-        if (hit && !draft.baseUrl.trim()) set({ baseUrl: hit.path, name: draft.name.trim() || hit.name });
-      })
-      .catch(() => !cancelled && setDetected([]));
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.provider, isCli]);
-
-  const checkPath = async () => {
-    setCliErr(null);
-    const kind = draft.provider === "claude-cli" ? "claude" : "codex";
-    try {
-      const info = await verifyCliAgent(kind, draft.baseUrl.trim());
-      setCliErr(`✓ ${info.name} ${info.version}`);
-    } catch (e) {
-      setCliErr(String(e));
-    }
-  };
-
-  const pickType = (id: string) => {
-    const p = presetOf(id);
-    setDraft((d) => ({
-      ...d,
-      provider: id,
-      baseUrl: p.baseUrl,
-      name: d.name.trim() ? d.name : p.label,
-    }));
-  };
-
-  return (
-    <div className="ai-form ai-provider-form">
-      <label>
-        <span>类型</span>
-        <Select
-          value={draft.provider}
-          onChange={pickType}
-          options={PROVIDER_PRESETS.map((p) => ({ value: p.id, label: p.label }))}
-        />
-      </label>
-      <label>
-        <span>名称</span>
-        <input
-          value={draft.name}
-          onChange={(e) => set({ name: e.target.value })}
-          placeholder={preset.label}
-          spellCheck={false}
-        />
-      </label>
-      {isCli ? (
-        <>
-          <label>
-            <span>可执行文件</span>
-            <input
-              value={draft.baseUrl}
-              onChange={(e) => set({ baseUrl: e.target.value })}
-              placeholder={draft.provider === "claude-cli" ? "/usr/local/bin/claude" : "/usr/local/bin/codex"}
-              spellCheck={false}
-            />
-          </label>
-          <div className="ai-cli-hint">
-            {detected == null ? (
-              "正在探测本机 CLI…"
-            ) : detected.length > 0 ? (
-              <>
-                探测到：
-                {detected.map((a) => (
-                  <button key={a.path} className="link-quiet" onClick={() => set({ baseUrl: a.path })}>
-                    {a.name} {a.version}
-                  </button>
-                ))}
-              </>
-            ) : (
-              "未探测到已安装的 CLI，可手动填写可执行文件路径"
-            )}
-            <button className="link-quiet" onClick={() => void checkPath()} disabled={!draft.baseUrl.trim()}>
-              测试
-            </button>
-            {cliErr && <div className={cliErr.startsWith("✓") ? "ai-cli-ok" : "ai-fetch-err"}>{cliErr}</div>}
-            <label style={{ gridColumn: "1 / -1", display: "grid", gridTemplateColumns: "110px 1fr", gap: 12, alignItems: "center" }}>
-              <span>推理档位</span>
-              <Select
-                value={draft.effort ?? ""}
-                onChange={(v) => set({ effort: v })}
-                options={EFFORT_OPTIONS}
-              />
-            </label>
-          </div>
-        </>
-      ) : (
-        <label>
-          <span>API 地址</span>
-          <input
-            value={draft.baseUrl}
-            onChange={(e) => set({ baseUrl: e.target.value })}
-            placeholder={preset.baseUrl || "https://your-gateway.example.com/v1"}
-            spellCheck={false}
-          />
-        </label>
-      )}
-      {!isCli && preset.needsKey && (
-        <label>
-          <span>API Key</span>
-          <div className="ai-key-wrap">
-            <input
-              type={showKey ? "text" : "password"}
-              value={draft.apiKey}
-              onChange={(e) => set({ apiKey: e.target.value })}
-              placeholder="sk-…"
-              spellCheck={false}
-              autoComplete="off"
-            />
-            <button type="button" className="ai-eye" title={showKey ? "隐藏密钥" : "显示密钥"} onClick={() => setShowKey((v) => !v)}>
-              {showKey ? (
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
-                  <path d="M14.12 14.12A3 3 0 1 1 9.88 9.88M1 1l22 22" />
-                </svg>
-              ) : (
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                  <circle cx="12" cy="12" r="3" />
-                </svg>
-              )}
-            </button>
-          </div>
-        </label>
-      )}
-      <div className="ai-form-actions">
-        <Button onClick={onCancel}>
-          取消
-        </Button>
-        <Button variant="primary"
-         
-          disabled={!entryReady(draft)}
-          onClick={() => onSave({ ...draft, name: draft.name.trim() || preset.label })}
-        >
-          保存
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-/* ---------------- 提供商管理 + 用途绑定 ---------------- */
-
-export function AiConfigCards({
-  settings,
-  onChange,
-}: {
-  settings: AiSettings;
-  onChange: (s: AiSettings) => void;
-}) {
-  const [editing, setEditing] = useState<ProviderEntry | null>(null);
-  const [adding, setAdding] = useState(settings.providers.length === 0);
-  const update = (next: AiSettings) => {
-    onChange(next);
-    void saveSettings(next);
-  };
-
-  const upsertProvider = (e: ProviderEntry) => {
-    const exists = settings.providers.some((p) => p.id === e.id);
-    const providers = exists
-      ? settings.providers.map((p) => (p.id === e.id ? e : p))
-      : [...settings.providers, e];
-    // 首个提供商自动绑定到全部用途；模型仍由用户按用途单独选择
-    const contexts = { ...settings.contexts };
-    for (const ctx of ["chat", "segments", "images"] as const) {
-      if (!contexts[ctx]?.providerId) contexts[ctx] = { providerId: e.id, model: contexts[ctx]?.model ?? "" };
-    }
-    update({ providers, contexts });
-    setEditing(null);
-    setAdding(false);
-  };
-
-  const removeProvider = (id: string) => {
-    const providers = settings.providers.filter((p) => p.id !== id);
-    const contexts = { ...settings.contexts };
-    for (const ctx of Object.keys(contexts)) {
-      if (contexts[ctx].providerId === id) {
-        contexts[ctx] = { providerId: providers[0]?.id ?? "", model: "" };
-      }
-    }
-    update({ providers, contexts });
-  };
-
-  return (
-    <>
-      <section className="card st-card">
-        <div className="st-card-head">提供商</div>
-        {settings.providers.map((p) =>
-          editing?.id === p.id ? (
-            <ProviderForm key={p.id} initial={editing} onSave={upsertProvider} onCancel={() => setEditing(null)} />
-          ) : (
-            <div className="st-row" key={p.id}>
-              <div className="st-row-main">
-                <div className="st-row-title">{p.name}</div>
-                <div className="st-row-desc">
-                  {presetOf(p.provider).label} · {p.baseUrl || presetOf(p.provider).baseUrl}
-                </div>
-              </div>
-              <span style={{ display: "inline-flex", gap: 8 }}>
-                {/* 本地 CLI 的路径/档位由探测决定，不开编辑入口 */}
-                {!isCliProviderType(p.provider) && (
-                  <Button onClick={() => setEditing(p)}>
-                    编辑
-                  </Button>
-                )}
-                <Button variant="danger" className="ap-btn-danger" onClick={() => removeProvider(p.id)}>
-                  删除
-                </Button>
-              </span>
-            </div>
-          ),
-        )}
-        {adding ? (
-          <ProviderForm
-            initial={{
-              id: `p${Date.now().toString(36)}`,
-              name: "",
-              provider: "custom",
-              apiKey: "",
-              baseUrl: "",
-            }}
-            onSave={upsertProvider}
-            onCancel={() => setAdding(false)}
-          />
-        ) : (
-          <div className="st-row">
-            <Button onClick={() => setAdding(true)}>
-              + 添加提供商
-            </Button>
-          </div>
-        )}
-      </section>
-
-    </>
-  );
-}
-
-function ManagerView({
+function AiSetupView({
   settings,
   integrations,
-  onChange,
   onReloadIntegrations,
   onDone,
 }: {
   settings: AiSettings;
   integrations: AiIntegrations;
-  onChange: (s: AiSettings) => void;
   onReloadIntegrations: () => Promise<void>;
-  onDone?: () => void;
+  onDone: () => void;
 }) {
+  useT();
+  const ready = isContextConfigured(settings, "chat");
   return (
-    <div className="st-page">
-      <h1 className="st-title">AI 助手设置</h1>
-      <p className="ph-desc" style={{ marginBottom: 18 }}>
-        提供商、用途模型、Skills 与外部 MCP 工具均在这里管理。密钥和 MCP 请求头只保存在本机。
-      </p>
-      <AiConfigCards settings={settings} onChange={onChange} />
-      <AiIntegrationsPanel integrations={integrations} onReload={onReloadIntegrations} />
-      {onDone && (
-        <div className="ai-form-actions">
-          <Button variant="primary" disabled={!isContextConfigured(settings, "chat")} onClick={onDone}>
-            完成
+    <div className="set-page sai-standalone">
+      <div className="sai-standalone-col">
+        <header className="sai-standalone-head">
+          <h1>{t("设置 AI 助手")}</h1>
+          <p>{t("连接一个模型服务并选好对话模型就可以开始；Skills 和外部 MCP 也在这里管理。密钥只保存在本机。")}</p>
+        </header>
+        <AiServicesSection mode="setup" />
+        <div className="set-ai">
+          <AiIntegrationsPanel integrations={integrations} onReload={onReloadIntegrations} />
+        </div>
+        <div className="sai-standalone-foot">
+          {!ready && <span>{t("先为对话选好模型")}</span>}
+          <Button variant="primary" disabled={!ready} title={ready ? undefined : t("先为对话选好模型")} onClick={onDone}>
+            {t("开始对话")}
           </Button>
         </div>
-      )}
+      </div>
     </div>
   );
 }
@@ -1223,7 +883,7 @@ function RequestLogsPanel({
                 <div className="ai-log-turn-head">
                   <AiProviderLogo provider={meta.providerType || meta.providerName} model={meta.model} size={17} />
                   <strong>第 {turns.length - order} 轮</strong>
-                  <span>{meta.providerName || "AI"} · {meta.model || "默认模型"}</span>
+                  <span>{meta.providerName || "AI"} · {meta.model || t("默认模型")}</span>
                   <time>{meta.startedAt ? new Date(meta.startedAt).toLocaleString() : "历史记录"}</time>
                 </div>
                 <div className="ai-log-metrics">
@@ -1314,10 +974,10 @@ type SmChatBits = {
   onOpenFrame: (f: FrameRow) => void;
   onPreview: (src: string) => void;
   fallbackMeta: ChatMessageMeta;
-  providers: ProviderEntry[];
-  chatEntry: ProviderEntry | null;
-  chatModel: string;
-  setQuickChatContext: (patch: Partial<ContextSel>) => void;
+  /** 「管理模型服务」：去设置 → AI → 模型服务 */
+  onManageModels: () => void;
+  /** 「去修复」：去设置并打开那个服务的编辑框 */
+  onFixService: (id: string) => void;
   usedTokens: number;
   capTokens: number;
   contextPercent: number;
@@ -1389,69 +1049,20 @@ const SmAssistantExtras: FC = () => {
   );
 };
 
-/** composer 里的下拉触发器：沿用迁移前 PromptInput 的幽灵样式（logo + 名称，无边框） */
-const COMPOSER_SELECT_TRIGGER =
-  "h-8 w-auto max-w-52 rounded-xl border-0 bg-transparent px-2 py-0 text-xs hover:bg-muted focus-visible:ring-2";
-
-/** composer 左下：提供商 + 模型选择（写回 contexts.chat，下一次请求生效） */
+/** composer 左下：对话模型选择器（跨服务搜索、分组、能力标签；选择即写回 contexts.chat，下一次请求生效） */
 const SmComposerLeading: FC = () => {
   const bits = useSmChat();
-  const { models: providerModels } = useProviderModels(bits.chatEntry);
-  const entry = bits.chatEntry;
-  if (!entry) return null;
-  const list = providerModels ?? [];
-  const current = bits.chatModel || "";
-  const modelIds = current && !list.includes(current) ? [current, ...list] : list;
+  useT();
   return (
     <div className="flex min-w-0 items-center">
-      {bits.providers.length > 1 && (
-        <BeSelect value={entry.id} onValueChange={(v) => bits.setQuickChatContext({ providerId: v })}>
-          <SelectTrigger className={COMPOSER_SELECT_TRIGGER}>
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="grid size-4 shrink-0 place-items-center">
-                <AiProviderLogo provider={entry.provider} size={14} />
-              </span>
-              <span className="truncate text-muted-foreground">{entry.name}</span>
-            </span>
-          </SelectTrigger>
-          <SelectContent className="right-auto w-52 shadow-none">
-            {bits.providers.map((p) => (
-              <SelectItem key={p.id} value={p.id} className="py-2">
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className="grid size-5 shrink-0 place-items-center">
-                    <AiProviderLogo provider={p.provider} size={16} />
-                  </span>
-                  <span className="min-w-0 truncate text-sm text-foreground">{p.name}</span>
-                </span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </BeSelect>
-      )}
-      {modelIds.length > 0 && (
-        <BeSelect value={current} onValueChange={(m) => bits.setQuickChatContext({ model: m })}>
-          <SelectTrigger className={COMPOSER_SELECT_TRIGGER}>
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="grid size-4 shrink-0 place-items-center">
-                <AiProviderLogo provider={entry.provider} model={current} size={14} />
-              </span>
-              <span className="truncate text-muted-foreground">{current || "选择模型"}</span>
-            </span>
-          </SelectTrigger>
-          <SelectContent className="right-auto w-52 shadow-none">
-            {modelIds.map((id) => (
-              <SelectItem key={id} value={id} className="py-2">
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className="grid size-5 shrink-0 place-items-center">
-                    <AiProviderLogo provider={entry.provider} model={id} size={14} />
-                  </span>
-                  <span className="min-w-0 truncate text-sm text-foreground">{id}</span>
-                </span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </BeSelect>
-      )}
+      <ModelPicker
+        purpose="chat"
+        variant="composer"
+        disabled={bits.busy}
+        disabledTitle={t("回复结束后再切换模型")}
+        onManage={bits.onManageModels}
+        onFix={bits.onFixService}
+      />
     </div>
   );
 };
@@ -1632,7 +1243,7 @@ const SmUserMessage: FC = () => {
           />
         </div>
         {/* 悬停才显示编辑铅笔（点击原地编辑，确认后截断并重发） */}
-        <div className="absolute start-0 top-1/2 -translate-x-full -translate-y-1/2 pe-2 opacity-0 transition-opacity group-hover/usermsg:opacity-100 focus-within:opacity-100 rtl:translate-x-full">
+        <div className="absolute start-0 top-1/2 -translate-x-full -translate-y-1/2 pe-2 opacity-0 transition-opacity group-hover/usermsg:opacity-100 has-focus-visible:opacity-100 rtl:translate-x-full">
           <button
             type="button"
             className="text-muted-foreground hover:text-foreground hover:bg-muted grid size-7 place-items-center rounded-full outline-none focus-visible:ring-2"
@@ -1707,7 +1318,8 @@ function ChatView({
   appName,
   icons,
   onOpenFrame,
-  onSettingsChange,
+  onManageModels,
+  onFixService,
   onIntegrationsChanged,
   catalogRevision,
 }: {
@@ -1716,7 +1328,8 @@ function ChatView({
   appName: (id: string | null) => string;
   icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
-  onSettingsChange: (settings: AiSettings) => void;
+  onManageModels: () => void;
+  onFixService: (id: string) => void;
   onIntegrationsChanged: () => Promise<void>;
   catalogRevision: number;
 }) {
@@ -1729,7 +1342,12 @@ function ChatView({
   }, []);
 
   const chatCtx = resolveContext(settings, "chat");
+  // transport 只在运行时真正用到的设置变了才重建（模型列表、健康状态合并进来时不动）
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const settingsKey = runtimeKey(settings);
   const transport = useMemo(() => {
+    const settings = settingsRef.current;
     const ctx = resolveContext(settings, "chat");
     let startedAt = Date.now();
     let providerMetadata: unknown;
@@ -1747,7 +1365,7 @@ function ChatView({
           providerId: ctx?.entry.id,
           providerName: ctx?.entry.name || ctx?.entry.provider,
           providerType: ctx?.entry.provider,
-          model: ctx?.model || "默认模型",
+          model: modelLabelFor(ctx?.entry, ctx?.model ?? ""),
         };
         if (part.type === "start") {
           startedAt = Date.now();
@@ -1772,7 +1390,8 @@ function ChatView({
       },
       onError: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
     } as any);
-  }, [settings, integrations, appName, collectFrames]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- settings 经 settingsRef 读最新值，变化由 settingsKey 表达
+  }, [settingsKey, integrations, appName, collectFrames]);
 
   // 整个 useChat 实例交给 useAISDKRuntime 驱动 assistant-ui（自定义 transport 原样保留）
   const chat = useChat<any>({
@@ -2005,7 +1624,9 @@ function ChatView({
   // 它比原来那句 scrollHeight 减法多做了一件事：用户主动上翻/滚轮就退出跟随。
 
   const [compacting, setCompacting] = useState(false);
-  const model = chatCtx?.model ?? "";
+  // CLI 跟随配置时按它现在的默认模型算上下文上限（上限来自 CLI 报告的 context window）
+  useSyncExternalStore(subscribeCliMeta, cliMetaRevision);
+  const model = chatCtx && chatCtx.entry.provider.endsWith("-cli") ? resolvedCliModel(chatCtx.entry, chatCtx.model) : (chatCtx?.model ?? "");
   const usedTokens = useMemo(() => messagesTokens(messages), [messages]);
   const capTokens = useMemo(() => capForModel(model, chatCtx?.entry), [model, chatCtx?.entry, catalogRevision]);
   const tokenParts = useMemo(() => contextBreakdown(messages), [messages]);
@@ -2026,15 +1647,6 @@ function ChatView({
     } finally {
       if (session === conversationSession.current) setCompacting(false);
     }
-  };
-
-  const setQuickChatContext = (patch: Partial<ContextSel>) => {
-    const current = settings.contexts.chat ?? { providerId: settings.providers[0]?.id ?? "", model: "" };
-    const next = { ...current, ...patch };
-    if (patch.providerId && patch.providerId !== current.providerId) next.model = "";
-    const updated = { ...settings, contexts: { ...settings.contexts, chat: next } };
-    onSettingsChange(updated);
-    void saveSettings(updated);
   };
 
   // 发送入口已交给 assistant-ui 的 composer；压缩改成「越线即压」：
@@ -2346,12 +1958,10 @@ function ChatView({
         providerId: chatCtx?.entry.id,
         providerName: chatCtx?.entry.name,
         providerType: chatCtx?.entry.provider,
-        model: chatCtx?.model || "默认模型",
+        model: modelLabelFor(chatCtx?.entry, chatCtx?.model ?? ""),
       },
-      providers: settings.providers,
-      chatEntry: chatCtx?.entry ?? null,
-      chatModel: chatCtx?.model ?? "",
-      setQuickChatContext,
+      onManageModels,
+      onFixService,
       usedTokens,
       capTokens,
       contextPercent,
@@ -2367,14 +1977,15 @@ function ChatView({
       onAttachmentError: setAttachmentError,
       resendEdited,
     }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- compactNow/setQuickChatContext 每渲染新建但语义稳定
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- compactNow 每渲染新建但语义稳定
     [
       framesTick,
       icons,
       onOpenFrame,
       chatCtx?.entry,
       chatCtx?.model,
-      settings.providers,
+      onManageModels,
+      onFixService,
       usedTokens,
       capTokens,
       contextPercent,
@@ -2479,7 +2090,7 @@ function ChatView({
                 providerId: chatCtx?.entry.id,
                 providerName: chatCtx?.entry.name,
                 providerType: chatCtx?.entry.provider,
-                model: chatCtx?.model || "默认模型",
+                model: modelLabelFor(chatCtx?.entry, chatCtx?.model ?? ""),
               }}
               onClose={() => setShowLogs(false)}
             />
@@ -2494,70 +2105,57 @@ export default function Ai({
   appName,
   icons,
   onOpenFrame,
+  onOpenSettings,
 }: {
   appName: (id: string | null) => string;
   icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
+  /** 跳到设置 → AI 的某个锚点（App 负责切页面） */
+  onOpenSettings?: (anchor?: string) => void;
 }) {
-  const [settings, setSettings] = useState<AiSettings | null>(null);
+  const settings = useAiSettings();
   const [integrations, setIntegrations] = useState<AiIntegrations>({ skills: [], mcpServers: [] });
   const [catalogRevision, setCatalogRevision] = useState(0);
-  const [editing, setEditing] = useState(false);
+  // 进页面时对话还不能用：停在首次设置，直到用户点「开始对话」（编辑框里保存时不自动跳走）
+  const [editing, setEditing] = useState<boolean | null>(() => {
+    const s = getAiSettingsSnapshot();
+    return s ? !isContextConfigured(s, "chat") : null;
+  });
+  useEffect(() => {
+    if (settings && editing === null) setEditing(!isContextConfigured(settings, "chat"));
+  }, [settings, editing]);
 
   const reloadIntegrations = useCallback(async () => {
     setIntegrations(await loadAiIntegrations());
   }, []);
 
   useEffect(() => {
-    invoke<AiSettings>("ai_settings")
-      .then((s) => {
-        setSettings(s);
-        if (!isContextConfigured(s, "chat")) setEditing(true);
-      })
-      .catch(() => setSettings(emptySettings()));
     void reloadIntegrations();
+    // models.dev 目录到了以后：给有模型、缺单价的用途补上估算单价（一次）
     void loadModelsDevCatalog().then(() => {
       setCatalogRevision((value) => value + 1);
-      setSettings((current) => {
-        if (!current) return current;
-        let changed = false;
-        const contexts = Object.fromEntries(
-          Object.entries(current.contexts).map(([key, selection]) => {
-            if (!selection.model?.trim() || (selection.inputPricePerMillion != null && selection.outputPricePerMillion != null)) {
-              return [key, selection];
-            }
-            const entry = current.providers.find((provider) => provider.id === selection.providerId) ?? current.providers[0];
-            const meta = peekModelCatalog(selection.model, entry);
-            if (!meta || (meta.cost.input == null && meta.cost.output == null)) return [key, selection];
-            changed = true;
-            return [
-              key,
-              {
-                ...selection,
-                inputPricePerMillion: selection.inputPricePerMillion ?? meta.cost.input,
-                outputPricePerMillion: selection.outputPricePerMillion ?? meta.cost.output,
-              },
-            ];
-          }),
-        );
-        if (!changed) return current;
-        const next = { ...current, contexts };
-        queueMicrotask(() => void saveSettings(next));
-        return next;
-      });
+      void fillMissingPrices();
     });
   }, [reloadIntegrations]);
 
-  if (!settings) return null;
+  const onManageModels = useCallback(() => onOpenSettings?.("set-b-ai-services"), [onOpenSettings]);
+  const onFixService = useCallback(
+    (id: string) => {
+      requestEditService(id, "key");
+      onOpenSettings?.("set-b-ai-services");
+    },
+    [onOpenSettings],
+  );
+
+  if (!settings || editing === null) return null;
 
   if (editing || !isContextConfigured(settings, "chat")) {
     return (
-      <ManagerView
+      <AiSetupView
         settings={settings}
         integrations={integrations}
-        onChange={setSettings}
         onReloadIntegrations={reloadIntegrations}
-        onDone={isContextConfigured(settings, "chat") ? () => setEditing(false) : undefined}
+        onDone={() => setEditing(false)}
       />
     );
   }
@@ -2569,7 +2167,8 @@ export default function Ai({
       appName={appName}
       icons={icons}
       onOpenFrame={onOpenFrame}
-      onSettingsChange={setSettings}
+      onManageModels={onManageModels}
+      onFixService={onFixService}
       onIntegrationsChanged={reloadIntegrations}
       catalogRevision={catalogRevision}
     />
@@ -2583,7 +2182,8 @@ const MemoChat = memo(function MemoChat(props: {
   appName: (id: string | null) => string;
   icons: Record<string, string>;
   onOpenFrame: (f: FrameRow) => void;
-  onSettingsChange: (settings: AiSettings) => void;
+  onManageModels: () => void;
+  onFixService: (id: string) => void;
   onIntegrationsChanged: () => Promise<void>;
   catalogRevision: number;
 }) {

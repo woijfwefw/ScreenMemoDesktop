@@ -26,12 +26,12 @@ export function ComboboxTrigger({ children, className }: ComboboxTriggerProps) {
       onPointerDown={(event) => {
         if (context.disabled || event.target === context.inputRef.current) return;
         event.preventDefault();
-        context.inputRef.current?.focus({ preventScroll: true });
+        context.inputRef.current?.focus({ preventScroll: true, focusVisible: true }); // 用户亲手点了输入框：照常显示聚焦态（见 src/focusPolicy.ts）
         context.setOpen(true);
       }}
       className={cn(
         "relative z-20 flex h-10 w-full min-w-52 cursor-text items-center justify-between gap-3 rounded-xl border border-border bg-transparent px-3 text-sm text-foreground transition-[border-color] hover:border-(--color-border-strong)",
-        "focus-within:ring-2 focus-within:ring-foreground/20",
+        "has-focus-visible:ring-2 has-focus-visible:ring-foreground/20",
         context.disabled && "pointer-events-none opacity-50",
         className,
       )}
@@ -164,7 +164,7 @@ export function ComboboxInput({
           onPointerDown?.(event);
           if (event.defaultPrevented || context.open) return;
           event.preventDefault();
-          context.inputRef.current?.focus({ preventScroll: true });
+          context.inputRef.current?.focus({ preventScroll: true, focusVisible: true }); // 用户亲手点了输入框：照常显示聚焦态（见 src/focusPolicy.ts）
           context.setOpen(true);
         }}
         onFocus={(event) => {

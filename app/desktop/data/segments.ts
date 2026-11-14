@@ -40,9 +40,13 @@ type SegmentRow = {
   mergeDecisionReason: string | null;
   mergeForced: boolean;
   usage: UsageSummary;
+  /** 只有 day_segments 带：当段活动聚合（动态页展示用，AI 链路不读） */
+  frameCount?: number;
+  apps?: { appId: string | null; frames: number }[];
+  titles?: { appId: string | null; title: string; frames: number }[];
 };
 
-const FRAME_COLS = 'id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size';
+const FRAME_COLS = 'id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size, window_title';
 const SEGMENT_COLS = `s.id, s.start_time, s.end_time, s.status, s.error,
   r.ai_provider, r.ai_model, r.output_text, r.structured_json, r.categories,
   s.merged_flag, s.merge_attempted, s.merge_prev_id, s.merge_decision_reason, s.merge_forced`;
@@ -284,7 +288,7 @@ function planSegments({ day }: any): number {
   return created;
 }
 
-function daySegments({ day }: any): SegmentRow[] {
+function daySegments({ day, activity }: any): SegmentRow[] {
   const [dayStart, dayEnd] = localDayRange(day);
   const db = openDatabase();
   const rows = all(db, `SELECT ${SEGMENT_COLS}
@@ -293,7 +297,66 @@ function daySegments({ day }: any): SegmentRow[] {
       AND ${ROOT_SEGMENT_WHERE}
     ORDER BY s.start_time DESC`, [dayStart, dayEnd, dayStart - 7 * DAY_MS]).map(segmentRow);
   fillSegmentSamples(db, rows, UI_SAMPLE_LIMIT);
+  // 只有动态页要（{ activity: true }）：自动归纳、批量补全与时间线右栏每次刷新都不该替它付这次扫描
+  if (activity === true) fillSegmentActivity(db, rows);
   return rows;
+}
+
+/** 每段带回的窗口标题条数与单条长度上限 */
+const ACTIVITY_TITLES = 6;
+const ACTIVITY_TITLE_MAX = 200;
+
+/**
+ * 动态页的当段活动聚合：真实帧数、各应用帧数、帧数最多的窗口标题。
+ * 一条查询取整段时间范围内的帧（三列，不带 OCR），再按 [start, end) 二分落到各段；
+ * 与 plan_segments 规划窗口时一样不分设备。只读，不改表结构。
+ * `device_id IN (SELECT id FROM devices)` 不筛掉任何行（device_id NOT NULL REFERENCES devices），
+ * 只是让查询走 idx_screenshots_time(device_id, captured_at)：不带它就是整表扫描（连同行内的 OCR 文本页）。
+ */
+function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
+  if (rows.length === 0) return;
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const row of rows) {
+    lo = Math.min(lo, row.startTime);
+    hi = Math.max(hi, row.endTime);
+  }
+  const frames = all(db, `SELECT captured_at, app_id, window_title FROM screenshots
+    WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ?1 AND captured_at < ?2
+    ORDER BY captured_at`, [lo, hi]);
+  const times = frames.map((frame) => Number(frame.captured_at));
+  const lowerBound = (target: number) => {
+    let a = 0;
+    let b = times.length;
+    while (a < b) {
+      const mid = (a + b) >> 1;
+      if (times[mid] < target) a = mid + 1;
+      else b = mid;
+    }
+    return a;
+  };
+  for (const row of rows) {
+    const apps = new Map<string, number>();
+    const titles = new Map<string, { appId: string | null; title: string; frames: number }>();
+    let count = 0;
+    for (let i = lowerBound(row.startTime); i < frames.length && times[i] < row.endTime; i += 1) {
+      const appId = (frames[i].app_id as string | null) ?? null;
+      count += 1;
+      apps.set(appId ?? '', (apps.get(appId ?? '') ?? 0) + 1);
+      const raw = typeof frames[i].window_title === 'string' ? (frames[i].window_title as string).trim() : '';
+      if (!raw) continue;
+      const title = raw.length > ACTIVITY_TITLE_MAX ? raw.slice(0, ACTIVITY_TITLE_MAX) : raw;
+      const key = `${appId ?? ''}\u0000${title}`;
+      const hit = titles.get(key);
+      if (hit) hit.frames += 1;
+      else titles.set(key, { appId, title, frames: 1 });
+    }
+    row.frameCount = count;
+    row.apps = [...apps.entries()]
+      .map(([appId, n]) => ({ appId: appId || null, frames: n }))
+      .sort((a, b) => b.frames - a.frames);
+    row.titles = [...titles.values()].sort((a, b) => b.frames - a.frames).slice(0, ACTIVITY_TITLES);
+  }
 }
 
 function jsonStringList(value: any, key: string): string[] {
@@ -307,12 +370,51 @@ function firstCharacters(value: string, count: number): string {
   return Array.from(value).slice(0, count).join('');
 }
 
+const toolText = (value: unknown) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '');
+const toolList = (value: unknown): any[] => (Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : []);
+function toolClock(ms: unknown): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/**
+ * 助手 search_segments 拿到的摘要。v2（"v": 2）依次是：标题、正文、经过（时间 + 标签（补充））、涉及的名称、
+ * 记下的要点、合并前各段的标题；截到 3000 字（这是工具返回的体积上限，不是模型输出的限制）。老数据只给正文。
+ */
 function segmentSummaryForTool(output: string | null, structured: string | null) {
   let parsed: any;
   try {
     parsed = structured === null ? undefined : JSON.parse(structured);
   } catch {
     parsed = undefined;
+  }
+  if (parsed?.v === 2) {
+    const lines: string[] = [];
+    const title = toolText(parsed.title);
+    const body = typeof parsed.overall_summary === 'string' ? parsed.overall_summary.trim() : '';
+    if (title) lines.push(title);
+    if (body) lines.push(body);
+    const steps = toolList(parsed.steps).map((step) => {
+      const range = [toolClock(step.start_ms), toolClock(step.end_ms)].filter(Boolean).join('–');
+      const detail = toolText(step.detail);
+      return `${range ? `${range} ` : ''}${toolText(step.label)}${detail ? `（${detail}）` : ''}`.trim();
+    }).filter(Boolean);
+    if (steps.length) lines.push(`经过：${steps.join('；')}`);
+    const names = toolList(parsed.entities).map((entity) => toolText(entity.name)).filter(Boolean);
+    if (names.length) lines.push(`涉及：${names.join('、')}`);
+    const notes = jsonStringList(parsed, 'notes');
+    if (notes.length) lines.push(`记下的：${notes.join('；')}`);
+    const originals = toolList(parsed.originals).map((item) => {
+      const range = [toolClock(item.start_ms), toolClock(item.end_ms)].filter(Boolean).join('–');
+      return `${range ? `${range} ` : ''}${toolText(item.title)}`.trim();
+    }).filter(Boolean);
+    if (originals.length) lines.push(`合并自：${originals.join('；')}`);
+    return {
+      summary: firstCharacters(lines.join('\n'), 3000),
+      apps: jsonStringList(parsed, 'apps'),
+      categories: jsonStringList(parsed, 'categories'),
+    };
   }
   const raw = typeof parsed?.overall_summary === 'string' ? parsed.overall_summary : (output ?? '');
   return {
@@ -385,6 +487,17 @@ function aiSegmentSamples({ segmentId, limit = 20 }: any): FrameRow[] {
     WHERE sm.segment_id=?1 ORDER BY sm.position_index ASC LIMIT ?2`, [segmentId, Math.min(60, Math.max(1, limit ?? 20))]).map(frameRow);
 }
 
+/**
+ * 一段的全部采样帧（按顺序）：动态页详情抽屉的「截图」和每一步的截图要全部的（day_segments 只给每段 24 张，
+ * 合并事件常有上百张）。只读。
+ */
+function segmentSamplesAll({ segmentId }: any): FrameRow[] {
+  const db = openDatabase();
+  return all(db, `SELECT s.${FRAME_COLS.replaceAll(', ', ', s.')} FROM screenshots s
+    JOIN segment_samples sm ON sm.screenshot_id=s.id
+    WHERE sm.segment_id=?1 ORDER BY sm.position_index ASC`, [segmentId]).map(frameRow);
+}
+
 function parseImageReference(value: any): number | null {
   if (typeof value !== 'string') return null;
   const raw = value.trim().replace(/^#+/, '');
@@ -422,7 +535,12 @@ function aiSearchImageMeta(args: any = {}) {
     }
     for (const item of descriptions) {
       const description = typeof item?.description === 'string' ? item.description.trim() : '';
-      if (!description || (query && !description.toLowerCase().includes(query))) continue;
+      // v2 的关键词单独放在 keywords[] 里（老数据写在描述末尾的「关键词：…」）：两处都要能搜到
+      const keywords = Array.isArray(item?.keywords)
+        ? item.keywords.filter((k: unknown): k is string => typeof k === 'string').map((k: string) => k.trim()).filter(Boolean)
+        : [];
+      if (!description) continue;
+      if (query && !description.toLowerCase().includes(query) && !keywords.some((k: string) => k.toLowerCase().includes(query))) continue;
       const from = parseImageReference(item?.from_file);
       const to = parseImageReference(item?.to_file);
       let frameIds: number[];
@@ -443,6 +561,7 @@ function aiSearchImageMeta(args: any = {}) {
         startTime: row.start_time,
         endTime: row.end_time,
         description: firstCharacters(description, 1600),
+        ...(keywords.length ? { keywords } : {}),
         frameIds,
         apps: [...apps],
         aiProvider: row.ai_provider ?? null,
@@ -637,6 +756,7 @@ export const segmentCommands: Record<string, (args: any) => any> = {
   ai_search_segments: aiSearchSegments,
   ai_segment_result: aiSegmentResult,
   ai_segment_samples: aiSegmentSamples,
+  segment_samples: segmentSamplesAll,
   ai_search_image_meta: aiSearchImageMeta,
   record_ai_usage: recordAiUsage,
   save_segment_result: saveSegmentResult,

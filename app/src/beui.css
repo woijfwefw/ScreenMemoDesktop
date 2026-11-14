@@ -94,6 +94,17 @@
   --font-mono: var(--font-mono);
 
   --default-font-family: var(--font-body);
+
+  /* 字号：theme.css 在 :root 上定义了同名的 --text-xs … --text-2xl（新界面 12/13/14/16/20/24），
+     无层级、压得过 Tailwind theme 层。这里用 inline 把工具类钉回 Tailwind 原值，
+     工具类直接吐字面量、不再读 var(--text-sm)，beUI / assistant-ui 的排版保持原样。
+     行高子键 --text-*--line-height 沿用 Tailwind 默认，不受影响。 */
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
 }
 
 /* ---------- 全局最小 reset（只管表单元素，为 portal 出去的 beUI 面板兜底） ---------- */
@@ -175,7 +186,9 @@
   .beui-scope .ai-md ol { list-style-type: decimal; }
   .beui-scope .ai-md :is(h1, h2, h3, h4, h5, h6) { font-weight: var(--fw-semibold); }
 
-  /* Tailwind 的 scrollbar-hide 不在 utilities 里，prompt-input 用到了 */
-  .beui-scope .scrollbar-hide { scrollbar-width: none; -ms-overflow-style: none; }
-  .beui-scope .scrollbar-hide::-webkit-scrollbar { display: none; }
+  /* Tailwind 的 scrollbar-hide 不在 utilities 里，prompt-input 等 agents 组件用到了。
+     不挂 .beui-scope 前缀：theme.css 的自绘滚动条是全局的，组件渲染在作用域外时
+     也得藏得住，否则会冒出一条自绘滚动条。 */
+  .scrollbar-hide { scrollbar-width: none; -ms-overflow-style: none; }
+  .scrollbar-hide::-webkit-scrollbar { display: none; }
 }

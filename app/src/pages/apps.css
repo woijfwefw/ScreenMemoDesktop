@@ -1,0 +1,1016 @@
+/* 应用页第一级：应用表格（pages/apps/AppsTable.tsx）。详情页（.ap-head / .ap-panel / 日期分组）仍在 ui.css。
+   本文件经 Apps.tsx 引入，打包时排在 ui.css 之前：与 ui.css 共用的类（.ap-page / .st-title / .hm-appicon / .link-quiet）
+   一律带 .ap-list-page 前缀抬高优先级，其余类名都是本页独有。
+
+   一行一个应用（40px = --row-md），列宽由 --ap-cols 同时给表头与各行；按本页内容宽度（容器查询，不按窗口：侧栏开合都对）
+   逐级收列，每档的固定列宽之和都小于该档下限，任何宽度都没有横向滚动：
+     T1 ≥1440（1920 窗口）  10 列全显示；行尾悬停出三个操作按钮
+     T2 1040–1439（1366 / 1536@125%）  去掉 每帧；状态标签只留图标；操作收成一个 ⋯（列宽 40），省下的给名称与最近画面
+                           （最近画面列 ≥140px 时带窗口标题，表头同步显示「· 窗口标题」）
+     T3 820–1039（1280 / 960 收起侧栏）  再去掉 首次、活跃、占比百分数
+     T4 640–819（960 展开侧栏）  再去掉 近 30 天
+     T5 <640               再去掉 最近画面
+   app_stats 兜底（.ap-basic，没有逐日与最近一帧）：首次、活跃、近 30 天、最近画面整列收起，各档另给一套列宽。
+   被收掉的列，数据都在名称按钮的悬停提示里。 */
+
+.ap-page.ap-list-page {
+  max-width: 1800px;
+  margin: 0 auto;
+  container: ap-list / inline-size;
+}
+
+/* ---------- 页头：标题 + 摘要 + 筛选 ---------- */
+.ap-lh {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 36px;
+  margin: 0 0 6px;
+  min-width: 0;
+}
+.ap-list-page .ap-title {
+  flex: none;
+  margin: 0;
+  line-height: var(--lh-tight);
+  white-space: nowrap;
+}
+.ap-list-page .ap-sum {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.ap-flex { flex: 1 1 0; }
+.ap-filter {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 220px;
+  height: var(--ctl-lg);
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  cursor: text;
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
+}
+.ap-filter svg { flex: none; }
+.ap-filter input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: var(--fs-4);
+  color: var(--text-primary);
+}
+.ap-filter input::placeholder { color: var(--text-muted); }
+/* 光晕只跟 :focus-visible 走（键盘或鼠标直接点进输入框才画；挂载时自动聚焦不画，见 focusPolicy.ts） */
+.ap-filter:has(:focus-visible) { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+.ap-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---------- 表格 ---------- */
+.ap-table {
+  --cell-x: 12px;
+  /* 近 30 天每天约占几个 CSS 像素（AppsTable 读它，再按设备像素比取整成整数设备像素的柱） */
+  --ap-spark-day: 5;
+  --ap-cols:
+    minmax(200px, 280px)   /* 应用 */
+    200px                  /* 帧数 · 占比 */
+    96px                   /* 占用 */
+    84px                   /* 每帧 */
+    132px                  /* 最近（左边多留 12px，和右对齐的数字列分开；放得下 Yesterday 07:51） */
+    100px                  /* 首次 */
+    68px                   /* 活跃 */
+    186px                  /* 近 30 天（柱图 ≈150 = 30 天 × 5px；表头「Last 30 days 10/13 – Today」要 158） */
+    minmax(200px, 1fr)     /* 最近画面 · 窗口标题：吃掉剩余宽度 */
+    108px;                 /* 操作 */
+}
+
+/* 表头：吸顶，放在画布上（不透明画布底，不进卡片）；左右 1px 内边距对齐表体描边内的列。
+   封口（分数缩放下吸顶位置取整漏出的那一像素）用 2px 画布色上边框，不用 ui.css 的 --sticky-seal 阴影：
+   阴影让合成层越出不透明底的范围，层就不算不透明，里面的字丢掉 ClearType。边框在背景（border-box）之内，层仍不透明；
+   上移 2px（margin-top / top 各 -2px）抵掉边框，表头内容的位置与吸顶后停的位置都不变。 */
+.ap-th {
+  position: sticky;
+  top: calc(-1 * var(--canvas-pad-top, 0px) - 2px);
+  z-index: var(--z-sticky);
+  display: grid;
+  grid-template-columns: var(--ap-cols);
+  align-items: center;
+  height: 34px;
+  margin-top: -2px;
+  padding: 0 1px;
+  border-top: 2px solid var(--bg-canvas);
+  background: var(--bg-canvas);
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+  user-select: none;
+}
+.ap-h {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--cell-x);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.ap-h.num { justify-content: flex-end; }
+.ap-h.c-app { padding-left: 14px; }
+.ap-h.c-last { padding-left: 24px; }
+.ap-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: calc(100% + 12px);
+  height: var(--ctl-sm);
+  margin: 0 -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  color: inherit;
+  font-size: var(--fs-3);
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.ap-sort:hover { background: var(--bg-hover); color: var(--text-primary); }
+.ap-sort.on { color: var(--text-primary); font-weight: var(--fw-medium); }
+.ap-sort svg { flex: none; color: var(--accent); }
+.ap-sort:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+/* 英文界面：表头首字母大写（中文无影响） */
+.ap-hl::first-letter { text-transform: uppercase; }
+.ap-hl { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ap-hl-sub { flex: none; margin-left: 6px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+/* 当前排序列在这一档被收掉时，「应用」表头后面提示一句「· 按每帧 ↓」（显示规则见下方各档） */
+.ap-sort-hint { display: none; margin-left: 2px; font-weight: var(--fw-regular); color: var(--text-muted); }
+
+/* 表体：一张细线卡，行间 1px 分隔线 */
+.ap-tb {
+  border: 1px solid var(--border);
+  border-radius: var(--r-4);
+  background: var(--bg-surface);
+}
+.ap-tr {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--ap-cols);
+  align-items: center;
+  height: var(--row-md);
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: var(--fs-4);
+  cursor: pointer;
+  /* 键盘移动时让行停在吸顶表头下面，而不是钻到它底下 */
+  scroll-margin-top: 40px;
+  scroll-margin-bottom: 8px;
+  transition: background-color var(--dur-1) var(--ease);
+}
+.ap-tr:first-child { border-top: 0; border-radius: calc(var(--r-4) - 1px) calc(var(--r-4) - 1px) 0 0; }
+.ap-tr:last-child { border-radius: 0 0 calc(var(--r-4) - 1px) calc(var(--r-4) - 1px); }
+.ap-tr:only-child { border-radius: calc(var(--r-4) - 1px); }
+/* 悬停 / 键盘焦点在行内 / 这一行的 ⋯ 菜单开着：行底提亮、行尾出操作。
+   「键盘焦点在行内」= :focus-within 且行内获得焦点的元素是 :focus-visible：
+   - 不能只写 :focus-within：鼠标点过某个操作按钮（或从详情页返回时程序聚焦名称）后焦点留在行里，
+     这一行会一直保持「悬停」样子，再悬停别的行就两行同时高亮；
+   - 也不能写 :has(:focus-visible)：Tab 从名称移到操作按钮的那一瞬间旧焦点已失、新焦点未到，
+     Chromium 只给 :focus-within 保留共同祖先上的标记，:has(:focus-visible) 会落空、按钮被 display:none 掉，焦点掉到 body。 */
+.ap-tr:hover,
+.ap-tr:focus-within:not(:has(:focus:not(:focus-visible))),
+.ap-tr.menu-open { background: var(--bg-hover); }
+/* 键盘焦点：行内描边（行在同一张卡里首尾相接，外描边会被邻行盖住） */
+.ap-tr:has(.ap-open:focus-visible) {
+  background: var(--bg-hover);
+  box-shadow: inset 0 0 0 var(--ring-w) var(--ring);
+}
+.ap-tr.unknown { cursor: default; }
+.ap-tr.unknown:hover:not(:focus-within:not(:has(:focus:not(:focus-visible)))) { background: none; }
+
+.ap-c {
+  min-width: 0;
+  padding: 0 var(--cell-x);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ap-c.num { text-align: right; font-variant-numeric: tabular-nums; }
+.ap-dash { color: var(--text-faint); }
+
+/* 应用：图标 + 名称按钮 + 状态标签 */
+.ap-tr .c-app { display: flex; align-items: center; gap: 8px; padding-left: 14px; }
+.ap-list-page .ap-icon {
+  width: 24px;
+  height: 24px;
+  margin-right: 2px;
+  border-radius: var(--r-2);
+  font-size: var(--fs-3);
+}
+.ap-open {
+  flex: 0 1 auto;
+  display: flex;
+  min-width: 0;
+  height: 24px;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+/* 名称按钮带 tabindex：要压过 theme.css 的 [tabindex]:not(input)…:focus-visible（0,2,3），焦点环画在整行上 */
+.ap-tr .c-app .ap-open:focus-visible { outline: none; }
+.ap-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-medium);
+}
+.ap-open.unknown { color: var(--text-muted); cursor: default; }
+.ap-open.unknown .ap-name { font-weight: var(--fw-regular); }
+/* 标签比名称先让位：名称不参与按比例收缩，最多让出「图标 + 间距 + 每个标签的图标宽」 */
+.ap-tr .c-app .ap-open:has(~ .ap-tag) { flex-shrink: 0; max-width: calc(100% - 64px); }
+.ap-tr .c-app .ap-open:has(~ .ap-tag ~ .ap-tag) { max-width: calc(100% - 94px); }
+.ap-tag {
+  flex: 0 100 auto;
+  min-width: 22px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px 0 5px;
+  border-radius: var(--r-2);
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  line-height: 20px;
+  white-space: nowrap;
+}
+.ap-tag.accent { background: var(--accent-soft); color: var(--accent-on-soft); }
+.ap-tag svg { flex: none; }
+.ap-tag-t { min-width: 0; overflow: hidden; }
+/* 只留图标的标签（文字仍给读屏与悬停提示）：T2 及更窄一律如此；T1 里放不下完整文字的行由 AppsTable 量过后加 .tags-compact，
+   免得标签被压成「已自定」「已取消截」这样的半截字 */
+.ap-tr .c-app.tags-compact .ap-tag { flex: none; width: 22px; padding: 0; justify-content: center; }
+.ap-tr .c-app.tags-compact .ap-tag-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* 帧数：数字 · 占比条（相对帧数最多的应用，中性墨色，不用珊瑚）· 百分数。
+   数字宽度全表统一（--ap-nw = 最长帧数的字符数 ch，AppsTable 写在 .ap-table 上；.ap-n 是等宽数字），
+   各行的占比条从同一处起、一样长 */
+.ap-tr .c-frames {
+  display: grid;
+  grid-template-columns: max(40px, var(--ap-nw, 0px)) minmax(0, 1fr) 48px;
+  align-items: center;
+  gap: 8px;
+}
+.ap-n { text-align: right; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.ap-bar { height: 4px; border-radius: 2px; background: var(--bg-raised); overflow: hidden; }
+.ap-bar > i { display: block; height: 100%; border-radius: 2px; background: var(--scrub-bar-in); }
+.ap-pct { text-align: right; font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+.ap-tr .c-size { color: var(--text-primary); }
+.ap-tr :is(.c-avg, .c-first, .c-days) { font-size: var(--fs-3); color: var(--text-muted); }
+.ap-tr .c-first { font-variant-numeric: tabular-nums; }
+/* 最近：和左边右对齐的数字列隔开 24px；正在截屏的圆点放在这段空白里，时间文字始终对齐 */
+.ap-tr .c-last {
+  position: relative;
+  padding-left: 24px;
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.ap-live {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--accent-fill);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* 近 30 天：每行一个 SVG，宽高由 AppsTable 按设备像素算好写在 style 上（每天整数个设备像素，crispEdges 不发虚、不一宽一窄） */
+.ap-spark { display: block; overflow: visible; }
+.ap-spark .hit { fill: transparent; }
+.ap-spark .z { fill: rgb(var(--ink) / .14); }
+.ap-spark .on { fill: rgb(var(--ink) / .36); }
+.ap-spark .t { fill: var(--accent-fill); }
+.ap-spark g:hover .on { fill: rgb(var(--ink) / .6); }
+
+/* 最近画面：最新一帧缩略图（FrameThumbnail：暗色压暗、隐私 / NSFW 模糊）+ 当时的窗口标题 */
+.ap-tr .c-latest { display: flex; align-items: center; gap: 10px; container: ap-latest / inline-size; }
+.ap-thumb {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  color: var(--text-faint);
+  overflow: hidden;
+  cursor: zoom-in;
+}
+.ap-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgb(var(--ink) / .08);
+  pointer-events: none;
+}
+.ap-thumb > img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top center; }
+.ap-thumb.empty { cursor: inherit; }
+.ap-thumb.is-preview { box-shadow: 0 0 0 2px var(--ring); }
+.ap-thumb:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.ap-wtitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+}
+.ap-wtitle.none { color: var(--text-muted); }
+/* 窄档里这一列只够放缩略图；有富余（比如 1536 宽的 125% 窗口、1280 窗口）就把窗口标题也带上。
+   表头那格是同宽的另一个容器：标题露出来时，表头同步写成「最近画面 · 窗口标题」 */
+.ap-h.c-latest { container: ap-latest-h / inline-size; }
+@container ap-latest (max-width: 139.98px) {
+  .ap-wtitle { display: none; }
+}
+@container ap-latest-h (max-width: 139.98px) {
+  .ap-hl-wt { display: none; }
+}
+
+/* 操作：常态只有 ›；悬停 / 键盘焦点进入行时换成操作（别处 display:none，所以 Tab 进不来）。
+   T1 是三个图标按钮；T2 起只剩一个 ⋯，点开是同样三项的菜单（见下方各档与 .ap-menu） */
+.ap-tr .c-act {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 8px 0 0;
+  overflow: visible;
+}
+.ap-chev { display: grid; place-items: center; width: 28px; height: 28px; color: var(--text-muted); }
+.ap-acts { display: none; gap: 2px; position: relative; z-index: 1; }
+.ap-tr .ap-more { display: none; position: relative; z-index: 1; }
+.ap-tr:is(:hover, :focus-within:not(:has(:focus:not(:focus-visible)))) .ap-acts { display: flex; }
+.ap-tr:is(:hover, :focus-within:not(:has(:focus:not(:focus-visible))), .menu-open) .ap-chev { display: none; }
+.ap-tr.menu-open .ap-more { background: var(--bg-active); color: var(--text-primary); }
+.ap-ib {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.ap-ib:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--bg-active); color: var(--text-primary); }
+.ap-ib.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--danger); }
+.ap-ib:disabled,
+.ap-ib[aria-disabled="true"] { color: var(--text-faint); cursor: default; }
+.ap-ib[aria-busy="true"] { cursor: progress; }
+.ap-ib:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+
+/* 已取消截屏：整行数据退一档 —— 文字统一降成 muted（不用 opacity：半透明会让字丢掉 ClearType），
+   图形部分（图标、占比条、趋势、缩略图）才用透明度；名称、标签和操作保持原样，「恢复截屏」好找 */
+.ap-tr.excluded :is(.ap-icon, .ap-bar, .ap-spark, .ap-thumb) { opacity: .55; }
+.ap-tr.excluded .ap-icon { filter: grayscale(1); }
+.ap-tr.excluded > .ap-c:not(.c-app):not(.c-act),
+.ap-tr.excluded :is(.ap-n, .ap-pct, .ap-wtitle) { color: var(--text-muted); }
+
+/* 删除确认：行内，从右端盖住；不透明（ClearType 不掉），名称列始终露在外面。
+   确认期间这一行的数据格整体隐去（行底与确认条同色）：确认条的左沿无论落在哪一列，都不会切出半截数字 / 半截柱图；
+   要删的帧数和大小就写在确认文字里 */
+.ap-tr.confirming,
+.ap-tr.confirming:is(:hover, :focus-within:not(:has(:focus:not(:focus-visible))), .menu-open) { background: color-mix(in srgb, var(--danger) 6%, var(--bg-surface)); cursor: default; }
+.ap-tr.confirming > .ap-c:not(.c-app):not(.c-act) { visibility: hidden; }
+.ap-confirm {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  max-width: calc(100% - 150px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 20px;
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg-surface));
+  cursor: default;
+}
+.ap-tr:first-child .ap-confirm { border-top-right-radius: calc(var(--r-4) - 1px); }
+.ap-tr:last-child .ap-confirm { border-bottom-right-radius: calc(var(--r-4) - 1px); }
+.ap-confirm-t {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-right: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+}
+.ap-confirm-t b { color: var(--danger); font-weight: var(--fw-semibold); }
+.ap-confirm-short { display: none; }
+.ap-btn {
+  flex: none;
+  height: var(--ctl-sm);
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--fs-3);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ap-btn:hover:not(:disabled) { background: color-mix(in srgb, rgb(var(--ink)) 5%, var(--bg-surface)); }
+.ap-btn.danger { border-color: transparent; background: var(--danger-solid); color: var(--on-danger); box-shadow: var(--hilite-top); }
+.ap-btn.danger:hover:not(:disabled) { background: color-mix(in srgb, #000 8%, var(--danger-solid)); }
+.ap-btn:disabled { opacity: .6; cursor: default; }
+.ap-btn:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+
+/* 筛选无结果 */
+.ap-tr.ap-nomatch { display: flex; justify-content: center; height: 64px; cursor: default; }
+.ap-tr.ap-nomatch:hover { background: none; }
+.ap-nomatch-c { display: flex; align-items: center; gap: 10px; font-size: var(--fs-4); color: var(--text-muted); }
+.ap-list-page .ap-nomatch-c .link-quiet,
+.ap-list-page .ap-load-error .link-quiet { margin: 0; font-size: var(--fs-4); color: var(--text-secondary); text-decoration: underline; text-underline-offset: 2px; }
+.ap-list-page .ap-load-error { display: flex; align-items: center; gap: 10px; }
+
+/* 加载中：8 行骨架 */
+.ap-tr.sk { cursor: default; }
+.ap-tr.sk:hover { background: none; }
+.ap-sk { display: block; height: 10px; border-radius: 3px; background: var(--bg-raised); }
+.ap-sk.sq { flex: none; width: 24px; height: 24px; margin-right: 2px; border-radius: var(--r-2); }
+.ap-sk.thumb { flex: none; width: 48px; height: 30px; border-radius: var(--r-1); }
+.ap-tr.sk .num .ap-sk { margin-left: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  .ap-tr.sk .ap-sk { animation: ap-sk-pulse 1.4s ease-in-out infinite; }
+}
+@keyframes ap-sk-pulse { 50% { opacity: .55; } }
+
+.ap-foot { margin: 10px 2px 0; font-size: var(--fs-3); line-height: var(--lh-ui); color: var(--text-muted); }
+.ap-foot > span + span { margin-left: .5em; }
+
+/* ---------- ⋯ 操作菜单（portal 到 body，全页只有一个） ---------- */
+.ap-menu {
+  position: fixed;
+  z-index: var(--z-popover);
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+}
+/* 菜单项放在一块直角、不透明的内衬上：圆角 + 投影让弹层本身不算不透明，字落在这块已知不透明的底上才保得住 ClearType */
+.ap-menu-in { display: grid; background: var(--bg-surface); }
+.ap-mi {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--fs-4);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ap-mi svg { flex: none; color: var(--text-secondary); }
+.ap-mi > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ap-mi:hover:not([aria-disabled="true"]),
+.ap-mi:focus-visible { background: var(--bg-hover); outline: none; }
+.ap-mi:focus-visible { box-shadow: inset 0 0 0 var(--ring-w) var(--ring); }
+.ap-mi.danger,
+.ap-mi.danger svg { color: var(--danger); }
+.ap-mi.danger:hover:not([aria-disabled="true"]) { background: color-mix(in srgb, var(--danger) 8%, var(--bg-surface)); }
+.ap-mi[aria-disabled="true"],
+.ap-mi[aria-disabled="true"] svg { color: var(--text-faint); cursor: default; }
+.ap-msep { height: 1px; margin: 4px 6px; background: var(--border); }
+
+/* ---------- 缩略图悬停预览（portal 到 body，全页只有一个） ---------- */
+.ap-pop {
+  position: fixed;
+  z-index: var(--z-popover);
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+}
+.ap-pop-frame { aspect-ratio: 16 / 9; overflow: hidden; border-radius: var(--r-1); background: var(--bg-raised); }
+.ap-pop-frame > img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top center; }
+/* 说明文字落在一块直角的不透明底上：弹层的圆角 + 投影让合成层不算不透明，没有这块底字会退成灰度抗锯齿（丢 ClearType） */
+.ap-pop-meta { display: grid; gap: 2px; padding: 8px 4px 2px; min-width: 0; background: var(--bg-surface); }
+.ap-pop-title,
+.ap-pop-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ap-pop-title { font-size: var(--fs-4); font-weight: var(--fw-medium); color: var(--text-primary); }
+.ap-pop-title.none { font-weight: var(--fw-regular); color: var(--text-muted); }
+.ap-pop-sub { font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+/* ---------- app_stats 兜底：没有逐日与最近一帧，这四列整列收起（不铺一屏「—」） ---------- */
+.ap-table.ap-basic {
+  --ap-cols: minmax(220px, 2fr) minmax(200px, 1.5fr) 110px 96px 160px 108px;
+}
+.ap-table.ap-basic :is(.c-first, .c-days, .c-spark, .c-latest) { display: none; }
+.ap-basic .ap-sort-hint:is([data-k="first"], [data-k="days"]) { display: inline; }
+
+/* ---------- 逐级收列 ---------- */
+/* T2 · 1040–1439（1366 窗口内容 ≈1066；1536@125% 内容 ≈1236）：去掉每帧；状态标签只留图标；
+   操作收成一个 ⋯（列宽 108 → 40），省下的宽度给名称（封顶 288）与最近画面（≥140 时带窗口标题） */
+@container ap-list (max-width: 1439.98px) {
+  .ap-table { --ap-cols: minmax(150px, 288px) 170px 92px 132px 96px 60px 186px minmax(72px, 1fr) 40px; }
+  .ap-table.ap-basic { --ap-cols: minmax(180px, 2fr) minmax(170px, 1.5fr) 92px 132px 40px; }
+  .ap-table .c-avg { display: none; }
+  .ap-tag { flex: none; width: 22px; padding: 0; justify-content: center; }
+  .ap-tag-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .ap-sort-hint[data-k="avg"] { display: inline; }
+  .ap-tr .c-act { padding-right: 6px; }
+  .ap-tr:is(:hover, :focus-within:not(:has(:focus:not(:focus-visible))), .menu-open) .ap-acts { display: none; }
+  .ap-tr:is(:hover, :focus-within:not(:has(:focus:not(:focus-visible))), .menu-open) .ap-more { display: grid; }
+}
+/* T3 · 820–1039（1280 窗口，或 960 收起侧栏）：再去掉首次、活跃与占比百分数；近 30 天每天 4px */
+@container ap-list (max-width: 1039.98px) {
+  .ap-table { --ap-spark-day: 4; --ap-cols: minmax(140px, 288px) 140px 88px 132px 144px minmax(72px, 1fr) 40px; }
+  .ap-table.ap-basic { --ap-cols: minmax(160px, 2fr) minmax(140px, 1.5fr) 88px 132px 40px; }
+  .ap-table .c-first,
+  .ap-table .c-days,
+  .ap-pct,
+  .ap-hl-pct,
+  .ap-hl-sub { display: none; }
+  .ap-tr .c-frames { grid-template-columns: max(36px, var(--ap-nw, 0px)) minmax(0, 1fr); }
+  .ap-sort-hint:is([data-k="first"], [data-k="days"]) { display: inline; }
+  .ap-confirm-long { display: none; }
+  .ap-confirm-short { display: inline; }
+}
+/* T4 · 640–819（960 展开侧栏，内容 ≈660）：再去掉近 30 天（脚注里讲柱图的那半句一并收起） */
+@container ap-list (max-width: 819.98px) {
+  .ap-table { --ap-cols: minmax(132px, 288px) 116px 84px 132px minmax(72px, 1fr) 40px; }
+  .ap-table.ap-basic { --ap-cols: minmax(140px, 2fr) minmax(116px, 1.5fr) 84px 132px 40px; }
+  .ap-table .c-spark,
+  .ap-sum-x,
+  .ap-foot-spark { display: none; }
+  .ap-filter { width: 160px; }
+}
+/* T5 · <640：再去掉最近画面（固定列之和 404，窗口最小宽度下到不了这一档，也留足余地） */
+@container ap-list (max-width: 639.98px) {
+  .ap-table,
+  .ap-table.ap-basic { --ap-cols: minmax(96px, 1fr) 88px 76px 104px 40px; }
+  .ap-table .c-latest { display: none; }
+}
+
+/* =====================================================================
+   应用详情（pages/apps/AppDetail.tsx）
+   一列居中（≤1240）；按本页内容宽度（容器查询 ap-detail，侧栏开合都对）逐级收：
+     ≥860  常用窗口 | 相关动态 两列
+     ≥760  近 30 天 | 一天中的时段 两列（3 : 2）
+     <600  概览四格变 2 × 2，常用窗口去掉时长条
+     <520  应用头的「截图设置」只留图标
+   与 ui.css 同名的类（.ap-page / .hm-datehead）一律带 .ap-detail 前缀抬高优先级（ui.css 打包在本文件之后）。
+   柱子沿用活动条（timeline.css 的 .sc-*）：方角、1px 基线、悬停时其余柱子淡下去、竖线、挂在下面的提示框；
+   颜色 = 这个应用在活动条里的颜色（--c，appColor 的 light-dark()），还没颜色时退成中性灰柱。
+   ===================================================================== */
+.ap-page.ap-detail {
+  max-width: 1240px;
+  padding: 0 0 30px;
+  container: ap-detail / inline-size;
+}
+
+/* ---------- 应用头（吸顶）：封口用 2px 画布色上边框（同 .ap-th，不用阴影：阴影会让吸顶层丢 ClearType） ---------- */
+.ap-dh {
+  position: sticky;
+  top: calc(-1 * var(--canvas-pad-top, 0px) - 2px);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  margin-top: -2px;
+  padding: 10px 0 14px;
+  border-top: 2px solid var(--bg-canvas);
+  background: var(--bg-canvas);
+}
+/* beUI 按钮自带左右内边距，28px 的方钮里会把图标挤成一条：内边距归零、图标不缩 */
+.ap-dh .ap-dh-back { margin-left: -6px; padding: 0; }
+.ap-dh-back svg { flex: none; width: 18px; height: 18px; }
+.ap-dh-icon { border-radius: var(--r-2); }
+.ap-dh-main { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.ap-dh-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ap-dh-name h1 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--tr-tight);
+}
+.ap-dh-tag { flex: none; padding: 1px 8px; font-size: var(--fs-3); line-height: 16px; }
+.ap-dh-sub {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ap-dh-sub > span + span::before { content: "·"; margin: 0 6px; color: var(--text-faint); }
+.ap-dh-set { flex: none; padding: 0 var(--sp-3) 0 var(--sp-2); gap: 6px; }
+.ap-dh-set svg { width: 14px; height: 14px; color: var(--text-secondary); }
+.ap-detail .ap-panel { margin: 0 0 16px; }
+.ap-detail-note { margin: 0 0 16px; font-size: var(--fs-3); color: var(--text-muted); }
+
+/* ---------- 概览：一张卡四格，格间 1px 细线 ---------- */
+.ap-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-4);
+  background: var(--bg-surface);
+}
+.ap-stat { min-width: 0; padding: 14px 18px 15px; }
+.ap-stat + .ap-stat { border-left: 1px solid var(--border); }
+.ap-stat-l { font-size: var(--fs-3); line-height: 16px; color: var(--text-muted); }
+.ap-stat-v {
+  margin: 6px 0 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: var(--fw-semibold);
+  line-height: 24px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.ap-stat-v.muted { color: var(--text-muted); font-weight: var(--fw-regular); }
+.ap-stat-s {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 卡片（使用节律 / 常用窗口 / 相关动态） ---------- */
+.ap-card {
+  min-width: 0;
+  margin-bottom: 16px;
+  padding: 14px 18px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-4);
+  background: var(--bg-surface);
+}
+.ap-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 20px; margin-bottom: 12px; }
+.ap-card-head h2 {
+  flex: none;
+  margin: 0;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  line-height: 20px;
+  color: var(--text-primary);
+}
+.ap-card-s {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+}
+.ap-card-empty { margin: 0; font-size: var(--fs-3); color: var(--text-muted); }
+.ap-card-foot { display: flex; align-items: center; gap: 10px; min-width: 0; margin-top: 8px; }
+.ap-card-foot .link-quiet { margin: 0; font-size: var(--fs-3); }
+.ap-hint { display: inline-grid; place-items: center; width: 16px; height: 16px; color: var(--text-muted); cursor: help; }
+.ap-hint svg { width: 14px; height: 14px; }
+
+/* ---------- 使用节律：两张柱图 ---------- */
+.ap-rhythm-body { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 32px; }
+.ap-chart { min-width: 0; }
+.ap-chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; margin-bottom: 10px; }
+.ap-chart-t { flex: none; font-size: var(--fs-3); font-weight: var(--fw-medium); color: var(--text-secondary); }
+.ap-chart-s {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-bars { position: relative; outline: none; border-radius: var(--r-1); user-select: none; }
+.ap-bars[tabindex]:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 4px; }
+/* 柱区 52px + 1px 基线 */
+.ap-bars-in { position: relative; height: 53px; }
+/* 方角（同活动条）：柱宽只有几个设备像素时，圆角的抗锯齿会在柱顶多画出「犄角」 */
+.ap-bar {
+  position: absolute;
+  z-index: 1;
+  bottom: 1px;
+  background: var(--c);
+  transition: opacity .12s;
+}
+.ap-bars.dim .ap-bar:not(.on) { opacity: .4; }
+.ap-bars-base { position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: var(--border-strong); pointer-events: none; }
+.ap-bars-cursor {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  bottom: 1px;
+  width: 1px;
+  background: var(--text-primary);
+  opacity: .3;
+  pointer-events: none;
+}
+/* 悬停按横坐标取格子：连同下面的刻度标签一起算 */
+.ap-bars-hit { position: absolute; z-index: 2; left: 0; right: 0; top: 0; bottom: -20px; }
+.ap-bars-hit.has { cursor: pointer; }
+.ap-bars-axis { position: relative; height: 16px; margin-top: 4px; }
+.ap-bars-axis span {
+  position: absolute;
+  top: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: var(--text-xs, 12px);
+  line-height: 16px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ap-bars-axis .start { text-align: left; }
+.ap-bars-axis .center { text-align: center; }
+.ap-bars-axis .end { text-align: right; }
+.ap-bars-axis .on { color: var(--text-primary); font-weight: var(--fw-medium); }
+
+/* 提示框：挂在刻度下面，left 由 AppDetail.tsx 量完夹在图的两端之内并取整到设备像素。
+   字放在直角的不透明底 .ap-tip-in 上（圆角 + 投影的合成层里字会丢 ClearType，同 .sc-tip-in） */
+.ap-tip {
+  position: absolute;
+  z-index: var(--z-tooltip, 1000);
+  top: calc(100% + 6px);
+  left: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+}
+.ap-tip-in {
+  margin: 2px;
+  padding: 4px 8px 5px;
+  min-width: 132px;
+  background: var(--bg-surface);
+  font-size: var(--text-xs, 12px);
+  line-height: 16px;
+  white-space: nowrap;
+}
+.ap-tip-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+.ap-tip-t,
+.ap-tip-v { font-weight: var(--fw-medium); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.ap-tip-sub { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+/* ---------- 常用窗口 | 相关动态 ---------- */
+.ap-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; margin-bottom: 16px; }
+.ap-pair.single { grid-template-columns: minmax(0, 1fr); }
+.ap-pair > .ap-card { margin-bottom: 0; }
+
+.ap-win-list,
+.ap-rel-list { list-style: none; margin: 0 -8px; padding: 0; }
+.ap-win {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(48px, 28%) 84px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  color: var(--text-primary);
+  font-size: var(--fs-4);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease);
+}
+.ap-win:hover { background: var(--bg-hover); }
+.ap-win:active { background: var(--bg-active); }
+/* 正在按这个窗口筛选截图 */
+.ap-win.on { background: var(--accent-soft); }
+.ap-win.on .ap-win-name { color: var(--accent-on-soft); font-weight: var(--fw-medium); }
+.ap-win:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.ap-win-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ap-win.untitled .ap-win-name { color: var(--text-muted); }
+.ap-win-bar { display: block; height: 6px; overflow: hidden; border-radius: 3px; background: rgb(var(--ink) / .07); }
+.ap-win-bar > i { display: block; height: 100%; border-radius: inherit; background: var(--c); }
+.ap-win-v { text-align: right; font-size: var(--fs-3); color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.ap-rel-list { display: grid; gap: 2px; }
+.ap-rel {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px 8px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.ap-rel { cursor: pointer; transition: background-color var(--dur-1) var(--ease); }
+button.ap-rel:hover { background: var(--bg-hover); }
+button.ap-rel:active { background: var(--bg-active); }
+button.ap-rel:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.ap-rel-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+.ap-rel-time {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ap-rel-share {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.ap-rel-meter { display: block; width: 36px; height: 4px; overflow: hidden; border-radius: 2px; background: rgb(var(--ink) / .08); }
+.ap-rel-meter > i { display: block; height: 100%; background: var(--c); }
+.ap-rel-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-medium);
+  line-height: 20px;
+  color: var(--text-primary);
+}
+.ap-rel-sum {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 截图 ---------- */
+.ap-gallery { min-width: 0; }
+.ap-gal-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; min-height: 32px; margin: 8px 0 6px; }
+.ap-gal-head h2 { flex: none; margin: 0; font-size: var(--fs-5); font-weight: var(--fw-semibold); line-height: 20px; }
+.ap-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(440px, 100%);
+  height: 26px;
+  padding: 0 3px 0 10px;
+  border-radius: var(--r-full);
+  background: var(--accent-soft);
+  color: var(--accent-on-soft);
+  font-size: var(--fs-3);
+}
+.ap-chip-l { flex: none; }
+.ap-chip-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--fw-medium); }
+.ap-chip-x {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+.ap-chip-x:hover { background: rgb(var(--ink) / .08); }
+.ap-chip-x svg { width: 12px; height: 12px; }
+.ap-fold { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-3); color: var(--text-secondary); white-space: nowrap; cursor: pointer; }
+
+/* 日期标题吸在应用头下沿（应用头上移了 2px 封口，这里一并扣掉） */
+.ap-detail .hm-datehead { top: calc(var(--ap-head-h, 64px) - var(--canvas-pad-top, 0px) - 2px); z-index: 4; }
+.ap-day { scroll-margin-top: calc(var(--ap-head-h, 64px) - 2px); }
+
+.ap-cell { position: relative; min-width: 0; display: flex; flex-direction: column; }
+.ap-cell > .fc-card { flex: 1 1 auto; }
+/* 一叠相似截图：卡片底下露出两层纸边（落在网格 16px 的行距里），右上角是张数角标 */
+.ap-stack { isolation: isolate; }
+.ap-stack:not(.open)::before,
+.ap-stack:not(.open)::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  height: 16px;
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 var(--r-3) var(--r-3);
+  background: var(--bg-surface);
+  pointer-events: none;
+}
+.ap-stack:not(.open)::before { left: 6px; right: 6px; bottom: -4px; }
+.ap-stack:not(.open)::after { left: 12px; right: 12px; bottom: -8px; z-index: -2; }
+.ap-stack-n {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  right: 8px;
+  min-width: 32px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-full);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-2);
+  color: var(--text-primary);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-medium);
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.ap-stack-n:hover { background: color-mix(in srgb, rgb(var(--ink)) 6%, var(--bg-surface)); }
+.ap-stack-n:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+
+/* ---------- 逐级收 ---------- */
+@container ap-detail (max-width: 859.98px) {
+  .ap-pair { grid-template-columns: minmax(0, 1fr); }
+}
+@container ap-detail (max-width: 759.98px) {
+  .ap-rhythm-body { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+}
+@container ap-detail (max-width: 599.98px) {
+  .ap-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ap-stat:nth-child(3) { border-left: 0; }
+  .ap-stat:nth-child(n + 3) { border-top: 1px solid var(--border); }
+  .ap-stat { padding: 12px 14px 13px; }
+  .ap-card { padding: 12px 14px 14px; }
+  .ap-win { grid-template-columns: minmax(0, 1fr) 72px; }
+  .ap-win-bar { display: none; }
+}
+@container ap-detail (max-width: 519.98px) {
+  .ap-dh-set { padding: 0 var(--sp-2); }
+  .ap-dh-set > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}

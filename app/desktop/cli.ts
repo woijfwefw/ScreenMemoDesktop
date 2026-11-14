@@ -1,10 +1,27 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmod, mkdir, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, normalize } from "node:path";
 import { createInterface } from "node:readline";
 import type { CommandContext } from "./shared/commands.js";
 import { dataDir } from "./shared/paths.js";
+import {
+  effortForRun,
+  isUnsupportedEffortError,
+  mapClaudeInit,
+  mapCodexModelList,
+  newestList,
+  parseClaudeHelpEfforts,
+  parseClaudeSettingsModel,
+  parseCodexCache,
+  parseCodexConfig,
+  parseListMemo,
+  withCodexDefaults,
+  type CliModelInfo,
+  type CliModelsResult,
+  type CodexCache,
+  type CodexConfig,
+} from "./cliModels.js";
 
 type CliEvent =
   | { type: "delta"; text: string }
@@ -448,11 +465,8 @@ function buildChatArgs(args: CliRunArgs, minimal: boolean): string[] {
     if (effort) argv.push("--effort", effort);
     return argv;
   }
-  const argv = ["exec", "--json"];
-  if (model) argv.push("--model", model);
-  if (model || effort) argv.push("-c", `model_reasoning_effort=${JSON.stringify(effort || "medium")}`);
-  argv.push("--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-");
-  return argv;
+  // Codex 的对话走 app-server（runCodexOnce），不走这里
+  throw new Error("buildChatArgs 只用于 Claude Code CLI");
 }
 
 function looksLikeBadFlag(error: string): boolean {
@@ -464,9 +478,10 @@ async function runCliChat(args: CliRunArgs, context?: CommandContext): Promise<v
   return runRequest(args.requestId, async (request) => {
     try {
       if (args.kind === "codex") {
-        await runCodexOnce(args, request, context, false, args.effort?.trim() || "medium");
+        await runCodexWithEffort(args, request, context, false);
       } else {
-        await runClaudeChat(args, request, context);
+        await loadMemo();
+        await runClaudeChat({ ...args, effort: claudeRunEffort(args.path, args.model, args.effort) }, request, context);
       }
       assertActive(request);
       emit(context, { type: "done", ok: true });
@@ -579,7 +594,9 @@ function firstChars(primary: string, fallback: string): string {
 }
 
 async function runClaudeJson(args: CliJsonArgs, request: CliRequest, context?: CommandContext): Promise<CliJsonResult> {
-  const argv = ["-p", "--output-format", "stream-json", "--verbose", "--json-schema", args.schema, "--tools", "Read", "--add-dir", args.addDir, "--max-turns", String(args.maxTurns), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'];
+  // 纯文字的结构化调用（合并总结）没有图：不放开 Read，也不 --add-dir 一个空目录
+  const readImages = !!args.addDir;
+  const argv = ["-p", "--output-format", "stream-json", "--verbose", "--json-schema", args.schema, "--tools", readImages ? "Read" : "", ...(readImages ? ["--add-dir", args.addDir] : []), "--max-turns", String(args.maxTurns), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'];
   if (args.model?.trim()) argv.push("--model", args.model.trim());
   if (args.effort) argv.push("--effort", args.effort);
   const path = await loginShellPath();
@@ -628,10 +645,6 @@ function rpcError(value: any): string | undefined {
   return typeof value.error.message === "string" ? value.error.message : typeof value.error === "string" ? value.error : "Codex app-server 返回错误";
 }
 
-function unsupportedEffortFallback(error: string): string | undefined {
-  if (!error.includes("reasoning.effort") && !error.includes("model_reasoning_effort")) return undefined;
-  return ["high", "medium", "low"].find((candidate) => error.includes(`'${candidate}'`)) ?? "medium";
-}
 
 async function runCodexOnce(
   args: CliRunArgs | CliJsonArgs,
@@ -647,7 +660,8 @@ async function runCodexOnce(
     try { schema = JSON.parse((args as CliJsonArgs).schema); }
     catch (error) { throw new Error(`JSON Schema 无效: ${message(error)}`); }
   }
-  const argv = ["app-server", "--stdio", "--disable", "plugins", "--disable", "apps", "--disable", "browser_use", "--disable", "computer_use", "--disable", "hooks", "--disable", "multi_agent", "-c", `model_reasoning_effort=${JSON.stringify(structured ? "medium" : effort)}`];
+  // 档位只在选了的时候按轮次传（turn/start.effort）；没选就不覆盖，用 Codex 自己的 config.toml
+  const argv = ["app-server", "--stdio", ...CODEX_DISABLE_FLAGS];
   assertActive(request);
   const owned = startProcess(args.path, argv, { cwd, env: path ? { ...process.env, PATH: path } : undefined });
   const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
@@ -687,8 +701,9 @@ async function runCodexOnce(
               sandbox: "read-only",
               ephemeral: true,
               ...(structured ? {
-                baseInstructions: "你是 ScreenMemo 的本地视觉归纳执行器。只完成当前结构化任务，不调用工具。",
-                developerInstructions: "严格遵守 outputSchema；只依据输入文本与所附图片；不要调用工具或访问其他文件。",
+                // 语言中立：输出语言由提示词决定（用户来自世界各地，界面语言不一定是中文）
+                baseInstructions: "You are ScreenMemo's local summarisation executor. Complete only the current structured task; do not call tools.",
+                developerInstructions: "Follow the outputSchema exactly. Use only the input text and any attached images. Do not call tools or read other files. Write in the language the task asks for.",
               } : {}),
             },
           });
@@ -703,7 +718,7 @@ async function runCodexOnce(
           await writeJsonLine(owned.child, {
             method: "turn/start",
             id: 3,
-            params: { threadId, input, summary: "none", ...(structured ? { effort, outputSchema: schema } : {}) },
+            params: { threadId, input, summary: "none", ...(effort ? { effort } : {}), ...(structured ? { outputSchema: schema } : {}) },
           });
         }
         continue;
@@ -767,17 +782,420 @@ async function runCodexOnce(
 
 async function generateCliJson(args: CliJsonArgs, context?: CommandContext): Promise<CliJsonResult> {
   return runRequest(args.requestId, async (request) => {
-    if (args.kind !== "codex") return runClaudeJson(args, request, context);
-    const effort = args.effort?.trim() || "medium";
-    try {
-      return await runCodexOnce(args, request, context, true, effort);
-    } catch (error) {
-      assertActive(request);
-      const fallback = unsupportedEffortFallback(message(error));
-      if (!fallback || fallback === effort) throw error;
-      return runCodexOnce(args, request, context, true, fallback);
+    if (args.kind !== "codex") {
+      await loadMemo();
+      return runClaudeJson({ ...args, effort: claudeRunEffort(args.path, args.model, args.effort) }, request, context);
     }
+    return runCodexWithEffort(args, request, context, true);
   });
+}
+
+/**
+ * 按上游数据决定这次的档位：选的档位（或 config.toml 的默认档位）这个模型不支持，就改用它自己的默认档位；
+ * 仍然被拒绝时再退一次（模型默认档位 → 不传档位），已经输出过内容就不重试。
+ */
+async function runCodexWithEffort(
+  args: CliRunArgs | CliJsonArgs,
+  request: CliRequest,
+  context: CommandContext | undefined,
+  structured: boolean,
+): Promise<CliJsonResult> {
+  const known = await codexKnownModels(args.path);
+  const model = args.model?.trim() || known.config.model || "";
+  const info = known.models.find((m) => m.id === model);
+  const requested = args.effort?.trim() ?? "";
+  const effort = effortForRun(info, requested, known.config.effort);
+  let emitted = false;
+  const tracked: CommandContext | undefined = context && {
+    emit(event: unknown) {
+      if ((event as CliEvent)?.type === "delta") emitted = true;
+      context.emit(event);
+    },
+  };
+  try {
+    return await runCodexOnce(args, request, tracked, structured, effort);
+  } catch (error) {
+    assertActive(request);
+    if (emitted || !isUnsupportedEffortError(message(error))) throw error;
+    const fallback = info?.defaultEffort && info.defaultEffort !== effort ? info.defaultEffort : effort ? "" : undefined;
+    if (fallback === undefined) throw error;
+    return runCodexOnce(args, request, context, structured, fallback);
+  }
+}
+
+/* ---------------- 模型列表（cli_models） ----------------
+   不内置任何模型：Codex 读它自己的 models_cache.json，过期 / 缺失时自动问一次 app-server 的 model/list；
+   「拉取模型」直接问 app-server。Claude Code 用 stream-json 控制协议的 initialize（不发用户消息，不调用模型）。
+   每个可执行文件同一时间只有一个列表请求；子进程有总超时，任何出口都会被杀掉。 */
+
+const CODEX_DISABLE_FLAGS = ["--disable", "plugins", "--disable", "apps", "--disable", "browser_use", "--disable", "computer_use", "--disable", "hooks", "--disable", "multi_agent"];
+const MODEL_LIST_PAGES = 10;
+/** 列表子进程超时后等它退出的上限 */
+const STOP_WAIT_MS = 3_000;
+/** Codex 缓存超过这个时间就自动向 app-server 问一次（一次运行一次） */
+const CACHE_STALE_MS = 24 * 3600 * 1000;
+let modelListTimeoutMs = 15_000;
+/** 测试用：缩短列表请求的超时 */
+export function __setCliModelsTimeout(ms: number | null): void {
+  modelListTimeoutMs = ms ?? 15_000;
+}
+
+type ListMemo = { result: CliModelsResult; at: number };
+/**
+ * 向 CLI 成功问到的列表（app-server / initialize），按可执行文件记。
+ * 也写进数据目录的 cli-models.json（只有模型 / 默认值 / 档位，没有账号信息）：
+ * 重启后 Claude 的显示名、档位还在；Codex 刚拉到的新列表也不会被更旧的 models_cache.json 盖回去。
+ */
+const listMemo = new Map<string, ListMemo>();
+let memoLoaded: Promise<void> | null = null;
+let memoWrite: Promise<void> = Promise.resolve();
+/** 本次运行里自动问过的（不管成败）：自动拉取每个可执行文件只做一次 */
+const autoTried = new Map<string, { at: number; error?: string }>();
+type ListJob = { promise: Promise<CliModelsResult>; refresh: boolean };
+const listInflight = new Map<string, ListJob>();
+/** claude --help 里的档位（每个可执行文件读一次） */
+const helpEfforts = new Map<string, string[] | null>();
+
+const memoFile = () => join(dataDir(), "cli-models.json");
+
+function loadMemo(): Promise<void> {
+  memoLoaded ??= (async () => {
+    const text = await readText(memoFile());
+    if (!text) return;
+    for (const [key, memo] of parseListMemo(text)) if (!listMemo.has(key)) listMemo.set(key, memo);
+  })().catch(() => {});
+  return memoLoaded;
+}
+
+function rememberList(key: string, result: CliModelsResult): void {
+  const { error: _error, ...clean } = result;
+  listMemo.set(key, { result: clean, at: Date.now() });
+  const snapshot = JSON.stringify({ version: 1, lists: Object.fromEntries(listMemo) });
+  memoWrite = memoWrite
+    .then(async () => {
+      await mkdir(dataDir(), { recursive: true });
+      const tmp = `${memoFile()}.${process.pid}.tmp`;
+      await writeFile(tmp, snapshot, "utf8");
+      await rename(tmp, memoFile());
+    })
+    .catch(() => {});
+}
+
+/** 测试用：清掉本次运行的列表缓存（disk = 连 cli-models.json 一起；false = 模拟重启，文件留着） */
+export async function __resetCliModels(opts: { disk?: boolean } = {}): Promise<void> {
+  await memoWrite;
+  listMemo.clear();
+  memoLoaded = null;
+  autoTried.clear();
+  listInflight.clear();
+  helpEfforts.clear();
+  if (opts.disk !== false) await writeFile(memoFile(), "", "utf8").catch(() => {});
+}
+
+const pathKey = (kind: string, path: string) => `${kind}|${normalize(path.trim()).toLowerCase()}`;
+
+function codexHomeDir(): string {
+  return process.env.CODEX_HOME?.trim() || join(process.env.USERPROFILE || process.env.HOME || homedir(), ".codex");
+}
+
+function claudeConfigDir(): string {
+  return process.env.CLAUDE_CONFIG_DIR?.trim() || join(process.env.USERPROFILE || process.env.HOME || homedir(), ".claude");
+}
+
+async function readText(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+async function readCodexConfig(): Promise<CodexConfig> {
+  const text = await readText(join(codexHomeDir(), "config.toml"));
+  return text ? parseCodexConfig(text) : {};
+}
+
+async function readCodexCache(): Promise<CodexCache | null> {
+  const text = await readText(join(codexHomeDir(), "models_cache.json"));
+  return text ? parseCodexCache(text) : null;
+}
+
+/** 运行时用：已知的 Codex 模型（本次问到的列表优先，其次缓存）+ config.toml */
+async function codexKnownModels(path: string): Promise<{ models: CliModelInfo[]; config: CodexConfig }> {
+  const [config, cache] = await Promise.all([readCodexConfig(), readCodexCache(), loadMemo()]);
+  const memo = listMemo.get(pathKey("codex", path))?.result;
+  const cached: CliModelsResult | null = cache?.models.length ? { models: cache.models, source: "cache", fetchedAt: cache.fetchedAt } : null;
+  return { models: newestList(memo, cached)?.models ?? [], config };
+}
+
+/** Claude：本次问到的列表里，这个模型明确不支持选的档位时就不传（Claude 不报默认档位，交给 CLI 自己决定） */
+function claudeRunEffort(path: string, model: string | null | undefined, effort: string | undefined): string {
+  const requested = effort?.trim() ?? "";
+  const memo = listMemo.get(pathKey("claude", path));
+  const id = model?.trim() || memo?.result.defaultModel || "";
+  const info = memo?.result.models.find((m) => m.id === id);
+  if (!requested || !info?.efforts?.length || info.efforts.includes(requested)) return requested;
+  return info.defaultEffort ?? "";
+}
+
+function lastLine(text: string): string {
+  return text.trim().split(/\r?\n/).reverse().find((line) => line.trim())?.trim().slice(0, 300) ?? "";
+}
+
+/** 起一个列表用的子进程，按行读 stdout 交给 onLine；onLine 返回值即结果。总超时、任何出口都杀掉子进程。 */
+async function withListChild<T>(
+  file: string,
+  argv: string[],
+  label: string,
+  start: (owned: OwnedChild) => Promise<void>,
+  onLine: (value: any, owned: OwnedChild) => Promise<T | undefined>,
+): Promise<T> {
+  const shell = await loginShellPath();
+  const cwd = await cliSandboxDir();
+  const owned = startProcess(file, argv, { cwd, env: shell ? { ...process.env, PATH: shell } : undefined });
+  const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} 没有在 ${Math.max(1, Math.round(modelListTimeoutMs / 1000))} 秒内返回模型列表`)), modelListTimeoutMs);
+  });
+  const work = (async () => {
+    try {
+      await owned.started;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      throw new Error(code === "ENOENT" ? `找不到可执行文件：${file}` : `启动 ${label} 失败：${message(error)}`);
+    }
+    await start(owned);
+    for await (const line of lines) {
+      const value = parseLine(line);
+      if (!value) continue;
+      const done = await onLine(value, owned);
+      if (done !== undefined) return done;
+    }
+    const closed = await owned.closed;
+    if (closed.error) throw new Error(`启动 ${label} 失败：${message(closed.error)}`);
+    throw new Error(lastLine(owned.stderr) || `${label} 提前退出（退出码 ${closed.code ?? closed.signal ?? "?"}）`);
+  })();
+  work.catch(() => {});
+  timeout.catch(() => {});
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    lines.close();
+    // 杀进程也有上限：管道被孙进程占着、close 迟迟不来时，不让这个可执行文件的列表槽一直卡住
+    let stopTimer: NodeJS.Timeout | undefined;
+    await Promise.race([stopChild(owned), new Promise<void>((resolve) => (stopTimer = setTimeout(resolve, STOP_WAIT_MS)))]);
+    if (stopTimer) clearTimeout(stopTimer);
+  }
+}
+
+/** codex app-server：initialize → initialized → model/list（跟着 nextCursor 翻页，最多 MODEL_LIST_PAGES 页） */
+async function codexAppServerModels(path: string): Promise<unknown[]> {
+  const data: unknown[] = [];
+  let page = 0;
+  return withListChild<unknown[]>(
+    path,
+    ["app-server", "--stdio", ...CODEX_DISABLE_FLAGS],
+    "Codex",
+    async (owned) => {
+      await writeJsonLine(owned.child, {
+        method: "initialize",
+        id: 1,
+        params: {
+          clientInfo: { name: "screenmemo", title: "ScreenMemo", version: process.env.npm_package_version ?? "0.1.0" },
+          capabilities: { experimentalApi: true, requestAttestation: false },
+        },
+      });
+    },
+    async (value, owned) => {
+      // 只认对我们请求的响应：通知没有 id，服务端发来的请求带 method
+      if (value.id === undefined || value.method !== undefined) return undefined;
+      const error = rpcError(value);
+      if (error) throw new Error(value.id === 1 ? `Codex 初始化失败：${error}` : `Codex 返回错误：${error}`);
+      const listPage = (cursor: string | null) =>
+        writeJsonLine(owned.child, { method: "model/list", id: 2 + page, params: { includeHidden: false, limit: 100, cursor } });
+      if (value.id === 1) {
+        await writeJsonLine(owned.child, { method: "initialized" });
+        await listPage(null);
+        return undefined;
+      }
+      if (value.id !== 2 + page) return undefined;
+      const rows = value.result?.data;
+      if (!Array.isArray(rows)) throw new Error("Codex 返回的模型列表格式不对");
+      data.push(...rows);
+      const next = typeof value.result?.nextCursor === "string" && value.result.nextCursor ? value.result.nextCursor : null;
+      page += 1;
+      if (!next || page >= MODEL_LIST_PAGES) return data;
+      await listPage(next);
+      return undefined;
+    },
+  );
+}
+
+async function codexModels(path: string, refresh: boolean, offline: boolean): Promise<CliModelsResult> {
+  const key = pathKey("codex", path);
+  const [config, cache] = await Promise.all([readCodexConfig(), readCodexCache(), loadMemo()]);
+  const now = Date.now();
+  const memo = listMemo.get(key)?.result;
+  const cached: CliModelsResult | null = cache?.models.length
+    ? { models: cache.models, source: "cache", ...(cache.fetchedAt ? { fetchedAt: cache.fetchedAt } : {}) }
+    : null;
+  // 缓存是 Codex 从 OpenAI 拉下来的；换了 model_provider 时缓存不代表现在的列表（只在拉不到时兜底）
+  const cacheTrusted = !config.provider || config.provider === "openai";
+  /** 已知最新的列表：上次拉到的（含重启前）和 Codex 缓存里较新的那份 */
+  const known = newestList(memo, cacheTrusted ? cached : null) ?? memo ?? cached;
+  const withError = (error?: string): CliModelsResult =>
+    known ? { ...known, ...(error ? { error } : {}) } : { models: [], source: "none", ...(error ? { error } : {}) };
+  if (!refresh) {
+    const fresh = !!known && (known === memo || cacheTrusted) && !!known.fetchedAt && now - known.fetchedAt < CACHE_STALE_MS;
+    if (fresh) return withCodexDefaults(withError(), config);
+    // offline：只读文件，不起进程（页面刚显示时补默认值用）
+    if (offline) return withCodexDefaults(withError(), config);
+    const tried = autoTried.get(key);
+    if (tried) return withCodexDefaults(withError(tried.error), config);
+    autoTried.set(key, { at: now });
+  }
+  try {
+    const rows = await codexAppServerModels(path);
+    const result: CliModelsResult = { models: mapCodexModelList(rows, newestList(memo, cached)?.models), source: "app-server", fetchedAt: Date.now() };
+    rememberList(key, result);
+    autoTried.set(key, { at: Date.now() });
+    return withCodexDefaults(result, config);
+  } catch (error) {
+    const text = message(error);
+    autoTried.set(key, { at: now, error: text });
+    // 拉不到：先给上次拉到的（比缓存新就用它），再给缓存
+    return withCodexDefaults(withError(text), config);
+  }
+}
+
+const CLAUDE_LIST_ARGS = [
+  "-p",
+  "--input-format", "stream-json",
+  "--output-format", "stream-json",
+  "--verbose",
+  "--no-session-persistence",
+  "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+  "--tools", "",
+  "--settings", '{"disableAllHooks":true}',
+];
+const CLAUDE_LIST_ARGS_MINIMAL = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
+
+/** claude 的 initialize 控制请求：只要 models / current_model，不发用户消息 */
+async function claudeInitialize(path: string, argv: string[]): Promise<unknown> {
+  const requestId = `models_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`;
+  return withListChild<unknown>(
+    path,
+    argv,
+    "Claude Code CLI",
+    async (owned) => {
+      await writeJsonLine(owned.child, { type: "control_request", request_id: requestId, request: { subtype: "initialize" } });
+    },
+    async (value, owned) => {
+      if (value.type !== "control_response" || value.response?.request_id !== requestId) return undefined;
+      if (value.response.subtype === "error") {
+        throw new Error(`Claude Code CLI 返回错误：${typeof value.response.error === "string" ? value.response.error : "initialize 失败"}`);
+      }
+      owned.child.stdin.end();
+      const body = value.response.response ?? {};
+      // 只留需要的两项（account 等账号信息不往外带）
+      return { models: body.models, current_model: body.current_model };
+    },
+  );
+}
+
+async function claudeHelpEfforts(path: string): Promise<string[] | undefined> {
+  const key = pathKey("claude", path);
+  if (helpEfforts.has(key)) return helpEfforts.get(key) ?? undefined;
+  let output = "";
+  await withListChild<true>(
+    path,
+    ["--help"],
+    "Claude Code CLI",
+    async (owned) => {
+      owned.child.stdout.on("data", (chunk: string) => {
+        output += chunk;
+      });
+      owned.child.stdin.end();
+    },
+    async () => undefined,
+  ).catch(() => undefined);
+  const found = parseClaudeHelpEfforts(output);
+  helpEfforts.set(key, found ?? null);
+  return found;
+}
+
+async function claudeDefaultModel(): Promise<string | undefined> {
+  const text = await readText(join(claudeConfigDir(), "settings.json"));
+  return (text ? parseClaudeSettingsModel(text) : undefined) ?? (process.env.ANTHROPIC_MODEL?.trim() || undefined);
+}
+
+async function claudeModels(path: string, refresh: boolean, offline: boolean): Promise<CliModelsResult> {
+  const key = pathKey("claude", path);
+  const [configured] = await Promise.all([claudeDefaultModel(), loadMemo()]);
+  // CLI 自己报告的默认模型已经算进了 settings.local / 托管设置 / 环境变量；没有它时才用 settings.json
+  const decorate = (r: CliModelsResult): CliModelsResult => (configured && !r.defaultModel ? { ...r, defaultModel: configured } : r);
+  const memo = listMemo.get(key)?.result;
+  if (!refresh) {
+    if (memo) return decorate(memo);
+    const tried = autoTried.get(key);
+    if (offline || tried) return decorate({ models: [], source: "none", ...(tried?.error ? { error: tried.error } : {}) });
+    autoTried.set(key, { at: Date.now() });
+  }
+  try {
+    let raw: unknown;
+    try {
+      raw = await claudeInitialize(path, CLAUDE_LIST_ARGS);
+    } catch (error) {
+      // 旧版 CLI 不认识某个参数：用最少的参数再试一次
+      if (!looksLikeBadFlag(message(error))) throw error;
+      raw = await claudeInitialize(path, CLAUDE_LIST_ARGS_MINIMAL);
+    }
+    const init = mapClaudeInit(raw);
+    const levels = init.effortLevels ?? (await claudeHelpEfforts(path));
+    const result: CliModelsResult = { models: init.models, source: "cli", fetchedAt: Date.now() };
+    if (init.resolvedDefault) result.defaultModel = init.resolvedDefault;
+    if (levels?.length) result.effortLevels = levels;
+    rememberList(key, result);
+    autoTried.set(key, { at: Date.now() });
+    return decorate(result);
+  } catch (error) {
+    const text = message(error);
+    autoTried.set(key, { at: Date.now(), error: text });
+    // 拉不到：上次拉到的列表（显示名、档位）照常给，带上错误
+    if (memo) return decorate({ ...memo, error: text });
+    const levels = await claudeHelpEfforts(path);
+    return decorate({ models: [], source: "none", error: text, ...(levels?.length ? { effortLevels: levels } : {}) });
+  }
+}
+
+/** cli_models：{provider: "codex-cli" | "claude-cli", path, refresh?, offline?} */
+async function cliModels(args: { provider?: string; kind?: string; path?: string; refresh?: boolean; offline?: boolean }): Promise<CliModelsResult> {
+  const kind =
+    args.kind === "claude" || args.provider === "claude-cli" ? "claude" : args.kind === "codex" || args.provider === "codex-cli" ? "codex" : "";
+  const path = typeof args.path === "string" ? args.path.trim() : "";
+  if (!kind) return { models: [], source: "none", error: "不认识的 CLI 类型" };
+  if (!path) return { models: [], source: "none", error: "请先填写可执行文件路径" };
+  if (disposing) return { models: [], source: "none", error: "已取消" };
+  const key = pathKey(kind, path);
+  const refresh = !!args.refresh;
+  const offline = !refresh && !!args.offline;
+  const run = (r: boolean, o: boolean) => (kind === "codex" ? codexModels(path, r, o) : claudeModels(path, r, o));
+  let running = listInflight.get(key);
+  // offline 只读文件，不和正在跑的拉取抢同一个槽
+  if (offline && !running) return run(false, true);
+  // 「拉取模型」碰上后台那次（可能只读了缓存）：等它结束再自己真的问一次；碰上另一次拉取就共用
+  while (running && refresh && !running.refresh) {
+    await running.promise.catch(() => undefined);
+    running = listInflight.get(key);
+  }
+  if (running) return running.promise;
+  const promise: Promise<CliModelsResult> = run(refresh, false).finally(() => {
+    if (listInflight.get(key)?.promise === promise) listInflight.delete(key);
+  });
+  listInflight.set(key, { promise, refresh });
+  return promise;
 }
 
 async function cancelCli(requestId: string): Promise<void> {
@@ -793,6 +1211,7 @@ export const cliCommands: Record<string, (args: any, context?: CommandContext) =
   cli_run: (args, context) => runCliChat(args.args, context),
   cli_generate_json: (args, context) => generateCliJson(args.args, context),
   cli_cancel: (args) => cancelCli(args.requestId),
+  cli_models: (args) => cliModels(args ?? {}),
   save_chat_attachment: (args) => saveChatAttachment(args.base64Data, args.mediaType),
 };
 

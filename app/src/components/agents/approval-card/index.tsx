@@ -150,7 +150,7 @@ function QuestionOptions({
           className={cn("p-0.5", question.options?.length && "mt-1.5")}
           classNames={{
             field:
-              "h-10 rounded-xl border-0 bg-background/70 focus-within:bg-background",
+              "h-10 rounded-xl border-0 bg-background/70 has-focus-visible:bg-background",
             input: "px-3 text-sm",
           }}
         />

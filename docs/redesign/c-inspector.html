@@ -1,0 +1,1547 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScreenMemo · C 三栏工作台</title>
+<script>
+  window.onerror = function (m) { document.title = "ERR: " + m; };
+  (function () {
+    var p = new URLSearchParams(location.search);
+    if (p.get("theme") === "dark") document.documentElement.setAttribute("data-theme", "dark");
+    var z = parseFloat(p.get("zoom") || "");
+    if (z > 0) document.documentElement.style.zoom = z;
+  })();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..600&family=Geist+Mono:wght@400..500&display=swap">
+<!-- MiSans：只装 Medium(380) 与 Semibold(520)。
+     若装 Demibold(450)，CSS 字重匹配会让 font-weight:400 优先选中 450，正文整体发粗；
+     现在 400/500 → 380，550 → 520，永远不会触发合成粗体（≥600 才会合成）。 -->
+<link rel="stylesheet" href="../../app/node_modules/misans/lib/Normal/MiSans-Medium.min.css">
+<link rel="stylesheet" href="../../app/node_modules/misans/lib/Normal/MiSans-Semibold.min.css">
+<style>
+/* =====================================================================
+   Tokens —— shadcn 命名，可直接移植到 app/src/theme.css
+   ===================================================================== */
+:root {
+  --radius: 8px;
+
+  --background: #ffffff;
+  --foreground: #1c1917;
+  --card: #ffffff;
+  --card-foreground: #1c1917;
+  --popover: #ffffff;
+  --popover-foreground: #1c1917;
+  --primary: #1c1917;
+  --primary-foreground: #fafaf9;
+  --secondary: #f5f5f4;
+  --secondary-foreground: #1c1917;
+  --muted: #f5f5f4;
+  --muted-foreground: #716a64;   /* 比 stone-500 略深：在 muted / accent 底上也 ≥ 4.5:1 */
+  --accent: #f4f3f1;
+  --accent-foreground: #1c1917;
+  --destructive: #dc2626;
+  --border: #e7e5e4;
+  --input: #e2e0dd;
+  --ring: #d97757;
+
+  --sidebar: #fafaf9;
+  --sidebar-foreground: #57534e;
+  --sidebar-primary: #1c1917;
+  --sidebar-primary-foreground: #fafaf9;
+  --sidebar-accent: #efedea;
+  --sidebar-accent-foreground: #1c1917;
+  --sidebar-border: #e7e5e4;
+  --sidebar-ring: #d97757;
+
+  /* 扩展 token（不在 shadcn 默认表里，但移植时一起带走） */
+  --brand: #d97757;            /* 珊瑚：录制点、选中环、收藏、"现在" */
+  --brand-foreground: #ffffff;
+  --brand-soft: color-mix(in oklab, #d97757 14%, transparent);
+  --stage: #f5f5f4;            /* 查看器画布 */
+  --scrub-base: #d6d3d1;       /* 活动条去饱和的混色底 */
+  --scrub-empty: #e7e5e4;
+  --faint: #a8a29e;            /* 比 muted-foreground 再弱一级：坐标轴、占位 */
+  --shadow-pop: 0 10px 30px -10px rgb(28 25 23 / .16), 0 2px 6px -2px rgb(28 25 23 / .06);
+
+  --font-sans: "Geist", "MiSans", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono", ui-monospace, Consolas, "MiSans", monospace;
+
+  --titlebar-h: 44px;
+  --rail-w: 56px;
+  --inspector-w: 380px;
+  --status-h: 24px;
+  --caption-w: 138px;
+  --card-min: 208px;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --background: #100f0e;
+  --foreground: #f2f1ef;
+  --card: #161514;
+  --card-foreground: #f2f1ef;
+  --popover: #181716;
+  --popover-foreground: #f2f1ef;
+  --primary: #f2f1ef;
+  --primary-foreground: #1c1917;
+  --secondary: #1f1d1b;
+  --secondary-foreground: #f2f1ef;
+  --muted: #1c1a19;
+  --muted-foreground: #a19c96;
+  --accent: #211f1d;
+  --accent-foreground: #f2f1ef;
+  --destructive: #f0605a;
+  --border: #282624;
+  --input: #302d2a;
+  --ring: #e08a6d;
+
+  --sidebar: #131211;
+  --sidebar-foreground: #a19c96;
+  --sidebar-primary: #f2f1ef;
+  --sidebar-primary-foreground: #1c1917;
+  --sidebar-accent: #23211f;
+  --sidebar-accent-foreground: #f2f1ef;
+  --sidebar-border: #282624;
+  --sidebar-ring: #e08a6d;
+
+  --brand: #e08a6d;
+  --brand-foreground: #1c1917;
+  --brand-soft: color-mix(in oklab, #e08a6d 16%, transparent);
+  --stage: #0b0a0a;
+  --scrub-base: #4a4541;
+  --scrub-empty: #2c2926;
+  --faint: #6e6862;
+  --shadow-pop: 0 12px 32px -8px rgb(0 0 0 / .55), 0 0 0 1px rgb(255 255 255 / .02);
+  color-scheme: dark;
+}
+
+/* =====================================================================
+   Base
+   ===================================================================== */
+*, *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font: 400 13px/1.5 var(--font-sans);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv11", "ss01";
+}
+button, input, textarea { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; }
+img { display: block; }
+.tnum { font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted-foreground); }
+.i { flex: none; display: block; }
+[hidden] { display: none !important; }
+::selection { background: var(--brand-soft); }
+
+/* scrollbars: thin, quiet */
+.scroll { overflow: auto; scrollbar-width: thin; scrollbar-color: color-mix(in oklab, var(--foreground) 16%, transparent) transparent; }
+
+.drag { -webkit-app-region: drag; }
+.drag button, .drag input, .drag a, .drag .nodrag { -webkit-app-region: no-drag; }
+
+/* =====================================================================
+   Controls (shadcn-ish)
+   ===================================================================== */
+.btn {
+  height: 28px; padding: 0 10px; border-radius: 6px;
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 13px; font-weight: 500; white-space: nowrap;
+  border: 1px solid transparent; color: var(--foreground);
+  transition: background-color .12s, border-color .12s, color .12s;
+}
+.btn:hover { background: var(--accent); }
+.btn-outline { border-color: var(--border); background: var(--background); }
+.btn-outline:hover { background: var(--accent); }
+:root[data-theme="dark"] .btn-outline { background: color-mix(in oklab, var(--input) 30%, transparent); border-color: var(--input); }
+:root[data-theme="dark"] .btn-outline:hover { background: color-mix(in oklab, var(--input) 60%, transparent); }
+.btn-icon { width: 28px; padding: 0; justify-content: center; }
+.btn-ghost-muted { color: var(--muted-foreground); }
+.btn-ghost-muted:hover { color: var(--foreground); }
+.btn .i { color: var(--muted-foreground); }
+.btn:hover .i { color: var(--foreground); }
+.btn.is-on .i { color: var(--brand); }
+.btn:disabled { opacity: .45; pointer-events: none; }
+.btn[aria-expanded="true"] { background: var(--accent); }
+.btn[aria-expanded="true"] .i { color: var(--foreground); }
+:root[data-theme="dark"] .btn-outline[aria-expanded="true"] { background: color-mix(in oklab, var(--input) 60%, transparent); }
+.btn:focus-visible, .seg button:focus-visible, .rail-btn:focus-visible, .card:focus-visible, .cmd-item:focus-visible {
+  outline: none; box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 40%, transparent);
+}
+.kbd {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 5px; border-radius: 4px;
+  font: 500 11px/1 var(--font-mono); color: var(--muted-foreground);
+  background: var(--muted); border: 1px solid var(--border);
+}
+.sep-v { width: 1px; height: 16px; background: var(--border); flex: none; }
+
+/* =====================================================================
+   Shell layout
+   ===================================================================== */
+.app {
+  display: grid; height: 100vh;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--inspector-w);
+  grid-template-rows: minmax(0, 1fr) var(--status-h);
+}
+
+/* ---------- Rail ---------- */
+.rail {
+  grid-column: 1; grid-row: 1;
+  background: var(--sidebar); border-right: 1px solid var(--sidebar-border);
+  display: flex; flex-direction: column; align-items: center;
+  padding-bottom: 8px; min-height: 0;
+}
+.rail-logo { height: var(--titlebar-h); display: grid; place-items: center; width: 100%; }
+.rail-logo img { width: 26px; height: 26px; border-radius: 6px; box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 8%, transparent); }
+.rail-nav { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; width: 100%; align-items: center; }
+.rail-sep { width: 20px; height: 1px; background: var(--sidebar-border); margin: 6px 0; }
+.rail-btn {
+  position: relative; width: 36px; height: 36px; border-radius: 8px;
+  display: grid; place-items: center; color: var(--sidebar-foreground);
+  transition: background-color .12s, color .12s;
+}
+.rail-btn:hover { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); }
+.rail-btn.active { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); }
+.rail-btn.active::before {
+  content: ""; position: absolute; left: -10px; top: 9px; bottom: 9px; width: 2px;
+  border-radius: 0 2px 2px 0; background: var(--brand);
+}
+.rail-btn .soon {
+  position: absolute; right: 6px; top: 6px; width: 5px; height: 5px; border-radius: 50%;
+  background: var(--faint); box-shadow: 0 0 0 2px var(--sidebar);
+}
+.rail-btn.planned { color: color-mix(in oklab, var(--sidebar-foreground) 60%, transparent); }
+.rail-foot { margin-top: auto; display: flex; flex-direction: column; gap: 4px; align-items: center; }
+
+.rec-dot { position: relative; width: 8px; height: 8px; border-radius: 50%; background: var(--brand); flex: none; }
+.rec-dot::after {
+  content: ""; position: absolute; inset: -4px; border-radius: 50%;
+  border: 1.5px solid var(--brand); opacity: 0; animation: recpulse 2.4s cubic-bezier(.2,.6,.3,1) infinite;
+}
+@keyframes recpulse { 0% { transform: scale(.4); opacity: .8; } 70%, 100% { transform: scale(1.35); opacity: 0; } }
+.paused .rec-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--muted-foreground); }
+.paused .rec-dot::after { display: none; }
+.rail-rec { width: 36px; height: 36px; }
+
+/* ---------- Main column ---------- */
+.main { grid-column: 2; grid-row: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.toolbar {
+  height: var(--titlebar-h); flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 0 12px 0 16px; border-bottom: 1px solid var(--border);
+}
+.page-title { font-size: 14px; font-weight: 550; letter-spacing: -.005em; margin: 0 4px 0 0; white-space: nowrap; }
+.date-group { display: flex; align-items: center; gap: 2px; }
+.date-btn { padding: 0 8px; gap: 8px; }
+.date-btn .d-main { font-weight: 500; }
+.date-btn .d-sub { color: var(--muted-foreground); font-weight: 400; }
+.date-btn .d-dot { width: 3px; height: 3px; border-radius: 50%; background: var(--faint); }
+.toolbar .spacer { flex: 1; min-width: 8px; }
+
+.seg { display: inline-flex; height: 28px; padding: 2px; border-radius: 7px; background: var(--muted); gap: 2px; border: 1px solid transparent; }
+.seg button {
+  height: 22px; padding: 0 8px; border-radius: 5px; display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 500; color: var(--muted-foreground);
+}
+.seg button:hover { color: var(--foreground); }
+.seg button.on { background: var(--background); color: var(--foreground); box-shadow: 0 0 0 1px var(--border), 0 1px 1px rgb(0 0 0 / .03); }
+:root[data-theme="dark"] .seg button.on { background: var(--input); box-shadow: none; }
+
+.app-filter { min-width: 132px; justify-content: flex-start; padding: 0 8px; }
+.app-filter .lbl { flex: 1; text-align: left; }
+.app-filter .count { color: var(--muted-foreground); font-weight: 400; font-size: 12px; }
+
+.search {
+  position: relative; display: flex; align-items: center; height: 28px; width: 280px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--background);
+  padding: 0 4px 0 8px; gap: 6px; transition: border-color .12s, box-shadow .12s;
+}
+:root[data-theme="dark"] .search { background: color-mix(in oklab, var(--input) 30%, transparent); border-color: var(--input); }
+.search .i { color: var(--muted-foreground); }
+.search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 13px; height: 100%; }
+.search input::placeholder { color: var(--muted-foreground); }
+.search:focus-within { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 22%, transparent); }
+.search .clear { display: none; }
+.search.has-q .clear { display: grid; }
+.search.has-q .kbd { display: none; }
+
+/* ---------- Activity scrubber ---------- */
+.scrubber { position: relative; height: 56px; flex: none; border-bottom: 1px solid var(--border); padding: 0 16px; user-select: none; }
+.scrub-inner { position: absolute; left: 16px; right: 16px; top: 0; bottom: 0; }
+.scrub-bars { position: absolute; left: 0; right: 0; top: 9px; height: 28px; display: flex; align-items: flex-end; }
+.bin { flex: 1 1 0; height: 100%; display: flex; align-items: flex-end; justify-content: center; cursor: pointer; position: relative; z-index: 1; }
+.bin > i { display: block; width: max(2px, 62%); border-radius: 1.5px 1.5px 0 0; transition: background-color .12s; }
+.bin.empty > i { height: 2px !important; background: var(--scrub-empty); border-radius: 0; width: 1px; }
+.bin.future { cursor: default; }
+.bin.future > i { background: transparent !important; }
+.bin:hover > i { filter: none; }
+.scrub-base { position: absolute; left: 0; right: 0; top: 37px; height: 1px; background: var(--border); }
+.scrub-base.future { background: repeating-linear-gradient(90deg, var(--border) 0 2px, transparent 2px 5px); }
+.scrub-ticks { position: absolute; left: 0; right: 0; top: 38px; height: 4px; }
+.scrub-ticks i { position: absolute; top: 0; width: 1px; height: 3px; background: var(--border); }
+.scrub-ticks i.major { height: 4px; background: var(--faint); opacity: .7; }
+.scrub-axis { position: absolute; left: 0; right: 0; top: 41px; height: 14px; font: 500 11px/14px var(--font-sans); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.scrub-axis span { position: absolute; transform: translateX(-50%); }
+.scrub-axis span:first-child { transform: none; }
+.scrub-axis span:last-child { transform: translateX(-100%); }
+.scrub-axis span.cur { color: var(--foreground); }
+.scrub-window {
+  position: absolute; top: 5px; height: 33px; border-radius: 4px 4px 0 0;
+  background: color-mix(in oklab, var(--foreground) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 12%, transparent);
+  transition: left .2s cubic-bezier(.3,.7,.2,1);
+  pointer-events: none;
+}
+.scrub-now { position: absolute; top: 3px; height: 35px; width: 1px; background: var(--brand); pointer-events: none; z-index: 2; }
+.scrub-now::before { content: ""; position: absolute; top: -1px; left: -2.5px; width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+.scrub-cursor { position: absolute; top: 5px; height: 33px; width: 1px; background: var(--foreground); opacity: .5; pointer-events: none; display: none; z-index: 2; }
+
+/* ---------- Content ---------- */
+.content { flex: 1; min-height: 0; position: relative; }
+.hour { position: relative; }
+.hour-head {
+  position: sticky; top: 0; z-index: 3; height: 40px; padding: 0 16px;
+  display: flex; align-items: center; gap: 8px;
+  background: var(--background); border-bottom: 1px solid var(--border);
+}
+/* 分隔线挂在 section 上而不是吸顶标题上：吸顶时不会和刻度条底线叠成 2px */
+.hour + .hour { border-top: 1px solid var(--border); }
+.hh-time { font-size: 14px; font-weight: 550; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+.hh-count { font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.hh-apps { display: flex; align-items: center; gap: 4px; margin-left: 4px; }
+.hh-apps .more { font-size: 11px; color: var(--muted-foreground); margin-left: 2px; font-variant-numeric: tabular-nums; }
+.hh-event { margin-left: auto; display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted-foreground); font-size: 12px; }
+.hh-event .ev-title { color: var(--foreground); opacity: .82; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hh-event .ev-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hh-event .i { color: var(--muted-foreground); }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--card-min), 1fr)); gap: 12px; padding: 12px 16px 24px; }
+
+.card {
+  position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
+  overflow: hidden; cursor: default; scroll-margin: 56px 0 16px;
+  transition: border-color .12s, box-shadow .12s;
+}
+.card:hover { border-color: color-mix(in oklab, var(--foreground) 22%, var(--border)); }
+.card.selected { border-color: var(--ring); box-shadow: 0 0 0 1px var(--ring); }
+.thumb { position: relative; aspect-ratio: 16 / 10; background: var(--muted); border-bottom: 1px solid var(--border); overflow: hidden; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; transition: filter .15s; }
+:root[data-theme="dark"] .thumb img, :root[data-theme="dark"] .strip-item .st img, :root[data-theme="dark"] .row .rthumb img { filter: brightness(.86) saturate(.95); }
+:root[data-theme="dark"] .card:hover .thumb img, :root[data-theme="dark"] .card.selected .thumb img { filter: none; }
+.card .meta { padding: 10px 12px; display: grid; gap: 2px; }
+.card .m1 { display: flex; align-items: center; gap: 6px; min-width: 0; height: 20px; }
+.card .appname { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .time { margin-left: auto; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; flex: none; }
+.card .ttl { font-size: 12px; color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 18px; }
+.card .star-mini { color: var(--brand); flex: none; }
+
+.chip-btn {
+  position: absolute; top: 6px; width: 26px; height: 26px; border-radius: 6px;
+  display: grid; place-items: center; color: var(--foreground);
+  background: color-mix(in oklab, var(--background) 94%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent);
+  opacity: 0; transform: translateY(-2px); transition: opacity .12s, transform .12s, background-color .12s;
+}
+.chip-btn:hover { background: var(--background); }
+.chip-btn.star { right: 6px; }
+.chip-btn.expand { right: 36px; }
+.card:hover .chip-btn, .card.demo-hover .chip-btn { opacity: 1; transform: none; }
+.card.demo-hover { border-color: color-mix(in oklab, var(--foreground) 22%, var(--border)); }
+.chip-btn.star.on { opacity: 1; transform: none; color: var(--brand); }
+.chip-btn.star.on svg { fill: currentColor; }
+
+/* list view */
+.list { padding: 4px 8px 16px; }
+.row {
+  display: grid; grid-template-columns: 88px 72px 140px minmax(0, 1fr) 28px 64px; align-items: center; gap: 12px;
+  height: 64px; padding: 0 8px; border-radius: 6px; border: 1px solid transparent;
+}
+.row + .row { box-shadow: 0 -1px 0 var(--border); }
+.row:hover { background: var(--accent); }
+.row.selected { background: var(--accent); border-color: var(--ring); box-shadow: none; }
+.row.selected + .row { box-shadow: none; }
+.row .rthumb { width: 88px; height: 55px; border-radius: 4px; border: 1px solid var(--border); overflow: hidden; background: var(--muted); }
+.row .rthumb img { width: 100%; height: 100%; object-fit: cover; }
+.row .rtime { font-variant-numeric: tabular-nums; font-size: 13px; }
+.row .rapp { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 500; }
+.row .rapp span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .rtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
+.row .rsize { text-align: right; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.row .rstar { width: 28px; height: 28px; border-radius: 6px; display: grid; place-items: center; color: var(--faint); opacity: 0; }
+.row:hover .rstar { opacity: 1; }
+.row .rstar:hover { background: var(--background); color: var(--foreground); }
+.row .rstar.on { opacity: 1; color: var(--brand); }
+.row .rstar.on svg { fill: currentColor; }
+
+.empty-state { display: grid; place-items: center; gap: 8px; padding: 96px 16px; color: var(--muted-foreground); text-align: center; }
+.empty-state .ring { width: 40px; height: 40px; border-radius: 10px; border: 1px dashed var(--border); display: grid; place-items: center; }
+
+/* ---------- Inspector ---------- */
+.inspector {
+  grid-column: 3; grid-row: 1; min-height: 0; display: flex; flex-direction: column;
+  background: var(--sidebar); border-left: 1px solid var(--border);
+}
+.insp-head {
+  height: var(--titlebar-h); flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 0 calc(var(--caption-w) + 8px) 0 16px; border-bottom: 1px solid var(--border);
+}
+.insp-head .h { font-size: 13px; font-weight: 500; }
+.insp-head .pos { font: 400 12px var(--font-sans); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.insp-head .nav { margin-left: auto; display: flex; gap: 2px; }
+.insp-body { flex: 1; min-height: 0; }
+.insp-pad { padding: 16px; }
+.preview {
+  position: relative; display: block; width: 100%; aspect-ratio: 16 / 10; border-radius: var(--radius); overflow: hidden;
+  border: 1px solid var(--border); background: var(--muted); cursor: zoom-in;
+}
+.preview img { width: 100%; height: 100%; object-fit: cover; }
+.preview .hint {
+  position: absolute; right: 8px; bottom: 8px; height: 24px; padding: 0 8px; border-radius: 6px;
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500;
+  background: color-mix(in oklab, var(--background) 94%, transparent); color: var(--foreground);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent);
+  opacity: 0; transition: opacity .12s;
+}
+.preview:hover .hint { opacity: 1; }
+.preview .hint .kbd { height: 16px; font-size: 10.5px; padding: 0 4px; }
+
+.ident { margin-top: 12px; }
+.ident .l1 { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted-foreground); }
+.ident .l1 .an { color: var(--foreground); font-weight: 500; }
+.ident h2 { margin: 6px 0 0; font-size: 16px; line-height: 24px; font-weight: 550; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.ident .when { margin-top: 2px; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+
+.actions { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+.actions .grow { flex: 1; }
+.actions .danger:hover { color: var(--destructive); background: color-mix(in oklab, var(--destructive) 8%, transparent); }
+.actions .danger:hover .i { color: var(--destructive); }
+.btn.star-toggle.is-on { color: var(--foreground); }
+.btn.star-toggle.is-on svg { fill: var(--brand); }
+
+.props { display: grid; grid-template-columns: 56px minmax(0, 1fr); row-gap: 4px; column-gap: 12px; font-size: 12px; line-height: 18px; margin: 0; }
+.props dt { color: var(--muted-foreground); }
+.props dd { margin: 0; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.sec { border-top: 1px solid var(--border); padding: 12px 16px 16px; }
+.sec-h { display: flex; align-items: center; gap: 6px; height: 24px; margin-bottom: 6px; }
+.sec-h .t { font-size: 12px; font-weight: 500; color: var(--muted-foreground); }
+.sec-h .i { color: var(--muted-foreground); }
+.sec-h .r { margin-left: auto; display: flex; align-items: center; gap: 2px; font-size: 12px; color: var(--muted-foreground); }
+.sec-h .btn { height: 24px; font-size: 12px; padding: 0 6px; color: var(--muted-foreground); }
+.sec-h .btn:hover { color: var(--foreground); }
+.sec-h .btn-icon { width: 24px; padding: 0; }
+
+.note {
+  width: 100%; min-height: 60px; resize: none; display: block;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--background);
+  padding: 7px 10px; font-size: 13px; line-height: 20px; outline: none;
+  transition: border-color .12s, box-shadow .12s;
+}
+:root[data-theme="dark"] .note { background: color-mix(in oklab, var(--input) 30%, transparent); border-color: var(--input); }
+.note::placeholder { color: var(--muted-foreground); }
+.note:focus { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 22%, transparent); }
+.note-foot { display: flex; justify-content: space-between; margin-top: 6px; font-size: 12px; color: var(--muted-foreground); }
+.ai-text { margin: 0; font-size: 13px; line-height: 21px; color: color-mix(in oklab, var(--foreground) 86%, var(--muted-foreground)); }
+.ocr {
+  margin: 0; max-height: 124px; padding: 8px 10px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--background);
+  font: 400 12px/19px var(--font-mono);
+  color: color-mix(in oklab, var(--foreground) 82%, var(--muted-foreground));
+}
+/* 每个 OCR 行是一块：放得下就一行，放不下时续行缩进 2ch，和真正的换行区分开 */
+.ocr .ol { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 2ch; text-indent: -2ch; }
+.v-side .ocr { max-height: 248px; }
+:root[data-theme="dark"] .ocr { background: color-mix(in oklab, var(--input) 22%, transparent); }
+mark { background: color-mix(in oklab, var(--brand) 22%, transparent); color: inherit; border-radius: 2px; box-shadow: 0 0 0 1px color-mix(in oklab, var(--brand) 22%, transparent); }
+
+.strip { display: grid; grid-auto-flow: column; grid-auto-columns: calc((100% - 24px) / 5); gap: 6px; overflow-x: auto; padding: 2px; margin: -2px; scrollbar-width: none; }
+.strip-item { min-width: 0; display: grid; gap: 4px; cursor: pointer; }
+.strip-item .st {
+  width: 100%; aspect-ratio: 16 / 10; border-radius: 4px; overflow: hidden; border: 1px solid var(--border); background: var(--muted);
+  transition: border-color .12s;
+}
+.strip-item .st img { width: 100%; height: 100%; object-fit: cover; }
+.strip-item:hover .st { border-color: color-mix(in oklab, var(--foreground) 30%, var(--border)); }
+.strip-item.cur .st { border-color: var(--ring); box-shadow: 0 0 0 1px var(--ring); }
+.strip-item .sl { font-size: 11px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; text-align: center; line-height: 14px; }
+.strip-item.cur .sl { color: var(--foreground); }
+
+.ev-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--background); }
+:root[data-theme="dark"] .ev-card { background: color-mix(in oklab, var(--input) 22%, transparent); }
+.ev-card .ev-t { font-size: 13px; font-weight: 500; line-height: 20px; }
+.ev-card p { margin: 4px 0 8px; font-size: 12px; line-height: 19px; color: var(--muted-foreground); }
+.ev-card .ev-apps { display: flex; gap: 4px; }
+
+/* ---------- Status bar ---------- */
+.statusbar {
+  grid-column: 1 / -1; grid-row: 2; display: flex; align-items: center; gap: 2px;
+  padding: 0 6px; border-top: 1px solid var(--border); background: var(--sidebar);
+  font-size: 12px; color: var(--muted-foreground); white-space: nowrap; overflow: hidden;
+}
+.sb-item { height: 20px; padding: 0 6px; border-radius: 4px; display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+button.sb-item:hover { background: var(--accent); color: var(--foreground); }
+.sb-item .rec-dot { width: 6px; height: 6px; }
+.sb-item .rec-dot::after { inset: -3px; }
+#sbRec { color: var(--foreground); }  /* 录制中 / 已暂停都用前景色：暂停是更需要被注意到的状态 */
+.sb-sep { width: 1px; height: 12px; background: var(--border); margin: 0 4px; }
+.statusbar .spacer { flex: 1; }
+.sb-item .dot-sep { color: var(--faint); }
+
+/* =====================================================================
+   Popovers / tooltip / toast
+   ===================================================================== */
+.pop {
+  position: fixed; z-index: 50; background: var(--popover); color: var(--popover-foreground);
+  border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow-pop);
+  opacity: 0; transform: translateY(-4px) scale(.985); transform-origin: top left; pointer-events: none;
+  transition: opacity .14s, transform .14s;
+}
+.pop.open { opacity: 1; transform: none; pointer-events: auto; }
+
+.pd { width: 468px; }
+.pd-body { display: grid; grid-template-columns: 188px 1fr; }
+.pd-days { border-right: 1px solid var(--border); padding: 6px; display: grid; align-content: start; gap: 2px; }
+.pd-days .lbl { font-size: 12px; color: var(--muted-foreground); padding: 6px 8px 4px; font-weight: 500; }
+.pd-day { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 8px; padding: 6px 8px; border-radius: 6px; text-align: left; }
+.pd-day:hover { background: var(--accent); }
+.pd-day.on { background: var(--accent); }
+.pd-day .a { font-size: 13px; font-weight: 500; }
+.pd-day .b { font-size: 12px; color: var(--muted-foreground); grid-column: 1; }
+.pd-day .c { grid-row: 1 / span 2; grid-column: 2; display: grid; justify-items: end; gap: 4px; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.pd-day .c i { display: block; height: 3px; border-radius: 2px; background: color-mix(in oklab, var(--foreground) 22%, transparent); }
+.pd-day.on .c i { background: var(--brand); }
+.cal { padding: 10px 12px 12px; }
+.cal-h { display: flex; align-items: center; justify-content: space-between; height: 28px; margin-bottom: 6px; }
+.cal-h .m { font-size: 13px; font-weight: 500; }
+.cal-g { display: grid; grid-template-columns: repeat(7, 32px); gap: 2px 2px; justify-content: space-between; }
+.cal-g .w { height: 24px; display: grid; place-items: center; font-size: 12px; color: var(--muted-foreground); }
+.cal-d {
+  position: relative; width: 32px; height: 32px; border-radius: 6px; display: grid; place-items: center;
+  font-size: 13px; font-variant-numeric: tabular-nums; color: color-mix(in oklab, var(--muted-foreground) 70%, transparent);
+}
+.cal-d.out { color: color-mix(in oklab, var(--muted-foreground) 40%, transparent); }
+.cal-d.has { color: var(--foreground); font-weight: 500; }
+.cal-d.has::after { content: ""; position: absolute; bottom: 4px; left: 50%; width: 3px; height: 3px; margin-left: -1.5px; border-radius: 50%; background: var(--muted-foreground); }
+.cal-d.has:hover { background: var(--accent); }
+.cal-d.today { box-shadow: inset 0 0 0 1px var(--border); }
+.cal-d.on { background: var(--primary); color: var(--primary-foreground); box-shadow: none; }
+.cal-d.on::after { background: var(--brand); }
+.cal-d:disabled { cursor: default; }
+.pd-hours { border-top: 1px solid var(--border); padding: 10px 12px 12px; }
+.pd-hours .hh { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
+.pd-hours .hh .t { font-size: 12px; font-weight: 500; color: var(--muted-foreground); }
+.pd-hours .hh .r { font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.hbars { display: grid; grid-template-columns: repeat(24, 1fr); gap: 3px; height: 40px; align-items: end; }
+.hbar { height: 100%; display: flex; align-items: flex-end; border-radius: 3px; }
+.hbar i { display: block; width: 100%; border-radius: 2px 2px 0 0; background: color-mix(in oklab, var(--foreground) 20%, transparent); transition: background-color .1s; }
+.hbar.zero i { height: 2px !important; background: var(--scrub-empty); border-radius: 0; }
+.hbar:not(.zero) { cursor: pointer; }
+.hbar:not(.zero):hover i { background: var(--foreground); }
+.hbar.cur i { background: var(--brand); }
+.haxis { display: grid; grid-template-columns: repeat(24, 1fr); gap: 3px; margin-top: 4px; font-size: 11px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.haxis span { text-align: left; white-space: nowrap; }
+
+.cmd { width: 272px; overflow: hidden; }
+.cmd-input { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; border-bottom: 1px solid var(--border); }
+.cmd-input .i { color: var(--muted-foreground); }
+.cmd-input input { flex: 1; border: 0; outline: 0; background: transparent; font-size: 13px; }
+.cmd-input input::placeholder { color: var(--muted-foreground); }
+.cmd-list { max-height: min(568px, calc(100vh - 140px)); padding: 4px; }
+.cmd-label { font-size: 12px; font-weight: 500; color: var(--muted-foreground); padding: 8px 8px 4px; }
+.cmd-item { width: 100%; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border-radius: 6px; text-align: left; font-size: 13px; }
+.cmd-item:hover, .cmd-item.kb { background: var(--accent); }
+.cmd-item .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmd-item .c { font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.cmd-item .ck { width: 16px; color: var(--foreground); visibility: hidden; }
+.cmd-item.on .ck { visibility: visible; }
+.cmd-item .lead { width: 16px; display: grid; place-items: center; color: var(--muted-foreground); }
+.cmd-item[disabled] { opacity: .5; cursor: default; }
+.cmd-item[disabled]:hover { background: none; }
+.cmd-sep { height: 1px; background: var(--border); margin: 4px -4px; }
+.cmd-badge { font-size: 12px; padding: 0 6px; height: 20px; display: inline-flex; align-items: center; border-radius: 9px; border: 1px solid var(--border); color: var(--muted-foreground); }
+
+.tooltip {
+  position: fixed; z-index: 100; pointer-events: none; padding: 5px 8px; border-radius: 6px;
+  background: var(--primary); color: var(--primary-foreground); font-size: 12px; line-height: 16px; white-space: nowrap;
+  display: flex; align-items: center; gap: 8px; opacity: 0; transition: opacity .1s;
+}
+.tooltip.show { opacity: 1; }
+.tooltip .k { font: 500 11px/1 var(--font-mono); opacity: .6; }
+.tooltip .tsub { opacity: .6; }
+
+.toast {
+  position: fixed; left: 50%; bottom: calc(var(--status-h) + 16px); z-index: 120; transform: translate(-50%, 8px);
+  height: 36px; padding: 0 14px; border-radius: 8px; display: flex; align-items: center; gap: 8px;
+  background: var(--popover); color: var(--popover-foreground); border: 1px solid var(--border); box-shadow: var(--shadow-pop);
+  font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .16s, transform .16s;
+}
+.toast.show { opacity: 1; transform: translate(-50%, 0); }
+.toast .i { color: var(--muted-foreground); }
+
+/* =====================================================================
+   Window chrome (fake Win11 caption buttons — native ones go here)
+   ===================================================================== */
+.caption { position: fixed; top: 0; right: 0; width: var(--caption-w); height: var(--titlebar-h); display: flex; z-index: 200; }
+.caption span { width: 46px; height: 100%; display: grid; place-items: center; color: var(--muted-foreground); }
+.caption span:hover { background: color-mix(in oklab, var(--foreground) 7%, transparent); color: var(--foreground); }
+.caption span.x:hover { background: #c42b1c; color: #fff; }
+
+/* =====================================================================
+   Viewer (full window)
+   ===================================================================== */
+.viewer {
+  position: fixed; inset: 0; z-index: 80; background: var(--background);
+  display: grid; grid-template-rows: var(--titlebar-h) minmax(0, 1fr) 92px; grid-template-columns: minmax(0, 1fr) var(--inspector-w);
+  opacity: 0; pointer-events: none; transition: opacity .16s;
+}
+.viewer.open { opacity: 1; pointer-events: auto; }
+/* 顶栏按下方两栏切开：左半 = 关闭 + 标题 | 缩放（居中于画布），右半 = 操作（与右侧信息栏左缘对齐） */
+.v-top {
+  grid-column: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 12px;
+  padding: 0 12px 0 8px; border-bottom: 1px solid var(--border); min-width: 0;
+}
+.v-top .lead { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.v-top .vt { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.v-top .vt b { font-weight: 550; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+.v-top .vt .s { font-size: 12px; color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; min-width: 0; flex: 0 4 auto; }
+.v-zoom { display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; border: 1px solid var(--border); }
+.v-zoom .btn { height: 24px; }
+.v-zoom .btn-icon { width: 24px; }
+.v-zoom .pct { min-width: 48px; justify-content: center; font-variant-numeric: tabular-nums; font-size: 12px; padding: 0 4px; }
+.v-zoom .sep-v { height: 14px; margin: 0 2px; }
+.v-top-side {
+  grid-column: 2; grid-row: 1; display: flex; align-items: center; gap: 6px;
+  padding: 0 calc(var(--caption-w) + 8px) 0 16px; border-bottom: 1px solid var(--border); border-left: 1px solid var(--border);
+  background: var(--sidebar); min-width: 0;
+}
+.v-stage { position: relative; background: var(--stage); min-height: 0; overflow: hidden; }
+.v-scroll { position: absolute; inset: 0; overflow: auto; display: grid; place-items: center; padding: 40px 72px; scrollbar-width: thin; }
+.v-img { border-radius: 6px; overflow: hidden; box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent), 0 20px 40px -24px rgb(0 0 0 / .25); background: var(--muted); }
+.v-img img { width: 100%; height: 100%; }
+.v-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; z-index: 2;
+  background: var(--background); color: var(--foreground); box-shadow: 0 0 0 1px var(--border); transition: background-color .12s; }
+.v-nav:hover { background: var(--accent); }
+.v-nav.prev { left: 16px; } .v-nav.next { right: 16px; }
+.v-nav:disabled { opacity: .35; }
+.v-side { border-left: 1px solid var(--border); background: var(--sidebar); min-height: 0; grid-row: 2 / span 2; grid-column: 2; }
+.v-side .sec:first-child { border-top: 0; }
+.v-strip { grid-column: 1; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 16px; padding: 0 16px; min-width: 0; }
+.v-strip .info { flex: none; display: grid; gap: 2px; width: 92px; }
+.v-strip .info .a { font-size: 13px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.v-strip .info .b { font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.v-strip .strip { flex: 1; grid-auto-columns: 88px; padding: 4px 2px; margin: 0; }
+.v-strip .strip-item .sl { display: none; }
+.v-side .ident { margin-top: 0; }
+
+/* =====================================================================
+   Responsive: 1366 × 768
+   ===================================================================== */
+@media (max-width: 1600px) {
+  :root { --inspector-w: 340px; --card-min: 196px; }
+  .search { width: 216px; }
+}
+@media (max-width: 1440px) {
+  .app-filter { min-width: 0; }
+  .app-filter .count { display: none; }
+  .hh-event .ev-time { display: none; }
+}
+@media (max-height: 820px) {
+  .viewer { grid-template-rows: var(--titlebar-h) minmax(0, 1fr) 80px; }
+  .v-strip .strip { grid-auto-columns: 76px; }
+  .v-scroll { padding: 24px 64px; }
+}
+</style>
+</head>
+<body>
+
+<div class="app" id="app">
+  <!-- ============ Icon rail ============ -->
+  <nav class="rail" aria-label="主导航">
+    <div class="rail-logo drag"><img src="../../app/src/assets/logo.png" alt="ScreenMemo" class="nodrag" data-tip="ScreenMemo" data-tip-side="right"></div>
+    <div class="rail-nav">
+      <button class="rail-btn active" data-nav="timeline" data-tip="时间线" data-kbd="Ctrl 1"><i data-i="clock"></i></button>
+      <button class="rail-btn" data-nav="apps" data-tip="应用" data-kbd="Ctrl 2"><i data-i="app-window"></i></button>
+      <button class="rail-btn" data-nav="starred" data-tip="收藏" data-kbd="Ctrl 3"><i data-i="star"></i></button>
+      <button class="rail-btn" data-nav="events" data-tip="动态" data-kbd="Ctrl 4"><i data-i="activity"></i></button>
+      <button class="rail-btn" data-nav="assistant" data-tip="AI 助手" data-kbd="Ctrl 5"><i data-i="sparkles"></i></button>
+      <div class="rail-sep"></div>
+      <button class="rail-btn" data-nav="storage" data-tip="存储" data-kbd="Ctrl 6"><i data-i="hard-drive"></i></button>
+      <button class="rail-btn planned" data-nav="phone" data-tip="手机导入" data-tip-sub="规划中"><i data-i="smartphone"></i><span class="soon"></span></button>
+    </div>
+    <div class="rail-foot">
+      <button class="rail-btn rail-rec" data-action="toggle-rec" id="railRec" data-tip="录制中" data-tip-sub="点击暂停"><span class="rec-dot"></span></button>
+      <button class="rail-btn" data-action="toggle-theme" id="themeBtn" data-tip="切换深色"><i data-i="moon"></i></button>
+      <button class="rail-btn" data-nav="settings" data-tip="设置" data-kbd="Ctrl ,"><i data-i="settings"></i></button>
+    </div>
+  </nav>
+
+  <!-- ============ Main column ============ -->
+  <main class="main">
+    <header class="toolbar drag">
+      <h1 class="page-title" id="pageTitle">时间线</h1>
+      <div class="sep-v"></div>
+      <div class="date-group">
+        <button class="btn btn-icon btn-ghost-muted" data-action="day-prev" data-tip="前一天" data-tip-side="bottom"><i data-i="chevron-left"></i></button>
+        <button class="btn date-btn" data-action="open-date" id="dateBtn">
+          <i data-i="calendar"></i>
+          <span class="d-main" id="dateMain">今天</span><span class="d-dot"></span><span class="d-sub tnum" id="dateSub">11月10日 周二</span>
+          <i data-i="chevron-down" data-s="14"></i>
+        </button>
+        <button class="btn btn-icon btn-ghost-muted" data-action="day-next" id="dayNext" data-tip="后一天" data-tip-side="bottom" disabled><i data-i="chevron-right"></i></button>
+      </div>
+      <div class="spacer"></div>
+      <div class="seg" role="tablist" aria-label="视图">
+        <button class="on" data-view="grid"><i data-i="layout-grid" data-s="14"></i>网格</button>
+        <button data-view="list"><i data-i="list" data-s="14"></i>列表</button>
+      </div>
+      <button class="btn btn-outline app-filter" data-action="open-apps" id="appBtn">
+        <span id="appBtnIcon" style="display:contents"><i data-i="layers"></i></span>
+        <span class="lbl" id="appBtnLbl">全部应用</span>
+        <span class="count tnum" id="appBtnCount"></span>
+        <i data-i="chevrons-up-down" data-s="14"></i>
+      </button>
+      <label class="search" id="searchBox">
+        <i data-i="search"></i>
+        <input id="q" type="text" placeholder="搜索 OCR 文字…" autocomplete="off" spellcheck="false">
+        <span class="kbd">Ctrl K</span>
+        <button class="btn btn-icon clear" data-action="clear-q" style="width:20px;height:20px" aria-label="清除"><i data-i="x" data-s="14"></i></button>
+      </label>
+    </header>
+
+    <section class="scrubber" id="scrubber" aria-label="今日活动">
+      <div class="scrub-inner" id="scrubInner">
+        <div class="scrub-window" id="scrubWindow"></div>
+        <div class="scrub-bars" id="scrubBars"></div>
+        <div class="scrub-base" id="scrubBasePast"></div>
+        <div class="scrub-base future" id="scrubBaseFuture"></div>
+        <div class="scrub-ticks" id="scrubTicks"></div>
+        <div class="scrub-now" id="scrubNow" data-tip="现在 14:32" data-tip-side="bottom"></div>
+        <div class="scrub-cursor" id="scrubCursor"></div>
+        <div class="scrub-axis" id="scrubAxis"></div>
+      </div>
+    </section>
+
+    <div class="content scroll" id="content"></div>
+  </main>
+
+  <!-- ============ Inspector ============ -->
+  <aside class="inspector" aria-label="帧详情">
+    <div class="insp-head drag">
+      <span class="h">帧详情</span>
+      <span class="pos" id="inspPos">1 / 112</span>
+      <div class="nav">
+        <button class="btn btn-icon btn-ghost-muted" data-action="prev" data-tip="上一帧" data-kbd="←" data-tip-side="bottom"><i data-i="chevron-left"></i></button>
+        <button class="btn btn-icon btn-ghost-muted" data-action="next" data-tip="下一帧" data-kbd="→" data-tip-side="bottom"><i data-i="chevron-right"></i></button>
+      </div>
+    </div>
+    <div class="insp-body scroll" id="inspBody"></div>
+  </aside>
+
+  <!-- ============ Status bar ============ -->
+  <footer class="statusbar" id="statusbar">
+    <button class="sb-item rec" data-action="toggle-rec" id="sbRec"><span class="rec-dot"></span><span id="sbRecLbl">录制中</span></button>
+    <span class="sb-item">最近 <span class="tnum" id="sbLast">14:32:06</span></span>
+    <span class="sb-item"><i data-i="monitor" data-s="12"></i>DESKTOP-46</span>
+    <span class="sb-sep"></span>
+    <span class="sb-item">今日 <span class="tnum">112</span> 帧</span>
+    <span class="spacer"></span>
+    <span class="sb-item" id="sbFilter" hidden></span>
+    <button class="sb-item" data-nav="storage"><i data-i="database" data-s="12"></i><span>5 天</span><span class="dot-sep">·</span><span>19 应用</span><span class="dot-sep">·</span><span>2428 帧</span><span class="dot-sep">·</span><span>638.6 MB</span></button>
+  </footer>
+</div>
+
+<!-- ============ Viewer ============ -->
+<div class="viewer" id="viewer" role="dialog" aria-label="查看大图" aria-modal="true">
+  <div class="v-top drag">
+    <div class="lead">
+      <button class="btn btn-icon" data-action="close-viewer" data-tip="关闭" data-kbd="Esc" data-tip-side="bottom"><i data-i="x"></i></button>
+      <div class="sep-v"></div>
+      <div class="vt" id="vTitle"></div>
+    </div>
+    <div class="v-zoom nodrag">
+      <button class="btn btn-icon btn-ghost-muted" data-action="zoom-out" data-tip="缩小" data-kbd="-" data-tip-side="bottom"><i data-i="minus"></i></button>
+      <button class="btn pct" data-action="zoom-fit" id="vPct" data-tip="适应窗口" data-kbd="0" data-tip-side="bottom">适应</button>
+      <button class="btn btn-icon btn-ghost-muted" data-action="zoom-in" data-tip="放大" data-kbd="+" data-tip-side="bottom"><i data-i="plus"></i></button>
+      <div class="sep-v"></div>
+      <button class="btn btn-icon btn-ghost-muted" data-action="zoom-100" data-tip="实际大小" data-kbd="1" data-tip-side="bottom"><i data-i="scan"></i></button>
+    </div>
+    <span></span>
+  </div>
+  <div class="v-top-side drag">
+    <button class="btn btn-outline star-toggle" data-action="star-current" id="vStar"><i data-i="star"></i><span>收藏</span></button>
+    <button class="btn btn-icon btn-outline" data-action="copy-ocr" data-tip="复制文字" data-tip-side="bottom"><i data-i="copy"></i></button>
+    <button class="btn btn-icon btn-outline" data-action="reveal" data-tip="在文件夹中显示" data-tip-side="bottom"><i data-i="folder-open"></i></button>
+  </div>
+  <div class="v-stage">
+    <button class="v-nav prev" data-action="prev" data-tip="上一帧" data-kbd="←"><i data-i="chevron-left"></i></button>
+    <div class="v-scroll" id="vScroll"><div class="v-img" id="vImg"><img alt="" id="vImgEl"></div></div>
+    <button class="v-nav next" data-action="next" data-tip="下一帧" data-kbd="→"><i data-i="chevron-right"></i></button>
+  </div>
+  <aside class="v-side scroll" id="vSide"></aside>
+  <div class="v-strip">
+    <div class="info"><span class="a" id="vStripA">14:00</span><span class="b" id="vStripB">1 / 48</span></div>
+    <div class="strip" id="vStrip"></div>
+  </div>
+</div>
+
+<!-- popovers -->
+<div class="pop pd" id="popDate" role="dialog" aria-label="选择日期"></div>
+<div class="pop cmd" id="popApps" role="listbox" aria-label="筛选应用"></div>
+<div class="tooltip" id="tooltip"></div>
+<div class="toast" id="toast"></div>
+
+<div class="caption" aria-hidden="true">
+  <span><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5.5h10" stroke="currentColor" stroke-width="1"/></svg></span>
+  <span><svg width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1"/></svg></span>
+  <span class="x"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M.5.5l9 9M9.5.5l-9 9" stroke="currentColor" stroke-width="1"/></svg></span>
+</div>
+
+<script src="shared/mock.js"></script>
+<script>
+(function () {
+  "use strict";
+  const M = window.SM_MOCK;
+  // mock.js 把 VS Code 的 glyph "</>" 原样拼进 HTML，会被解析成空结束标签而整个消失（只剩蓝方块）。这里转义一次。
+  const _appIcon = M.appIcon;
+  M.appIcon = (id, px) => _appIcon(id, px).replace('"></></span>', '">&lt;/&gt;</span>');
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+  /* ---------------- icons (lucide) ---------------- */
+  const P = {
+    "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    "app-window": '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4"/><path d="M2 8h20"/><path d="M6 4v4"/>',
+    "star": '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>',
+    "activity": '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>',
+    "sparkles": '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/>',
+    "hard-drive": '<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>',
+    "smartphone": '<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>',
+    "settings": '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+    "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+    "moon": '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+    "calendar": '<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>',
+    "chevron-left": '<path d="m15 18-6-6 6-6"/>',
+    "chevron-right": '<path d="m9 18 6-6-6-6"/>',
+    "chevron-down": '<path d="m6 9 6 6 6-6"/>',
+    "chevrons-up-down": '<path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/>',
+    "layout-grid": '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
+    "list": '<path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M3 6h.01"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M8 6h13"/>',
+    "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    "copy": '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    "folder-open": '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+    "trash": '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+    "maximize": '<path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/>',
+    "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    "minus": '<path d="M5 12h14"/>',
+    "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    "scan": '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
+    "refresh": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+    "check": '<path d="M20 6 9 17l-5-5"/>',
+    "layers": '<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/>',
+    "monitor": '<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>',
+    "pause": '<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
+    "database": '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
+    "pencil": '<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/>',
+    "scan-text": '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8h8"/><path d="M7 12h10"/><path d="M7 16h6"/>',
+    "film": '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/>',
+    "locate": '<line x1="2" x2="5" y1="12" y2="12"/><line x1="19" x2="22" y1="12" y2="12"/><line x1="12" x2="12" y1="2" y2="5"/><line x1="12" x2="12" y1="19" y2="22"/><circle cx="12" cy="12" r="7"/>',
+    "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+    "circle-check": '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+  };
+  const ic = (n, s = 16, extra = "") =>
+    `<svg class="i" width="${s}" height="${s}" viewBox="0 0 24 24" ${/fill=/.test(extra) ? "" : 'fill="none"'} stroke="currentColor" stroke-width="${s <= 12 ? 2 : 1.75}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${P[n] || ""}</svg>`;
+  function hydrateIcons(root = document) {
+    $$("i[data-i]", root).forEach((el) => { el.outerHTML = ic(el.dataset.i, +(el.dataset.s || 16)); });
+  }
+
+  /* ---------------- state ---------------- */
+  const S = {
+    nav: "timeline", view: "grid", app: "all", device: "all", q: "",
+    sel: M.frames[0].id, rec: true, hourInView: M.frames[0].hour, zoom: 0, day: M.today,
+  };
+  const byId = new Map(M.frames.map((f) => [f.id, f]));
+  const APPS = M.apps;
+  const WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const NOW_MIN = 14 * 60 + 32;
+
+  function matches(f, q) {
+    q = q.toLowerCase();
+    return f.title.toLowerCase().includes(q) || f.ocr.toLowerCase().includes(q) ||
+      APPS[f.appId].name.toLowerCase().includes(q) || (f.note || "").toLowerCase().includes(q);
+  }
+  function visible() {
+    return M.frames.filter((f) =>
+      (S.app === "all" || f.appId === S.app) &&
+      (S.nav !== "starred" || f.starred) &&
+      (!S.q || matches(f, S.q)));
+  }
+  let VIS = visible();
+  const cur = () => byId.get(S.sel);
+  const hl = (text) => {
+    const t = esc(text);
+    if (!S.q) return t;
+    const q = S.q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return t.replace(new RegExp(esc(q), "gi"), (m) => `<mark>${m}</mark>`);
+  };
+  function dateLabel(day) {
+    const [y, m, d] = day.split("-").map(Number);
+    const dt = new Date(y, m - 1, d);
+    return { md: `${m}月${d}日`, wd: WD[dt.getDay()], y, m, d };
+  }
+  function relDay(day) {
+    const diff = Math.round((new Date(M.today) - new Date(day)) / 864e5);
+    return diff === 0 ? "今天" : diff === 1 ? "昨天" : diff === 2 ? "前天" : null;
+  }
+
+  /* ---------------- scrubber ---------------- */
+  function renderScrubber() {
+    const bins = M.bins10(VIS);
+    const max = Math.max(1, ...bins.map((b) => b.count));
+    const nowBin = Math.floor(NOW_MIN / 10);
+    $("#scrubBars").innerHTML = bins.map((b, i) => {
+      const h = Math.floor(i / 6), m = (i % 6) * 10;
+      if (i > nowBin) return `<div class="bin future" data-bin="${i}"><i></i></div>`;
+      if (!b.count) return `<div class="bin empty" data-bin="${i}"><i></i></div>`;
+      const hh = Math.round(5 + Math.sqrt(b.count / max) * 23);
+      const col = APPS[b.appId].color;
+      return `<div class="bin" data-bin="${i}" data-c="${col}"><i style="height:${hh}px;background:color-mix(in oklab, ${col} 52%, var(--scrub-base))"></i></div>`;
+    }).join("");
+    const nowPct = (NOW_MIN / 1440) * 100;
+    $("#scrubNow").style.left = nowPct + "%";
+    $("#scrubBasePast").style.right = (100 - nowPct) + "%";
+    $("#scrubBaseFuture").style.left = nowPct + "%";
+    let ticks = "";
+    for (let h = 0; h <= 24; h++) ticks += `<i class="${h % 3 === 0 ? "major" : ""}" style="left:calc(${(h / 24) * 100}% - ${h === 24 ? 1 : 0}px)"></i>`;
+    $("#scrubTicks").innerHTML = ticks;
+    let ax = "";
+    for (let h = 0; h <= 24; h += 3) ax += `<span data-h="${h}" style="left:${(h / 24) * 100}%">${pad2(h)}</span>`;
+    $("#scrubAxis").innerHTML = ax;
+    updateScrubWindow();
+  }
+  function updateScrubWindow() {
+    const w = $("#scrubWindow");
+    w.style.left = (S.hourInView / 24) * 100 + "%";
+    w.style.width = (1 / 24) * 100 + "%";
+  }
+  function binInfo(i) {
+    const bins = M.bins10(VIS);
+    const b = bins[i];
+    const h = Math.floor(i / 6), m = (i % 6) * 10;
+    const t0 = `${pad2(h)}:${pad2(m)}`, t1 = m === 50 ? `${pad2(h + 1)}:00` : `${pad2(h)}:${pad2(m + 10)}`;
+    return { b, t0, t1, h };
+  }
+
+  /* ---------------- grid / list ---------------- */
+  function eventFor(hour) {
+    return M.events.find((e) => parseInt(e.start, 10) === hour);
+  }
+  function hourHead(g) {
+    const apps = [];
+    g.frames.forEach((f) => { if (!apps.includes(f.appId)) apps.push(f.appId); });
+    const shown = apps.slice(0, 6).map((a) => M.appIcon(a, 16)).join("");
+    const more = apps.length > 6 ? `<span class="more">+${apps.length - 6}</span>` : "";
+    const ev = eventFor(g.hour);
+    const evHtml = ev ? `<div class="hh-event" data-tip="AI 动态 · ${esc(ev.start)}–${esc(ev.end)}" data-tip-side="bottom">${ic("sparkles", 14)}<span class="ev-title">${esc(ev.title)}</span><span class="ev-time">${ev.start}–${ev.end}</span></div>` : "";
+    return `<header class="hour-head"><span class="hh-time">${g.label}</span><span class="hh-count">${g.frames.length} 帧</span><div class="hh-apps">${shown}${more}</div>${evHtml}</header>`;
+  }
+  function cardHTML(f) {
+    const a = APPS[f.appId];
+    return `<article class="card${f.id === S.sel ? " selected" : ""}" data-id="${f.id}" tabindex="-1">
+      <div class="thumb"><img src="${M.thumbURL(f)}" alt="" decoding="async" draggable="false">
+        <button class="chip-btn expand" data-action="open-viewer" data-id="${f.id}" data-tip="查看大图" data-kbd="Enter" data-tip-side="bottom">${ic("maximize", 14)}</button>
+        <button class="chip-btn star${f.starred ? " on" : ""}" data-action="star" data-id="${f.id}" data-tip="${f.starred ? "取消收藏" : "收藏"}" data-kbd="S" data-tip-side="bottom">${ic("star", 14)}</button>
+      </div>
+      <div class="meta">
+        <div class="m1">${M.appIcon(f.appId, 16)}<span class="appname">${esc(a.name)}</span><span class="time">${f.time}</span></div>
+        <div class="ttl" title="${esc(f.title)}">${hl(f.title)}</div>
+      </div>
+    </article>`;
+  }
+  function rowHTML(f) {
+    const a = APPS[f.appId];
+    return `<div class="row${f.id === S.sel ? " selected" : ""}" data-id="${f.id}">
+      <div class="rthumb"><img src="${M.thumbURL(f)}" alt="" decoding="async"></div>
+      <span class="rtime">${f.time}</span>
+      <span class="rapp">${M.appIcon(f.appId, 16)}<span>${esc(a.name)}</span></span>
+      <span class="rtitle">${hl(f.title)}</span>
+      <button class="rstar${f.starred ? " on" : ""}" data-action="star" data-id="${f.id}" data-tip="${f.starred ? "取消收藏" : "收藏"}">${ic("star", 14)}</button>
+      <span class="rsize">${f.size}</span>
+    </div>`;
+  }
+  function renderContent() {
+    const el = $("#content");
+    if (!VIS.length) {
+      el.innerHTML = `<div class="empty-state"><div class="ring">${ic("search", 16)}</div><div style="color:var(--foreground);font-weight:500">没有匹配的帧</div><div style="font-size:12px">换个关键词，或清除应用筛选</div></div>`;
+      return;
+    }
+    const groups = M.groupsByHour(VIS);
+    el.innerHTML = groups.map((g) => `<section class="hour" data-hour="${g.hour}">${hourHead(g)}${
+      S.view === "grid"
+        ? `<div class="grid">${g.frames.map(cardHTML).join("")}</div>`
+        : `<div class="list">${g.frames.map(rowHTML).join("")}</div>`
+    }</section>`).join("");
+    onScroll();
+  }
+
+  /* ---------------- inspector ---------------- */
+  function neighbours(f, n) {
+    const same = VIS.filter((x) => x.hour === f.hour);
+    const list = same.length ? same : [f];
+    let i = list.findIndex((x) => x.id === f.id);
+    if (i < 0) i = 0;
+    let a = Math.max(0, i - Math.floor(n / 2));
+    const b = Math.min(list.length, a + n);
+    a = Math.max(0, b - n);
+    return { items: list.slice(a, b), total: list.length, index: i };
+  }
+  function identHTML(f) {
+    const a = APPS[f.appId];
+    const dl = dateLabel(M.today);
+    return `<div class="ident">
+      <div class="l1">${M.appIcon(f.appId, 16)}<span class="an">${esc(a.name)}</span>${f.starred ? `<span style="color:var(--brand);display:inline-flex">${ic("star", 12, 'fill="currentColor"')}</span>` : ""}</div>
+      <h2>${esc(f.title)}</h2>
+      <div class="when">${dl.md} ${dl.wd} · ${f.time}</div>
+    </div>`;
+  }
+  function infoSections(f, opts = {}) {
+    const ocrLines = f.ocr.split("\n").length;
+    const nb = neighbours(f, opts.stripN || 5);
+    return `
+    <div class="sec">
+      <div class="sec-h">${ic("pencil", 14)}<span class="t">备注</span><span class="r">会进入全文检索</span></div>
+      <textarea class="note" rows="2" placeholder="给这一帧写点什么…" data-note="${f.id}">${esc(f.note || "")}</textarea>
+    </div>
+    <div class="sec">
+      <div class="sec-h">${ic("sparkles", 14)}<span class="t">AI 描述</span><span class="r"><button class="btn" data-action="regen">${ic("refresh", 12)}重新生成</button></span></div>
+      <p class="ai-text">${esc(f.aiDescription)}</p>
+    </div>
+    <div class="sec">
+      <div class="sec-h">${ic("scan-text", 14)}<span class="t">OCR 文本</span><span class="r"><span class="tnum">${ocrLines} 行</span><button class="btn btn-icon" data-action="copy-ocr" data-tip="复制文字">${ic("copy", 14)}</button></span></div>
+      <div class="ocr scroll">${f.ocr.split("\n").map((l) => `<div class="ol">${hl(l) || " "}</div>`).join("")}</div>
+    </div>
+    ${opts.strip === false ? "" : `<div class="sec">
+      <div class="sec-h">${ic("film", 14)}<span class="t">同一时段</span><span class="r tnum">${pad2(f.hour)}:00 · ${nb.index + 1} / ${nb.total}</span></div>
+      <div class="strip">${nb.items.map((x) => `<div class="strip-item${x.id === f.id ? " cur" : ""}" data-pick="${x.id}"><div class="st"><img src="${M.thumbURL(x)}" alt=""></div><span class="sl">${x.time.slice(0, 5)}</span></div>`).join("")}</div>
+    </div>`}`;
+  }
+  function eventSection(f) {
+    const mins = f.hour * 60 + +f.time.slice(3, 5);
+    const ev = M.events.find((e) => {
+      const a = e.start.split(":").map(Number), b = e.end.split(":").map(Number);
+      return mins >= a[0] * 60 + a[1] && mins <= b[0] * 60 + b[1];
+    }) || eventFor(f.hour);
+    if (!ev) return "";
+    return `<div class="sec">
+      <div class="sec-h">${ic("activity", 14)}<span class="t">所属动态</span><span class="r tnum">${ev.start}–${ev.end}</span></div>
+      <div class="ev-card"><div class="ev-t">${esc(ev.title)}</div><p>${esc(ev.summary)}</p><div class="ev-apps">${ev.apps.map((a) => M.appIcon(a, 16)).join("")}</div></div>
+    </div>`;
+  }
+  function renderInspector() {
+    const f = cur();
+    const a = APPS[f.appId];
+    const idx = VIS.findIndex((x) => x.id === f.id);
+    $("#inspPos").textContent = idx >= 0 ? `${idx + 1} / ${VIS.length}` : `— / ${VIS.length}`;
+    $("#inspBody").innerHTML = `
+      <div class="insp-pad">
+        <button class="preview" data-action="open-viewer" data-id="${f.id}"><img src="${M.thumbURL(f)}" alt=""><span class="hint">${ic("maximize", 12)}查看大图<span class="kbd">Enter</span></span></button>
+        ${identHTML(f)}
+        <div class="actions">
+          <button class="btn btn-outline star-toggle${f.starred ? " is-on" : ""}" data-action="star-current">${ic("star", 16)}<span>${f.starred ? "已收藏" : "收藏"}</span></button>
+          <button class="btn btn-outline" data-action="copy-ocr">${ic("copy", 16)}<span>复制文字</span></button>
+          <span class="grow"></span>
+          <button class="btn btn-icon btn-outline" data-action="reveal" data-tip="在文件夹中显示" data-tip-side="bottom">${ic("folder-open", 16)}</button>
+          <button class="btn btn-icon btn-outline danger" data-action="delete" data-tip="删除这一帧" data-kbd="Del" data-tip-side="bottom">${ic("trash", 16)}</button>
+        </div>
+      </div>
+      <div class="sec">
+        <dl class="props">
+          <dt>时间</dt><dd>2026-11-10 ${f.time}</dd>
+          <dt>设备</dt><dd>${esc(M.stats.device)}</dd>
+          <dt>文件</dt><dd>${f.size} · PNG</dd>
+          <dt>编号</dt><dd>#${f.id}</dd>
+        </dl>
+      </div>
+      ${infoSections(f, { stripN: 5 })}`;
+  }
+
+  /* ---------------- selection ---------------- */
+  function select(id, opts = {}) {
+    if (!byId.has(id)) return;
+    S.sel = id;
+    $$(".card.selected, .row.selected").forEach((e) => e.classList.remove("selected"));
+    const el = $(`#content [data-id="${id}"]`);
+    if (el) {
+      el.classList.add("selected");
+      if (opts.scroll) el.scrollIntoView({ block: "nearest" });
+    }
+    renderInspector();
+    if ($("#viewer").classList.contains("open")) renderViewer();
+  }
+  function step(d) {
+    const i = VIS.findIndex((x) => x.id === S.sel);
+    const n = VIS[Math.min(VIS.length - 1, Math.max(0, (i < 0 ? 0 : i) + d))];
+    if (n) select(n.id, { scroll: true });
+  }
+  function stepVertical(d) {
+    const el = $(`#content [data-id="${S.sel}"]`);
+    if (!el) return step(d);
+    if (S.view === "list") return step(d);
+    const cards = $$("#content .card");
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cand = cards.map((c) => ({ c, r: c.getBoundingClientRect() }))
+      .filter((o) => (d > 0 ? o.r.top > r.top + 4 : o.r.top < r.top - 4));
+    if (!cand.length) return;
+    const rowTop = d > 0 ? Math.min(...cand.map((o) => o.r.top)) : Math.max(...cand.map((o) => o.r.top));
+    const row = cand.filter((o) => Math.abs(o.r.top - rowTop) < 4);
+    row.sort((a, b) => Math.abs(a.r.left + a.r.width / 2 - cx) - Math.abs(b.r.left + b.r.width / 2 - cx));
+    select(+row[0].c.dataset.id, { scroll: true });
+  }
+
+  /* ---------------- viewer ---------------- */
+  function fitSize() {
+    const sc = $("#vScroll");
+    const pad = window.innerHeight < 820 ? [64, 24] : [72, 40];
+    const W = sc.clientWidth - pad[0] * 2, H = sc.clientHeight - pad[1] * 2;
+    const w = Math.min(W, H * 1.6);
+    return { w, h: w / 1.6 };
+  }
+  function applyZoom() {
+    const fit = fitSize();
+    const z = S.zoom || 1;
+    const img = $("#vImg");
+    img.style.width = Math.round(fit.w * z) + "px";
+    img.style.height = Math.round(fit.h * z) + "px";
+    const pct = Math.round((fit.w * z) / 2560 * 100);
+    $("#vPct").textContent = S.zoom ? pct + "%" : "适应";
+  }
+  function renderViewer() {
+    const f = cur();
+    const a = APPS[f.appId];
+    const dl = dateLabel(M.today);
+    $("#vTitle").innerHTML = `${M.appIcon(f.appId, 18)}<b>${esc(f.title)}</b><span class="s">${esc(a.name)} · ${dl.md} ${dl.wd} ${f.time}</span>`;
+    $("#vImgEl").src = M.thumbURL(f);
+    const vs = $("#vStar");
+    vs.classList.toggle("is-on", f.starred);
+    vs.querySelector("span").textContent = f.starred ? "已收藏" : "收藏";
+    $("#vSide").innerHTML = `<div class="sec">${identHTML(f)}<dl class="props" style="margin-top:14px">
+          <dt>时间</dt><dd>2026-11-10 ${f.time}</dd><dt>设备</dt><dd>${esc(M.stats.device)}</dd>
+          <dt>文件</dt><dd>${f.size} · PNG</dd><dt>编号</dt><dd>#${f.id}</dd></dl></div>${infoSections(f, { strip: false })}${eventSection(f)}`;
+    const same = VIS.filter((x) => x.hour === f.hour);
+    const i = same.findIndex((x) => x.id === f.id);
+    $("#vStripA").textContent = `${pad2(f.hour)}:00`;
+    $("#vStripB").textContent = `${i + 1} / ${same.length}`;
+    $("#vStrip").innerHTML = same.map((x) => `<div class="strip-item${x.id === f.id ? " cur" : ""}" data-pick="${x.id}" data-tip="${x.time}" data-tip-side="top"><div class="st"><img src="${M.thumbURL(x)}" alt=""></div><span class="sl">${x.time.slice(0, 5)}</span></div>`).join("");
+    const curEl = $("#vStrip .cur");
+    if (curEl) { const st = $("#vStrip"); st.scrollLeft = curEl.offsetLeft - st.clientWidth / 2 + curEl.offsetWidth / 2; }
+    const gi = VIS.findIndex((x) => x.id === f.id);
+    $(".v-nav.prev").disabled = gi <= 0;
+    $(".v-nav.next").disabled = gi >= VIS.length - 1;
+    applyZoom();
+  }
+  function openViewer(id) {
+    if (id) select(+id);
+    S.zoom = 0;
+    closePops();
+    $("#viewer").classList.add("open");
+    renderViewer();
+  }
+  function closeViewer() { $("#viewer").classList.remove("open"); if (location.hash === "#detail") history.replaceState(null, "", location.pathname + location.search); }
+
+  /* ---------------- popovers ---------------- */
+  let openPop = null, openAnchor = null;
+  function placePop(pop, anchor, align = "start") {
+    const r = anchor.getBoundingClientRect();
+    pop.style.top = r.bottom + 6 + "px";
+    const w = pop.offsetWidth;
+    let left = align === "end" ? r.right - w : r.left;
+    left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
+    pop.style.left = left + "px";
+    pop.style.transformOrigin = align === "end" ? "top right" : "top left";
+  }
+  function togglePop(id, anchor, align, instant) {
+    const pop = $(id);
+    if (openPop === pop) return closePops();
+    closePops();
+    if (id === "#popDate") renderDatePop();
+    if (id === "#popApps") renderAppsPop();
+    placePop(pop, anchor, align);
+    if (instant) { pop.style.transition = "none"; pop.classList.add("open"); pop.offsetWidth; pop.style.transition = ""; }
+    else requestAnimationFrame(() => pop.classList.add("open"));
+    openPop = pop; openAnchor = [anchor, align];
+    anchor.setAttribute("aria-expanded", "true");
+    if (id === "#popApps") setTimeout(() => $("#popApps input").focus(), 20);
+  }
+  function closePops() {
+    $$(".pop.open").forEach((p) => p.classList.remove("open"));
+    $$("[aria-expanded=true]").forEach((a) => a.setAttribute("aria-expanded", "false"));
+    openPop = null;
+  }
+
+  function renderDatePop() {
+    const days = [...M.days].reverse();
+    const maxC = Math.max(...days.map((d) => d.count));
+    const list = days.map((d) => {
+      const l = dateLabel(d.day), rel = relDay(d.day);
+      return `<button class="pd-day${d.day === S.day ? " on" : ""}" data-day="${d.day}">
+        <span class="a">${rel || l.md}</span><span class="b tnum">${rel ? l.md + " " : ""}${l.wd}</span>
+        <span class="c"><span>${d.count} 帧</span><i style="width:${Math.max(6, Math.round((d.count / maxC) * 40))}px"></i></span></button>`;
+    }).join("");
+    // calendar: Nov 2026, Monday first
+    const has = new Set(M.days.map((d) => d.day));
+    const first = new Date(2026, 10, 1);
+    const lead = (first.getDay() + 6) % 7; // Mon=0
+    let cells = ["一", "二", "三", "四", "五", "六", "日"].map((w) => `<span class="w">${w}</span>`).join("");
+    const start = new Date(2026, 10, 1 - lead);
+    for (let k = 0; k < 42; k++) {
+      const d = new Date(start.getTime() + k * 864e5);
+      const key = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      const cls = ["cal-d"];
+      if (d.getMonth() !== 10) cls.push("out");
+      if (has.has(key)) cls.push("has");
+      if (key === M.today) cls.push("today");
+      if (key === S.day) cls.push("on");
+      cells += `<button class="${cls.join(" ")}" ${has.has(key) ? `data-day="${key}"` : "disabled"}>${d.getDate()}</button>`;
+    }
+    const hb = M.hourBins(VIS);
+    const hmax = Math.max(1, ...hb);
+    const bars = hb.map((c, h) => `<button class="hbar${c ? "" : " zero"}${h === S.hourInView && c ? " cur" : ""}" ${c ? `data-hour="${h}" data-tip="${pad2(h)}:00 · ${c} 帧" data-tip-side="top"` : "disabled"}><i style="height:${c ? Math.max(4, Math.round((c / hmax) * 40)) : 2}px"></i></button>`).join("");
+    const axis = Array.from({ length: 24 }, (_, h) => `<span>${h % 6 === 0 ? pad2(h) : ""}</span>`).join("");
+    $("#popDate").innerHTML = `
+      <div class="pd-body">
+        <div class="pd-days"><div class="lbl">有记录的日期</div>${list}</div>
+        <div class="cal">
+          <div class="cal-h"><button class="btn btn-icon btn-ghost-muted" disabled>${ic("chevron-left")}</button><span class="m">2026 年 11 月</span><button class="btn btn-icon btn-ghost-muted" disabled>${ic("chevron-right")}</button></div>
+          <div class="cal-g">${cells}</div>
+        </div>
+      </div>
+      <div class="pd-hours">
+        <div class="hh"><span class="t">按小时跳转</span><span class="r">${VIS.length} 帧 · 09:14–14:32</span></div>
+        <div class="hbars">${bars}</div>
+        <div class="haxis">${axis}</div>
+      </div>`;
+  }
+
+  function renderAppsPop(filter = "") {
+    const top = M.topApps(M.frames);
+    const f = filter.trim().toLowerCase();
+    const items = top.filter((t) => !f || t.name.toLowerCase().includes(f));
+    $("#popApps").innerHTML = `
+      <div class="cmd-input">${ic("search")}<input placeholder="筛选应用…" value="${esc(filter)}" id="appQ"></div>
+      <div class="cmd-list scroll">
+        ${!f ? `<button class="cmd-item${S.app === "all" ? " on" : ""}" data-app="all"><span class="lead">${ic("layers")}</span><span class="n">全部应用</span><span class="c">${M.frames.length}</span><span class="ck">${ic("check")}</span></button>` : ""}
+        <div class="cmd-label">今天出现的应用 · ${top.length}</div>
+        ${items.map((t) => `<button class="cmd-item${S.app === t.appId ? " on" : ""}" data-app="${t.appId}"><span class="lead">${M.appIcon(t.appId, 16)}</span><span class="n">${esc(t.name)}</span><span class="c">${t.count}</span><span class="ck">${ic("check")}</span></button>`).join("") || `<div class="cmd-label" style="padding:12px 8px">没有匹配的应用</div>`}
+        <div class="cmd-sep"></div>
+        <div class="cmd-label">设备</div>
+        <button class="cmd-item${S.device === "all" ? " on" : ""}" data-device="all"><span class="lead">${ic("layers")}</span><span class="n">全部设备</span><span class="ck">${ic("check")}</span></button>
+        <button class="cmd-item${S.device === "pc" ? " on" : ""}" data-device="pc"><span class="lead">${ic("monitor")}</span><span class="n">DESKTOP-46</span><span class="c">本机</span><span class="ck">${ic("check")}</span></button>
+        <button class="cmd-item" disabled><span class="lead">${ic("smartphone")}</span><span class="n">手机</span><span class="cmd-badge">规划中</span><span class="ck"></span></button>
+      </div>`;
+    const q = $("#appQ");
+    q.addEventListener("input", () => { renderAppsPop(q.value); const nq = $("#appQ"); nq.focus(); nq.setSelectionRange(nq.value.length, nq.value.length); });
+  }
+
+  function updateAppBtn() {
+    if (S.app === "all") {
+      $("#appBtnIcon").innerHTML = ic("layers");
+      $("#appBtnLbl").textContent = "全部应用";
+      $("#appBtnCount").textContent = "";
+    } else {
+      $("#appBtnIcon").innerHTML = M.appIcon(S.app, 16);
+      $("#appBtnLbl").textContent = APPS[S.app].name;
+      $("#appBtnCount").textContent = VIS.length;
+    }
+  }
+
+  /* ---------------- refresh ---------------- */
+  function refresh(keepSel = true) {
+    VIS = visible();
+    if (!keepSel || !VIS.some((f) => f.id === S.sel)) { if (VIS[0]) S.sel = VIS[0].id; }
+    $("#content").scrollTop = 0;
+    renderContent();
+    renderScrubber();
+    renderInspector();
+    updateAppBtn();
+    const sf = $("#sbFilter");
+    const parts = [];
+    if (S.app !== "all") parts.push(APPS[S.app].name);
+    if (S.nav === "starred") parts.push("仅收藏");
+    if (S.q) parts.push(`“${S.q}”`);
+    sf.hidden = !parts.length;
+    sf.innerHTML = parts.length ? `已筛选 ${esc(parts.join(" · "))} · <span class="tnum">${VIS.length}</span> 帧` : "";
+  }
+
+  /* ---------------- scroll spy ---------------- */
+  function onScroll() {
+    const c = $("#content");
+    const secs = $$(".hour", c);
+    let h = secs[0] ? +secs[0].dataset.hour : S.hourInView;
+    const top = c.scrollTop + 8;
+    secs.forEach((s) => { if (s.offsetTop <= top) h = +s.dataset.hour; });
+    // 最后一个小时段永远滚不到顶部：滚到底时直接认为它在视野里，否则点刻度条 09 点会停在 10 点
+    if (secs.length && c.scrollTop > 0 && c.scrollTop + c.clientHeight >= c.scrollHeight - 2) h = +secs[secs.length - 1].dataset.hour;
+    if (h !== S.hourInView) { S.hourInView = h; updateScrubWindow(); }
+  }
+  function jumpHour(h) {
+    const groups = M.groupsByHour(VIS).map((g) => g.hour);
+    if (!groups.length) return;
+    let target = groups.reduce((best, g) => (Math.abs(g - h) < Math.abs(best - h) ? g : best), groups[0]);
+    const sec = $(`.hour[data-hour="${target}"]`);
+    if (sec) $("#content").scrollTo({ top: sec.offsetTop, behavior: "smooth" });
+    S.hourInView = target; updateScrubWindow();
+  }
+
+  /* ---------------- tooltip ---------------- */
+  const tip = $("#tooltip");
+  let tipEl = null;
+  function showTip(el, html, side) {
+    tip.innerHTML = html;
+    tip.classList.add("show");
+    const r = el.getBoundingClientRect();
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    let x, y;
+    if (side === "right") { x = r.right + 8; y = r.top + r.height / 2 - th / 2; }
+    else if (side === "top") { x = r.left + r.width / 2 - tw / 2; y = r.top - th - 6; }
+    else { x = r.left + r.width / 2 - tw / 2; y = r.bottom + 6; }
+    x = Math.max(6, Math.min(x, window.innerWidth - tw - 6));
+    y = Math.max(6, Math.min(y, window.innerHeight - th - 6));
+    tip.style.left = x + "px"; tip.style.top = y + "px";
+  }
+  function hideTip() { tip.classList.remove("show"); tipEl = null; }
+  document.addEventListener("mouseover", (e) => {
+    const el = e.target.closest("[data-tip]");
+    if (!el) { if (tipEl) hideTip(); return; }
+    if (el === tipEl) return;
+    tipEl = el;
+    const side = el.dataset.tipSide || (el.closest(".rail") ? "right" : "bottom");
+    let html = `<span>${esc(el.dataset.tip)}</span>`;
+    if (el.dataset.tipSub) html += `<span class="tsub">${esc(el.dataset.tipSub)}</span>`;
+    if (el.dataset.kbd) html += `<span class="k">${esc(el.dataset.kbd)}</span>`;
+    showTip(el, html, side);
+  });
+
+  // scrubber hover
+  const scrub = $("#scrubBars");
+  scrub.addEventListener("mousemove", (e) => {
+    const bin = e.target.closest(".bin");
+    const cursor = $("#scrubCursor");
+    if (!bin || bin.classList.contains("future")) { cursor.style.display = "none"; hideTip(); return; }
+    const i = +bin.dataset.bin;
+    const { b, t0, t1 } = binInfo(i);
+    const br = bin.getBoundingClientRect(), pr = $("#scrubInner").getBoundingClientRect();
+    cursor.style.display = "block";
+    cursor.style.left = ((i + 0.5) / 144) * 100 + "%";
+    const body = b.count
+      ? `<span class="tnum">${t0}–${t1}</span><span class="tsub">·</span><span class="tnum">${b.count} 帧</span><span class="tsub">·</span>${M.appIcon(b.appId, 14)}<span>${esc(APPS[b.appId].name)}</span>`
+      : `<span class="tnum">${t0}–${t1}</span><span class="tsub">无记录</span>`;
+    tipEl = bin;
+    showTip(bin, body, "bottom");
+    $$(".bin.hot").forEach((x) => { x.classList.remove("hot"); const c = x.dataset.c; if (c) x.firstChild.style.background = `color-mix(in oklab, ${c} 52%, var(--scrub-base))`; });
+    if (bin.dataset.c) { bin.classList.add("hot"); bin.firstChild.style.background = bin.dataset.c; }
+  });
+  scrub.addEventListener("mouseleave", () => {
+    $("#scrubCursor").style.display = "none"; hideTip();
+    $$(".bin.hot").forEach((x) => { x.classList.remove("hot"); x.firstChild.style.background = `color-mix(in oklab, ${x.dataset.c} 52%, var(--scrub-base))`; });
+  });
+
+  /* ---------------- toast ---------------- */
+  let toastT;
+  function toast(msg, icon = "circle-check") {
+    const t = $("#toast");
+    t.innerHTML = ic(icon) + `<span>${esc(msg)}</span>`;
+    t.classList.add("show");
+    clearTimeout(toastT);
+    toastT = setTimeout(() => t.classList.remove("show"), 1800);
+  }
+
+  /* ---------------- recording / theme ---------------- */
+  function renderRec() {
+    document.body.classList.toggle("paused", !S.rec);
+    const rr = $("#railRec");
+    rr.dataset.tip = S.rec ? "录制中" : "已暂停";
+    rr.dataset.tipSub = S.rec ? "点击暂停" : "点击继续录制";
+    rr.innerHTML = S.rec ? `<span class="rec-dot"></span>` : ic("pause", 16);
+    $("#sbRecLbl").textContent = S.rec ? "录制中" : "已暂停";
+    $("#sbRec").classList.toggle("rec", S.rec);
+    $("#scrubNow").style.display = S.rec ? "" : "none";
+    if (tipEl === rr) hideTip();
+  }
+  function renderThemeBtn() {
+    const dark = document.documentElement.getAttribute("data-theme") === "dark";
+    const b = $("#themeBtn");
+    b.innerHTML = ic(dark ? "sun" : "moon");
+    b.dataset.tip = dark ? "切换浅色" : "切换深色";
+  }
+
+  /* ---------------- day nav ---------------- */
+  function setDay(day) {
+    S.day = day;
+    const l = dateLabel(day), rel = relDay(day);
+    $("#dateMain").textContent = rel || l.md;
+    $("#dateSub").textContent = rel ? `${l.md} ${l.wd}` : l.wd;
+    const idx = M.days.findIndex((d) => d.day === day);
+    $("[data-action=day-prev]").disabled = idx <= 0;
+    $("#dayNext").disabled = idx >= M.days.length - 1;
+    if (day !== M.today) toast("演示数据只包含今天的帧", "info");
+  }
+
+  /* ---------------- events ---------------- */
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    // popover outside click
+    if (openPop && !t.closest(".pop") && !t.closest("[data-action=open-date],[data-action=open-apps]")) closePops();
+
+    const navBtn = t.closest("[data-nav]");
+    if (navBtn) {
+      const nav = navBtn.dataset.nav;
+      $$(".rail-btn[data-nav]").forEach((b) => b.classList.toggle("active", b.dataset.nav === nav));
+      const labels = { timeline: "时间线", apps: "应用", starred: "收藏", events: "动态", assistant: "AI 助手", storage: "存储", phone: "手机导入", settings: "设置" };
+      $("#pageTitle").textContent = labels[nav];
+      const wasStar = S.nav === "starred";
+      S.nav = nav;
+      if (nav === "phone") toast("手机导入还在规划中", "smartphone");
+      if (wasStar || nav === "starred") refresh(true);
+      return;
+    }
+    const pick = t.closest("[data-pick]");
+    if (pick) { select(+pick.dataset.pick, { scroll: true }); return; }
+
+    const vbtn = t.closest("[data-view]");
+    if (vbtn) {
+      S.view = vbtn.dataset.view;
+      $$(".seg button").forEach((b) => b.classList.toggle("on", b === vbtn));
+      renderContent();
+      const el = $(`#content [data-id="${S.sel}"]`); if (el) el.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    const appItem = t.closest("[data-app]");
+    if (appItem) { S.app = appItem.dataset.app; closePops(); refresh(false); return; }
+    const devItem = t.closest("[data-device]");
+    if (devItem) { S.device = devItem.dataset.device; renderAppsPop(); return; }
+    const dayItem = t.closest("[data-day]");
+    if (dayItem) { setDay(dayItem.dataset.day); closePops(); return; }
+    const hourBar = t.closest(".hbar[data-hour]");
+    if (hourBar) { jumpHour(+hourBar.dataset.hour); closePops(); return; }
+    const bin = t.closest(".bin[data-bin]");
+    if (bin && !bin.classList.contains("future")) { jumpHour(Math.floor(+bin.dataset.bin / 6)); return; }
+
+    const act = t.closest("[data-action]");
+    if (act) {
+      const a = act.dataset.action;
+      const id = act.dataset.id ? +act.dataset.id : S.sel;
+      switch (a) {
+        case "toggle-rec": S.rec = !S.rec; renderRec(); toast(S.rec ? "已继续录制" : "已暂停录制", S.rec ? "circle-check" : "pause"); break;
+        case "toggle-theme": {
+          const dark = document.documentElement.getAttribute("data-theme") === "dark";
+          if (dark) document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", "dark");
+          renderThemeBtn(); hideTip(); break;
+        }
+        case "open-date": togglePop("#popDate", act, "start"); break;
+        case "open-apps": togglePop("#popApps", act, "end"); break;
+        case "day-prev": case "day-next": {
+          const idx = M.days.findIndex((d) => d.day === S.day) + (a === "day-prev" ? -1 : 1);
+          if (M.days[idx]) setDay(M.days[idx].day);
+          break;
+        }
+        case "clear-q": e.preventDefault(); $("#q").value = ""; S.q = ""; $("#searchBox").classList.remove("has-q"); refresh(true); break;
+        case "star": case "star-current": {
+          const f = byId.get(id); f.starred = !f.starred;
+          const card = $(`#content [data-id="${id}"]`);
+          if (card) { const tmp = document.createElement("div"); tmp.innerHTML = S.view === "grid" ? cardHTML(f) : rowHTML(f); card.replaceWith(tmp.firstElementChild); }
+          if (id === S.sel) { renderInspector(); if ($("#viewer").classList.contains("open")) renderViewer(); }
+          hideTip();
+          toast(f.starred ? "已加入收藏" : "已取消收藏", "star");
+          break;
+        }
+        case "open-viewer": openViewer(id); break;
+        case "close-viewer": closeViewer(); break;
+        case "prev": step(-1); break;
+        case "next": step(1); break;
+        case "zoom-in": S.zoom = Math.min(4, (S.zoom || 1) * 1.25); applyZoom(); break;
+        case "zoom-out": S.zoom = Math.max(.5, (S.zoom || 1) / 1.25); applyZoom(); break;
+        case "zoom-fit": S.zoom = 0; applyZoom(); break;
+        case "zoom-100": S.zoom = 2560 / fitSize().w; applyZoom(); break;
+        case "copy-ocr": toast("已复制 OCR 文字", "copy"); break;
+        case "reveal": toast("已在文件资源管理器中显示", "folder-open"); break;
+        case "delete": toast("演示稿：删除会先二次确认", "trash"); break;
+        case "regen": toast("正在重新生成描述…", "sparkles"); break;
+      }
+      return;
+    }
+    const card = t.closest(".card, .row");
+    if (card) { select(+card.dataset.id); card.focus({ preventScroll: true }); }
+  });
+  document.addEventListener("dblclick", (e) => {
+    const card = e.target.closest(".card, .row");
+    if (card && !e.target.closest("[data-action]")) openViewer(+card.dataset.id);
+  });
+
+  $("#q").addEventListener("input", (e) => {
+    S.q = e.target.value.trim();
+    $("#searchBox").classList.toggle("has-q", !!e.target.value);
+    refresh(true);
+  });
+  $("#content").addEventListener("scroll", onScroll, { passive: true });
+  $("#inspBody").addEventListener("scroll", hideTip, { passive: true });
+  $("#content").addEventListener("scroll", hideTip, { passive: true });
+  window.addEventListener("resize", () => {
+    if (openPop && openAnchor) placePop(openPop, openAnchor[0], openAnchor[1]);
+    if ($("#viewer").classList.contains("open")) applyZoom();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const typing = e.target.matches("input, textarea");
+    const viewerOpen = $("#viewer").classList.contains("open");
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); if (viewerOpen) closeViewer(); closePops(); $("#q").focus(); $("#q").select(); return; }
+    if (e.key === "Escape") {
+      if (openPop) return closePops();
+      if (viewerOpen) return closeViewer();
+      if (typing) return e.target.blur();
+      return;
+    }
+    if (typing) return;
+    if (e.key === "ArrowRight") { e.preventDefault(); step(1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); step(-1); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); viewerOpen ? step(1) : stepVertical(1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); viewerOpen ? step(-1) : stepVertical(-1); }
+    else if (e.key === "Enter" && !viewerOpen) { openViewer(S.sel); }
+    else if (e.key.toLowerCase() === "s") { const f = cur(); $(`[data-action=star-current]`)?.click(); }
+    else if (viewerOpen && (e.key === "+" || e.key === "=")) { S.zoom = Math.min(4, (S.zoom || 1) * 1.25); applyZoom(); }
+    else if (viewerOpen && e.key === "-") { S.zoom = Math.max(.5, (S.zoom || 1) / 1.25); applyZoom(); }
+    else if (viewerOpen && e.key === "0") { S.zoom = 0; applyZoom(); }
+  });
+  document.addEventListener("input", (e) => {
+    if (e.target.matches("textarea[data-note]")) { const f = byId.get(+e.target.dataset.note); if (f) f.note = e.target.value; }
+  });
+
+  /* ---------------- boot ---------------- */
+  hydrateIcons();
+  renderThemeBtn();
+  refresh(true);
+  renderRec();
+  select(M.frames[0].id);
+  if (location.hash === "#detail") openViewer(M.frames[0].id);
+  // 演示/截图用的状态参数：?view=list  ?q=关键词  ?app=vscode  ?open=date|apps
+  const qp = new URLSearchParams(location.search);
+  if (qp.get("app") && APPS[qp.get("app")]) { S.app = qp.get("app"); refresh(false); }
+  if (qp.get("q")) { $("#q").value = qp.get("q"); S.q = qp.get("q"); $("#searchBox").classList.add("has-q"); refresh(true); }
+  if (qp.get("view") === "list") $('[data-view="list"]').click();
+  if (qp.get("hour")) { const sec = $(`.hour[data-hour="${+qp.get("hour")}"]`); if (sec) { $("#content").scrollTop = sec.offsetTop + (+qp.get("off") || 0); onScroll(); } }
+  if (qp.get("open") === "date") togglePop("#popDate", $("#dateBtn"), "start", true);
+  if (qp.get("open") === "apps") togglePop("#popApps", $("#appBtn"), "end", true);
+  const hv = qp.get("hover");
+  if (hv === "rail") $$(".rail-btn")[3].dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+  if (hv === "scrub") $('#scrubBars .bin[data-bin="86"]').dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+  if (hv === "card") $$("#content .card")[1].classList.add("demo-hover");
+})();
+</script>
+</body>
+</html>

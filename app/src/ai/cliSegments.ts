@@ -10,7 +10,7 @@ import { invoke, Channel } from "../platform";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";
-import { segmentSchema, type SegmentStructured } from "./segments";
+import { segmentSchemaFor, type SegmentModelOutputV2 } from "./segments";
 import type { AiCallResult, AiUsage } from "./usage";
 
 /** 采样帧的公共父目录：--add-dir 只放开这一处 */
@@ -115,52 +115,58 @@ export function restoreOptionalNulls(value: unknown, schema: unknown): unknown {
   return restored;
 }
 
+/** 从 raw 里取 `"key": "…"` 的字符串值（允许还没写完：边到边解码 JSON 转义）；没有这个键返回 null */
+function partialJsonString(raw: string, key: string): string | null {
+  const match = new RegExp(`"${key}"\\s*:\\s*"`).exec(raw);
+  if (!match) return null;
+  const start = match.index + match[0].length;
+  let out = "";
+  for (let i = start; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === '"') return out;
+    if (c !== "\\") {
+      out += c;
+      continue;
+    }
+    if (i + 1 >= raw.length) return out;
+    const esc = raw[++i];
+    const simple: Record<string, string> = {
+      '"': '"',
+      "\\": "\\",
+      "/": "/",
+      b: "\b",
+      f: "\f",
+      n: "\n",
+      r: "\r",
+      t: "\t",
+    };
+    if (esc in simple) {
+      out += simple[esc];
+      continue;
+    }
+    if (esc === "u") {
+      const hex = raw.slice(i + 1, i + 5);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return out;
+      out += String.fromCharCode(Number.parseInt(hex, 16));
+      i += 4;
+    }
+  }
+  return out;
+}
+
 /**
  * 从尚未闭合的结构化 JSON 流里取 UI 真正要展示的文本。
  *
  * Codex app-server 会逐 token 推送整个 JSON 对象；直接把它塞进工具栏会看到
- * `{"overall_summary":"...` 这一层协议噪声。这里允许字符串尚未闭合，边到边
- * 解码 JSON 转义，只展示 overall_summary（归纳/合并）或 reason（合并判定）。
+ * `{"title":"...` 这一层协议噪声。这里允许字符串尚未闭合，边到边解码 JSON 转义。
+ * 和 API 路径（segmentResult.previewSegment）同一个形状：归纳 / 合并总结 = 「标题\n正文」（标题先出来，
+ * 卡片第一行先有字），合并判定 = reason。
  */
 export function previewStructuredOutput(raw: string): string {
-  for (const key of ["overall_summary", "reason"]) {
-    const match = new RegExp(`"${key}"\\s*:\\s*"`).exec(raw);
-    if (!match) continue;
-    const start = match.index + match[0].length;
-    let out = "";
-    for (let i = start; i < raw.length; i++) {
-      const c = raw[i];
-      if (c === '"') return out;
-      if (c !== "\\") {
-        out += c;
-        continue;
-      }
-      if (i + 1 >= raw.length) return out;
-      const esc = raw[++i];
-      const simple: Record<string, string> = {
-        '"': '"',
-        "\\": "\\",
-        "/": "/",
-        b: "\b",
-        f: "\f",
-        n: "\n",
-        r: "\r",
-        t: "\t",
-      };
-      if (esc in simple) {
-        out += simple[esc];
-        continue;
-      }
-      if (esc === "u") {
-        const hex = raw.slice(i + 1, i + 5);
-        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return out;
-        out += String.fromCharCode(Number.parseInt(hex, 16));
-        i += 4;
-      }
-    }
-    return out;
-  }
-  return "";
+  const title = partialJsonString(raw, "title") ?? "";
+  const summary = partialJsonString(raw, "overall_summary") ?? "";
+  if (title || summary) return title && summary ? `${title}\n${summary}` : title || summary;
+  return partialJsonString(raw, "reason") ?? "";
 }
 
 /** CLI 无响应上限：整段间隔内一个事件都没有就视为链路僵死。
@@ -179,8 +185,10 @@ export async function runSegmentViaCli(
   samples: FrameRow[],
   onDelta?: (partial: string) => void,
   signal?: AbortSignal,
-): Promise<AiCallResult<SegmentStructured>> {
-  return runViaCli(entry, model, head, samples, segmentSchema, onDelta, signal);
+  /** 提示词框架的语言（segmentPrompt.ts）：Read 工具那几行说明跟着它，不在英文框架里夹中文 */
+  frame: "zh" | "en" = "zh",
+): Promise<AiCallResult<SegmentModelOutputV2>> {
+  return runViaCli(entry, model, head, samples, segmentSchemaFor(frame), onDelta, signal, frame, segmentSchemaFor(frame, true));
 }
 
 /**
@@ -195,20 +203,28 @@ export async function runViaCli<T extends z.ZodType>(
   outSchema: T,
   onDelta?: (partial: string) => void,
   signal?: AbortSignal,
+  frame: "zh" | "en" = "zh",
+  /** 校验用的宽松 schema（缺了次要字段补默认值，见 segments.ts generationSchema）；不给就用 outSchema 严格校验 */
+  lenient?: z.ZodType<z.infer<T>>,
 ): Promise<AiCallResult<z.infer<T>>> {
   if (signal?.aborted) throw abortReason(signal);
   const paths = samples.map((f) => f.absPath);
   const isCodex = entry.provider === "codex-cli";
-  // codex 用 -i 直接附图（实测支持多图）；claude 没有该旗标，只能给路径让它用 Read 读
-  const prompt = isCodex
-    ? [head, "", "上述图片已作为附件提供，顺序与图片索引一致。"].join("\n")
+  const zh = frame === "zh";
+  // 合并总结是纯文字调用（没有图）：不加读图说明、不附图、不放开目录
+  const prompt = paths.length === 0
+    ? head
+    : isCodex
+    ? [head, "", zh ? "上述图片已作为附件提供，顺序与图片索引一致。" : "The images are attached in the same order as the image index."].join("\n")
     : [
         head,
         "",
-        "图片文件（请用 Read 工具逐个读取后再归纳，序号与上面的图片索引一一对应）：",
+        zh
+          ? "图片文件（请用 Read 工具逐个读取后再归纳，序号与上面的图片索引一一对应）："
+          : "Image files (read each one with the Read tool before writing; the numbers match the image index above):",
         ...paths.map((p, i) => `#${i + 1} ${p}`),
         "",
-        "读完全部图片后，只输出符合给定 JSON Schema 的结果。",
+        zh ? "读完全部图片后，只输出符合给定 JSON Schema 的结果。" : "After reading every image, output only the result that matches the given JSON Schema.",
       ].join("\n");
 
   const jsonSchema = z.toJSONSchema(outSchema, { target: "draft-7" });
@@ -257,9 +273,9 @@ export async function runViaCli<T extends z.ZodType>(
         prompt,
         model: model || null,
         schema,
-        addDir: commonDir(paths),
+        addDir: paths.length ? commonDir(paths) : "",
         images: isCodex ? paths : [],
-        // 每张图一次 Read 轮次，再留几轮给思考与产出
+        // 每张图一次 Read 轮次，再留几轮给思考与产出（纯文字调用就是这几轮）
         maxTurns: paths.length + 6,
         effort: entry.effort ?? "",
         requestId,
@@ -282,7 +298,7 @@ export async function runViaCli<T extends z.ZodType>(
   const json = restoreOptionalNulls(JSON.parse(raw), jsonSchema);
   const finalPreview = previewStructuredOutput(raw);
   if (finalPreview && finalPreview !== lastPreview) onDelta?.(finalPreview);
-  const parsed = outSchema.safeParse(json);
+  const parsed = (lenient ?? outSchema).safeParse(json);
   if (!parsed.success) {
     throw new Error(`CLI 返回的结构不符合预期：${parsed.error.issues[0]?.message ?? "校验失败"}`);
   }

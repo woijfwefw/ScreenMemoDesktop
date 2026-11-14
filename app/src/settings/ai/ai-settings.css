@@ -1,0 +1,1291 @@
+/* =====================================================================
+   设置 → AI：用途模型、模型服务、服务编辑框、模型选择器（类名 sai- 前缀，作用域 .sai）。
+   - 只用 theme.css 的 token，不写颜色字面量。
+   - 文字背后的浅色底一律是「对 --bg-surface 的不透明混色」，不用半透明：吸顶 / 弹层是独立合成层，
+     半透明底会让 Chromium 放弃 ClearType。
+   - 1px 实线边框（不用 box-shadow 画发丝线），宽度和偏移都是整数，125% 缩放下对齐设备像素。
+   ===================================================================== */
+
+.sai {
+  --sai-field: color-mix(in srgb, rgb(var(--ink)) 3%, var(--bg-surface));
+  --sai-hover: color-mix(in srgb, rgb(var(--ink)) 4.5%, var(--bg-surface));
+  --sai-chip: color-mix(in srgb, rgb(var(--ink)) 7%, var(--bg-surface));
+  --sai-accent-soft: color-mix(in srgb, var(--accent-fill) 14%, var(--bg-surface));
+  --sai-danger-soft: color-mix(in srgb, var(--danger) 7%, var(--bg-surface));
+  --sai-warn-soft: color-mix(in srgb, var(--warn) 11%, var(--bg-surface));
+  --sai-success-soft: color-mix(in srgb, var(--success) 12%, var(--bg-surface));
+  --sai-danger-line: color-mix(in srgb, var(--danger) 30%, var(--bg-surface));
+  --sai-warn-line: color-mix(in srgb, var(--warn) 34%, var(--bg-surface));
+  --sai-success-line: color-mix(in srgb, var(--success) 32%, var(--bg-surface));
+  color: var(--text-primary);
+}
+:root[data-theme="dark"] .sai {
+  --sai-field: color-mix(in srgb, rgb(var(--ink)) 4%, var(--bg-surface));
+  --sai-hover: color-mix(in srgb, rgb(var(--ink)) 6%, var(--bg-surface));
+  --sai-chip: color-mix(in srgb, rgb(var(--ink)) 9%, var(--bg-surface));
+  --sai-accent-soft: color-mix(in srgb, var(--accent-fill) 20%, var(--bg-surface));
+  --sai-danger-soft: color-mix(in srgb, var(--danger) 12%, var(--bg-surface));
+  --sai-warn-soft: color-mix(in srgb, var(--warn) 12%, var(--bg-surface));
+  --sai-success-soft: color-mix(in srgb, var(--success) 13%, var(--bg-surface));
+}
+
+/* 分区根：和设置页其他分类一样，组与组之间 32px */
+.sai[data-mode] { display: flex; flex-direction: column; gap: var(--sp-8, 32px); min-width: 0; }
+
+/* ---------- 通用小件 ---------- */
+.sai-mono { font-family: var(--font-mono); }
+.sai-num { font-variant-numeric: tabular-nums; }
+.sai-muted, .sai-faint { color: var(--text-muted); }
+.sai-accent { color: var(--accent); }
+.sai-ok { color: var(--success); }
+.sai-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.sai-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-1, 4px);
+  background: var(--sai-chip);
+  color: var(--text-secondary);
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-regular);
+  line-height: 1;
+  white-space: nowrap;
+  font-family: var(--font-body);
+}
+.sai-badge[data-tone="accent"] { background: var(--sai-accent-soft); color: var(--accent-on-soft); }
+.sai-badge[data-tone="danger"] { background: var(--sai-danger-soft); color: var(--danger); }
+.sai-badge[data-tone="warn"] { background: var(--sai-warn-soft); color: var(--warn); }
+.sai-badge[data-tone="success"] { background: var(--sai-success-soft); color: var(--success); }
+
+@keyframes sai-spin { to { transform: rotate(360deg); } }
+.sai-spin { flex: none; animation: sai-spin 0.8s linear infinite; color: var(--text-muted); }
+
+@keyframes sai-pulse { 50% { opacity: 0.55; } }
+.sai-skel { display: block; border-radius: var(--r-1, 4px); background: var(--sai-chip); animation: sai-pulse 1.4s var(--ease) infinite; }
+.sai-skel-row {
+  height: 26px;
+  margin: 6px 12px;
+  border-radius: var(--r-1, 4px);
+  background: var(--sai-chip);
+  animation: sai-pulse 1.4s var(--ease) infinite;
+}
+.sai-skel-row:nth-child(2) { width: 72%; }
+.sai-skel-row:nth-child(3) { width: 48%; }
+
+.sai-link {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  cursor: pointer;
+  border-radius: 2px;
+}
+.sai-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+.sai-link:disabled { color: var(--text-faint); cursor: default; text-decoration: none; }
+.sai-link-muted { color: var(--text-muted); }
+.sai-link-muted:hover { color: var(--text-primary); }
+.sai-link-quiet { color: var(--text-muted); text-decoration: underline dotted; text-underline-offset: 3px; }
+.sai-link-quiet:hover { color: var(--text-primary); }
+.sai-link-danger { color: var(--danger); font-size: var(--text-sm, 13px); }
+
+.sai-btn {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--ctl-lg, 32px);
+  margin: 0;
+  padding: 0 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-1, 100ms) var(--ease), border-color var(--dur-1, 100ms) var(--ease);
+}
+.sai-btn:hover { background: var(--sai-hover); }
+.sai-btn[data-size="sm"] { height: var(--ctl-md, 28px); padding: 0 10px; font-size: var(--text-xs, 12px); }
+.sai-btn[data-variant="primary"] { border-color: var(--accent-solid); background: var(--accent-solid); color: var(--on-accent); }
+.sai-btn[data-variant="primary"]:hover { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
+.sai-btn[data-variant="danger"] { color: var(--danger); border-color: var(--sai-danger-line); }
+.sai-btn[data-variant="danger"]:hover { background: var(--sai-danger-soft); }
+.sai-btn:disabled { opacity: 0.5; cursor: default; }
+.sai-btn:disabled:hover { background: var(--bg-surface); }
+.sai-btn[data-variant="primary"]:disabled:hover { background: var(--accent-solid); }
+
+.sai-icon-btn {
+  appearance: none;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: var(--ctl-sm, 24px);
+  height: var(--ctl-sm, 24px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-1, 4px);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.sai-icon-btn:hover { background: var(--sai-hover); color: var(--text-primary); }
+.sai-icon-btn[aria-pressed="true"] { color: var(--text-primary); }
+
+.sai :is(button, input, select, [role="option"], [tabindex]):focus-visible,
+.sai-dlg :is(button, input, select):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.sai-input,
+.sai-select {
+  width: 100%;
+  min-width: 0;
+  height: var(--ctl-lg, 32px);
+  margin: 0;
+  padding: 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  outline: none;
+  transition: border-color var(--dur-1, 100ms) var(--ease), box-shadow var(--dur-1, 100ms) var(--ease);
+}
+.sai-input.sai-mono { font-family: var(--font-mono); font-size: 12.5px; }
+.sai-input::placeholder, .sai-key input::placeholder, .sai-manual input::placeholder { color: var(--text-muted); font-family: var(--font-body); font-size: var(--text-sm, 13px); }
+.sai-input:focus-visible, .sai-select:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sai .sai-input:focus-visible, .sai .sai-select:focus-visible { outline: none; }
+.sai-input[aria-invalid="true"] { border-color: var(--ring-danger); }
+.sai-input[aria-invalid="true"]:focus-visible { box-shadow: 0 0 0 3px var(--sai-danger-soft); }
+.sai-select {
+  appearance: none;
+  padding-right: 28px;
+  cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%), linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+
+.sai-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3, 8px);
+  background: var(--sai-chip);
+}
+.sai-seg > button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  margin: 0;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2, 6px);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sai-seg > button:hover { color: var(--text-primary); }
+.sai-seg > button[aria-pressed="true"],
+.sai-seg > button[aria-checked="true"] {
+  border-color: var(--border-segment-active);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: var(--fw-medium);
+}
+.sai-seg > button:disabled { color: var(--text-faint); cursor: default; }
+.sai-seg-lg > button { height: 26px; padding: 0 12px; font-size: var(--text-sm, 13px); }
+.sai-control > .sai-seg { align-self: flex-start; }
+
+/* ---------- 服务商标记 ---------- */
+.sai-mark {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2, 6px);
+  background: var(--sai-chip);
+  color: var(--text-primary);
+  line-height: 0;
+}
+.sai-mark[data-size="24"] { width: 24px; height: 24px; border-radius: 5px; }
+.sai-mark[data-size="16"] { width: 16px; height: 16px; border: 0; border-radius: 0; background: transparent; }
+.sai-mark img { display: block; object-fit: contain; }
+.sai-mark-mask {
+  display: block;
+  background: currentColor;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+.sai-mark-mono {
+  font-size: 12px;
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  color: var(--text-secondary);
+  letter-spacing: -0.02em;
+}
+.sai-mark-mono[data-len="3"] { font-size: 10px; }
+.sai-mark[data-size="16"] .sai-mark-mono { font-size: 10px; }
+
+/* ---------- 组头 ---------- */
+.sai-count { margin-left: 6px; font-weight: var(--fw-regular); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.sai .set-group-aside { overflow: visible; display: flex; justify-content: flex-end; min-width: 0; }
+.sai-group-aside { display: inline-flex; align-items: center; gap: var(--sp-3, 12px); min-width: 0; max-width: 100%; }
+.sai-status-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--success); }
+/* 空着的播报区留在无障碍树里（之后换上文字才会被读出来），但不占位置 */
+.sai-status-note[data-empty] { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); }
+.sai-add { flex: none; }
+.sai-add {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: -2px -4px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--r-1, 4px);
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-semibold);
+  cursor: pointer;
+}
+.sai-add:hover { background: var(--bg-hover); }
+.sai-legacy-note { color: var(--warn); }
+.sai-save-error {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3, 12px);
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--sai-danger-line);
+  border-radius: var(--r-3, 8px);
+  background: var(--sai-danger-soft);
+  color: var(--danger);
+  font-size: var(--text-xs, 12px);
+}
+
+/* ---------- 用途行 ---------- */
+.sai-bind {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  width: 420px;
+  max-width: 100%;
+  min-height: 52px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-3, 8px);
+  background: var(--sai-field);
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-1, 100ms) var(--ease), border-color var(--dur-1, 100ms) var(--ease);
+}
+.sai-bind:hover { background: var(--sai-hover); }
+.sai .sai-bind:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sai-bind[aria-expanded="true"] { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sai-bind:is([data-binding="unbound"], [data-binding="deleted"], [data-binding="none"]) { border-style: dashed; background: var(--bg-surface); }
+.sai-bind:disabled { cursor: default; background: transparent; }
+.sai-bind-l1, .sai-bind-l2 { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sai-bind-l1 { min-height: 20px; }
+.sai-bind-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: var(--fw-medium);
+}
+.sai-bind-plain { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm, 13px); }
+.sai-bind-id.sai-muted { font-weight: var(--fw-regular); }
+.sai-bind-badges { display: inline-flex; gap: 4px; flex: none; }
+.sai-bind-chev { flex: none; margin-left: auto; color: var(--text-muted); }
+.sai-bind-l2 {
+  display: block;
+  padding-left: 24px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.sai-row-extras { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 6px; }
+.sai-auto-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-1, 4px);
+  background: var(--sai-accent-soft);
+  color: var(--accent-on-soft);
+  font-size: var(--text-xs, 12px);
+}
+.sai-row-warn { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin-top: 6px; font-size: var(--text-xs, 12px); }
+.sai-row-warn[data-tone="danger"] { color: var(--danger); }
+.sai-row-warn[data-tone="warn"] { color: var(--warn); }
+.sai-price-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px; color: var(--text-secondary); }
+.sai-price-field { display: inline-flex; align-items: center; gap: 6px; }
+.sai .set-num.sai-price-num { width: 96px; }
+
+/* 用途行 / 服务行被自动选择或刚保存时闪一下 */
+@keyframes sai-flash {
+  0%, 35% { background: var(--sai-accent-soft); }
+  100% { background: transparent; }
+}
+.sai .set-row.set-flash, .sai-svc.set-flash { animation: sai-flash 1.4s var(--ease) both; }
+
+/* 960 宽窗口：用途行上下排，绑定按钮占满整行 */
+@container set (max-width: 759px) {
+  .sai .set-row:has(.sai-bind) { flex-direction: column; align-items: stretch; flex-wrap: nowrap; }
+  .sai .set-row:has(.sai-bind) > .set-row-text { flex: none; }
+  .sai .set-row:has(.sai-bind) > .set-row-ctl { margin-left: 0; justify-content: stretch; }
+  /* 触发器外面还包着一层弹层的根节点 */
+  .sai .set-row:has(.sai-bind) > .set-row-ctl > * { flex: 1 1 auto; width: 100%; }
+  .sai .set-row:has(.sai-bind) .sai-bind { width: 100%; }
+}
+
+/* ---------- 服务行 ---------- */
+.sai-services .set-group-box { overflow: clip; }
+.sai-svc {
+  appearance: none;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto 16px;
+  align-items: center;
+  column-gap: var(--sp-3, 12px);
+  width: 100%;
+  min-height: 60px;
+  margin: 0;
+  padding: 10px var(--sp-4, 16px);
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sai-svc:hover { background: var(--sai-hover); }
+.sai .sai-svc:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.sai-svc-skel { cursor: default; }
+.sai-svc-skel:hover { background: transparent; }
+.sai-svc-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.sai-svc-l1 { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.sai-svc-name { font-size: var(--text-sm, 13px); font-weight: var(--fw-medium); line-height: 20px; margin-right: 2px; overflow-wrap: anywhere; }
+.sai-svc-l2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.sai-svc-count { font-size: var(--text-xs, 12px); color: var(--text-muted); white-space: nowrap; }
+
+/* ---------- 首次引导 ---------- */
+.sai-first-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+  padding: 28px var(--sp-6, 24px) 24px;
+  text-align: center;
+}
+.sai-first-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 4px;
+  border: 1px solid var(--sai-accent-soft);
+  border-radius: var(--r-4, 12px);
+  background: var(--sai-accent-soft);
+  color: var(--accent);
+}
+.sai-first-hero h3 { margin: 0; font-size: var(--text-base, 14px); font-weight: var(--fw-semibold); }
+.sai-first-hero p { margin: 0 0 8px; max-width: 34em; font-size: var(--text-xs, 12px); line-height: 1.65; color: var(--text-muted); text-wrap: balance; }
+/* 用途行的说明：不让最后一行只剩一个字（「可以不设 / 置」） */
+.sai .set-row-desc { text-wrap: pretty; }
+.sai-first-sec { padding: 14px var(--sp-4, 16px) 16px; border-top: 1px solid var(--border); }
+.sai-first-sec h4 { margin: 0 0 8px; font-size: var(--text-xs, 12px); font-weight: var(--fw-semibold); color: var(--text-secondary); }
+.sai-first-cli {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--sp-3, 12px);
+  padding: 8px 0;
+}
+.sai-first-cli + .sai-first-cli { border-top: 1px solid var(--border); }
+.sai-first-cli .sai-mono { font-size: 11.5px; }
+.sai-first-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--sp-2, 8px); }
+.sai-first-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 14px 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3, 8px);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  cursor: pointer;
+}
+.sai-first-card:hover { background: var(--sai-hover); color: var(--text-primary); }
+.sai-first-card > span:last-child { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container set (max-width: 640px) {
+  .sai-first-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* ---------- 模型选择器（弹层 / 内嵌） ---------- */
+.sai-pick-pop.sai-pick-pop {
+  width: auto;
+  max-width: none;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.sai-pick-size[data-variant="field"] { width: min(440px, calc(100vw - 32px)); }
+.sai-pick-size[data-variant="composer"] { width: min(380px, calc(100vw - 32px)); }
+.sai-pick {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  font-size: var(--text-sm, 13px);
+  color: var(--text-primary);
+  text-align: left;
+}
+.sai-pick-search { flex: none; padding: 8px 8px 6px; }
+.sai-pick-search input {
+  width: 100%;
+  height: var(--ctl-lg, 32px);
+  margin: 0;
+  padding: 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  outline: none;
+}
+.sai-pick-search input::placeholder { color: var(--text-muted); }
+.sai .sai-pick-search input:focus-visible,
+.sai-pick-search input:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sai-pick-filter { flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px 8px; min-width: 0; }
+.sai-chip {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  margin: 0;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-full, 999px);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  cursor: pointer;
+}
+.sai-chip[aria-pressed="true"] { border-color: transparent; background: var(--sai-accent-soft); color: var(--accent-on-soft); }
+.sai-pick-hidden { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sai-pick-list {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 480px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 0 6px;
+  border-top: 1px solid var(--border);
+}
+.sai-pick-inline .sai-pick-list { max-height: 340px; }
+.sai-pick-sec { padding-top: 2px; }
+.sai-pick-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px 0 12px;
+  background: var(--bg-surface);
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-semibold);
+  color: var(--text-secondary);
+}
+/* 吸顶时在 1.25 倍缩放下可能离列表顶差不到 1px：往上多盖 2px，不露出上一行的字 */
+.sai-pick-head::before { content: ""; position: absolute; left: 0; right: 0; top: -2px; height: 2px; background: var(--bg-surface); }
+.sai-pick-head .sai-icon-btn { margin-left: auto; width: 22px; height: 22px; }
+/* 空的 listbox：只用来 aria-owns 收下各服务的 group，本身不占位置 */
+.sai-pick-lb { height: 0; margin: 0; padding: 0; }
+.sai-pick-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sai-pick-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  padding: 0 12px 6px 34px;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.sai-pick-note[data-tone="danger"] { color: var(--danger); }
+.sai-pick-note[data-tone="warn"] { color: var(--warn); }
+.sai-opt {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  min-height: 34px;
+  margin: 0 4px;
+  padding: 0 8px;
+  border-radius: var(--r-2, 6px);
+  cursor: pointer;
+}
+.sai-opt[data-active] { background: var(--sai-hover); }
+.sai-opt[aria-disabled="true"] { cursor: default; color: var(--text-muted); }
+.sai-opt[data-stale] .sai-opt-plain { color: var(--warn); }
+.sai-opt-check { display: inline-grid; place-items: center; width: 16px; color: var(--accent); }
+/* id + 能力徽标：id 放不下就省略号，徽标不缩不折行 */
+.sai-opt-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sai-opt-id {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.sai-opt-id-plain { font-family: var(--font-body); font-size: var(--text-sm, 13px); }
+.sai-opt-id[data-current], .sai-opt-plain[data-current] { font-weight: var(--fw-semibold); }
+.sai-opt-badges { flex: none; display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 4px; }
+.sai-opt-badges:empty { display: none; }
+.sai-opt-hint { font-size: var(--text-xs, 12px); color: var(--text-muted); white-space: nowrap; }
+.sai-opt-meta { display: inline-flex; align-items: center; gap: 10px; font-size: var(--text-xs, 12px); color: var(--text-muted); white-space: nowrap; }
+.sai-opt-price { min-width: 0; }
+.sai-opt-follow { grid-template-columns: 16px minmax(0, 1fr); min-height: 44px; }
+.sai-opt-two { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.sai-opt-plain { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sai-opt-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sai-opt[data-stale] { grid-template-columns: 16px minmax(0, 1fr); }
+/* 「再显示 N 个」「能力未知（N）」也是选项：方向键能走到，Enter 展开 */
+.sai-opt-action { grid-template-columns: 16px minmax(0, 1fr); min-height: 30px; font-size: var(--text-xs, 12px); }
+.sai-opt-unknown { color: var(--text-secondary); }
+.sai-opt-unknown .sai-opt-check { color: var(--text-muted); }
+.sai-pick-empty, .sai-pick-foot-note { padding: 14px 12px; font-size: var(--text-xs, 12px); line-height: 1.5; color: var(--text-muted); }
+.sai-pick-foot-note { padding: 8px 12px 2px; }
+.sai-pick-manual {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+}
+.sai-pick-manual .sai-select { width: 132px; flex: none; height: 28px; font-size: var(--text-xs, 12px); }
+.sai-pick-manual .sai-input { height: 28px; flex: 1; }
+.sai-pick-manual .sai-btn { height: 28px; padding: 0 10px; font-size: var(--text-xs, 12px); }
+.sai-pick-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-top: 1px solid var(--border);
+}
+.sai-pick-keys { margin-left: auto; font-size: var(--text-xs, 12px); color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.sai-pick-size[data-variant="composer"] .sai-pick-keys { display: none; }
+.sai-pick-size[data-variant="composer"] .sai-pick-foot > :last-child { margin-left: auto; }
+
+/* 对话输入框左下的触发器（幽灵样式，和迁移前的 BeSelect 一致） */
+.sai-comp-trigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  max-width: 220px;
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  cursor: pointer;
+}
+.sai-comp-trigger:hover { background: var(--bg-hover); color: var(--text-primary); }
+.sai-comp-trigger:disabled { cursor: default; opacity: 0.6; }
+.sai-comp-trigger:disabled:hover { background: transparent; color: var(--text-muted); }
+.sai-comp-trigger:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.sai-comp-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- 服务编辑框 ---------- */
+.sai-dlg {
+  container: dlg / inline-size;
+  width: min(860px, calc(100vw - 48px));
+  height: min(720px, calc(100vh - 64px));
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-4, 12px);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-dialog);
+  overflow: hidden;
+  font-size: var(--text-sm, 13px);
+}
+.sai-dlg::backdrop { background: var(--scrim); }
+.sai-dlg:focus-visible { outline: none; }
+.sai-dlg-inner { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.sai-dlg-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 18px 16px 14px 24px;
+  border-bottom: 1px solid var(--border);
+}
+.sai-dlg-back { margin: 2px 0 0 -8px; width: 28px; height: 28px; }
+.sai-dlg-titles { flex: 1; min-width: 0; }
+.sai-dlg-titles h2 { margin: 0; font-size: var(--text-lg, 16px); font-weight: var(--fw-semibold); line-height: 1.4; }
+.sai-dlg-titles p {
+  margin: 2px 0 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-muted);
+}
+.sai-dlg-x { width: 28px; height: 28px; }
+.sai-dlg-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 16px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.sai-dlg-group { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.sai-dlg-group + .sai-dlg-group { padding-top: 20px; border-top: 1px solid var(--border); }
+.sai-dlg-group-title { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: var(--text-sm, 13px); font-weight: var(--fw-semibold); }
+.sai-dlg-group-title > span { font-size: var(--text-xs, 12px); font-weight: var(--fw-regular); }
+.sai-dlg-strip { flex: none; padding: 10px 24px; border-top: 1px solid var(--border); }
+.sai-dlg-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 60px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--border);
+}
+.sai-dlg-hint { flex: 1; min-width: 0; font-size: var(--text-xs, 12px); line-height: 1.5; color: var(--text-muted); }
+.sai-dlg-foot .sai-link-danger { flex: none; }
+.sai-confirm { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.sai-confirm > span { flex: 1 1 240px; min-width: 0; font-size: var(--text-sm, 13px); color: var(--text-primary); }
+.sai-inline-note { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 12px; border: 1px solid var(--sai-warn-line); border-radius: var(--r-2, 6px); background: var(--sai-warn-soft); color: var(--warn); font-size: var(--text-xs, 12px); }
+
+.sai-form { display: grid; gap: 12px; }
+.sai-field { display: grid; grid-template-columns: 88px minmax(0, 1fr); column-gap: 14px; align-items: start; min-width: 0; }
+.sai-label { line-height: 32px; font-size: var(--text-sm, 13px); color: var(--text-secondary); }
+.sai-control { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sai-control > .sai-select { width: 100%; }
+.sai-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: var(--text-xs, 12px); line-height: 1.5; color: var(--text-muted); }
+.sai-hint-col { flex-direction: column; align-items: flex-start; gap: 4px; }
+.sai-hint-danger, .sai-hint-ok, .sai-hint-warn { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.sai-hint-danger { color: var(--danger); }
+.sai-hint-ok { color: var(--success); }
+.sai-hint-warn { color: var(--warn); }
+.sai-endpoints { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.sai-endpoints .sai-mono { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+
+.sai-provider-btn {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  margin: 0;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sai-provider-btn:hover { background: var(--sai-hover); }
+.sai-provider-name { flex: none; font-size: var(--text-sm, 13px); font-weight: var(--fw-medium); }
+.sai-provider-cap { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sai-provider-change { flex: none; display: inline-flex; align-items: center; gap: 2px; font-size: var(--text-xs, 12px); color: var(--text-secondary); }
+
+.sai-key {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--ctl-lg, 32px);
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+  transition: border-color var(--dur-1, 100ms) var(--ease), box-shadow var(--dur-1, 100ms) var(--ease);
+}
+.sai-key:has(:focus-visible) { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sai-key[data-invalid] { border-color: var(--ring-danger); }
+.sai-key[data-invalid]:has(:focus-visible) { box-shadow: 0 0 0 3px var(--sai-danger-soft); }
+.sai-key input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+.sai .sai-key input:focus-visible { outline: none; }
+.sai-saved-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-1, 4px);
+  background: var(--sai-success-soft);
+  color: var(--success);
+  font-size: var(--text-xs, 12px);
+}
+
+/* 模型分组 */
+.sai-models-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.sai-models-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sai-manual {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 300px;
+  max-width: 100%;
+  height: var(--ctl-lg, 32px);
+  padding: 0 3px 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+}
+.sai-manual:has(:focus-visible) { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sai-manual input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+.sai .sai-manual input:focus-visible { outline: none; }
+.sai-manual-btn {
+  appearance: none;
+  flex: none;
+  height: 24px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-1, 4px);
+  background: var(--accent-solid);
+  color: var(--on-accent);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+.sai-manual-btn:disabled { background: var(--sai-chip); color: var(--text-muted); cursor: default; }
+.sai-manual-embedded { width: min(420px, 100%); margin-top: 4px; }
+.sai-models-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -4px 0 0; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sai-models-hint { display: flex; align-items: center; gap: 6px; margin: 0; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sai-models-foot { margin: 0; font-size: var(--text-xs, 12px); line-height: 1.5; color: var(--text-muted); }
+.sai-models-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sai-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--ctl-lg, 32px);
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+}
+.sai-search:has(:focus-visible) { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sai-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  outline: none;
+}
+.sai-search input::placeholder { color: var(--text-muted); }
+.sai-search input::-webkit-search-cancel-button { display: none; }
+.sai .sai-search input:focus-visible { outline: none; }
+.sai-search-sm { flex: 1 1 220px; }
+
+.sai-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--sai-danger-line);
+  border-radius: var(--r-3, 8px);
+  background: var(--sai-danger-soft);
+}
+.sai-notice[data-tone="warn"] { border-color: var(--sai-warn-line); background: var(--sai-warn-soft); }
+.sai-notice-icon { flex: none; margin-top: 1px; color: var(--danger); }
+.sai-notice[data-tone="warn"] .sai-notice-icon { color: var(--warn); }
+.sai-notice-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; font-size: var(--text-xs, 12px); line-height: 1.55; color: var(--text-secondary); }
+.sai-notice-body > strong { font-size: var(--text-sm, 13px); font-weight: var(--fw-semibold); color: var(--danger); }
+.sai-notice[data-tone="warn"] .sai-notice-body > strong { color: var(--warn); }
+.sai-quote {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-1, 4px);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.sai-notice-meta { color: var(--text-muted); overflow-wrap: anywhere; }
+.sai-notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 2px; }
+
+.sai-empty-box {
+  padding: 22px 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-3, 8px);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.6;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.sai-table { border: 1px solid var(--border); border-radius: var(--r-3, 8px); background: var(--bg-surface); }
+.sai-tr {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 64px 112px 172px;
+  align-items: center;
+  column-gap: 10px;
+  min-height: 40px;
+  padding: 4px 8px 4px 12px;
+}
+.sai-tr-wrap { position: relative; border-top: 1px solid var(--border); }
+.sai-tr-wrap:hover, .sai-tr-wrap:focus-within:not(:has(:focus:not(:focus-visible))), .sai-tr-wrap[data-menu] { background: var(--sai-hover); }
+.sai-tr-wrap:last-of-type { border-radius: 0 0 calc(var(--r-3, 8px) - 1px) calc(var(--r-3, 8px) - 1px); }
+.sai-th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  min-height: 34px;
+  border-radius: calc(var(--r-3, 8px) - 1px) calc(var(--r-3, 8px) - 1px) 0 0;
+  background: var(--sai-field);
+  font-size: var(--text-xs, 12px);
+  color: var(--text-muted);
+}
+.sai-td-model { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.sai-td-id { font-family: var(--font-mono); font-size: 12.5px; overflow-wrap: anywhere; word-break: break-all; margin-right: 2px; }
+.sai-td-plain { font-size: var(--text-sm, 13px); margin-right: 2px; }
+.sai-td-num { text-align: right; font-size: var(--text-xs, 12px); color: var(--text-secondary); white-space: nowrap; }
+.sai-th .sai-td-num { color: var(--text-muted); }
+.sai-td-act { display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; }
+.sai-td-act > .sai-row-btn,
+.sai-td-act > .sai-menu-anchor > .sai-icon-btn { opacity: 0; }
+.sai-tr-wrap:hover .sai-td-act > .sai-row-btn,
+.sai-tr-wrap:focus-within:not(:has(:focus:not(:focus-visible))) .sai-td-act > .sai-row-btn,
+.sai-tr-wrap[data-menu] .sai-td-act > .sai-row-btn,
+.sai-tr-wrap:hover .sai-td-act > .sai-menu-anchor > .sai-icon-btn,
+.sai-tr-wrap:focus-within:not(:has(:focus:not(:focus-visible))) .sai-td-act > .sai-menu-anchor > .sai-icon-btn,
+.sai-tr-wrap[data-menu] .sai-td-act > .sai-menu-anchor > .sai-icon-btn { opacity: 1; }
+.sai-row-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  margin: 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-1, 4px);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  cursor: pointer;
+}
+.sai-row-btn:hover { background: var(--sai-chip); color: var(--text-primary); }
+.sai-row-btn:disabled { color: var(--text-faint); cursor: default; }
+.sai-row-test { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-xs, 12px); color: var(--text-muted); white-space: nowrap; }
+.sai-row-test[data-tone="ok"] { color: var(--success); }
+.sai-row-test[data-tone="danger"] { color: var(--danger); }
+.sai-tr-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 8px 12px;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-primary);
+}
+.sai-tr-confirm-cell { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.sai-tr-confirm-cell > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.sai-table-more-row, .sai-table-more-row > span { display: block; }
+.sai-table-more {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 36px;
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 calc(var(--r-3, 8px) - 1px) calc(var(--r-3, 8px) - 1px);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  cursor: pointer;
+}
+.sai-table-more:hover { background: var(--sai-hover); }
+.sai-table-empty { display: block; padding: 14px; border-top: 1px solid var(--border); font-size: var(--text-xs, 12px); color: var(--text-muted); text-align: center; }
+
+.sai-menu-anchor { position: relative; display: inline-flex; }
+.sai-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 232px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-3, 8px);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+}
+.sai-menu[data-up] { top: auto; bottom: calc(100% + 4px); }
+.sai-menu-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 30px;
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-2, 6px);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sai-menu-item:hover, .sai-menu-item:focus-visible { background: var(--sai-hover); outline: none; }
+.sai-menu-item[aria-disabled="true"] { color: var(--text-muted); cursor: default; }
+.sai-menu-why { font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sai-menu-sep { height: 1px; margin: 4px 2px; background: var(--border); }
+
+.sai-pill {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3, 8px);
+  background: var(--sai-field);
+  font-size: var(--text-sm, 13px);
+  color: var(--text-primary);
+}
+.sai-pill > span:first-of-type { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.sai-pill[data-tone="ok"] { border-color: var(--sai-success-line); background: var(--sai-success-soft); }
+.sai-pill[data-tone="ok"] > svg { color: var(--success); }
+.sai-pill[data-tone="danger"] { border-color: var(--sai-danger-line); background: var(--sai-danger-soft); }
+.sai-pill[data-tone="danger"] > svg, .sai-pill[data-tone="danger"] > span:first-of-type { color: var(--danger); }
+.sai-pill-meta { flex: none; font-size: var(--text-xs, 12px); color: var(--text-muted); }
+.sai-pill-details { flex: 1 0 100%; display: flex; flex-direction: column; gap: 4px; font-size: var(--text-xs, 12px); }
+
+/* ---------- 选择服务商 ---------- */
+.sai-picker { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.sai-picker-search { flex: none; padding: 12px 24px; border-bottom: 1px solid var(--border); }
+.sai-picker-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 136px minmax(0, 1fr); }
+.sai-picker-nav { display: flex; flex-direction: column; gap: 2px; padding: 12px 8px 12px 16px; border-right: 1px solid var(--border); overflow-y: auto; }
+.sai-picker-navitem {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 32px;
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-2, 6px);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sai-picker-navitem:hover { background: var(--sai-hover); color: var(--text-primary); }
+.sai-picker-navitem[aria-current="true"] { background: var(--sai-chip); color: var(--text-primary); font-weight: var(--fw-medium); }
+.sai-picker-navitem .sai-num { font-size: var(--text-xs, 12px); font-weight: var(--fw-regular); }
+.sai-picker-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 16px 16px; position: relative; }
+.sai-picker-group + .sai-picker-group { margin-top: 4px; }
+.sai-picker-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 4px 8px;
+  background: var(--bg-surface);
+  font-size: var(--text-xs, 12px);
+  font-weight: var(--fw-semibold);
+  color: var(--text-secondary);
+}
+.sai-picker-head > span { font-weight: var(--fw-regular); color: var(--text-muted); }
+.sai-picker-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.sai-card {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 56px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2, 6px);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sai-card:hover { background: var(--sai-hover); }
+.sai-card[data-current] { border-color: var(--border-strong); }
+.sai .sai-card:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; background: var(--sai-hover); }
+.sai-card-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sai-card-name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: var(--text-sm, 13px); font-weight: var(--fw-medium); line-height: 20px; }
+/* 说明最多两行（「MiniMax 开放平台 · 国内 / 国际」这类不会被截掉地区）；完整文字在 title 里 */
+.sai-card-cap { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: var(--text-xs, 12px); line-height: 1.4; color: var(--text-muted); word-break: keep-all; overflow-wrap: anywhere; text-wrap: balance; }
+.sai-card[aria-disabled="true"] { cursor: default; color: var(--text-muted); }
+.sai-card[aria-disabled="true"]:hover { background: transparent; }
+.sai-card[aria-disabled="true"] .sai-mark { opacity: 0.6; }
+.sai-card mark { background: var(--sai-accent-soft); color: inherit; border-radius: 2px; }
+.sai-picker-empty { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 48px 16px; color: var(--text-muted); text-align: center; }
+.sai-picker-empty p { margin: 0; }
+.sai-picker-empty > div { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+
+/* ---------- 窄对话框 ---------- */
+@container dlg (max-width: 640px) {
+  .sai-picker-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sai-td-act > .sai-row-btn, .sai-td-act > .sai-menu-anchor > .sai-icon-btn { opacity: 1; }
+  .sai-tr { grid-template-columns: minmax(0, 1fr) 52px 96px auto; }
+}
+@container dlg (max-width: 600px) {
+  .sai-picker-body { display: flex; flex-direction: column; }
+  .sai-picker-nav { flex-direction: row; gap: 4px; padding: 8px 16px; border-right: 0; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
+  .sai-picker-navitem { flex: none; height: 28px; }
+}
+@container dlg (max-width: 560px) {
+  .sai-field { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
+  .sai-label { line-height: 1.6; }
+  .sai-manual { width: 100%; }
+  .sai-models-actions { flex: 1 1 100%; }
+}
+@container dlg (max-width: 520px) {
+  .sai-dlg-foot { flex-wrap: wrap; }
+  .sai-dlg-hint { flex: 1 1 100%; order: -1; }
+}
+
+/* ---------- AI 页首次设置 ---------- */
+.sai-standalone { min-height: 100%; }
+.sai-standalone-col { max-width: 720px; margin: 0 auto; padding: 32px 0 48px; display: flex; flex-direction: column; gap: var(--sp-8, 32px); }
+.sai-standalone-head h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-xl, 20px);
+  font-weight: var(--fw-semibold);
+  line-height: 1.3;
+}
+.sai-standalone-head p { margin: 4px 0 0; max-width: 64ch; font-size: var(--text-sm, 13px); line-height: 1.45; color: var(--text-muted); }
+.sai-standalone-foot { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.sai-standalone-foot > span { font-size: var(--text-xs, 12px); color: var(--text-muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  .sai-spin { animation-duration: 2.4s; }
+  .sai-skel, .sai-skel-row { animation: none; }
+  .sai .set-row.set-flash, .sai-svc.set-flash { animation: none; }
+}
+
+/* ---------- 动态页 · 归纳设置弹层（第 1 页的模型入口、第 2 页的选择器） ----------
+   弹层本身的样式在 ui.css（.dy-settings-popover）；这里只加新部件，避免改动那份大文件。 */
+.dy-settings-popover.dy-settings-popover-wide { width: min(420px, calc(100vw - 32px)); max-width: none; padding: 0; }
+.sai-pick-inline .sai-pick-keys { display: none; }
+.sai-pick-inline .sai-pick-foot > :last-child { margin-left: auto; }
+.dy-pop-modelbtn {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dy-pop-modelbtn:hover { background: color-mix(in srgb, rgb(var(--ink)) 4.5%, var(--bg-surface)); }
+.dy-pop-modelbtn:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.dy-pop-modelbtn-text { flex: 1; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.dy-pop-modelbtn-text > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dy-pop-modelbtn-text > span:first-child { font-size: var(--fs-4, 13px); }
+.dy-pop-modelbtn-id { font-family: var(--font-mono); font-size: 12.5px !important; }
+.dy-pop-modelbtn-sub { font-size: var(--fs-3, 12px); color: var(--text-muted); }
+.dy-pop-modelbtn-chev { flex: none; font-size: 16px; color: var(--text-muted); }
+.dy-pop-page2 { display: flex; flex-direction: column; }
+.dy-pop-back {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  margin: 0;
+  padding: 0 14px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--fs-4, 13px);
+  font-weight: var(--fw-semibold);
+  text-align: left;
+  cursor: pointer;
+}
+.dy-pop-back > span { font-size: 16px; color: var(--text-muted); }
+.dy-pop-back:hover { background: color-mix(in srgb, rgb(var(--ink)) 4.5%, var(--bg-surface)); }
+.dy-pop-back:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.dy-pop-page2 .sai-pick-search { padding-top: 8px; }
+/* 输入框旁的选择器只有 380 宽：只留上下文，价格在设置页的大选择器里看 */
+.sai-pick-size[data-variant="composer"] .sai-opt-price { display: none; }
+
+/* —— 本机 CLI 的模型表：第三列是支持的推理档位 —— */
+.sai-table[data-cli] .sai-tr { grid-template-columns: minmax(0, 1fr) 64px minmax(96px, 220px) 36px; }
+.sai-td-efforts {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sai-th .sai-td-efforts, .sai-th > span:nth-child(3) { color: var(--text-muted); }
+.sai-td-sub { font-size: 11.5px; color: var(--text-muted); }
+.sai-empty-pull { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; margin-top: 8px; }
+.sai-hint-warn-line { display: inline-flex; align-items: flex-start; gap: 6px; color: var(--warn); }

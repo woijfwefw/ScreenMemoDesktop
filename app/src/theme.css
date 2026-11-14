@@ -1,26 +1,44 @@
 /*
- * ScreenMemo 桌面端设计 token ——「原生档案馆」
- * 品牌锚点不变：珊瑚橙 #D97757 / 奶油 #FAF9F5 / 墨色 #141413
+ * ScreenMemo 桌面端设计 token —— E 版布局 ·「原生档案馆」配色
+ * 品牌锚点：珊瑚橙 #D97757 / 奶油 #FAF9F5 / 墨色 #141413
+ * 布局、尺寸、圆角、细线卡片沿用 E 版；配色是改版前那套暖色：
+ *   chrome（标题栏 / 侧栏）= --bg-window 奶油，内容区 = 更深的 --bg-canvas 档案画布，
+ *   卡片 / 弹层 / 对话框 = --bg-surface，再加 E 的 1px 细线。
  *
  * 主题实现：primitive 翻转（--ink / --paper）+ semantic 单次派生，
  * 只有两个主题块需要成对维护，其余全部自动成立。
  *
- * 珊瑚橙有两种身份，不能混用：
- *   --accent-fill  只做指示（圆点/进度条/光标/开关轨），不承载文字
- *   --accent-solid 承载文字的实心（主按钮/侧栏选中/菜单高亮/日历选中）
+ * 珊瑚橙有三种身份，不能混用：
+ *   --accent-fill  只做指示（录制点 / 现在线 / 星 / 进度条），不承载文字
+ *   --accent-solid 承载文字的实心（主按钮 / 侧栏选中 / 日历选中 / 开关轨）；菜单的悬停 / 键盘高亮是中性的 --bg-accent
  *   --accent       当文字或描边用（亮色 #B4552F = 4.65:1）
  * 白字压 #D97757 只有 3.12:1，不过 WCAG AA —— 这是拆成三个 token 的原因。
+ *
+ * E 版新增的部件 token（--sidebar-* / --scrub-* / --bg-accent / --bg-segment-active /
+ * --bg-stage / --bg-inset / --shadow-pop / --shadow-dialog）一律从暖墨 alpha 与旧投影公式派生，
+ * 不出现冷灰（zinc）色值。--accent / --border / --ring 与 shadcn 裸名含义不同，见 beui.css。
  */
 
 /* ---------- A · 与主题无关的尺度 ---------- */
 :root {
-  /* 字体 */
+  /* 字体：正文走系统字体（Windows = 微软雅黑，带 ClearType hinting，小字号清楚），
+     MiSans 只给大号 display 标题。小于 ~20px 的文字一律 --font-body。 */
   --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
                "Microsoft YaHei", sans-serif;
   --font-display: "MiSans", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 
-  /* 字号 9 档 · 全整数（原先 22 个值、含 6 个半像素档，全部并入这里） */
+  /* 字号 · 新界面用这 6 档（12 / 13 / 14 / 16 / 20 / 24）。
+     ⚠️ 与 Tailwind 的 --text-* 同名：beui.css 用 @theme inline 把工具类钉回 Tailwind
+     原值，所以这里改值不会动到 beUI 组件的 text-sm / text-base。 */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+
+  /* 旧字号 9 档 · 全整数（其他页面仍在用；12 = fs-3、13 = fs-4） */
   --fs-1: 10px;  /* 角标、图表轴 */
   --fs-2: 11px;  /* 计数、模型名、刻度 —— 仅数字与拉丁 */
   --fs-3: 12px;  /* 卡片 meta、pill、次级说明（中文小字下限） */
@@ -51,12 +69,12 @@
   --sp-h: 2px;  --sp-1: 4px;  --sp-2: 8px;  --sp-3: 12px; --sp-4: 16px;
   --sp-5: 20px; --sp-6: 24px; --sp-8: 32px; --sp-10: 40px; --sp-12: 48px;
 
-  /* 圆角 5 档 + 胶囊 */
-  --r-1: 4px;   /* 应用图标底板、tag、进度条 */
-  --r-2: 6px;   /* 侧栏行、菜单项、pill、搜索槽、日历格 */
-  --r-3: 8px;   /* 按钮、输入框、卡内浮标 */
-  --r-4: 12px;  /* 卡片、弹层、设置卡 */
-  --r-5: 16px;  /* 查看层、模态 */
+  /* 圆角 5 档 + 胶囊（新界面：按钮 / 侧栏行 6、卡片 / 弹层 8、对话框 12） */
+  --r-1: 4px;   /* 应用图标底板、tag、badge、kbd */
+  --r-2: 6px;   /* 按钮、侧栏行、菜单项、输入框 */
+  --r-3: 8px;   /* 卡片、弹层 */
+  --r-4: 12px;  /* 对话框、设置卡 */
+  --r-5: 16px;  /* 旧查看层、模态 */
   --r-full: 999px;
 
   /* 高度 · 控件 4 档 + 行 2 档（"控件高"与"行高"分开，别再拿间距当高度） */
@@ -68,9 +86,13 @@
      复选框 14 · 交通灯 12 */
 
   /* 外壳几何 */
-  --titlebar-h: 52px;
+  --titlebar-h: 48px;      /* 与 desktop/main.ts 的 titleBarOverlay.height 一致 */
+  --caption-w: 138px;      /* Windows / Linux 右上角原生按钮区（titleBarOverlay），任何元素不得进入 */
   --traffic-inset: 12px;   /* 非 macOS 默认；macOS 由 data-platform 覆写 */
-  --sidebar-w: 176px;
+  --sidebar-w: 240px;
+  --sidebar-w-icon: 56px;  /* 侧栏图标模式 */
+  --aside-w: 336px;        /* 时间线右栏（今日动态），≤1700px 收窄见下 */
+  --scrub-h: 60px;         /* 24h 活动条总高（含刻度标签与 1px 底边线） */
   --hairline-w: 1px;
 
   /* 焦点 · 动效 · 层级 */
@@ -87,8 +109,9 @@
   --z-sticky: 100; --z-header: 200; --z-popover: 600;
   --z-overlay: 700; --z-dialog: 800; --z-tooltip: 1000;
 }
-/* macOS：20 左内缩 + 52 按钮组宽(12×3 + 8×2) + 12 余量 = 84 */
-:root[data-platform="macos"] { --traffic-inset: 84px; }
+/* macOS：20 左内缩 + 52 按钮组宽(12×3 + 8×2) + 12 余量 = 84；红绿灯在左边，右侧没有原生按钮区 */
+:root[data-platform="macos"] { --traffic-inset: 84px; --caption-w: 0px; }
+@media (max-width: 1700px) { :root { --aside-w: 304px; } }
 @media (min-resolution: 192dpi) { :root { --hairline-w: 0.5px; } }
 
 /* ---------- B · 主题 primitive（全站唯一需要成对维护的部分） ---------- */
@@ -123,7 +146,19 @@
   --chart-2: #2F7D75; --chart-3: #5F5B9C; --chart-4: #63804A;
   --shadow-rgb: 20 20 19; --sh-a1: .05; --sh-a2: .07; --sh-a3: .10;
   --sh-pop: .17;  /* 弹层浮起层：奶油底上要比卡片投影重一档才立得起来 */
+  --sh-dialog: .22;  /* 查看器 / 模态的大投影（E 版新增，沿用同一套 --shadow-rgb） */
   --scrim: rgb(20 20 19 / .34);
+
+  /* E 版部件：24h 活动条各部分的墨色占比（按 --scrub-bg 合成成不透明色，见 C 段）。
+     ghost 要比 band 深出一截（ΔE ≈ 6），筛选时正在看的那个小时里未命中的部分才不会和底带糊成一片。
+     rest = 活动条按应用着色后的「其他」段：每个应用都有颜色了，「其他」只剩未知应用 / 太碎的段，退后一档（比 bar 浅），
+     不和明度相近的亮色槽（薄荷、天蓝、珊瑚）挤成一片。
+     bar / rest / ghost 改了要同步 src/timeline/appColor.ts 的 SCRUB_A（appColor.test.ts 会核对） */
+  --scrub-a-bar: .36; --scrub-a-in: .86; --scrub-a-ghost: .15; --scrub-a-band: .055;
+  --scrub-a-rest: .24;
+  /* 分段控件选中块：亮色就是卡片奶油纸 */
+  --bg-segment-active: var(--bg-surface);
+  --border-segment-active: var(--border);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -151,7 +186,14 @@
   --chart-2: #6FBDB4; --chart-3: #A19DDD; --chart-4: #9DBF7E;
   --shadow-rgb: 0 0 0; --sh-a1: .20; --sh-a2: .28; --sh-a3: .36;
   --sh-pop: .50;
+  --sh-dialog: .60;
   --scrim: rgb(0 0 0 / .55);
+
+  --scrub-a-bar: .30; --scrub-a-in: .88; --scrub-a-ghost: .15; --scrub-a-band: .07;
+  --scrub-a-rest: .22;
+  /* 暗色下卡片纸 #1C1B19 比凸起面 #262523 还暗：选中块在槽上再提一档暖墨 */
+  --bg-segment-active: color-mix(in srgb, rgb(var(--ink)) 9%, var(--bg-raised));
+  --border-segment-active: rgb(var(--ink) / .10);
 }
 /* 兜底：首帧内联脚本没跑起来时，至少别在暗色系统上闪白 */
 @media (prefers-color-scheme: dark) { :root:not([data-theme]) { color-scheme: dark; } }
@@ -162,6 +204,10 @@
   --text-secondary: rgb(var(--ink) / var(--a-secondary));
   --text-muted:     rgb(var(--ink) / var(--a-muted));
   --text-faint:     rgb(var(--ink) / var(--a-faint));
+  /* 压在凸起面 --bg-raised 上的弱化字（分段 tabs 的未选项、计数、kbd、右栏页脚）：
+     --a-muted 只按画布 / 卡片 / 窗口三张面标定，到更深的凸起面上只剩 4.4:1。
+     取弱化与次级的中点（浅 .65 / 深 .545），凸起面上 ≈4.9:1，仍比次级字弱一档 */
+  --text-muted-raised: rgb(var(--ink) / calc((var(--a-muted) + var(--a-secondary)) / 2));
 
   --bg-hover:  rgb(var(--ink) / var(--a-hover));
   --bg-active: rgb(var(--ink) / var(--a-active));
@@ -185,6 +231,24 @@
   --ring: var(--accent);        /* 不透明，对底 ≥4.6:1，满足 WCAG 1.4.11 */
   --ring-danger: var(--danger);
 
+  /* ---- E 版部件 token：全部由暖墨 alpha 派生 ---- */
+  /* shadcn 的 accent 底色（按钮 / 菜单 / 日历悬停、选中的预设、计数徽标）= 旧版的 hover 底 */
+  --bg-accent: rgb(var(--ink) / var(--a-hover));
+  /* 侧栏：非选中项就是正文色（旧 .nav-item），悬停一层暖墨；选中项是 --accent-solid 实心胶囊（shell.css） */
+  --sidebar-fg: var(--text-primary);
+  --sidebar-accent: rgb(var(--ink) / var(--a-hover));
+  /* 24h 活动条：灰柱 = 普通，深柱 = 正在看的小时，幽灵柱 = 筛选未命中，底带 = 正在看的小时。
+     柱子叠在幽灵柱上、竖线要拿底带当描边，所以按活动条底色合成成不透明色。 */
+  --scrub-bg: var(--bg-canvas);
+  --scrub-bar:    color-mix(in srgb, rgb(var(--ink)) calc(var(--scrub-a-bar) * 100%), var(--scrub-bg));
+  --scrub-bar-in: color-mix(in srgb, rgb(var(--ink)) calc(var(--scrub-a-in) * 100%), var(--scrub-bg));
+  --scrub-ghost:  color-mix(in srgb, rgb(var(--ink)) calc(var(--scrub-a-ghost) * 100%), var(--scrub-bg));
+  --scrub-rest:   color-mix(in srgb, rgb(var(--ink)) calc(var(--scrub-a-rest) * 100%), var(--scrub-bg));
+  --scrub-band:   color-mix(in srgb, rgb(var(--ink)) calc(var(--scrub-a-band) * 100%), var(--scrub-bg));
+  /* 查看器舞台 = 档案画布（旧查看层左侧也是画布色）；面板里的内嵌槽（OCR 文本、AI 描述）= 一层暖墨 */
+  --bg-stage: var(--bg-canvas);
+  --bg-inset: rgb(var(--ink) / .04);
+
   /* OCR 命中框：黄色专用，语义与珊瑚橙不同，绝不能混 */
   --hit-fill: #FFD400;
   --hit-tint: rgb(255 212 0 / .18);
@@ -196,6 +260,10 @@
   --shadow-4: 0 12px 28px -18px rgb(var(--shadow-rgb) / var(--sh-a3));
   --shadow-inset-press: inset 0 1px 1px rgb(var(--shadow-rgb) / var(--sh-a1));
   --hilite-top: inset 0 1px 0 rgb(255 255 255 / .12); /* 仅实心 accent/danger 用 */
+  /* E 版弹层 / 对话框投影：同一套 --shadow-rgb，浓度走 --sh-pop / --sh-dialog */
+  --shadow-pop: 0 8px 24px -6px rgb(var(--shadow-rgb) / var(--sh-pop)),
+    0 2px 6px -2px rgb(var(--shadow-rgb) / var(--sh-a2));
+  --shadow-dialog: 0 24px 64px -12px rgb(var(--shadow-rgb) / var(--sh-dialog));
   /* 弹层浮起：给 beUI popover 的 portal 外层当 filter 用。必须是 drop-shadow
      而不是 box-shadow —— 面板被 goo 变形的 clip-path 裁着，box-shadow 会被剪没；
      祖先层的 drop-shadow 作用在裁剪后的形状上，跟着液态变形一起走。 */
@@ -231,7 +299,8 @@ p, li, .ai-md, .st-row-desc, .st-note, .ph-desc, .dy-modal-desc {
 }
 
 /* chrome 区不可选中；OCR 文本与 AI 回答必须可选，所以不在这条名单里 */
-.shell-header, .nav-side, .hm-menu, .cs-menu, .hm-card-meta, .hm-datehead {
+.sh-titlebar, .sh-sidebar, .sh-pop, .cs-menu, .hm-datehead,
+.sc, .tp-bar, .tp-hour-head, .fc-meta, .ta-head, .vw-foot {
   user-select: none;
   -webkit-user-select: none;
 }
@@ -247,31 +316,50 @@ summary:focus-visible,
   outline-offset: var(--ring-offset);
 }
 
-/* 表单控件聚焦时只改变自身边框，不再绘制第二层外轮廓。 */
-input:focus,
-textarea:focus,
-select:focus {
-  border-color: var(--accent);
-}
+/* 表单控件聚焦时只改变自身边框，不再绘制第二层外轮廓。
+   用 :focus-visible 而不是 :focus：鼠标点进文本框照常高亮（Chromium 原生给 :focus-visible），
+   启动 / 挂载时脚本自动聚焦则不画（见 focusPolicy.ts）。 */
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible {
+  border-color: var(--accent);
   outline: none;
 }
-[aria-invalid="true"]:focus { border-color: var(--danger); }
+[aria-invalid="true"]:focus-visible { border-color: var(--danger); }
 
-/* 滚动条：默认不动系统 overlay 滚动条（自绘会变成常驻占位，
-   还会让主网格宽度少 12px、auto-fill 掉一列）。只给需要的容器加 .scroll-slim */
-.scroll-slim { scrollbar-width: thin; scrollbar-color: rgb(var(--ink) / .22) transparent; }
+/* 滚动条：全应用统一用自绘细滚动条（12px 轨道、6px 胶囊、无箭头）。
+   - Windows / Linux：全局生效。系统滚动条本来就占 ~17px 宽，换成 12px 轨道不会挤掉布局。
+   - macOS：默认保留系统 overlay 滚动条（不占位、本身就细、没有箭头）。全局自绘会变成
+     常驻占位，主网格宽度少 12px、auto-fill 掉一列；所以 mac 上只有加了 .scroll-slim
+     的容器才自绘。
+   ⚠️ 容器上不要写 scrollbar-width / scrollbar-color：Chromium 121+ 只要见到这两个
+      标准属性就整套忽略 ::-webkit-scrollbar，退回带 ▲▼ 箭头的系统滚动条。
+      要藏滚动条用 .scrollbar-hide（beui.css）。 */
+@supports not selector(::-webkit-scrollbar) {
+  .scroll-slim { scrollbar-width: thin; scrollbar-color: rgb(var(--ink) / .22) transparent; }
+}
+:root:not([data-platform="macos"])::-webkit-scrollbar,
+:root:not([data-platform="macos"]) ::-webkit-scrollbar,
 .scroll-slim::-webkit-scrollbar { width: 12px; height: 12px; }
-.scroll-slim::-webkit-scrollbar-track { background: transparent; }
+:root:not([data-platform="macos"])::-webkit-scrollbar-track,
+:root:not([data-platform="macos"]) ::-webkit-scrollbar-track,
+.scroll-slim::-webkit-scrollbar-track,
+:root:not([data-platform="macos"])::-webkit-scrollbar-corner,
+:root:not([data-platform="macos"]) ::-webkit-scrollbar-corner,
+.scroll-slim::-webkit-scrollbar-corner { background: transparent; }
+:root:not([data-platform="macos"])::-webkit-scrollbar-thumb,
+:root:not([data-platform="macos"]) ::-webkit-scrollbar-thumb,
 .scroll-slim::-webkit-scrollbar-thumb {
   background-color: rgb(var(--ink) / .20);
   border-radius: var(--r-full);
   background-clip: content-box;
   border: 3px solid transparent;   /* 12px 轨道 → 6px 视觉 */
 }
+:root:not([data-platform="macos"])::-webkit-scrollbar-thumb:hover,
+:root:not([data-platform="macos"]) ::-webkit-scrollbar-thumb:hover,
 .scroll-slim::-webkit-scrollbar-thumb:hover  { background-color: rgb(var(--ink) / .32); }
+:root:not([data-platform="macos"])::-webkit-scrollbar-thumb:active,
+:root:not([data-platform="macos"]) ::-webkit-scrollbar-thumb:active,
 .scroll-slim::-webkit-scrollbar-thumb:active { background-color: rgb(var(--ink) / .45); }
 
 /* 无障碍降级 */
@@ -286,13 +374,17 @@ select:focus-visible {
 }
 @media (forced-colors: active) {
   /* Windows 高对比：alpha 线全部消失，退回系统色 */
-  .hm-card, .st-card, .hm-menu, .cs-menu, .dy-modal {
+  .fc-card, .st-card, .sh-pop, .cs-menu, .dy-modal, .vw-dialog, .ta-card {
     border: 1px solid CanvasText;
     box-shadow: none;
   }
   button:focus-visible, [tabindex]:focus-visible { outline: 2px solid Highlight; }
+  /* 高对比模式下 box-shadow 被关掉：各处用内阴影 / 边框画的键盘焦点环会消失，统一补系统色外轮廓 */
+  :is(button, a, summary, [tabindex], input, textarea, select):focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: -2px;
+  }
 }
-:root[data-reduce-transparency] .hm-menu,
 :root[data-reduce-transparency] .cs-menu,
 :root[data-reduce-transparency] .ai-context-popover {
   backdrop-filter: none;

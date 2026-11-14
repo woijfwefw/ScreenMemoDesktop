@@ -1,0 +1,12 @@
+/* AI 助手图标（AiIcon.ts）：未选中是线性，选中是面性。
+ * 线性 = 方框 .ai-frame + 字母 .ai-glyph（描边）；面性 = 实心方块 .ai-tile（字母处由 mask 镂空），
+ * .ai-tile 平时 fill / stroke 都是 none，看不见；两者外轮廓相同，切换时不跳。 */
+:is(.sh-item.active, .set-nav-item[aria-current="page"]) .ai-ico :is(.ai-frame, .ai-glyph) { display: none; }
+:is(.sh-item.active, .set-nav-item[aria-current="page"]) .ai-ico .ai-tile { fill: currentColor; }
+
+/* 颜色：常态 / 悬停的线条（以及设置页选中时的方块）用珊瑚 --accent-solid
+ * （亮色 #BD5530，对侧栏底 4.4:1；暗色就是品牌原色 #D97757）。
+ * 侧栏选中胶囊本身是珊瑚，不归这条管：方块跟胶囊字色 --on-accent，字母镂空透出胶囊。
+ * 设置页搜索时没命中的分类变淡（data-dim）也不归这条管，跟邻居一起变淡。
+ * 想要和邻居图标同色的墨色版：删掉（或注释掉）下面这一行，其余规则不用动。 */
+:is(.sh-item:not(.active), .set-nav-item:not([data-dim])) svg.ai-ico { color: var(--accent-solid); }

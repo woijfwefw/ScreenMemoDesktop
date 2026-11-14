@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readConfig, updateConfig, writeConfig } from "./shared/config.js";
 import { openDatabase } from "./shared/db.js";
@@ -67,23 +67,73 @@ export function getDynamicsSettings(): DynamicsSettings {
   };
 }
 
-function parseAiSettings(value: any): Record<string, any> {
+/* ---------------- ai.json ----------------
+   白名单解析：只认识的字段才写回去。v2 起服务上多了 protocol / models / modelsAt / noList，
+   顶层带 version: 2（渲染层据此判断主进程是不是新版，旧主进程存不下模型列表）。 */
+
+const AI_PROTOCOLS = new Set(["openai-compatible", "anthropic"]);
+const MODEL_KINDS = new Set(["chat", "image", "embedding", "audio", "rerank", "moderation", "other"]);
+const posInt = (value: any): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 100_000_000 ? Math.round(value) : undefined;
+
+function parseCaps(value: any): Record<string, any> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, any> = {};
+  for (const key of ["vision", "imageOut", "toolCall", "reasoning"]) if (typeof value[key] === "boolean") out[key] = value[key];
+  const context = posInt(value.contextTokens);
+  if (context) out.contextTokens = context;
+  if (typeof value.kind === "string" && MODEL_KINDS.has(value.kind)) out.kind = value.kind;
+  return Object.keys(out).length ? out : undefined;
+}
+
+function parseModels(value: any): Record<string, any>[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const out: Record<string, any>[] = [];
+  for (const model of value) {
+    const id = typeof model?.id === "string" ? model.id.trim() : "";
+    if (!id || id.length > 200 || seen.has(id)) continue;
+    seen.add(id);
+    const item: Record<string, any> = { id };
+    if (model.manual === true) item.manual = true;
+    if (model.missing === true) item.missing = true;
+    const caps = parseCaps(model.caps);
+    if (caps) item.caps = caps;
+    if (typeof model.override?.vision === "boolean") item.override = { vision: model.override.vision };
+    out.push(item);
+    if (out.length >= 2000) break;
+  }
+  return out;
+}
+
+function parseProvider(provider: any): Record<string, any> {
+  const entry: Record<string, any> = {
+    id: text(provider?.id) ?? "",
+    name: text(provider?.name) ?? "",
+    provider: text(provider?.provider) ?? "",
+    apiKey: text(provider?.apiKey) ?? "",
+    baseUrl: text(provider?.baseUrl) ?? "",
+    effort: text(provider?.effort) ?? "",
+  };
+  if (AI_PROTOCOLS.has(provider?.protocol)) entry.protocol = provider.protocol;
+  const models = parseModels(provider?.models);
+  if (models) entry.models = models;
+  if (typeof provider?.modelsAt === "number" && Number.isFinite(provider.modelsAt) && provider.modelsAt > 0) entry.modelsAt = provider.modelsAt;
+  if (provider?.noList === true) entry.noList = true;
+  return entry;
+}
+
+export function parseAiSettings(value: any): Record<string, any> {
   const settings: Record<string, any> = {
-    providers: Array.isArray(value?.providers) ? value.providers.map((provider: any) => ({
-      id: text(provider.id) ?? "",
-      name: text(provider.name) ?? "",
-      provider: text(provider.provider) ?? "",
-      apiKey: text(provider.apiKey) ?? "",
-      baseUrl: text(provider.baseUrl) ?? "",
-      effort: text(provider.effort) ?? "",
-    })) : [],
+    providers: Array.isArray(value?.providers) ? value.providers.map(parseProvider) : [],
     contexts: Object.fromEntries(Object.entries(value?.contexts ?? {}).map(([key, selection]: [string, any]) => [key, {
-      providerId: text(selection.providerId) ?? "",
-      model: text(selection.model) ?? "",
-      inputPricePerMillion: typeof selection.inputPricePerMillion === "number" ? selection.inputPricePerMillion : null,
-      outputPricePerMillion: typeof selection.outputPricePerMillion === "number" ? selection.outputPricePerMillion : null,
+      providerId: text(selection?.providerId) ?? "",
+      model: text(selection?.model) ?? "",
+      inputPricePerMillion: typeof selection?.inputPricePerMillion === "number" ? selection.inputPricePerMillion : null,
+      outputPricePerMillion: typeof selection?.outputPricePerMillion === "number" ? selection.outputPricePerMillion : null,
     }])),
     promptAddons: value?.promptAddons ?? {},
+    version: 2,
   };
   for (const key of ["provider", "apiKey", "baseUrl", "model", "segmentsModel"]) {
     if (typeof value?.[key] === "string" && value[key]) settings[key] = value[key];
@@ -91,13 +141,8 @@ function parseAiSettings(value: any): Record<string, any> {
   return settings;
 }
 
-function getAiSettings(): Record<string, any> {
-  let value: any;
-  try {
-    value = JSON.parse(readFileSync(join(dataDir(), "ai.json"), "utf8"));
-  } catch {
-    value = undefined;
-  }
+/** 解析 + 旧版平铺字段（provider/apiKey/baseUrl/model/segmentsModel）迁到 default 服务 */
+export function aiSettingsFromJson(value: any): Record<string, any> {
   const settings = parseAiSettings(value);
   if (!settings.providers.length && (settings.apiKey || settings.model)) {
     settings.providers.push({
@@ -110,6 +155,35 @@ function getAiSettings(): Record<string, any> {
     for (const key of ["provider", "apiKey", "baseUrl", "model", "segmentsModel"]) delete settings[key];
   }
   return settings;
+}
+
+function getAiSettings(): Record<string, any> {
+  let value: any;
+  try {
+    value = JSON.parse(readFileSync(join(dataDir(), "ai.json"), "utf8"));
+  } catch {
+    value = undefined;
+  }
+  return aiSettingsFromJson(value);
+}
+
+/** 先写临时文件再改名：后台归纳每次都会重读 ai.json，不能让它读到写了一半的文件 */
+function writeAiSettings(settings: any): void {
+  mkdirSync(dataDir(), { recursive: true });
+  const file = join(dataDir(), "ai.json");
+  const temp = `${file}.tmp`;
+  const json = JSON.stringify(parseAiSettings(settings), null, 2);
+  writeFileSync(temp, json, { mode: 0o600 });
+  try {
+    renameSync(temp, file);
+  } catch {
+    // Windows 上目标正被别的进程短暂打开时改名会失败：退回直接覆盖
+    writeFileSync(file, json, { mode: 0o600 });
+    try { rmSync(temp, { force: true }); } catch { /* 临时文件留着下次覆盖 */ }
+  }
+  if (process.platform !== "win32") {
+    try { chmodSync(file, 0o600); } catch { /* Some filesystems do not support Unix permissions. */ }
+  }
 }
 
 function getOcrStatus(): { backend: string; ready: boolean; pendingReocr: number } {
@@ -140,6 +214,14 @@ function readAppSettings(value: any): Record<string, any> {
   };
 }
 
+/**
+ * 关闭 ScreenMemo 时是否一起停止采集引擎。缺省开启：目前没有托盘图标，
+ * 窗口关掉后还在后台录制，屏幕上看不到任何提示。
+ */
+export function engineStopsOnQuit(map: Record<string, any> = readConfig()): boolean {
+  return bool(map.stop_on_quit) ?? true;
+}
+
 function saveOptional(map: Record<string, any>, key: string, value: any): void {
   if (value === null || value === undefined) delete map[key];
   else map[key] = value;
@@ -157,22 +239,18 @@ export const settingsCommands: Record<string, (args: any) => any> = {
       captureIntervalMs: unsigned(map.capture_interval_ms) ?? 5000,
       phashThreshold: unsigned(map.phash_threshold) ?? 12,
       autoStart: bool(map.auto_start) ?? true,
+      stopOnQuit: engineStopsOnQuit(map),
     };
   },
   save_engine_settings: ({ settings }) => updateConfig({
     capture_interval_ms: Math.max(settings.captureIntervalMs, 500),
     phash_threshold: settings.phashThreshold,
     auto_start: settings.autoStart,
+    // 旧界面传来的对象没有这个字段：不写，保留原值（updateConfig 遇到 undefined 会删键）
+    ...(typeof settings.stopOnQuit === "boolean" ? { stop_on_quit: settings.stopOnQuit } : {}),
   }),
   ai_settings: () => getAiSettings(),
-  save_ai_settings: ({ settings }) => {
-    mkdirSync(dataDir(), { recursive: true });
-    const file = join(dataDir(), "ai.json");
-    writeFileSync(file, JSON.stringify(parseAiSettings(settings), null, 2), { mode: 0o600 });
-    if (process.platform !== "win32") {
-      try { chmodSync(file, 0o600); } catch { /* Some filesystems do not support Unix permissions. */ }
-    }
-  },
+  save_ai_settings: ({ settings }) => writeAiSettings(settings),
   ocr_model: () => text(readConfig().ocr_model) ?? "",
   save_ocr_model: ({ model }) => updateConfig({ ocr_model: model === "medium" || model === "mobile" ? model : undefined }),
   ocr_status: () => getOcrStatus(),

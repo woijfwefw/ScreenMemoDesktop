@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { settingsCommands } from "./settings.js";
-import { engineCommands, configureEngine } from "./engine-control.js";
+import { engineStopsOnQuit, settingsCommands } from "./settings.js";
+import { engineCommands, configureEngine, stopEngineForQuit } from "./engine-control.js";
 import { cliCommands, disposeCli } from "./cli.js";
 import { mcpCommands } from "./mcp.js";
 import { skillCommands, skillsDir } from "./skills.js";
@@ -18,6 +18,11 @@ const desktopDir = dirname(fileURLToPath(import.meta.url));
 const applicationDir = resolve(desktopDir, "..");
 app.setName("ScreenMemoDesktop");
 app.setPath("userData", join(dataDir(), "desktop-profile"));
+// 同一个数据目录只开一个 ScreenMemo（锁按 userData 区分）：再次打开时把已有窗口叫到前面。
+// 否则关掉其中一个，就会按「关闭 ScreenMemo 时停止录制」停掉两边共用的采集引擎。
+// 用 exit 而不是 quit：quit 会走 before-quit，去停那个共用的引擎。
+const primaryInstance = app.requestSingleInstanceLock();
+if (!primaryInstance) app.exit(0);
 process.env.SCREENMEMO_RESOURCES ??= app.isPackaged ? process.resourcesPath : applicationDir;
 const resources = process.env.SCREENMEMO_RESOURCES;
 configureEngine({
@@ -52,6 +57,7 @@ const commands: CommandMap = {
   app_icon: (args) => appIcon(String(args.id ?? ""), String(args.path ?? "")),
   data_dir_path: () => dataDir(),
   open_data_dir: () => openDirectory(dataDir()),
+  reveal_frame: (args) => revealInDataDir(String(args.path ?? "")),
   open_generated_images_dir: () => openDirectory(join(dataDir(), "generated-images")),
   open_ai_skills_dir: () => openDirectory(skillsDir()),
 };
@@ -62,6 +68,31 @@ async function openDirectory(path: string): Promise<void> {
   if (error) throw new Error(error);
 }
 
+/** path 是否落在 root 之内（两者都应是 realpath，避免符号链接 / 大小写绕过）。 */
+function isInsideDir(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return !!rel && rel !== ".." && !rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) && !isAbsolute(rel);
+}
+
+/** 在系统文件管理器里定位一张截图（查看层的「打开所在文件夹」）。
+ *  只放行数据目录里的文件，渲染进程不能借它去探测或打开任意路径。 */
+function revealInDataDir(raw: string): void {
+  if (!raw || !isAbsolute(raw)) throw new Error("无效的文件路径");
+  let path: string;
+  try {
+    path = realpathSync(raw);
+  } catch {
+    throw new Error("文件不存在");
+  }
+  if (!isInsideDir(realpathSync(dataDir()), path)) throw new Error("只能打开数据目录里的文件");
+  shell.showItemInFolder(path);
+}
+
+// 窗口底色与标题栏原生按钮颜色，跟 theme.css 的 --bg-window / --ink 保持一致（奶油 / 墨色）
+const WINDOW_BG = { light: "#FAF9F5", dark: "#141413" } as const;
+const CAPTION_SYMBOL = { light: "#141413", dark: "#FAF9F5" } as const;
+const TITLEBAR_HEIGHT = 48;   // = theme.css --titlebar-h
+
 function assertSender(sender: WebContents): void {
   if (!windows.has(sender.id)) throw new Error("无法识别的桌面窗口");
 }
@@ -71,9 +102,9 @@ function registerCommands(): void {
     assertSender(event.sender);
     if (event.senderFrame !== event.sender.mainFrame || (theme !== "light" && theme !== "dark")) return;
     const window = BrowserWindow.fromWebContents(event.sender);
-    window?.setBackgroundColor(theme === "dark" ? "#141413" : "#FAF9F5");
+    window?.setBackgroundColor(WINDOW_BG[theme]);
     if (process.platform !== "darwin") {
-      window?.setTitleBarOverlay({ color: "#00000000", symbolColor: theme === "dark" ? "#FAF9F5" : "#141413" });
+      window?.setTitleBarOverlay({ color: "#00000000", symbolColor: CAPTION_SYMBOL[theme], height: TITLEBAR_HEIGHT });
     }
   });
   ipcMain.handle("screenmemo:invoke", async (event, command: string, args: Record<string, any> = {}) => {
@@ -180,8 +211,7 @@ function registerMedia(): void {
       if (!raw || !isAbsolute(raw)) return new Response("Invalid media path", { status: 400 });
       const root = realpathSync(dataDir());
       const path = realpathSync(raw);
-      const rel = relative(root, path);
-      if (!rel || rel === ".." || rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(rel)) {
+      if (!isInsideDir(root, path)) {
         return new Response("Media is outside the data directory", { status: 403 });
       }
       return net.fetch(pathToFileURL(path).href);
@@ -199,10 +229,13 @@ function createWindow(): void {
     height: 800,
     minWidth: 960,
     minHeight: 640,
-    backgroundColor: "#FAF9F5",
+    backgroundColor: WINDOW_BG.light,
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "hidden",
-    ...(process.platform === "darwin" ? {} : {
-      titleBarOverlay: { color: "#00000000", symbolColor: "#141413", height: 52 },
+    // macOS：红绿灯（12px）在 48px 顶栏里竖直居中，左内缩 20 与 theme.css 的 --traffic-inset 推算一致
+    ...(process.platform === "darwin" ? {
+      trafficLightPosition: { x: 20, y: (TITLEBAR_HEIGHT - 12) / 2 },
+    } : {
+      titleBarOverlay: { color: "#00000000", symbolColor: CAPTION_SYMBOL.light, height: TITLEBAR_HEIGHT },
     }),
     ...(existsSync(icon) ? { icon } : {}),
     webPreferences: {
@@ -239,6 +272,7 @@ function createWindow(): void {
 }
 
 void app.whenReady().then(async () => {
+  if (!primaryInstance) return;
   const preferenceMarker = join(app.getPath("userData"), "preferences-imported");
   const legacyPreferences = existsSync(preferenceMarker) ? {} : await migrateLegacyPreferences();
   ipcMain.on("screenmemo:preferences", (event) => {
@@ -261,15 +295,28 @@ void app.whenReady().then(async () => {
 app.on("activate", () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
 });
+app.on("second-instance", () => {
+  const window = BrowserWindow.getAllWindows()[0];
+  if (!window) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+});
 app.on("window-all-closed", () => app.quit());
 
 let quitting = false;
 app.on("before-quit", (event) => {
-  if (quitting) return;
+  if (quitting || !primaryInstance) return;
   event.preventDefault();
   quitting = true;
   for (const session of httpSessions.values()) session.controller.abort();
   httpSessions.clear();
   disposeNative();
-  void Promise.allSettled([disposeCli(), stopDataWorker()]).then(() => app.quit());
+  // 「关闭 ScreenMemo 时停止录制」（缺省开启）：引擎是独立进程，不停它就会在后台继续录
+  const stopEngine = engineStopsOnQuit();
+  void Promise.allSettled([
+    disposeCli(),
+    stopDataWorker(),
+    ...(stopEngine ? [stopEngineForQuit()] : []),
+  ]).then(() => app.quit());
 });

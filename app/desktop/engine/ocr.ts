@@ -382,7 +382,11 @@ export class PpOcr {
     const content = await readFile(models.dictionary, 'utf8');
     const characters = content.split(/\r?\n/).filter(line => line.length > 0).map(line => [...line][0]);
     const ort = nativeModule<OrtModule>('onnxruntime-node');
-    const options: import('onnxruntime-node').InferenceSession.SessionOptions = { executionProviders: ['cpu'], intraOpNumThreads: 4, interOpNumThreads: 1 };
+    // Tensor shapes change with every frame and every batch of text lines. The
+    // CPU arena keeps the largest run it has ever seen and never gives it back
+    // (2.4 GB after ten 1920x1080 frames, ~4 GB after a few hours), which ran
+    // the engine out of memory. Without it each run frees what it used.
+    const options: import('onnxruntime-node').InferenceSession.SessionOptions = { executionProviders: ['cpu'], intraOpNumThreads: 4, interOpNumThreads: 1, enableCpuMemArena: false };
     const detector = await ort.InferenceSession.create(models.detection, options);
     try {
       const recognizer = await ort.InferenceSession.create(models.recognition, options);

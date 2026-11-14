@@ -1,97 +1,61 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "./ui/Button";
-import { convertFileSrc, invoke } from "./platform";
+import { invoke } from "./platform";
 import Onboarding from "./onboarding/Onboarding";
-import { Switch } from "./ui/Switch";
-import { NumberTicker } from "@/components/motion/number-ticker";
 import Settings, { type EngineStatus, type EngineSettings } from "./pages/Settings";
 import Favorites from "./pages/Favorites";
 import Apps from "./pages/Apps";
 import Ai from "./pages/Ai";
 import Dynamics from "./pages/Dynamics";
-import {
-  Select as BeSelect,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-} from "@/components/motion/select";
 import type { AppInfo, FrameRow, HomeStats } from "./types";
-import { useIncrementalGrid } from "./hooks";
 import { autoRunDay, getDynamicsRuntime, subscribeDynamicsRuntime } from "./ai/segments";
-import { fmtSize, parseRegions } from "./format";
+import { loadAiSettings } from "./ai/settingsStore";
+import { openSettingsSection } from "./settings/model";
+import { fmtSize } from "./format";
 import StorageViz from "./pages/StorageViz";
 import HistoryMaintenance from "./pages/HistoryMaintenance";
 import { initTheme } from "./theme";
-import { useT } from "./i18n";
-import { AiProviderLogo } from "./ui/AiProviderLogo";
-import { FrameThumbnail } from "./ui/FrameThumbnail";
-import {
-  initMediaProtection,
-  isNsfwFrame,
-  isPrivateFrame,
-  useMediaProtection,
-} from "./mediaPrivacy";
+import { initMediaProtection } from "./mediaPrivacy";
+import type { Page } from "./shell/types";
+import Sidebar, { PAGE_META } from "./shell/Sidebar";
+import Titlebar, { type ShellMenu } from "./shell/Titlebar";
+import TimelinePage from "./timeline/TimelinePage";
+import Viewer from "./timeline/Viewer";
+import { useDaySegments } from "./timeline/useDaySegments";
+import { markIconMissing, setIconRequester, useAppPalette } from "./timeline/appColor";
+import { rankApps } from "./timeline/bins";
 
 initTheme();
 initMediaProtection();
-import logoUrl from "./assets/logo.png";
 
 const ONBOARD_KEY = "sm_onboarded";
-type Page = "timeline" | "apps" | "favorites" | "dynamics" | "ai" | "storage" | "import" | "settings";
 
-const fmtTime = (ms: number) =>
-  new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-const fmtHour = (ms: number) => `${String(new Date(ms).getHours()).padStart(2, "0")}:00`;
-const todayStr = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+/* 左右两栏的开合偏好（localStorage 读写一律 try/catch：隐私模式 / 存储被禁时退回默认值）。
+   宽窗口（≥1500）与窄窗口的右栏偏好分开记；窄窗口没记过时按宽度给默认值（<1200 默认收起）。 */
+const ASIDE_KEY = "sm_aside_open";
+const ASIDE_NARROW_KEY = "sm_aside_open_narrow";
+const SIDEBAR_KEY = "sm_sidebar_collapsed";
+const PANEL_BP = 1500;
+const ASIDE_DEFAULT_BP = 1200;
+const readPref = (key: string): boolean | null => {
+  try {
+    const v = localStorage.getItem(key);
+    return v === "1" ? true : v === "0" ? false : null;
+  } catch {
+    return null;
+  }
 };
-const fmtDay = (day: string) => {
-  if (day === todayStr()) return "今天";
-  const d = new Date(day + "T00:00:00");
-  const yest = new Date(Date.now() - 86400000);
-  if (d.toDateString() === yest.toDateString()) return "昨天";
-  return `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
-};
-const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
-
-/* ---------- 侧边栏功能菜单（对齐安卓端功能版图，未落地的标注规划中） ---------- */
-
-const NavIcon = ({ d }: { d: string }) => (
-  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-    <path d={d} />
-  </svg>
-);
-const ICONS: Record<Page, string> = {
-  timeline: "M3 5h18M3 12h18M3 19h18M7 2v6M7 9v6M7 16v6", // 时间刻度
-  apps: "M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z",
-  favorites: "M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.8 6.6 19.6l1.1-6L3.2 9.4l6.1-.8L12 3z",
-  dynamics: "M13 3L4 14h6l-1 7 9-11h-6l1-7z",
-  ai: "M8 9h8M8 13h5M21 12a8 8 0 1 1-3.2-6.4L21 4v8z",
-  storage: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
-  import: "M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM12 18h.01M12 7v6M9.5 10.5L12 13l2.5-2.5",
-  settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z",
+const writePref = (key: string, value: boolean) => {
+  try {
+    localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    /* 写不进去就只在本次会话生效 */
+  }
 };
 
-const NAV_SECTIONS: { title: string; items: { key: Page; label: string; soon?: boolean }[] }[] = [
-  {
-    title: "记忆",
-    items: [
-      { key: "timeline", label: "时间线" },
-      { key: "apps", label: "应用" },
-      { key: "favorites", label: "收藏" },
-      { key: "dynamics", label: "动态" },
-      { key: "ai", label: "AI 助手" },
-    ],
-  },
-  {
-    title: "数据",
-    items: [
-      { key: "storage", label: "存储" },
-      { key: "import", label: "手机导入", soon: true },
-    ],
-  },
-];
+const dayKey = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const todayStr = () => dayKey(new Date());
 
 const PLACEHOLDER: Partial<Record<Page, { title: string; desc: string; points: string[] }>> = {
   import: {
@@ -101,10 +65,38 @@ const PLACEHOLDER: Partial<Record<Page, { title: string; desc: string; points: s
   },
 };
 
+type ViewerState = { frame: FrameRow; list: FrameRow[] };
+
+const sameFrame = (a: FrameRow, b: FrameRow) =>
+  a.capturedAt === b.capturedAt &&
+  a.absPath === b.absPath &&
+  a.appId === b.appId &&
+  a.deviceId === b.deviceId &&
+  a.starred === b.starred &&
+  a.note === b.note &&
+  a.fileSize === b.fileSize &&
+  (a.windowTitle ?? null) === (b.windowTitle ?? null) &&
+  a.ocrRegions === b.ocrRegions &&
+  a.ocrText === b.ocrText;
+
+/** 同一天重新拉取（录制中每 15 秒一次）：没变的帧沿用旧对象，memo 的卡片不必整屏重画；
+ *  整体没变就原样返回 prev，下游的 useMemo 也不重算 */
+function reuseFrames(prev: FrameRow[], rows: FrameRow[]): FrameRow[] {
+  if (!prev.length) return rows;
+  const byId = new Map(prev.map((f) => [f.id, f]));
+  let changed = prev.length !== rows.length;
+  const next = rows.map((r, i) => {
+    const p = byId.get(r.id);
+    const keep = p && sameFrame(p, r) ? p : r;
+    if (keep !== prev[i]) changed = true;
+    return keep;
+  });
+  return changed ? next : prev;
+}
+
 /* ---------------- 主应用 ---------------- */
 
 function MainApp() {
-  const t = useT();
   const [page, setPage] = useState<Page>("timeline");
   const [stats, setStats] = useState<HomeStats | null>(null);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
@@ -114,12 +106,13 @@ function MainApp() {
   const [results, setResults] = useState<FrameRow[] | null>(null);
   const [appFilter, setAppFilter] = useState<string | null>(null);
   const [deviceFilter, setDeviceFilter] = useState<string | null>(null);
-  const [menu, setMenu] = useState<null | "date">(null);
-  const [calMonth, setCalMonth] = useState(() => todayStr().slice(0, 7));
+  const [menu, setMenu] = useState<ShellMenu>(null);
   const [apps, setApps] = useState<AppInfo[]>([]);
   const [icons, setIcons] = useState<Record<string, string>>({});
-  const [viewer, setViewer] = useState<FrameRow | null>(null);
+  const [viewer, setViewer] = useState<ViewerState | null>(null);
   const [favFrames, setFavFrames] = useState<FrameRow[] | null>(null);
+  // 侧栏「收藏」计数：home_stats 给权威值，星标切换时先乐观 ±1
+  const [favCount, setFavCount] = useState<number | null>(null);
   const [dataDir, setDataDir] = useState("");
   const [storageRevision, setStorageRevision] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -130,34 +123,20 @@ function MainApp() {
     return m;
   }, [apps]);
 
-  // 顶栏分隔线只在内容滚动后出现；窗口失焦时侧栏选中态降级成中性灰。
-  // 两个状态都挂在 <html> 上，样式在 theme.css / ui.css 里按属性选择器消费。
+  // 「现在」：活动条的现在线、今天/昨天的判定都跟着它走（30 秒一跳足够）
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const root = document.documentElement;
-    const onScroll = (e: Event) => {
-      const el = e.target as HTMLElement | null;
-      if (!el || typeof el.scrollTop !== "number") return;
-      root.toggleAttribute("data-scrolled", el.scrollTop > 8);
-    };
-    // 用 document.hasFocus() 取真值，不要在 blur/focus 回调里直接写死：
-    // 启动过程中 blur 会先触发一次，而窗口本来就是 key，focus 不会再补一次，
-    // 属性就永久卡在失焦态，侧栏选中项一直是灰的。
-    const syncFocus = () => root.toggleAttribute("data-window-blurred", !document.hasFocus());
-    // scroll 不冒泡，用捕获阶段接住内部滚动容器
-    document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("blur", syncFocus);
-    window.addEventListener("focus", syncFocus);
-    syncFocus();
-    return () => {
-      document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("blur", syncFocus);
-      window.removeEventListener("focus", syncFocus);
-    };
+    const t = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(t);
   }, []);
+  const today = dayKey(new Date(now));
+  const isToday = selectedDay === today;
 
-  // 统计，15 秒轻刷新
+  // 统计，15 秒轻刷新（reloadStats：星标等本地改动后立刻对一次账）
+  const reloadStats = useRef<() => void>(() => {});
   useEffect(() => {
     const load = () => invoke<HomeStats>("home_stats").then(setStats).catch(() => {});
+    reloadStats.current = load;
     load();
     const t = setInterval(load, 15000);
     window.addEventListener("sm-storage-updated", load);
@@ -217,9 +196,31 @@ function MainApp() {
     invoke<string>("data_dir_path").then(setDataDir).catch(() => {});
   }, []);
 
-  // 当天帧
   useEffect(() => {
-    invoke<FrameRow[]>("day_frames", { day: selectedDay }).then(setFrames).catch(() => setFrames([]));
+    if (stats?.starredCount != null) setFavCount(stats.starredCount);
+  }, [stats]);
+
+  // 当天帧：整天全部拉下来（活动条、右栏、小时分组、「最早一帧」都按全天算），不带 OCR 区域坐标
+  // （命中框只在搜索结果里画）。同一天的刷新沿用没变的帧对象，见 reuseFrames。
+  const framesDay = useRef("");
+  useEffect(() => {
+    const day = selectedDay;
+    let cancelled = false;
+    invoke<FrameRow[]>("day_frames", { day, all: true, regions: false })
+      .then((rows) => {
+        if (cancelled) return;
+        const same = framesDay.current === day;
+        framesDay.current = day;
+        setFrames((prev) => (same ? reuseFrames(prev, rows) : rows));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        framesDay.current = day;
+        setFrames([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedDay, stats?.todayCount, storageRevision]);
 
   // 搜索（防抖；cancelled 防清空后迟到的响应把 UI 拽回搜索态）
@@ -241,43 +242,123 @@ function MainApp() {
     };
   }, [query, storageRevision]);
 
-  // 快捷键：⌘K 聚焦搜索，Esc 关菜单/查看器/清搜索
+  /* ---------- 左右两栏：开合、持久化、<1500px 互斥 ---------- */
+  const [winW, setWinW] = useState(() => window.innerWidth);
+  useEffect(() => {
+    const onResize = () => setWinW(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const [asideWide, setAsideWide] = useState(() => readPref(ASIDE_KEY) ?? true);
+  const [asideNarrow, setAsideNarrow] = useState<boolean | null>(() => readPref(ASIDE_NARROW_KEY));
+  const [sbUserCollapsed, setSbUserCollapsed] = useState(() => readPref(SIDEBAR_KEY) ?? false);
+  const narrow = winW < PANEL_BP;
+  const asideOpen = !narrow ? asideWide : asideNarrow ?? winW >= ASIDE_DEFAULT_BP;
+  // 右栏只属于时间线页：别的页面不该被它挤成图标栏
+  const narrowBoth = narrow && asideOpen && page === "timeline";
+  const sidebarCollapsed = sbUserCollapsed || narrowBoth;
+
+  const setAside = useCallback(
+    (open: boolean) => {
+      if (!narrow) {
+        setAsideWide(open);
+        writePref(ASIDE_KEY, open);
+      } else {
+        setAsideNarrow(open);
+        writePref(ASIDE_NARROW_KEY, open);
+      }
+    },
+    [narrow],
+  );
+  const toggleAside = useCallback(() => setAside(!asideOpen), [setAside, asideOpen]);
+  const toggleSidebar = useCallback(() => {
+    // 窄窗口下侧栏是被右栏挤成图标栏的 → 用户要侧栏，就让右栏让位
+    if (narrowBoth) {
+      setSbUserCollapsed(false);
+      writePref(SIDEBAR_KEY, false);
+      setAside(false);
+      return;
+    }
+    const next = !sidebarCollapsed;
+    setSbUserCollapsed(next);
+    writePref(SIDEBAR_KEY, next);
+  }, [narrowBoth, sidebarCollapsed, setAside]);
+
+  // 首帧之后才打开栅格列宽的过渡：启动时按宽度收起侧栏 / 右栏不会看到滑动
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    let b = 0;
+    const a = requestAnimationFrame(() => {
+      b = requestAnimationFrame(() => setReady(true));
+    });
+    return () => {
+      cancelAnimationFrame(a);
+      cancelAnimationFrame(b);
+    };
+  }, []);
+
+  // 切页时收起所有弹层
+  useEffect(() => setMenu(null), [page]);
+
+  // 快捷键：⌘K 聚焦搜索，⌘B 侧栏，⌘⌥B 右栏，Esc 关菜单/查看器/清搜索
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      if (mod && !e.altKey && (e.code === "KeyK" || key === "k")) {
         e.preventDefault();
+        setMenu(null);
+        // 查看器开着时先关掉它（未失焦的备注在卸载时补存），否则焦点落到遮罩后面的搜索框
+        setViewer(null);
         setPage("timeline");
-        // 从其他页切换时搜索框要等重渲染后才存在
-        setTimeout(() => searchRef.current?.focus(), 0);
+        // 从其他页切换时页面要等重渲染；搜索框常驻标题栏，这里只是保险
+        setTimeout(() => {
+          searchRef.current?.focus();
+          searchRef.current?.select();
+        }, 0);
+        return;
       }
+      if (mod && e.altKey && e.code === "KeyB") {
+        e.preventDefault();
+        if (page === "timeline") toggleAside();
+        return;
+      }
+      if (mod && !e.altKey && (e.code === "KeyB" || key === "b")) {
+        e.preventDefault();
+        toggleSidebar();
+        return;
+      }
+      // 查看器开着时 Esc 由 Viewer 在捕获阶段自己处理并截停，到不了这里
       if (e.key === "Escape") {
-        // 备注框里按 Esc：失焦触发保存，不直接关查看器（否则输入丢失）
+        // 文本框里按 Esc：失焦（备注类输入失焦即保存），不连带关别的东西
         const t = e.target as HTMLElement;
         if (t.tagName === "TEXTAREA") {
           t.blur();
           return;
         }
         if (menu) setMenu(null);
-        else if (viewer) setViewer(null);
         else if (query) setQuery("");
+        else if (t === searchRef.current) t.blur();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [menu, viewer, query]);
+  }, [menu, query, page, toggleAside, toggleSidebar]);
 
-  // 下拉菜单：点击外部关闭
+  // 弹层：点击外部关闭（每个弹层的锚点容器都带 data-menu-root；点另一个锚点 = 直接切换过去）
   useEffect(() => {
     if (!menu) return;
     const close = (e: MouseEvent) => {
-      if (!(e.target as HTMLElement).closest?.(".hm-dd")) setMenu(null);
+      if (!(e.target as HTMLElement).closest?.("[data-menu-root]")) setMenu(null);
     };
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
   }, [menu]);
 
+  // 应用清单里没有的（没解析出名字）：exe 退回去掉扩展名的 id——取最后一段的话所有 exe 都叫「exe」
   const appName = useCallback(
-    (id: string | null) => (id ? appMeta[id]?.name ?? id.split(".").pop() ?? id : "未知"),
+    (id: string | null) =>
+      id ? appMeta[id]?.name ?? (/\.exe$/i.test(id) ? id.slice(0, -4) || id : id.split(".").pop() || id) : "未知",
     [appMeta],
   );
 
@@ -285,13 +366,19 @@ function MainApp() {
   const iconReqs = useRef<Set<string>>(new Set());
   const requestIcons = useCallback(
     (ids: string[]) => {
+      // 应用清单到了、里面没有这个应用（或没有路径）/ 取图标失败：拿不到图标，告诉调色板不用再等（appColor.ts）
+      const listed = Object.keys(appMeta).length > 0;
       ids.forEach((id) => {
         const meta = appMeta[id];
-        if (!meta?.path || iconReqs.current.has(id)) return;
+        if (iconReqs.current.has(id)) return;
+        if (!meta?.path) {
+          if (listed) markIconMissing(id);
+          return;
+        }
         iconReqs.current.add(id);
         invoke<string | null>("app_icon", { id, path: meta.path })
-          .then((b64) => b64 && setIcons((p) => ({ ...p, [id]: b64 })))
-          .catch(() => {});
+          .then((b64) => (b64 ? setIcons((p) => ({ ...p, [id]: b64 })) : markIconMissing(id)))
+          .catch(() => markIconMissing(id));
       });
     },
     [appMeta],
@@ -309,7 +396,13 @@ function MainApp() {
       list && list.map((f) => (f.id === id ? { ...f, ...patch } : f));
     setFrames((p) => apply(p) ?? []);
     setResults((p) => apply(p));
-    setViewer((p) => (p && p.id === id ? { ...p, ...patch } : p));
+    setViewer((v) => {
+      if (!v || (v.frame.id !== id && !v.list.some((f) => f.id === id))) return v;
+      return {
+        frame: v.frame.id === id ? { ...v.frame, ...patch } : v.frame,
+        list: apply(v.list) ?? v.list,
+      };
+    });
     setFavFrames((p) => {
       if (!p) return p;
       if (patch.starred === false) return p.filter((f) => f.id !== id);
@@ -320,8 +413,15 @@ function MainApp() {
   const toggleStar = useCallback(
     (f: FrameRow) => {
       const next = !f.starred;
+      const delta = next ? 1 : -1;
       patchFrame(f.id, { starred: next });
-      invoke("set_star", { id: f.id, starred: next }).catch(() => patchFrame(f.id, { starred: f.starred }));
+      setFavCount((c) => (c == null ? c : Math.max(0, c + delta)));
+      invoke("set_star", { id: f.id, starred: next })
+        .then(() => reloadStats.current())
+        .catch(() => {
+          patchFrame(f.id, { starred: f.starred });
+          setFavCount((c) => (c == null ? c : Math.max(0, c - delta)));
+        });
       // 时间线里新收藏的帧要能立刻出现在收藏页
       if (next) setFavFrames(null);
     },
@@ -337,96 +437,80 @@ function MainApp() {
     [patchFrame],
   );
 
-  // 当前视图帧集（搜索优先，其次应用/设备过滤）
-  const shown = useMemo(() => {
-    const base = results ?? frames;
-    return base.filter(
-      (f) => (!appFilter || f.appId === appFilter) && (!deviceFilter || f.deviceId === deviceFilter),
-    );
-  }, [results, frames, appFilter, deviceFilter]);
-
-  // 应用榜（当天帧，供顶部下拉）
-  const topApps = useMemo(() => {
-    const counts = new Map<string, number>();
-    frames.forEach((f) => f.appId && counts.set(f.appId, (counts.get(f.appId) ?? 0) + 1));
-    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
-  }, [frames]);
+  // 查看器：list = 打开时那一页正在显示的帧（← → 在其中切换）；不给就只看这一帧
+  const openViewer = useCallback((frame: FrameRow, list?: FrameRow[]) => {
+    setViewer({ frame, list: list?.length ? list : [frame] });
+  }, []);
+  const openSingle = useCallback((frame: FrameRow) => setViewer({ frame, list: [frame] }), []);
+  // 收藏页：在整份收藏里切换。必须是稳定引用，否则每次轮询重渲染都会让 memo 的卡片全部重画
+  const favFramesRef = useRef(favFrames);
+  favFramesRef.current = favFrames;
+  const openFavorite = useCallback((frame: FrameRow) => openViewer(frame, favFramesRef.current ?? [frame]), [openViewer]);
+  const navigateViewer = useCallback((frame: FrameRow) => setViewer((v) => (v ? { frame, list: v.list } : v)), []);
+  const closeViewer = useCallback(() => setViewer(null), []);
+  const viewerAppId = viewer?.frame.appId ?? null;
   useEffect(() => {
-    requestIcons(topApps.map(([id]) => id));
-  }, [topApps, requestIcons]);
+    if (viewerAppId) requestIcons([viewerAppId]);
+  }, [viewerAppId, requestIcons]);
+
+  // 标题栏应用筛选的候选应用，按帧数降序（按钮上的叠放图标 / 应用数 + 弹层的应用分布；不受设备过滤影响）。
+  // 筛选作用在时间线正在显示的帧集上：所选日期；搜索时是搜索结果（跨天），候选也跟着换成结果里的应用
+  const filterBase = results ?? frames;
+  const filterApps = useMemo(() => {
+    const counts = new Map<string, number>();
+    filterBase.forEach((f) => f.appId && counts.set(f.appId, (counts.get(f.appId) ?? 0) + 1));
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([id, count]) => ({ id, count }));
+  }, [filterBase]);
+  useEffect(() => {
+    requestIcons(filterApps.map((a) => a.id));
+  }, [filterApps, requestIcons]);
+  // 当天的应用调色板：活动条的堆叠柱与标题栏应用筛选弹层的分布条（= 图例）共用这一份，两边颜色永远一致。
+  // 按所选日期的全部帧排（不随搜索 / 应用 / 设备筛选变）：颜色跟着应用走，筛选不会让剩下的应用换色
+  const dayApps = useMemo(() => rankApps(frames), [frames]);
+  // 第三个参数 = 这些帧是哪一天（登记表按它记应用「最近出现的日子」，翻看旧日子不会把它们记成今天）
+  const palette = useAppPalette(icons, dayApps, frames[0]?.capturedAt);
+  // 调色板在等谁的图标就替谁要（动态页等只给一部分应用要了图标的视图也用得上）
+  useEffect(() => {
+    setIconRequester(requestIcons);
+  }, [requestIcons]);
   useEffect(() => {
     if (favFrames) requestIcons([...new Set(favFrames.map((f) => f.appId).filter((x): x is string => !!x))]);
   }, [favFrames, requestIcons]);
 
   // 日期索引
-  const daysMap = useMemo(() => new Map((stats?.days ?? []).map((d) => [d.day, d.count])), [stats]);
-  const sortedDays = useMemo(() => [...daysMap.keys()].sort(), [daysMap]);
+  const days = useMemo(() => stats?.days ?? [], [stats]);
+  const sortedDays = useMemo(() => days.map((d) => d.day).sort(), [days]);
   const prevDay = useMemo(
     () => [...sortedDays].reverse().find((d) => d < selectedDay) ?? null,
     [sortedDays, selectedDay],
   );
-  const nextDay = useMemo(() => sortedDays.find((d) => d > selectedDay) ?? null, [sortedDays, selectedDay]);
-
-  // 迷你月历（周一起始，日期下拉弹层里）
-  useEffect(() => setCalMonth(selectedDay.slice(0, 7)), [selectedDay]);
-  const calCells = useMemo(() => {
-    const [y, m] = calMonth.split("-").map(Number);
-    const lead = (new Date(y, m - 1, 1).getDay() + 6) % 7;
-    const total = new Date(y, m, 0).getDate();
-    const cells: (string | null)[] = Array(lead).fill(null);
-    for (let d = 1; d <= total; d++) cells.push(`${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`);
-    return cells;
-  }, [calMonth]);
-  const shiftMonth = (delta: number) => {
-    const [y, m] = calMonth.split("-").map(Number);
-    const d = new Date(y, m - 1 + delta, 1);
-    setCalMonth(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`);
-  };
-  const pickDay = (day: string) => {
+  const nextDay = useMemo(() => {
+    const next = sortedDays.find((d) => d > selectedDay) ?? null;
+    // 今天还没有帧时，最后一个有记录的日子往后仍能一步回到今天
+    return next ?? (selectedDay < today ? today : null);
+  }, [sortedDays, selectedDay, today]);
+  const clearQuery = useCallback(() => setQuery(""), []);
+  const pickDay = useCallback((day: string) => {
     setQuery("");
     setSelectedDay(day);
     setMenu(null);
-  };
+  }, []);
+  const openAppsPage = useCallback(() => setPage("apps"), []);
 
-  // 时段分布（弹层里，随过滤联动）
-  const hourBars = useMemo(() => {
-    const arr = Array(24).fill(0) as number[];
-    frames.forEach((f) => {
-      if ((!appFilter || f.appId === appFilter) && (!deviceFilter || f.deviceId === deviceFilter))
-        arr[new Date(f.capturedAt).getHours()]++;
-    });
-    return arr;
-  }, [frames, appFilter, deviceFilter]);
-  const hourMax = Math.max(1, ...hourBars);
-  const jumpHour = (h: number) => {
-    if (results) return;
-    setMenu(null);
-    document
-      .getElementById(`sec-${String(h).padStart(2, "0")}:00`)
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
-  };
+  // 搜索框常驻标题栏：在别的页面输入也直接回到时间线看结果
+  const onQuery = useCallback(
+    (q: string) => {
+      setQuery(q);
+      if (q.trim() && page !== "timeline") setPage("timeline");
+    },
+    [page],
+  );
 
-  // 滚动增量渲染：一次挂太多 <img> 会卡顿，按需追加
-  const gridKey = `${selectedDay}|${query.trim()}|${appFilter ?? ""}|${deviceFilter ?? ""}`;
-  const { count: gridCount, hasMore, sentinelRef } = useIncrementalGrid(shown.length, gridKey);
-
-  // 已渲染窗口内出现的应用图标（卡片 meta 行显示 logo 用）
+  // 启动时读一次 AI 设置：共享 store 顺带做一次幂等迁移（旧版「归纳借用对话模型」写成显式值），
+  // 后台归纳 30 秒后首跑时读到的 ai.json 已经是迁移后的
   useEffect(() => {
-    const ids = [...new Set(shown.slice(0, gridCount).map((f) => f.appId).filter((x): x is string => !!x))];
-    requestIcons(ids.slice(0, 40));
-  }, [shown, gridCount, requestIcons]);
-
-  // 按小时分组（只分组当前已渲染的窗口）
-  const groups = useMemo(() => {
-    const m = new Map<string, FrameRow[]>();
-    shown.slice(0, gridCount).forEach((f) => {
-      const key = results ? f.capturedAt && new Date(f.capturedAt).toLocaleDateString("zh-CN") : fmtHour(f.capturedAt);
-      const k = String(key);
-      if (!m.has(k)) m.set(k, []);
-      m.get(k)!.push(f);
-    });
-    return [...m.entries()];
-  }, [shown, results, gridCount]);
+    void loadAiSettings();
+  }, []);
 
   // 自动归纳动态（对齐安卓端后台增量：应用开着就定期补全今天的事件卡片；
   // 动态页设置里可关，默认开；AI 未配置时 autoRunDay 内部静默跳过）
@@ -448,8 +532,27 @@ function MainApp() {
   }, [appName]);
 
   const dynRt = useSyncExternalStore(subscribeDynamicsRuntime, getDynamicsRuntime);
+  /** 带着某一段打开动态页。seq 只增不减（用 ref 计数，不从会被清成 null 的 state 推）：同一段第二次也能再跳 */
+  const [dynFocus, setDynFocus] = useState<{ id: number; seq: number; day?: string } | null>(null);
+  const focusSeq = useRef(0);
+  const clearDynFocus = useCallback(() => setDynFocus(null), []);
+  // 侧栏「重建中 / 补全中」：切到正在处理的那一天，列表滚到正在归纳的那一段
+  const openBatch = useCallback(() => {
+    const p = getDynamicsRuntime().batch?.progress;
+    if (p?.dayLabel) pickDay(p.dayLabel);
+    const id = p?.segId;
+    if (id != null) setDynFocus({ id, seq: ++focusSeq.current, day: p?.dayLabel || undefined });
+    setPage("dynamics");
+  }, [pickDay]);
+  // 应用详情页的「相关动态」：到那一天并定位到那一段
+  const openSegment = useCallback((day: string, id: number) => {
+    pickDay(day);
+    setDynFocus({ id, seq: ++focusSeq.current, day });
+    setPage("dynamics");
+  }, [pickDay]);
+  const todaySegments = useDaySegments(today);
 
-  // 导航栏录制开关（与设置页的启停共用引擎命令）
+  // 侧栏录制开关（与设置页的启停共用引擎命令）
   const [engineBusy, setEngineBusy] = useState(false);
   const toggleRecording = useCallback(async () => {
     if (engineBusy) return;
@@ -470,368 +573,96 @@ function MainApp() {
     Date.now() - engine.lastHeartbeatMs > 90000;
   const recording = (engine?.running ?? false) && !hbStale;
   const devices = stats?.devices ?? [];
-  const [calY, calM] = calMonth.split("-").map(Number);
   const placeholder = PLACEHOLDER[page];
+  const PlaceholderIcon = PAGE_META[page].icon;
 
   return (
-    <div className="shell">
-      <header className="shell-header">
-        <img src={logoUrl} className="shell-logo" alt="" />
-        <span className="shell-brand">ScreenMemo</span>
-        <span className={`hm-rec${recording ? " on" : ""}`}>
-          ● {recording ? t("录制中") : t("未录制")} · 今日 <NumberTicker className="num-ticker" value={stats?.todayCount ?? 0} /> {t("帧")}
-        </span>
-        {stats && (
-          <span className="hm-overview" title="使用天数 · 应用数 · 总帧数 · 总占用">
-            {stats.dayCount} 天 · {stats.appCount} 应用 · <NumberTicker className="num-ticker" value={stats.totalCount} /> 帧 · {fmtSize(stats.totalSize)}
-          </span>
-        )}
+    <div
+      className={`sh-app${sidebarCollapsed ? " sb-collapsed" : ""}${ready ? " ready" : ""}`}
+      data-page={page}
+      data-aside={page === "timeline" && asideOpen ? "open" : "closed"}
+    >
+      <Sidebar
+        page={page}
+        onPage={setPage}
+        collapsed={sidebarCollapsed}
+        stats={stats}
+        favCount={favCount}
+        inert={!!viewer}
+        dynCount={todaySegments.length}
+        deviceFilter={deviceFilter}
+        onDeviceFilter={setDeviceFilter}
+        menuOpen={menu === "device"}
+        onMenuOpen={(open) => setMenu(open ? "device" : null)}
+        recording={recording}
+        engineBusy={engineBusy}
+        onToggleRecording={() => void toggleRecording()}
+        batch={dynRt.batch}
+        onOpenBatch={openBatch}
+      />
 
-        {page !== "timeline" && <div className="shell-drag" />}
-
-        {page === "timeline" && (
-          <>
-            {results ? (
-              <div className="hm-toolbar-hit" style={{ marginLeft: 16 }}>
-                搜索「{query.trim()}」<span className="hm-sub">命中 {shown.length} 帧</span>
-                <button className="link-quiet" style={{ margin: 0 }} onClick={() => setQuery("")}>
-                  清除
-                </button>
-              </div>
-            ) : (
-              <div className="hm-dategroup">
-                <button
-                  className="hm-nav-btn"
-                  disabled={!prevDay}
-                  onClick={() => prevDay && pickDay(prevDay)}
-                  aria-label="前一天"
-                >
-                  ‹
-                </button>
-                <div className="hm-dd">
-                  <button
-                    className={`hm-pill${menu === "date" ? " open" : ""}`}
-                    onClick={() => setMenu(menu === "date" ? null : "date")}
-                  >
-                    <strong>{fmtDay(selectedDay)}</strong>
-                    <span className="hm-sub">{daysMap.get(selectedDay) ?? 0} 帧</span>
-                    <span className="hm-caret">▾</span>
-                  </button>
-                  {menu === "date" && (
-                    <div className="hm-menu hm-menu-pop">
-                      <div className="hm-cal-head">
-                        <span className="hm-cal-title">
-                          {calY} 年 {calM} 月
-                        </span>
-                        <Button size="icon" variant="ghost" className="hm-nav-btn" onClick={() => shiftMonth(-1)} aria-label="上个月">
-                          ‹
-                        </Button>
-                        <Button size="icon" variant="ghost" className="hm-nav-btn" onClick={() => shiftMonth(1)} aria-label="下个月">
-                          ›
-                        </Button>
-                      </div>
-                      <div className="hm-cal-grid">
-                        {WEEKDAYS.map((w) => (
-                          <span className="hm-cal-w" key={w}>
-                            {w}
-                          </span>
-                        ))}
-                        {calCells.map((day, i) =>
-                          day ? (
-                            <button
-                              key={day}
-                              className={`hm-cal-d${daysMap.has(day) ? " has" : ""}${
-                                day === selectedDay ? " on" : ""
-                              }${day === todayStr() ? " today" : ""}`}
-                              disabled={!daysMap.has(day) && day !== todayStr()}
-                              title={daysMap.has(day) ? `${fmtDay(day)} · ${daysMap.get(day)} 帧` : undefined}
-                              onClick={() => pickDay(day)}
-                            >
-                              {Number(day.slice(8))}
-                              {daysMap.has(day) && <i />}
-                            </button>
-                          ) : (
-                            <span key={`e${i}`} />
-                          ),
-                        )}
-                      </div>
-                      <div className="hm-sec" style={{ margin: "10px 2px 4px" }}>
-                        当日时段
-                      </div>
-                      <div className="hm-hours">
-                        {hourBars.map((c, h) => (
-                          <button
-                            key={h}
-                            className="hm-hour"
-                            disabled={!c}
-                            title={c ? `${String(h).padStart(2, "0")}:00 · ${c} 帧` : undefined}
-                            onClick={() => jumpHour(h)}
-                          >
-                            <i style={{ height: c ? `${Math.max(12, (c / hourMax) * 100)}%` : "2px" }} />
-                          </button>
-                        ))}
-                      </div>
-                      <div className="hm-hours-axis">
-                        <span>0</span>
-                        <span>6</span>
-                        <span>12</span>
-                        <span>18</span>
-                        <span>24</span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-                <button
-                  className="hm-nav-btn"
-                  disabled={!nextDay}
-                  onClick={() => nextDay && pickDay(nextDay)}
-                  aria-label="后一天"
-                >
-                  ›
-                </button>
-                {selectedDay !== todayStr() && (
-                  <button className="hm-pill" onClick={() => pickDay(todayStr())}>
-                    回到今天
-                  </button>
-                )}
-              </div>
-            )}
-
-            {/* 顶栏空白区域用于拖动窗口。 */}
-            <div className="shell-drag" />
-
-            <BeSelect
-              value={appFilter ?? "all"}
-              onValueChange={(v) => setAppFilter(v === "all" ? null : v)}
-              className="beui-scope hm-filter"
-            >
-              <SelectTrigger className={`hm-pill${appFilter ? " filter-on" : ""}`}>
-                <span className="flex min-w-0 items-center gap-1.5">
-                  {appFilter ? (
-                    <>
-                      <span className="hm-appicon">
-                        {icons[appFilter] ? (
-                          <img src={`data:image/png;base64,${icons[appFilter]}`} alt="" />
-                        ) : (
-                          appName(appFilter).charAt(0)
-                        )}
-                      </span>
-                      <span className="truncate">{appName(appFilter)}</span>
-                    </>
-                  ) : (
-                    "全部应用"
-                  )}
-                </span>
-              </SelectTrigger>
-              <SelectContent className="hm-filter-menu">
-                <SelectItem value="all">
-                  <span className="hm-item-name">全部应用</span>
-                </SelectItem>
-                {topApps.map(([id, count]) => (
-                  <SelectItem key={id} value={id}>
-                    <span className="flex min-w-0 flex-1 items-center gap-2">
-                      <span className="hm-appicon">
-                        {icons[id] ? <img src={`data:image/png;base64,${icons[id]}`} alt="" /> : appName(id).charAt(0)}
-                      </span>
-                      <span className="hm-item-name">{appName(id)}</span>
-                      <span className="hm-count">{count}</span>
-                    </span>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </BeSelect>
-
-            {devices.length > 1 && (
-              <BeSelect
-                value={deviceFilter ?? "all"}
-                onValueChange={(v) => setDeviceFilter(v === "all" ? null : v)}
-                className="beui-scope hm-filter"
-              >
-                <SelectTrigger className={`hm-pill${deviceFilter ? " filter-on" : ""}`}>
-                  <span className="truncate">
-                    {deviceFilter ? devices.find((d) => d.id === deviceFilter)?.name ?? "设备" : "全部设备"}
-                  </span>
-                </SelectTrigger>
-                <SelectContent className="hm-filter-menu">
-                  <SelectItem value="all">
-                    <span className="hm-item-name">全部设备</span>
-                  </SelectItem>
-                  {devices.map((d) => (
-                    <SelectItem key={d.id} value={d.id}>
-                      <span className="flex min-w-0 flex-1 items-center gap-2">
-                        <span>{d.platform === "macos" || d.platform === "windows" ? "💻" : "📱"}</span>
-                        <span className="hm-item-name">{d.name}</span>
-                        <span className="hm-count">{d.count}</span>
-                      </span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </BeSelect>
-            )}
-
-            <div className="hm-search">
-              <svg width="14" height="14" viewBox="0 0 20 20" aria-hidden>
-                <circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.8" />
-                <path d="M13.5 13.5 L17.5 17.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-              <input
-                ref={searchRef}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索屏幕记忆…"
-                spellCheck={false}
-              />
-              <span className="kbd kbd-quiet">⌘K</span>
-            </div>
-          </>
-        )}
-      </header>
-
-      <div className="hm-body">
-        <aside className="nav-side">
-          {NAV_SECTIONS.map((sec) => (
-            <div key={sec.title}>
-              <div className="hm-sec">{t(sec.title)}</div>
-              {sec.items.map((it) => (
-                <button
-                  key={it.key}
-                  className={`nav-item${page === it.key ? " on" : ""}`}
-                  onClick={() => setPage(it.key)}
-                >
-                  <NavIcon d={ICONS[it.key]} />
-                  <span className="nav-label">{t(it.label)}</span>
-                  {it.soon && <span className="nav-soon">{t("规划中")}</span>}
-                </button>
-              ))}
-            </div>
-          ))}
-          <div className="nav-bottom">
-            {/* 批量补全/重建在模块里跑，跟页面无关——放这里，切到哪一页都知道后台在动 */}
-            {dynRt.batch && (
-              <button
-                className="nav-running"
-                title={dynRt.batch.ticker || "正在处理动态"}
-                onClick={() => setPage("dynamics")}
-              >
-                <span className="ai-tool-spin" />
-                <span className="nav-label">
-                  {dynRt.batch.cancelling
-                    ? "停止中"
-                    : dynRt.batch.kind === "rebuild"
-                      ? "重建中"
-                      : "补全中"}{" "}
-                  {!dynRt.batch.cancelling && dynRt.batch.progress.segTotal > 0
-                    ? `${dynRt.batch.progress.segDone + 1}/${dynRt.batch.progress.segTotal}`
-                    : ""}
-                </span>
-              </button>
-            )}
-            <div className="nav-rec" title={recording ? "点击停止录制" : "点击开始录制"}>
-              <span className={`st-dot${recording ? " on" : ""}`} />
-              <span className="nav-label">{engineBusy ? t("处理中…") : recording ? t("录制中") : t("未录制")}</span>
-              <Switch size="sm" checked={recording} disabled={engineBusy} onChange={() => toggleRecording()} ariaLabel={t("录制中")} />
-            </div>
-            <button className={`nav-item${page === "settings" ? " on" : ""}`} onClick={() => setPage("settings")}>
-              <NavIcon d={ICONS.settings} />
-              <span className="nav-label">{t("设置")}</span>
-            </button>
-          </div>
-        </aside>
+      {/* 查看器开着时背后的侧栏 / 主区不可聚焦：Tab 不会跑到遮罩后面，Enter 也不会换掉正在看的帧 */}
+      <div className="sh-main" inert={!!viewer}>
+        <Titlebar
+          page={page}
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={toggleSidebar}
+          asideOpen={asideOpen}
+          onToggleAside={toggleAside}
+          menu={menu}
+          onMenu={setMenu}
+          day={selectedDay}
+          today={today}
+          days={days}
+          dayCount={stats?.dayCount ?? 0}
+          totalCount={stats?.totalCount ?? 0}
+          prevDay={prevDay}
+          nextDay={nextDay}
+          onPickDay={pickDay}
+          appFilter={appFilter}
+          onAppFilter={setAppFilter}
+          filterApps={filterApps}
+          filterTotal={filterBase.length}
+          searching={results !== null}
+          onOpenApps={openAppsPage}
+          appName={appName}
+          icons={icons}
+          palette={palette}
+          query={query}
+          onQuery={onQuery}
+          searchRef={searchRef}
+        />
 
         {page === "timeline" && (
-          <main className="hm-canvas">
-            {groups.length === 0 &&
-              (() => {
-                const filteredOut = !results && (appFilter || deviceFilter) && (results ?? frames).length > 0;
-                return (
-                  <div className="hm-empty">
-                    <p style={{ fontWeight: 500, marginBottom: 6 }}>
-                      {results ? "没有找到匹配的画面" : filteredOut ? "当前过滤条件下没有帧" : "这一天还没有记录"}
-                    </p>
-                    <p className="hm-sub">
-                      {results
-                        ? "换个词试试——OCR 已索引画面里的所有文字。"
-                        : filteredOut
-                          ? "这一天有记录，只是被应用/设备过滤挡住了。"
-                          : recording
-                            ? "引擎正在记录，稍等片刻就会出现新的帧。"
-                            : "到「设置」里开始录制，这里会持续出现你的屏幕记忆。"}
-                    </p>
-                    {filteredOut && (
-                      <Button
-                       
-                        style={{ marginTop: 18 }}
-                        onClick={() => {
-                          setAppFilter(null);
-                          setDeviceFilter(null);
-                        }}
-                      >
-                        清除过滤
-                      </Button>
-                    )}
-                    {!results && !filteredOut && !recording && (
-                      <Button variant="primary" style={{ marginTop: 18 }} onClick={() => setPage("settings")}>
-                        去开始录制
-                      </Button>
-                    )}
-                  </div>
-                );
-              })()}
-            {groups.map(([label, list]) => (
-              <section key={label} id={results ? undefined : `sec-${label}`}>
-                <div className="hm-datehead">
-                  {label}
-                  <span className="hm-sub">{list.length} 帧</span>
-                </div>
-                <div className="hm-grid">
-                  {list.map((f) => (
-                    <div
-                      className="hm-card"
-                      key={f.id}
-                      onClick={() => setViewer(f)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => e.key === "Enter" && setViewer(f)}
-                    >
-                      <FrameThumbnail frame={f} maxDim={480} />
-                      <button
-                        className={`hm-star${f.starred ? " on" : ""}`}
-                        title={f.starred ? "取消收藏" : "收藏"}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleStar(f);
-                        }}
-                      >
-                        {f.starred ? "★" : "☆"}
-                      </button>
-                      <span className="hm-card-meta">
-                        <span className="hm-card-app" title={appName(f.appId)}>
-                          {f.appId && icons[f.appId] ? (
-                            <img className="hm-card-appicon" src={`data:image/png;base64,${icons[f.appId]}`} alt="" />
-                          ) : (
-                            <span className="hm-card-appletter">{appName(f.appId).charAt(0)}</span>
-                          )}
-                        </span>
-                        <span>
-                          {fmtSize(f.fileSize)} · {fmtTime(f.capturedAt)}
-                        </span>
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            ))}
-            {hasMore && (
-              <div className="hm-more" ref={sentinelRef}>
-                已显示 {gridCount} / {shown.length} 帧，继续滚动加载…
-              </div>
-            )}
-          </main>
+          <TimelinePage
+            day={selectedDay}
+            isToday={isToday}
+            now={now}
+            frames={frames}
+            results={results}
+            query={query.trim()}
+            onClearQuery={clearQuery}
+            appFilter={appFilter}
+            onAppFilter={setAppFilter}
+            deviceFilter={deviceFilter}
+            onDeviceFilter={setDeviceFilter}
+            devices={devices}
+            stats={stats}
+            recording={recording}
+            asideOpen={asideOpen}
+            icons={icons}
+            palette={palette}
+            appName={appName}
+            requestIcons={requestIcons}
+            onOpenFrame={openViewer}
+            onToggleStar={toggleStar}
+            onOpenPage={setPage}
+          />
         )}
 
         {page === "apps" && (
           <main className="hm-canvas">
-            <Apps appName={appName} icons={icons} requestIcons={requestIcons} onOpenFrame={setViewer} />
+            <Apps appName={appName} icons={icons} requestIcons={requestIcons} onOpenFrame={openViewer} onOpenDynamics={openSegment} />
           </main>
         )}
 
@@ -841,7 +672,7 @@ function MainApp() {
               frames={favFrames}
               appName={appName}
               icons={icons}
-              onOpen={setViewer}
+              onOpen={openFavorite}
               onUnstar={toggleStar}
             />
           </main>
@@ -849,13 +680,33 @@ function MainApp() {
 
         {page === "dynamics" && (
           <main className="hm-canvas">
-            <Dynamics appName={appName} icons={icons} requestIcons={requestIcons} onOpenFrame={setViewer} onGoAi={() => setPage("ai")} />
+            <Dynamics appName={appName} icons={icons} requestIcons={requestIcons} onOpenFrame={openViewer} onGoAi={() => {
+                // 「配置 AI」：直接落在 设置 → AI → 用途模型
+                openSettingsSection("ai", "set-b-ai-purposes");
+                setPage("settings");
+              }}
+              day={selectedDay}
+              onPickDay={pickDay}
+              palette={palette}
+              now={now}
+              recording={recording}
+              focusSegment={dynFocus}
+              onFocusConsumed={clearDynFocus}
+            />
           </main>
         )}
 
         {page === "ai" && (
           <main className="page-canvas">
-            <Ai appName={appName} icons={icons} onOpenFrame={setViewer} />
+            <Ai
+              appName={appName}
+              icons={icons}
+              onOpenFrame={openSingle}
+              onOpenSettings={(anchor) => {
+                openSettingsSection("ai", anchor);
+                setPage("settings");
+              }}
+            />
           </main>
         )}
 
@@ -914,7 +765,7 @@ function MainApp() {
           <main className="page-canvas">
             <div className="st-page ph-page">
               <div className="ph-icon">
-                <NavIcon d={ICONS[page]} />
+                <PlaceholderIcon size={24} strokeWidth={1.75} aria-hidden />
               </div>
               <h1 className="st-title" style={{ marginBottom: 4 }}>
                 {placeholder.title} <span className="tag tag-accent">规划中</span>
@@ -930,164 +781,20 @@ function MainApp() {
         )}
       </div>
 
-
-      {/* 这一层没换 beUI：MorphingModal 的面板是 max-w-sm(384px) + 固定 p-5 的小卡片
-          对话框，而大图查看层要 1360px 全幅承载图片与 OCR 命中框。硬塞进去要把它的
-          宽度/内距/圆角/描边全部覆盖，只剩一层遮罩 —— 那就不是"用组件"了。 */}
       {viewer && (
-        <div className="hm-viewer" onClick={() => setViewer(null)}>
-          <div className="hm-viewer-body" role="dialog" aria-modal="true" aria-label="查看截图" onClick={(e) => e.stopPropagation()}>
-            <ViewerImage frame={viewer} highlight={results ? query.trim() : ""} />
-            <div className="hm-viewer-side">
-              <div className="hm-viewer-head">
-                <div>
-                  <p className="hm-viewer-title">{appName(viewer.appId)}</p>
-                  <p className="hm-sub">
-                    {new Date(viewer.capturedAt).toLocaleString("zh-CN", { hour12: false })}
-                  </p>
-                </div>
-                <button
-                  className={`hm-star hm-star-lg${viewer.starred ? " on" : ""}`}
-                  title={viewer.starred ? "取消收藏" : "收藏"}
-                  onClick={() => toggleStar(viewer)}
-                >
-                  {viewer.starred ? "★" : "☆"}
-                </button>
-              </div>
-              <textarea
-                className="hm-note"
-                key={viewer.id}
-                defaultValue={viewer.note ?? ""}
-                placeholder="写句备注（会进入全文检索）…"
-                spellCheck={false}
-                onBlur={(e) => {
-                  if ((viewer.note ?? "") !== e.target.value) saveNote(viewer, e.target.value);
-                }}
-              />
-              {viewer.aiDescription?.trim() && (
-                <section className="hm-viewer-ai-description">
-                  <div className="hm-viewer-ai-headline">
-                    <AiProviderLogo provider={viewer.aiProvider} model={viewer.aiModel} size={20} />
-                    <div>
-                      <div className="hm-viewer-section-title">AI 图片描述</div>
-                      {(viewer.aiModel || viewer.aiProvider) && (
-                        <div className="hm-viewer-ai-model">
-                          {[viewer.aiProvider, viewer.aiModel].filter(Boolean).join(" · ")}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                  <div>{viewer.aiDescription}</div>
-                </section>
-              )}
-              <Button onClick={() => setViewer(null)}>
-                关闭 <span className="kbd kbd-quiet">Esc</span>
-              </Button>
-            </div>
-          </div>
-        </div>
+        <Viewer
+          frame={viewer.frame}
+          list={viewer.list}
+          highlight={results ? query.trim() : ""}
+          appName={appName}
+          icons={icons}
+          devices={devices}
+          onNavigate={navigateViewer}
+          onClose={closeViewer}
+          onToggleStar={toggleStar}
+          onSaveNote={saveNote}
+        />
       )}
-    </div>
-  );
-}
-
-/** 查看器大图：搜索态下把命中查询词的 OCR 文本块画成黄色高亮框。
- *  坐标是原图像素系——按图片自然尺寸换算成百分比铺在图上（img 保持宽高比，
- *  容器紧贴 img 实际显示区域，百分比天然对齐）。 */
-function ViewerImage({ frame, highlight }: { frame: FrameRow; highlight: string }) {
-  const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
-  const [baseSize, setBaseSize] = useState<{ w: number; h: number } | null>(null);
-  const [zoom, setZoom] = useState(1);
-  const [revealed, setRevealed] = useState(false);
-  const protection = useMediaProtection();
-  const privateMatch = protection.privacyMode && isPrivateFrame(frame);
-  const nsfwMatch = protection.nsfwProtection && isNsfwFrame(frame);
-  const protectedFrame = privateMatch || nsfwMatch;
-  const concealed = protectedFrame && !revealed;
-
-  useEffect(() => {
-    setNatural(null);
-    setBaseSize(null);
-    setZoom(1);
-    setRevealed(false);
-  }, [frame.id]);
-
-  const boxes = useMemo(() => {
-    const q = highlight.toLowerCase();
-    if (!q || !natural) return [];
-    return parseRegions(frame.ocrRegions).filter(([, , , , text]) => text.toLowerCase().includes(q));
-  }, [frame.ocrRegions, highlight, natural]);
-
-  const setClampedZoom = (value: number) => setZoom(Math.min(4, Math.max(0.5, Math.round(value * 4) / 4)));
-  const protectedLabel = privateMatch && nsfwMatch ? "隐私与 NSFW 保护" : privateMatch ? "隐私模式" : "NSFW 保护";
-
-  return (
-    <div className="hm-viewer-media">
-      <div className="hm-viewer-zoombar">
-        <div className="hm-viewer-protection">
-          {protectedFrame && (
-            <>
-              <span>{protectedLabel}{concealed ? "已模糊" : "已显示"}</span>
-              <Button size="icon" variant="ghost" className="hm-zoom-btn hm-reveal-btn" type="button" onClick={() => setRevealed((value) => !value)}>
-                {concealed ? "显示原图" : "重新模糊"}
-              </Button>
-            </>
-          )}
-        </div>
-        <div className="hm-viewer-zoom-controls" aria-label="图片缩放">
-          <Button size="icon" variant="ghost" className="hm-zoom-btn" type="button" aria-label="缩小" disabled={zoom <= 0.5} onClick={() => setClampedZoom(zoom - 0.25)}>
-            −
-          </Button>
-          <button className="hm-zoom-value" type="button" title="恢复适应窗口" onClick={() => setZoom(1)}>
-            {Math.round(zoom * 100)}%
-          </button>
-          <Button size="icon" variant="ghost" className="hm-zoom-btn" type="button" aria-label="放大" disabled={zoom >= 4} onClick={() => setClampedZoom(zoom + 0.25)}>
-            +
-          </Button>
-        </div>
-      </div>
-      <div
-        className="hm-viewer-imgscroll scroll-slim"
-        onWheel={(event) => {
-          if (!event.ctrlKey && !event.metaKey) return;
-          event.preventDefault();
-          setClampedZoom(zoom + (event.deltaY < 0 ? 0.25 : -0.25));
-        }}
-      >
-        <span
-          className={`hm-viewer-imgwrap${baseSize ? " sized" : ""}${concealed ? " concealed" : ""}`}
-          style={baseSize ? { width: baseSize.w * zoom, height: baseSize.h * zoom } : undefined}
-          onDoubleClick={() => setZoom((value) => (value === 1 ? 2 : 1))}
-        >
-          <img
-            className={`hm-viewer-image${privateMatch ? " frame-private" : ""}${nsfwMatch ? " frame-nsfw" : ""}${concealed ? " concealed" : ""}`}
-            src={convertFileSrc(frame.absPath)}
-            alt=""
-            style={baseSize ? { width: baseSize.w * zoom, height: baseSize.h * zoom } : undefined}
-            onLoad={(e) => {
-              const image = e.currentTarget;
-              setNatural({ w: image.naturalWidth, h: image.naturalHeight });
-              requestAnimationFrame(() => {
-                const rect = image.getBoundingClientRect();
-                setBaseSize({ w: rect.width, h: rect.height });
-              });
-            }}
-          />
-          {natural &&
-            boxes.map(([x, y, w, h], i) => (
-              <span
-                className="hm-hitbox"
-                key={i}
-                style={{
-                  left: `${(x / natural.w) * 100}%`,
-                  top: `${(y / natural.h) * 100}%`,
-                  width: `${(w / natural.w) * 100}%`,
-                  height: `${(h / natural.h) * 100}%`,
-                }}
-              />
-            ))}
-        </span>
-      </div>
     </div>
   );
 }

@@ -1,9 +1,10 @@
 /**
- * AI 提供商装配（Vercel AI SDK 多提供商 + 桌面宿主 HTTP）。
+ * AI 模型服务装配（Vercel AI SDK 多协议 + 桌面宿主 HTTP）。
  *
- * 对齐安卓端 ai_providers 的类型集（openai / claude / gemini / custom，OpenAI 兼容优先），
- * 再补桌面常用的 OpenAI 兼容预设。所有请求由桌面宿主发出，
- * 不受页面 CORS 限制，密钥不经过任何中转服务。
+ * 服务（ProviderEntry）按协议走四条路：OpenAI（官方域名用 Responses API，其余 Chat Completions）、
+ * OpenAI 兼容、Anthropic、Google；本机 CLI 由调用方分流到 cliModel / cliSegments。
+ * 列表、测试、调用三处共用 endpoint.apiBase，地址规则只有一份。
+ * 所有请求由桌面宿主发出，不受页面 CORS 限制，密钥不经过任何中转服务。
  */
 import { fetch as desktopFetch } from "../desktop-http";
 import { createOpenAI } from "@ai-sdk/openai";
@@ -11,29 +12,58 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { ImageModel, LanguageModel } from "ai";
+import { isCliProviderType, presetOf, protocolOf, type AiProtocol } from "./presets";
+import { apiBase, hostOf } from "./endpoint";
 
-/** 命名的提供商配置（对齐安卓 ai_providers） */
+export { isCliProviderType, presetOf, protocolOf };
+export type { AiProtocol };
+
+export type ModelKind = "chat" | "image" | "embedding" | "audio" | "rerank" | "moderation" | "other";
+
+/** 上游 /models 明确声明的能力（不按名字猜） */
+export type ModelCaps = {
+  kind?: ModelKind;
+  vision?: boolean;
+  imageOut?: boolean;
+  toolCall?: boolean;
+  reasoning?: boolean;
+  contextTokens?: number;
+};
+
+export type SavedModel = {
+  /** 去空白，1..200 字，同一服务内唯一 */
+  id: string;
+  /** 手动添加（拉取模型时保留） */
+  manual?: true;
+  /** 上游曾经列出、最近一次不再列出，因为被用着或改过能力才留下 */
+  missing?: true;
+  /** 只存上游声明；models.dev 的数据不落盘 */
+  caps?: ModelCaps;
+  /** 用户手动标记「能看图 / 不能看图」 */
+  override?: { vision?: boolean };
+};
+
+/** 一个已连接的模型服务（对齐安卓 ai_providers） */
 export type ProviderEntry = {
   id: string;
   name: string;
   provider: string;
   apiKey: string;
+  /** API 地址；CLI 类型存可执行文件路径 */
   baseUrl: string;
-  /** 本地 CLI 的推理档位（low/medium/high/xhigh/max）；空 = 跟随 CLI 自身配置 */
+  /** 本地 CLI 的推理档位（取值来自 CLI 自己报告的档位，见 cliInfo.effortChoices）；空 = 跟随 CLI 自身配置 */
   effort?: string;
+  /** 只对 provider === "custom" 有意义；缺省 = openai-compatible */
+  protocol?: "openai-compatible" | "anthropic";
+  /** 缺省 = 从没获取过（旧文件） */
+  models?: SavedModel[];
+  /** 最近一次成功获取列表的时间（ms） */
+  modelsAt?: number;
+  /** /models 回 404/405：不自动获取，等用户点「拉取模型」 */
+  noList?: true;
 };
 
-/** CLI 推理档位选项（claude --effort / codex model_reasoning_effort 共用） */
-export const EFFORT_OPTIONS = [
-  { value: "", label: "跟随 CLI 配置" },
-  { value: "low", label: "低（最快）" },
-  { value: "medium", label: "中（推荐）" },
-  { value: "high", label: "高" },
-  { value: "xhigh", label: "超高" },
-  { value: "max", label: "最高（部分模型不支持）" },
-];
-
-/** 某个用途绑定的提供商与模型（对齐安卓 ai_contexts）。 */
+/** 某个用途绑定的服务与模型（对齐安卓 ai_contexts）。 */
 export type ContextSel = {
   providerId: string;
   model: string;
@@ -47,188 +77,140 @@ export type AiSettings = {
   contexts: Record<string, ContextSel>;
   /** 追加到内置模板后的短说明（与安卓 Prompt Manager 的 addon 语义一致）。 */
   promptAddons?: Record<string, string>;
+  /** 新版主进程读写时为 2；缺省说明主进程还是旧版（新字段存不下来） */
+  version?: number;
 };
+
+export type Purpose = "chat" | "segments" | "images";
 
 export const emptySettings = (): AiSettings => ({ providers: [], contexts: {}, promptAddons: {} });
 
-/** 解析某用途生效的（提供商, 模型）；providerId 失配时回退第一个提供商。 */
-export function resolveContext(
-  s: AiSettings,
-  ctx: "chat" | "segments" | "images",
-): {
+export type ResolvedContext = {
   entry: ProviderEntry;
   model: string;
   inputPricePerMillion?: number;
   outputPricePerMillion?: number;
-} | null {
-  const sel = s.contexts[ctx];
-  const entry = s.providers.find((p) => p.id === sel?.providerId) ?? s.providers[0];
+  /** 动态归纳跟随对话的模型 */
+  followsChat?: true;
+};
+
+/**
+ * 动态归纳「跟随对话」：没有单独选模型，且没指向别的服务。
+ * 本机 CLI 例外：模型 "" 是明确选了「跟随 CLI 配置」那一行（和对话用同一个 CLI 也不算跟随对话）。
+ */
+export function followsChat(s: AiSettings): boolean {
+  const seg = s.contexts?.segments;
+  if (seg?.model?.trim()) return false;
+  if (!seg?.providerId) return true;
+  if (seg.providerId !== s.contexts?.chat?.providerId) return false;
+  const entry = s.providers.find((p) => p.id === seg.providerId);
+  return !entry || protocolOf(entry) !== "cli";
+}
+
+/** 解析某用途生效的（服务, 模型）。 */
+export function resolveContext(s: AiSettings, ctx: Purpose): ResolvedContext | null {
+  if (ctx === "segments" && followsChat(s)) {
+    const r = resolveContext(s, "chat");
+    return r && { ...r, followsChat: true };
+  }
+  const sel = s.contexts?.[ctx];
+  // 用途从没写过：对话沿用旧版的「第一个服务」；图片生成必须明确选择
+  const entry = sel
+    ? s.providers.find((p) => p.id === sel.providerId)
+    : ctx === "images"
+      ? undefined
+      : s.providers[0];
   if (!entry) return null;
-  // segments 未单独选模型时跟随 chat
-  const inherited = ctx === "segments" && !sel?.model?.trim() ? s.contexts["chat"] : undefined;
-  const model = sel?.model?.trim() || inherited?.model?.trim() || "";
   return {
     entry,
-    model,
-    inputPricePerMillion: sel?.inputPricePerMillion ?? inherited?.inputPricePerMillion,
-    outputPricePerMillion: sel?.outputPricePerMillion ?? inherited?.outputPricePerMillion,
+    model: sel?.model?.trim() ?? "",
+    inputPricePerMillion: sel?.inputPricePerMillion ?? undefined,
+    outputPricePerMillion: sel?.outputPricePerMillion ?? undefined,
   };
 }
 
 export function entryReady(entry: ProviderEntry): boolean {
-  // CLI 提供商：baseUrl 存的是可执行文件路径，必须有
+  // CLI：baseUrl 存的是可执行文件路径，必须有
   if (isCliProviderType(entry.provider)) return !!entry.baseUrl.trim();
   const preset = presetOf(entry.provider);
-  if (preset.needsKey && !entry.apiKey.trim()) return false;
-  return !!(entry.baseUrl.trim() || preset.baseUrl);
+  return !!apiBase(entry) && (!!preset.keyOptional || !!entry.apiKey.trim());
 }
 
-export function isContextConfigured(s: AiSettings, ctx: "chat" | "segments" | "images"): boolean {
-  const r = resolveContext(s, ctx);
-  if (!r || !entryReady(r.entry)) return false;
-  // CLI 可不指定模型（用其默认）；API 提供商必须选模型
-  return isCliProviderType(r.entry.provider) || !!r.model;
-}
-
-export type ProviderPreset = {
-  id: string;
-  label: string;
-  /** 预填 baseURL；空串表示必须由用户填写 */
-  baseUrl: string;
-  /** 输入框里的模型建议（可自由填写其他） */
-  models: string[];
-  needsKey: boolean;
+/** 支持图片生成接口的协议 */
+export const supportsImages = (entry: ProviderEntry) => {
+  const p = protocolOf(entry);
+  return p === "openai" || p === "openai-compatible";
 };
 
-export const PROVIDER_PRESETS: ProviderPreset[] = [
-  {
-    id: "openai",
-    label: "OpenAI",
-    baseUrl: "https://api.openai.com/v1",
-    models: ["gpt-5.1", "gpt-5-mini", "gpt-4.1-mini"],
-    needsKey: true,
-  },
-  {
-    id: "claude",
-    label: "Anthropic Claude",
-    baseUrl: "https://api.anthropic.com",
-    models: ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-5"],
-    needsKey: true,
-  },
-  {
-    id: "gemini",
-    label: "Google Gemini",
-    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
-    needsKey: true,
-  },
-  {
-    id: "deepseek",
-    label: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/v1",
-    models: ["deepseek-chat", "deepseek-reasoner"],
-    needsKey: true,
-  },
-  {
-    id: "siliconflow",
-    label: "硅基流动 SiliconFlow",
-    baseUrl: "https://api.siliconflow.cn/v1",
-    models: ["Qwen/Qwen3-VL-30B-A3B-Instruct", "zai-org/GLM-4.6", "Qwen/Qwen3-30B-A3B-Instruct-2507"],
-    needsKey: true,
-  },
-  {
-    id: "moonshot",
-    label: "月之暗面 Kimi",
-    baseUrl: "https://api.moonshot.cn/v1",
-    models: ["kimi-k2-turbo-preview", "moonshot-v1-32k-vision-preview"],
-    needsKey: true,
-  },
-  {
-    id: "ollama",
-    label: "Ollama（本地）",
-    baseUrl: "http://localhost:11434/v1",
-    models: ["qwen3-vl", "llama3.3", "gemma3"],
-    needsKey: false,
-  },
-  {
-    id: "custom",
-    label: "自定义（OpenAI 兼容）",
-    baseUrl: "",
-    models: [],
-    needsKey: true,
-  },
-  // 本地 CLI：不需要 Key（复用 CLI 自身登录），baseUrl 字段复用为可执行文件路径
-  {
-    id: "claude-cli",
-    label: "本地 Claude Code CLI",
-    baseUrl: "",
-    models: ["sonnet", "opus", "haiku"],
-    needsKey: false,
-  },
-  {
-    id: "codex-cli",
-    label: "本地 Codex CLI",
-    baseUrl: "",
-    models: ["gpt-5.4-codex", "gpt-5.4"],
-    needsKey: false,
-  },
-];
-
-/** 本地 CLI 类型的提供商（走子进程而非 HTTP） */
-export const isCliProviderType = (id: string) => id === "claude-cli" || id === "codex-cli";
-
-export const presetOf = (id: string): ProviderPreset =>
-  PROVIDER_PRESETS.find((p) => p.id === id) ?? PROVIDER_PRESETS[PROVIDER_PRESETS.length - 1];
+export function isContextConfigured(s: AiSettings, ctx: Purpose): boolean {
+  const r = resolveContext(s, ctx);
+  if (!r || !entryReady(r.entry)) return false;
+  if (ctx === "images") return !!s.contexts?.images?.providerId && supportsImages(r.entry) && !!r.model;
+  // CLI 可不指定模型（用其默认）；API 服务必须选模型
+  return protocolOf(r.entry) === "cli" || !!r.model;
+}
 
 /** 兼容旧调用：整体可用 = 对话上下文可用。 */
 export function isConfigured(s: AiSettings): boolean {
   return isContextConfigured(s, "chat");
 }
 
-/** 按提供商配置构建一个 LanguageModel。 */
+/** 按服务配置构建一个 LanguageModel。 */
 export function buildModel(entry: ProviderEntry, modelId: string): LanguageModel {
-  const baseURL = (entry.baseUrl.trim() || presetOf(entry.provider).baseUrl) || undefined;
+  const baseURL = apiBase(entry);
   const apiKey = entry.apiKey.trim() || undefined;
   const fetch = desktopFetch;
 
-  switch (entry.provider) {
-    case "openai":
-      return createOpenAI({ apiKey, baseURL, fetch })(modelId);
-    case "claude":
-      return createAnthropic({ apiKey, baseURL, fetch })(modelId);
-    case "gemini":
-      return createGoogleGenerativeAI({ apiKey, baseURL, fetch })(modelId);
+  switch (protocolOf(entry)) {
+    case "openai": {
+      const p = createOpenAI({ apiKey, baseURL: baseURL || undefined, fetch });
+      // 只有 OpenAI 官方域名走 Responses API；网关 / 中转大多只实现了 Chat Completions
+      return hostOf(baseURL) === "api.openai.com" ? p(modelId) : p.chat(modelId);
+    }
+    case "anthropic":
+      return createAnthropic({ apiKey, baseURL: baseURL || undefined, fetch })(modelId);
+    case "google":
+      return createGoogleGenerativeAI({ apiKey, baseURL: baseURL || undefined, fetch })(modelId);
+    case "cli":
+      throw new Error("本机 CLI 不走 HTTP 模型接口");
     default:
-      // deepseek / siliconflow / moonshot / ollama / custom：统一走 OpenAI 兼容协议
       return createOpenAICompatible({
+        // agent.ts 按 entry.provider 给 providerOptions 起键名，这里必须一致
         name: entry.provider,
         apiKey,
-        // ollama 本地不需要 key，但兼容层要求 baseURL 一定存在
-        baseURL: baseURL ?? "http://localhost:11434/v1",
+        baseURL: baseURL || "http://127.0.0.1:11434/v1",
         fetch,
         includeUsage: true,
       })(modelId);
   }
 }
 
-/** 图片生成模型。OpenAI 与 OpenAI-compatible 走 AI SDK 的 imageModel 接口。 */
+/** 图片生成模型。只有 OpenAI 与 OpenAI 兼容协议有图片接口。 */
 export function buildImageModel(entry: ProviderEntry, modelId: string): ImageModel {
-  const baseURL = (entry.baseUrl.trim() || presetOf(entry.provider).baseUrl) || undefined;
+  const baseURL = apiBase(entry);
   const apiKey = entry.apiKey.trim() || undefined;
   const fetch = desktopFetch;
-  if (!modelId.trim()) throw new Error("尚未配置图片生成模型");
-
-  if (entry.provider === "openai") {
-    return createOpenAI({ apiKey, baseURL, fetch }).imageModel(modelId as any);
+  if (!modelId.trim()) throw new Error("尚未选择图片生成模型");
+  const protocol = protocolOf(entry);
+  if (protocol === "openai") {
+    return createOpenAI({ apiKey, baseURL: baseURL || undefined, fetch }).imageModel(modelId as any);
   }
-  if (entry.provider === "claude" || entry.provider === "gemini" || isCliProviderType(entry.provider)) {
-    throw new Error(`${presetOf(entry.provider).label} 当前配置不支持图片生成接口`);
+  if (protocol !== "openai-compatible") {
+    throw new Error(`${entry.name || presetOf(entry.provider).name} 不支持图片生成接口`);
   }
   return createOpenAICompatible({
     name: entry.provider,
     apiKey,
-    baseURL: baseURL ?? "http://localhost:11434/v1",
+    baseURL: baseURL || "http://127.0.0.1:11434/v1",
     fetch,
     includeUsage: true,
   }).imageModel(modelId);
 }
+
+/** 对话 transport 只依赖这些字段：模型列表 / 健康状态变化不该让它重建 */
+export const runtimeKey = (s: AiSettings) =>
+  JSON.stringify({
+    c: s.contexts,
+    a: s.promptAddons,
+    p: s.providers.map(({ id, name, provider, apiKey, baseUrl, effort, protocol }) => [id, name, provider, apiKey, baseUrl, effort, protocol]),
+  });

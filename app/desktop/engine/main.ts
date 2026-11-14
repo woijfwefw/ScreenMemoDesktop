@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmdirSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { unlinkSync, watch, writeFileSync } from "node:fs";
 import { setPriority } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -9,59 +9,7 @@ import { FrameDeduper } from "./dedupe.js";
 import { recognizeVision } from "./ocr.js";
 import type { OcrTier } from "./ocr-models.js";
 import { Store } from "./store.js";
-
-function processAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
-}
-
-function filePid(path: string): number | undefined {
-  try {
-    const pid = Number(readFileSync(path, "utf8").trim());
-    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
-  } catch { return undefined; }
-}
-
-function acquireInstance(directory: string): (() => void) | undefined {
-  const pidPath = join(directory, "engine.pid");
-  const previous = filePid(pidPath);
-  if (previous !== undefined && processAlive(previous)) return undefined;
-  const lockPath = join(directory, "engine.lock");
-  const ownerPath = join(lockPath, "pid");
-  try {
-    mkdirSync(lockPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const owner = filePid(ownerPath);
-    if (owner === undefined || processAlive(owner)) return undefined;
-    try {
-      unlinkSync(ownerPath);
-      rmdirSync(lockPath);
-      mkdirSync(lockPath);
-    } catch (cleanupError) {
-      if (["EEXIST", "ENOENT", "ENOTEMPTY"].includes((cleanupError as NodeJS.ErrnoException).code ?? "")) return undefined;
-      throw cleanupError;
-    }
-  }
-  try {
-    try { unlinkSync(join(directory, "engine.stop")); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    writeFileSync(ownerPath, String(process.pid));
-    writeFileSync(pidPath, String(process.pid));
-  } catch (error) {
-    if (filePid(ownerPath) === process.pid) unlinkSync(ownerPath);
-    rmdirSync(lockPath);
-    throw error;
-  }
-  return () => {
-    if (filePid(pidPath) === process.pid) unlinkSync(pidPath);
-    if (filePid(ownerPath) === process.pid) {
-      unlinkSync(ownerPath);
-      rmdirSync(lockPath);
-    }
-  };
-}
+import { acquireInstance, filePid } from "./instance.js";
 
 function envInteger(key: string, fallback: number): number {
   const value = process.env[key];

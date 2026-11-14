@@ -9,9 +9,16 @@ export function useIncrementalGrid(total: number, resetKey: unknown, step = 48) 
   const [count, setCount] = useState(step);
   const obRef = useRef<IntersectionObserver | null>(null);
 
-  useEffect(() => {
+  // resetKey 变化时在渲染期就回到首屏（React 推荐的「渲染期调整状态」写法）：
+  // 不用 effect，免得先按旧的大窗口多画一帧，也免得 effect 里的重置晚于调用方
+  // 在 layout effect 里发起的 renderThrough、把刚展开的窗口又收回去。
+  const [prevKey, setPrevKey] = useState<unknown>(() => resetKey);
+  const [prevStep, setPrevStep] = useState(step);
+  if (!Object.is(prevKey, resetKey) || prevStep !== step) {
+    setPrevKey(() => resetKey);
+    setPrevStep(step);
     setCount(step);
-  }, [resetKey, step]);
+  }
 
   const sentinelRef = useCallback(
     (el: HTMLElement | null) => {
@@ -32,5 +39,17 @@ export function useIncrementalGrid(total: number, resetKey: unknown, step = 48) 
 
   useEffect(() => () => obRef.current?.disconnect(), []);
 
-  return { count: Math.min(count, total), hasMore: count < total, sentinelRef };
+  /**
+   * 强制渲染到第 index 项（含，0 起）：跳转到还没挂载的位置时先展开窗口，
+   * 等这次提交完成、布局稳定后再滚动。按 step 向上取整，保持批次边界不变。
+   */
+  const renderThrough = useCallback(
+    (index: number) => {
+      if (index < 0) return;
+      setCount((c) => (index < c ? c : Math.ceil((index + 1) / step) * step));
+    },
+    [step],
+  );
+
+  return { count: Math.min(count, total), hasMore: count < total, sentinelRef, renderThrough };
 }

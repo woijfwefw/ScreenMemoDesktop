@@ -20,6 +20,11 @@ describe("previewStructuredOutput", () => {
     expect(previewStructuredOutput('{"overall_summary":"A\\\"B \\\\ C \\u4e2d"}')).toBe('A"B \\ C 中');
   });
 
+  it("v2：标题先出来，再接正文（和 API 路径的「标题 + 换行 + 正文」一样）", () => {
+    expect(previewStructuredOutput('{"title":"Watch Du')).toBe("Watch Du");
+    expect(previewStructuredOutput('{"title":"Watch Dune","overall_summary":"Watched the first')).toBe("Watch Dune\nWatched the first");
+  });
+
   it("目标字段尚未开始时不显示其他结构化字段", () => {
     expect(previewStructuredOutput('{"apps":["Chrome"],"categories":[')).toBe("");
   });
