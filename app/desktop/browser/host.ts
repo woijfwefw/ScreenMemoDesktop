@@ -3,51 +3,24 @@
  *
  * 浏览器在扩展调用 runtime.connectNative("com.screenmemo.browser") 时按注册表（Windows：HKCU\Software\…\NativeMessagingHosts）
  * 找到宿主清单，用 `cmd /d /c <path>` 起这个进程；stdin / stdout 走 Native Messaging 分帧，端口断开（浏览器关闭、扩展停用）时
- * stdin 结束，写一行 disconnect 后退出。只写本机的 screenmemo.db，不开任何端口、不联网。
+ * stdin 结束，在录制就写一行 disconnect 后退出。只写本机的 screenmemo.db 和数据目录里的状态文件，不开任何端口、不联网。
+ * 会话逻辑（什么时候写、规则、状态文件）见 session.ts。
  *
  * stdout 只能写协议消息：所有日志改走 stderr（浏览器带 --enable-logging 时会记下）。
  */
-import { randomUUID } from "node:crypto";
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { openDatabase } from "../shared/db.js";
+import type { DatabaseSync } from "node:sqlite";
 import { dataDir } from "../shared/paths.js";
 import { encodeMessage, MessageReader } from "./protocol.js";
-import { blankRow, browserName, insertRows, readPolicy, rowsFor, sourceId, type HostPolicy, type SessionContext } from "./record.js";
-
-const HOST_VERSION = 1;
+import { HostSession, POLICY_POLL_MS, type StartupError } from "./session.js";
 
 for (const level of ["log", "info", "debug"] as const) {
   console[level] = (...args: unknown[]) => console.error(...args);
 }
 
-const directory = dataDir();
-const configPath = join(directory, "config.json");
-const statusPath = join(directory, "browser-host.status");
 const origin = process.argv.slice(2).find((arg) => /^(chrome-extension|moz-extension):\/\//.test(arg)) ?? process.argv[3] ?? null;
-
-let policyStamp = "";
-let policy: HostPolicy = readPolicy({});
-function currentPolicy(): HostPolicy {
-  let stamp = "missing";
-  try {
-    const stat = statSync(configPath, { bigint: true });
-    stamp = `${stat.mtimeNs}:${stat.size}`;
-  } catch {
-    // 没有配置文件：默认规则
-  }
-  if (stamp !== policyStamp) {
-    try {
-      const value = stamp === "missing" ? {} : JSON.parse(readFileSync(configPath, "utf8"));
-      policy = readPolicy(value !== null && typeof value === "object" && !Array.isArray(value) ? value : {});
-      policyStamp = stamp;
-    } catch (error) {
-      // 写到一半的配置：沿用上一份（下一条消息再读）
-      console.error("读取 config.json 失败，沿用上一份规则", error);
-    }
-  }
-  return policy;
-}
+const directory = dataDir();
 
 function deviceId(): string | null {
   try {
@@ -57,97 +30,58 @@ function deviceId(): string | null {
   }
 }
 
-const db = openDatabase(join(directory, "screenmemo.db"));
-const ctx: SessionContext = { deviceId: deviceId(), source: "", sessionId: randomUUID(), browser: null };
-let helloSeen = false;
-let written = 0;
-let lastEventAt: number | null = null;
-let lastSentPolicy = "";
-let statusWrittenAt = 0;
-
-function send(message: unknown): void {
-  process.stdout.write(encodeMessage(message));
-}
-
-function policyForExtension(p: HostPolicy) {
-  // 不把排除清单发给扩展：扩展不需要知道，也就不会被别的页面读到
-  return { enabled: p.enabled, skipIncognito: p.skipIncognito };
-}
-
-function maybeSendPolicy(p: HostPolicy): void {
-  const text = JSON.stringify(policyForExtension(p));
-  if (text === lastSentPolicy) return;
-  lastSentPolicy = text;
-  send({ type: "policy", policy: policyForExtension(p) });
-}
-
-function writeStatus(force = false, connected = true): void {
-  const now = Date.now();
-  if (!force && now - statusWrittenAt < 10_000) return;
-  statusWrittenAt = now;
+/**
+ * 数据库按需加载：db.ts 静态引用 node:sqlite，Node 低于 24 时连模块都加载不了。
+ * 动态引入才能接住这种错误，写进状态文件，让设置页和扩展弹窗说清楚为什么连不上。
+ */
+async function openDb(): Promise<{ db: DatabaseSync | null; startupError: StartupError | null }> {
   try {
-    writeFileSync(statusPath, JSON.stringify({
-      pid: process.pid, connected, sessionId: ctx.sessionId, source: ctx.source, browser: ctx.browser, origin,
-      updatedAt: now, lastEventAt, written,
-    }));
+    const { openDatabase } = await import("../shared/db.js");
+    return { db: openDatabase(join(directory, "screenmemo.db")), startupError: null };
   } catch (error) {
-    console.error("写入 browser-host.status 失败", error);
+    const text = error instanceof Error ? error.message : String(error);
+    const code = (error as NodeJS.ErrnoException)?.code;
+    const missingSqlite = code === "ERR_UNKNOWN_BUILTIN_MODULE" || /node:sqlite/.test(text);
+    console.error("宿主启动失败", error);
+    // message 只放技术细节（会原样出现在扩展弹窗里，用户语言不定）；界面按 code 显示本地化的说明
+    return missingSqlite
+      ? { db: null, startupError: { code: "node_sqlite_missing", message: `node:sqlite unavailable (Node.js 24+ required, running ${process.version})` } }
+      : { db: null, startupError: { code: "db_open_failed", message: text.slice(0, 500) } };
   }
 }
 
-function handle(message: unknown): void {
-  if (message === null || typeof message !== "object") return;
-  const m = message as Record<string, any>;
-  const now = Date.now();
-  const p = currentPolicy();
-  if (m.type === "hello") {
-    if (helloSeen) return;
-    helloSeen = true;
-    ctx.source = sourceId(m.source) ?? `anon-${ctx.sessionId}`;
-    ctx.browser = browserName(m.browser);
-    insertRows(db, ctx, [{
-      ...blankRow(now, "hello"),
-      detail: {
-        hostVersion: HOST_VERSION,
-        protocol: typeof m.v === "number" ? m.v : null,
-        origin,
-        browserVersion: typeof m.browserVersion === "string" ? m.browserVersion.slice(0, 40) : null,
-        extensionVersion: typeof m.extensionVersion === "string" ? m.extensionVersion.slice(0, 40) : null,
-        platform: typeof m.platform === "string" ? m.platform.slice(0, 20) : null,
-      },
-    }], now);
-    lastSentPolicy = JSON.stringify(policyForExtension(p));
-    send({ type: "welcome", v: HOST_VERSION, sessionId: ctx.sessionId, policy: policyForExtension(p) });
-    writeStatus(true);
-    return;
+const { db, startupError } = await openDb();
+const session = new HostSession({
+  dataDir: directory,
+  db,
+  startupError,
+  origin,
+  deviceId: deviceId(),
+  send: (message) => process.stdout.write(encodeMessage(message)),
+});
+
+// 每 5 秒检查一次 config.json 和引擎心跳：设置改了、录制停了，几秒内就推给扩展；不让定时器拖住进程退出
+const timer = setInterval(() => {
+  try {
+    session.tick();
+  } catch (error) {
+    console.error("宿主定时检查失败", error);
   }
-  if (m.type === "ping") {
-    send({ type: "pong", ts: now });
-    return;
-  }
-  if (!helloSeen) return;
-  const events = m.type === "event" ? [m.event] : m.type === "batch" && Array.isArray(m.events) ? m.events.slice(0, 1000) : [];
-  if (events.length === 0) return;
-  maybeSendPolicy(p);
-  if (!p.enabled) return;
-  const rows = events.flatMap((event: unknown) => rowsFor(event, p, now));
-  written += insertRows(db, ctx, rows, now);
-  if (rows.length > 0) lastEventAt = now;
-  writeStatus();
-}
+}, POLICY_POLL_MS);
+timer.unref();
 
 let closed = false;
 function shutdown(code: number): void {
   if (closed) return;
   closed = true;
+  clearInterval(timer);
   try {
-    if (helloSeen) insertRows(db, ctx, [blankRow(Date.now(), "disconnect")], Date.now());
+    session.shutdown();
   } catch (error) {
-    console.error("写入 disconnect 失败", error);
+    console.error("宿主收尾失败", error);
   }
-  writeStatus(true, false);
   try {
-    db.close();
+    db?.close();
   } catch {
     // 已经关闭
   }
@@ -166,15 +100,21 @@ process.stdin.on("data", (chunk: Buffer) => {
     return;
   }
   for (const message of messages) {
+    let result: "exit" | undefined;
     try {
-      handle(message);
+      result = session.handle(message);
     } catch (error) {
       console.error("处理扩展消息失败", error);
       try {
-        send({ type: "error", message: error instanceof Error ? error.message : String(error) });
+        process.stdout.write(encodeMessage({ type: "error", message: error instanceof Error ? error.message : String(error) }));
       } catch {
         // stdout 已断开
       }
+    }
+    if (result === "exit") {
+      shutdown(1);
+      process.stdin.destroy();
+      return;
     }
   }
 });
@@ -184,6 +124,12 @@ process.stdin.on("error", (error) => {
   shutdown(1);
 });
 process.stdout.on("error", () => shutdown(0));
+process.on("uncaughtException", (error) => {
+  console.error("宿主异常退出", error);
+  session.noteError("crashed", error instanceof Error ? error.message : String(error));
+  shutdown(1);
+  process.exit(1);
+});
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.once(signal, () => {
     shutdown(0);

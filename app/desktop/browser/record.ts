@@ -1,14 +1,19 @@
 /**
  * 扩展消息 → browser_events 行。所有隐私规则都在这里、落盘之前执行：
- *   - 无痕标签（browser_skip_incognito，默认开）：只留「这是一个无痕窗口」和时间，不留网址、标题、搜索词；无痕下载整条不存。
- *   - 排除的域名（excluded_domains）：只留「这是一个被排除的页面」，不留网址、标题，连域名也不存；相关下载整条不存。
- *   - 网址去掉账号口令、令牌类参数（见 shared/browser-url.ts）。
+ *   - 无痕标签（browser_skip_incognito，默认开）：只留「这是一个无痕窗口」和时间，不留网址、标题、搜索词、导航来源；无痕下载整条不存。
+ *   - 排除的域名（excluded_domains）：只留「这是一个被排除的页面」，不留网址、标题、导航来源，连域名也不存；相关下载整条不存。
+ *     非网页地址里嵌着的网页地址（PDF 查看器、view-source:、blob:）也按嵌入地址的域名判断。
+ *   - 网址去掉账号口令、令牌 / 会话 / 个人标识类参数；非网页协议只留协议和主机（见 shared/browser-url.ts）。
+ *   - 「记录搜索词」关闭（browser_record_search = false）：不解析搜索词，并从网址里删掉搜索词参数。
+ *   - 「只记域名」（browser_url_detail = 'domain'）：网址只留「协议://主机/」。
+ *   - 「记录下载」默认关（browser_record_downloads）：关着时下载事件整条丢弃。
+ *   - 后台标签的出声变化（tab_audible 且标签不在前台）：只留 tab / window id、是否出声和域名，不留网址和标题。
  *   - 扩展本来就不读页面内容、输入框和表单；这里也不接受这些字段。
- * 扩展只是把事实原样转过来，规则只有这一处，改设置立即生效（每条消息都按当前 config.json 判断）。
+ * 扩展只是把事实原样转过来，规则只有这一处，改设置几秒内生效（宿主每 5 秒、以及每条消息都按当前 config.json 判断）。
  */
 import type { DatabaseSync } from "node:sqlite";
 import { readBrowserPolicy, type BrowserPolicy } from "../shared/browser-policy.js";
-import { domainMatches, domainOf, sanitizeUrl, searchQueryOf } from "../shared/browser-url.js";
+import { domainMatches, domainOf, embeddedDomainOf, originOnly, sanitizeUrl, searchQueryOf, stripSearchQuery } from "../shared/browser-url.js";
 
 export type HostPolicy = BrowserPolicy;
 
@@ -33,7 +38,7 @@ export type EventRow = {
   detail: Record<string, unknown> | null;
 };
 
-type TabInfo = { id?: unknown; windowId?: unknown; url?: unknown; title?: unknown; incognito?: unknown; audible?: unknown };
+type TabInfo = { id?: unknown; windowId?: unknown; url?: unknown; title?: unknown; incognito?: unknown; audible?: unknown; active?: unknown };
 
 const TITLE_MAX = 500;
 const PAST_LIMIT_MS = 7 * 24 * 3600_000;
@@ -57,14 +62,28 @@ export function eventTime(ts: unknown, now: number): number {
     : now;
 }
 
-type Page = Pick<EventRow, "url" | "domain" | "title" | "incognito" | "excluded">;
+type Page = Pick<EventRow, "url" | "domain" | "title" | "incognito" | "excluded"> & {
+  /** 用来解析搜索词的网址（清洗过、还没删搜索参数、还没缩成域名）；不记搜索词时为 null */
+  searchSource: string | null;
+};
 
+/** 网址按规则落库：清洗 → 排除判断 → 删搜索参数（不记搜索词时）→ 缩成域名（只记域名时） */
 function page(rawUrl: unknown, rawTitle: unknown, incognito: boolean, policy: HostPolicy): Page {
-  if (incognito && policy.skipIncognito) return { url: null, domain: null, title: null, incognito: true, excluded: false };
-  const url = sanitizeUrl(rawUrl);
-  const domain = domainOf(url);
-  if (domainMatches(domain, policy.excludedDomains)) return { url: null, domain: null, title: null, incognito, excluded: true };
-  return { url, domain, title: text(rawTitle, TITLE_MAX), incognito, excluded: false };
+  if (incognito && policy.skipIncognito) return { url: null, domain: null, title: null, incognito: true, excluded: false, searchSource: null };
+  const clean = sanitizeUrl(rawUrl);
+  const domain = domainOf(clean);
+  if (domainMatches(domain ?? embeddedDomainOf(rawUrl), policy.excludedDomains)) {
+    return { url: null, domain: null, title: null, incognito, excluded: true, searchSource: null };
+  }
+  const searchable = policy.recordSearch ? clean : stripSearchQuery(clean);
+  return {
+    url: policy.urlDetail === "domain" ? originOnly(searchable) : searchable,
+    domain,
+    title: text(rawTitle, TITLE_MAX),
+    incognito,
+    excluded: false,
+    searchSource: policy.recordSearch ? clean : null,
+  };
 }
 
 function blank(ts: number, kind: string): EventRow {
@@ -77,13 +96,14 @@ function blank(ts: number, kind: string): EventRow {
 function tabRow(ts: number, kind: string, tab: TabInfo | null | undefined, focused: boolean | null, policy: HostPolicy): EventRow | null {
   const tabId = int(tab?.id);
   if (tab === null || tab === undefined || tabId === null) return null;
+  const { searchSource: _unused, ...p } = page(tab.url, tab.title, tab.incognito === true, policy);
   return {
     ...blank(ts, kind),
     windowId: int(tab.windowId),
     tabId,
     focused,
     audible: bool(tab.audible),
-    ...page(tab.url, tab.title, tab.incognito === true, policy),
+    ...p,
   };
 }
 
@@ -94,10 +114,15 @@ export function rowsFor(event: unknown, policy: HostPolicy, now: number): EventR
   const ts = eventTime(e.ts, now);
   switch (e.kind) {
     case "tab_activated":
-    case "tab_updated":
-    case "tab_audible": {
+    case "tab_updated": {
       const row = tabRow(ts, e.kind, e.tab, bool(e.focused), policy);
       return row ? [row] : [];
+    }
+    case "tab_audible": {
+      const row = tabRow(ts, e.kind, e.tab, bool(e.focused), policy);
+      if (!row) return [];
+      // 后台标签（或旧版扩展没说是不是前台）：用户可能从没看过这一页，只留域名
+      return [e.tab?.active === true ? row : { ...row, url: null, title: null }];
     }
     case "window_focus": {
       const windowId = int(e.windowId);
@@ -121,10 +146,13 @@ export function rowsFor(event: unknown, policy: HostPolicy, now: number): EventR
     case "navigation": {
       const tabId = int(e.tabId);
       if (tabId === null) return [];
-      const p = page(e.url, null, e.incognito === true, policy);
+      const { searchSource, ...p } = page(e.url, null, e.incognito === true, policy);
+      // 无痕（且跳过无痕）、排除的页面：导航来源也不留，不依赖扩展手里可能过期的规则
+      const hidden = p.excluded || (p.incognito && policy.skipIncognito);
       const qualifiers = Array.isArray(e.qualifiers) ? e.qualifiers.map((q: unknown) => token(q)).filter(Boolean) : [];
-      const transition = [e.via === "history" ? "spa" : null, token(e.transition), ...qualifiers].filter(Boolean).join("+") || null;
-      const search = p.url ? searchQueryOf(p.url) : null;
+      const transition = hidden ? null : [e.via === "history" ? "spa" : null, token(e.transition), ...qualifiers].filter(Boolean).join("+") || null;
+      const search = searchSource ? searchQueryOf(searchSource) : null;
+      const active = bool(e.active);
       return [{
         ...blank(ts, "navigation"),
         windowId: int(e.windowId),
@@ -134,6 +162,8 @@ export function rowsFor(event: unknown, policy: HostPolicy, now: number): EventR
         transition,
         searchEngine: search?.engine ?? null,
         searchQuery: search?.query ?? null,
+        // 前台标签的导航还是后台加载（新版扩展才有）
+        detail: active === null ? null : { active },
       }];
     }
     case "download":
@@ -144,18 +174,21 @@ export function rowsFor(event: unknown, policy: HostPolicy, now: number): EventR
 }
 
 function downloadRows(ts: number, d: Record<string, any> | null | undefined, policy: HostPolicy): EventRow[] {
+  if (!policy.recordDownloads) return [];
   if (!d || typeof d !== "object") return [];
   if (d.incognito === true && policy.skipIncognito) return [];
-  const url = sanitizeUrl(d.finalUrl || d.url);
+  const raw = d.finalUrl || d.url;
+  const url = sanitizeUrl(raw);
   const domain = domainOf(url);
   const referrer = sanitizeUrl(d.referrer);
   const referrerDomain = domainOf(referrer);
-  if (domainMatches(domain, policy.excludedDomains) || domainMatches(referrerDomain, policy.excludedDomains)) return [];
+  const excluded = (value: string | null) => domainMatches(value, policy.excludedDomains);
+  if (excluded(domain ?? embeddedDomainOf(raw)) || excluded(referrerDomain ?? embeddedDomainOf(d.referrer))) return [];
   // 只留文件名，不留本机目录
   const filename = typeof d.filename === "string" ? d.filename.split(/[\\/]/).pop() : null;
   return [{
     ...blank(ts, "download"),
-    url,
+    url: policy.urlDetail === "domain" ? originOnly(url) : url,
     domain,
     title: text(filename, TITLE_MAX),
     incognito: d.incognito === true,
@@ -202,7 +235,11 @@ export function insertRows(db: DatabaseSync, ctx: SessionContext, rows: readonly
     }
     db.exec("COMMIT");
   } catch (error) {
-    db.exec("ROLLBACK");
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // COMMIT 失败时 SQLite 可能已经自动回滚，没有可回滚的事务了
+    }
     throw error;
   }
   return rows.length;

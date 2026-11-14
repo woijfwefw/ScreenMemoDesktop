@@ -1,0 +1,450 @@
+/**
+ * Native Messaging 宿主的会话逻辑。host.ts 只管进程、stdin / stdout 和定时器，这里不碰进程，方便单测。
+ *
+ * 一次宿主进程 = 浏览器里一个扩展实例（一个浏览器配置）的一次连接：
+ *   hello → welcome（带规则）→ 事件 … → stdin 结束。
+ *
+ * 什么时候写库：只在「在录制」时（browserPauseReason 为 null）。
+ *   - 设置里关了接收（disabled）：hello / disconnect 都不写，照常回 welcome，状态只写进状态文件；
+ *   - 引擎心跳过期（paused：停止录制、应用退出）或这个浏览器在 excluded_apps 里（app_excluded）：不写事件行。
+ *   从「在录制」变成不录制时写一行 disconnect 收尾；恢复时换一个新的 session_id 再写 hello，
+ *   这样数据库里每段会话都有头有尾，对齐时不会把停录之前的标签状态安到之后的帧上。
+ *   规则每 5 秒检查一次（tick），每条消息也会检查；有变化立刻推给扩展，扩展从关变开时马上补发 checkpoint。
+ *
+ * 状态文件：<数据目录>/browser-host/<source>.status（每个扩展实例一份，多个浏览器不互相覆盖），
+ * 另外照旧写 <数据目录>/browser-host.status（开发脚本 register-browser-host.mjs --status 读它）。
+ * 启动失败（打不开数据库、Node 没有 node:sqlite）也写进去，然后回一条 error 退出。
+ */
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { browserPauseReason, readBrowserPolicy, type BrowserPauseReason, type BrowserPolicy } from "../shared/browser-policy.js";
+import { blankRow, browserName, insertRows, rowsFor, sourceId, type EventRow, type SessionContext } from "./record.js";
+
+/** 2：hello / checkpoint 带 incognitoAllowed，标签和导航带 active，policy 带 reason / recordDownloads */
+export const HOST_VERSION = 2;
+/** 多久检查一次 config.json 和引擎心跳 */
+export const POLICY_POLL_MS = 5000;
+/** 消息路径上最多每秒重读一次规则（定时器那条路径每次都读） */
+const REFRESH_MIN_GAP_MS = 1000;
+/** 有新行时状态文件最多每 10 秒重写一次；没有新行时每 30 秒刷新一次 updatedAt，应用据此判断宿主进程还活着 */
+const STATUS_MIN_GAP_MS = 10_000;
+const STATUS_HEARTBEAT_MS = 30_000;
+/** 写库失败（库被长时间锁住）时先留在内存里重试，最多这么多行，再多就丢最早的 */
+const PENDING_MAX_ROWS = 2000;
+const MAX_EVENTS_PER_MESSAGE = 1000;
+
+export type StartupError = { code: "db_open_failed" | "node_sqlite_missing"; message: string };
+
+export type ExtensionPolicy = {
+  enabled: boolean;
+  skipIncognito: boolean;
+  recordDownloads: boolean;
+  reason: BrowserPauseReason | null;
+};
+
+export type HostStatus = {
+  pid: number;
+  connected: boolean;
+  source: string | null;
+  browser: string | null;
+  browserVersion: string | null;
+  extensionVersion: string | null;
+  protocol: number | null;
+  hostVersion: number;
+  origin: string | null;
+  incognitoAllowed: boolean | null;
+  downloadsAllowed: boolean | null;
+  sessionId: string;
+  connectedAt: number | null;
+  updatedAt: number;
+  lastEventAt: number | null;
+  written: number;
+  pendingRows: number;
+  droppedWhilePaused: number;
+  paused: boolean;
+  reason: BrowserPauseReason | null;
+  error: string | null;
+  errorCode: string | null;
+  errorAt: number | null;
+};
+
+export type HostOptions = {
+  dataDir: string;
+  /** null = 启动时打不开数据库（startupError 说明原因） */
+  db: DatabaseSync | null;
+  startupError?: StartupError | null;
+  send: (message: unknown) => void;
+  now?: () => number;
+  pid?: number;
+  /** 浏览器传来的扩展 origin（chrome-extension://<id>/），只用于诊断 */
+  origin?: string | null;
+  deviceId?: string | null;
+  env?: Record<string, string | undefined>;
+  log?: (...args: unknown[]) => void;
+};
+
+type Pending = { rows: EventRow[]; now: number; ctx: SessionContext };
+
+const isObject = (value: unknown): value is Record<string, any> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const bool = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null);
+const shortText = (value: unknown, max: number): string | null => (typeof value === "string" && value ? value.slice(0, max) : null);
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** 先写临时文件再改名，应用读的时候不会读到半份 JSON；改名失败（文件正被读）就直接覆盖 */
+function writeAtomic(path: string, text: string, pid: number): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const temp = `${path}.${pid}.tmp`;
+  writeFileSync(temp, text);
+  try {
+    renameSync(temp, path);
+  } catch {
+    writeFileSync(path, text);
+    rmSync(temp, { force: true });
+  }
+}
+
+export class HostSession {
+  readonly ctx: SessionContext;
+  private readonly dir: string;
+  private readonly db: DatabaseSync | null;
+  private readonly startupError: StartupError | null;
+  private readonly sendRaw: (message: unknown) => void;
+  private readonly now: () => number;
+  private readonly pid: number;
+  private readonly origin: string | null;
+  private readonly env: Record<string, string | undefined>;
+  private readonly log: (...args: unknown[]) => void;
+
+  private configStamp = "";
+  private config: Record<string, unknown> = {};
+  private policy: BrowserPolicy = readBrowserPolicy({});
+  private reason: BrowserPauseReason | null = "paused";
+  private refreshedAt = -Infinity;
+
+  private helloSeen = false;
+  private fatal = false;
+  private connected = false;
+  private closed = false;
+  /** 现在是不是在录制（写事件行） */
+  private recording = false;
+  /** 这个 session_id 的 hello 行已经写了（之后要写 disconnect 收尾） */
+  private helloRowWritten = false;
+  private sessionsStarted = 0;
+  private hello: { protocol: number | null; browserVersion: string | null; extensionVersion: string | null; platform: string | null } = {
+    protocol: null, browserVersion: null, extensionVersion: null, platform: null,
+  };
+  private incognitoAllowed: boolean | null = null;
+  private downloadsAllowed: boolean | null = null;
+  private connectedAt: number | null = null;
+  private written = 0;
+  private lastEventAt: number | null = null;
+  private droppedWhilePaused = 0;
+  private lastSentPolicy = "";
+  private statusWrittenAt = -Infinity;
+  private error: string | null = null;
+  private errorCode: string | null = null;
+  private errorAt: number | null = null;
+  private pending: Pending[] = [];
+
+  constructor(options: HostOptions) {
+    this.dir = options.dataDir;
+    this.db = options.db;
+    this.startupError = options.startupError ?? null;
+    this.sendRaw = options.send;
+    this.now = options.now ?? Date.now;
+    this.pid = options.pid ?? process.pid;
+    this.origin = options.origin ?? null;
+    this.env = options.env ?? process.env;
+    this.log = options.log ?? ((...args: unknown[]) => console.error(...args));
+    this.ctx = { deviceId: options.deviceId ?? null, source: "", sessionId: randomUUID(), browser: null };
+  }
+
+  /** 一条扩展消息。返回 "exit" 表示宿主应当退出（启动失败，已经回过 error）。 */
+  handle(raw: unknown): "exit" | undefined {
+    if (this.closed || !isObject(raw)) return undefined;
+    const now = this.now();
+    if (raw.type === "hello") return this.onHello(raw, now);
+    if (raw.type === "ping") {
+      this.send({ type: "pong", ts: now });
+      return undefined;
+    }
+    if (!this.helloSeen || this.fatal) return undefined;
+    if (raw.type === "state") {
+      this.noteExtensionState(raw, now);
+      return undefined;
+    }
+    const events: unknown[] = raw.type === "event" ? [raw.event] : raw.type === "batch" && Array.isArray(raw.events) ? raw.events.slice(0, MAX_EVENTS_PER_MESSAGE) : [];
+    if (events.length === 0) return undefined;
+    for (const event of events) if (isObject(event) && event.kind === "checkpoint") this.noteExtensionState(event, now);
+    this.sync(now, false);
+    if (!this.recording) {
+      this.droppedWhilePaused += events.length;
+      this.writeStatus(now);
+      return undefined;
+    }
+    const rows = events.flatMap((event) => rowsFor(event, this.policy, now));
+    if (rows.length > 0) this.write(rows, now);
+    this.writeStatus(now);
+    return undefined;
+  }
+
+  /** 定时器：重读规则（有变化立刻推送），重试没写进去的行，刷新状态文件 */
+  tick(): void {
+    if (this.closed) return;
+    const now = this.now();
+    this.sync(now, true);
+    if (this.pending.length > 0) this.flush(now);
+    if (this.helloSeen && now - this.statusWrittenAt >= STATUS_HEARTBEAT_MS) this.writeStatus(now, true);
+  }
+
+  /** stdin 结束 / 出错：在录制就写 disconnect 收尾，状态文件标成未连接（库由调用方关闭） */
+  shutdown(): void {
+    if (this.closed) return;
+    const now = this.now();
+    if (this.helloSeen && !this.fatal) {
+      this.sync(now, true, false);
+      if (this.recording && this.helloRowWritten) this.write([blankRow(now, "disconnect")], now);
+      else if (this.pending.length > 0) this.flush(now);
+    }
+    this.closed = true;
+    this.connected = false;
+    this.writeStatus(now, true);
+  }
+
+  /** 宿主自己出了意外（未捕获的异常）：记进状态文件，随后的 shutdown 会写出去 */
+  noteError(code: string, text: string): void {
+    this.setError(code, text.slice(0, 500), this.now());
+  }
+
+  /** 发给扩展的规则（不含排除清单：扩展不需要知道，也就不会被别的页面读到） */
+  extensionPolicy(): ExtensionPolicy {
+    return { enabled: this.reason === null, skipIncognito: this.policy.skipIncognito, recordDownloads: this.policy.recordDownloads, reason: this.reason };
+  }
+
+  status(now = this.now()): HostStatus {
+    return {
+      pid: this.pid,
+      connected: this.connected,
+      source: this.ctx.source || null,
+      browser: this.ctx.browser,
+      browserVersion: this.hello.browserVersion,
+      extensionVersion: this.hello.extensionVersion,
+      protocol: this.hello.protocol,
+      hostVersion: HOST_VERSION,
+      origin: this.origin,
+      incognitoAllowed: this.incognitoAllowed,
+      downloadsAllowed: this.downloadsAllowed,
+      sessionId: this.ctx.sessionId,
+      connectedAt: this.connectedAt,
+      updatedAt: now,
+      lastEventAt: this.lastEventAt,
+      written: this.written,
+      pendingRows: this.pending.reduce((sum, p) => sum + p.rows.length, 0),
+      droppedWhilePaused: this.droppedWhilePaused,
+      paused: !this.fatal && this.reason !== null,
+      reason: this.fatal ? null : this.reason,
+      error: this.error,
+      errorCode: this.errorCode,
+      errorAt: this.errorAt,
+    };
+  }
+
+  /** 状态文件路径；anon- 来源（扩展没给合规的实例 id）不单独建文件，免得越积越多 */
+  statusPaths(): string[] {
+    const paths = [join(this.dir, "browser-host.status")];
+    if (this.ctx.source && !this.ctx.source.startsWith("anon-")) paths.push(join(this.dir, "browser-host", `${this.ctx.source}.status`));
+    return paths;
+  }
+
+  private send(value: unknown): void {
+    try {
+      this.sendRaw(value);
+    } catch (error) {
+      this.log("回复扩展失败", error);
+    }
+  }
+
+  private onHello(m: Record<string, any>, now: number): "exit" | undefined {
+    if (this.helloSeen) return undefined;
+    this.helloSeen = true;
+    this.connected = true;
+    this.connectedAt = now;
+    this.ctx.source = sourceId(m.source) ?? `anon-${this.ctx.sessionId}`;
+    this.ctx.browser = browserName(m.browser);
+    this.hello = {
+      protocol: typeof m.v === "number" && Number.isInteger(m.v) ? m.v : null,
+      browserVersion: shortText(m.browserVersion, 40),
+      extensionVersion: shortText(m.extensionVersion, 40),
+      platform: shortText(m.platform, 20),
+    };
+    this.incognitoAllowed = bool(m.incognitoAllowed);
+    this.downloadsAllowed = bool(m.downloadsAllowed);
+    if (this.startupError || !this.db) {
+      const failure = this.startupError ?? { code: "db_open_failed" as const, message: "database not open" };
+      this.fatal = true;
+      this.connected = false;
+      this.setError(failure.code, failure.message, now);
+      this.writeStatus(now, true);
+      this.send({ type: "error", code: failure.code, message: failure.message, fatal: true });
+      return "exit";
+    }
+    this.refresh(now);
+    this.recording = this.reason === null;
+    if (this.recording) this.beginSession(now);
+    const policy = this.extensionPolicy();
+    this.lastSentPolicy = JSON.stringify(policy);
+    this.send({ type: "welcome", v: HOST_VERSION, sessionId: this.ctx.sessionId, policy });
+    this.writeStatus(now, true);
+    return undefined;
+  }
+
+  /** hello / checkpoint / state 里扩展报的权限状态（无痕访问、下载权限），变了就更新状态文件 */
+  private noteExtensionState(m: Record<string, any>, now: number): void {
+    const incognito = bool(m.incognitoAllowed);
+    const downloads = bool(m.downloadsAllowed);
+    let changed = false;
+    if (incognito !== null && incognito !== this.incognitoAllowed) {
+      this.incognitoAllowed = incognito;
+      changed = true;
+    }
+    if (downloads !== null && downloads !== this.downloadsAllowed) {
+      this.downloadsAllowed = downloads;
+      changed = true;
+    }
+    if (changed) this.writeStatus(now, true);
+  }
+
+  /** 重读 config.json（按 mtime + size 判断有没有变）和 engine.heartbeat，算出现在该不该写 */
+  private refresh(now: number): void {
+    this.refreshedAt = now;
+    const path = join(this.dir, "config.json");
+    let stamp: string;
+    try {
+      const stat = statSync(path, { bigint: true });
+      stamp = `${stat.mtimeNs}:${stat.size}`;
+    } catch (error) {
+      stamp = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : this.configStamp;
+    }
+    if (stamp !== this.configStamp) {
+      try {
+        const value = stamp === "missing" ? {} : JSON.parse(readFileSync(path, "utf8"));
+        this.config = isObject(value) ? value : {};
+        this.policy = readBrowserPolicy(this.config);
+        this.configStamp = stamp;
+      } catch (error) {
+        // 写到一半的配置：沿用上一份（下次再读）
+        this.log("读取 config.json 失败，沿用上一份规则", error);
+      }
+    }
+    this.reason = browserPauseReason({ config: this.config, policy: this.policy, browser: this.ctx.browser, heartbeatAt: this.heartbeatAt(), now, env: this.env });
+  }
+
+  /** engine.heartbeat 里的时间；内容读不出数字（正好在写）就用文件修改时间；没有文件为 null */
+  private heartbeatAt(): number | null {
+    const path = join(this.dir, "engine.heartbeat");
+    try {
+      const value = readFileSync(path, "utf8").trim();
+      if (/^\d+$/.test(value) && Number.isSafeInteger(Number(value))) return Number(value);
+      return statSync(path).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 重读规则，处理「开始 / 停止录制」的切换，规则变了就推给扩展 */
+  private sync(now: number, force: boolean, push = true): void {
+    if (force || now - this.refreshedAt >= REFRESH_MIN_GAP_MS) this.refresh(now);
+    if (!this.helloSeen || this.fatal) return;
+    const recording = this.reason === null;
+    if (recording !== this.recording) {
+      this.recording = recording;
+      if (recording) this.beginSession(now);
+      else this.endSession(now);
+      this.writeStatus(now, true);
+    }
+    if (push) this.pushPolicy();
+  }
+
+  private pushPolicy(): void {
+    const policy = this.extensionPolicy();
+    const text = JSON.stringify(policy);
+    if (text === this.lastSentPolicy) return;
+    this.lastSentPolicy = text;
+    this.send({ type: "policy", policy });
+  }
+
+  private beginSession(now: number): void {
+    if (this.sessionsStarted > 0) this.ctx.sessionId = randomUUID();
+    this.sessionsStarted += 1;
+    this.write([{
+      ...blankRow(now, "hello"),
+      detail: {
+        hostVersion: HOST_VERSION,
+        protocol: this.hello.protocol,
+        origin: this.origin,
+        browserVersion: this.hello.browserVersion,
+        extensionVersion: this.hello.extensionVersion,
+        platform: this.hello.platform,
+        incognitoAllowed: this.incognitoAllowed,
+      },
+    }], now);
+    this.helloRowWritten = true;
+  }
+
+  private endSession(now: number): void {
+    if (this.helloRowWritten) this.write([blankRow(now, "disconnect")], now);
+    this.helloRowWritten = false;
+  }
+
+  private write(rows: EventRow[], now: number): void {
+    this.pending.push({ rows, now, ctx: { ...this.ctx } });
+    let total = this.pending.reduce((sum, p) => sum + p.rows.length, 0);
+    while (total > PENDING_MAX_ROWS && this.pending.length > 1) {
+      total -= this.pending.shift()!.rows.length;
+      this.log("浏览器事件积压过多，丢弃最早的一批");
+    }
+    this.flush(now);
+  }
+
+  /** 按顺序把积压的行写进库；遇到失败停下，留到下次（下一条消息或 5 秒后的 tick）再试 */
+  private flush(now: number): void {
+    if (!this.db) return;
+    while (this.pending.length > 0) {
+      const next = this.pending[0];
+      try {
+        this.written += insertRows(this.db, next.ctx, next.rows, next.now);
+      } catch (error) {
+        this.setError("write_failed", message(error).slice(0, 500), now);
+        this.log("写入浏览器事件失败，稍后重试", error);
+        this.writeStatus(now, true);
+        return;
+      }
+      this.pending.shift();
+      if (next.rows.some((row) => row.kind !== "hello" && row.kind !== "disconnect")) this.lastEventAt = next.now;
+      if (this.errorCode === "write_failed") this.setError(null, null, now);
+    }
+  }
+
+  private setError(code: string | null, text: string | null, now: number): void {
+    this.errorCode = code;
+    this.error = text;
+    this.errorAt = code === null ? null : now;
+  }
+
+  private writeStatus(now: number, force = false): void {
+    if (!this.helloSeen) return;
+    if (!force && now - this.statusWrittenAt < STATUS_MIN_GAP_MS) return;
+    this.statusWrittenAt = now;
+    const text = JSON.stringify(this.status(now));
+    for (const path of this.statusPaths()) {
+      try {
+        writeAtomic(path, text, this.pid);
+      } catch (error) {
+        this.log("写入宿主状态文件失败", path, error);
+      }
+    }
+  }
+}
