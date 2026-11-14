@@ -604,14 +604,29 @@ function DrawerContent({
     </Section>
   );
   // 老格式：窗口标题代替「涉及」；没有归纳正文的段（待归纳 / 失败 / 归纳中）也列窗口
-  const winsFull = vm ? vm.windows : cleanTitles(titleCounts([seg]), appName, 8).map((w) => ({ appId: w.appId, title: w.title }));
+  // 装了浏览器扩展：网页那几条显示域名 + 网址（点开用系统浏览器打开），其余照旧是窗口标题
+  const winsFull = vm
+    ? vm.windows
+    : cleanTitles(titleCounts([seg]), appName, 8).map((w) => ({ appId: w.appId, title: w.title, url: w.url, domain: w.domain }));
   const winSec = winsFull.length > 0 && (
-    <Section title={t("窗口")} count={t("来自窗口标题")}>
+    <Section title={t("窗口")} count={winsFull.some((w) => w.url) ? t("来自窗口标题和浏览器扩展") : t("来自窗口标题")}>
       <ul className="dy-ents">
         {winsFull.map((w, i) => (
-          <li className="dy-ent win" key={i} title={w.title}>
+          <li className={`dy-ent win${w.url ? " web" : ""}`} key={i} title={w.url ? `${w.title}\n${w.url}` : w.title}>
             {w.appId ? <AppIcon id={w.appId} icons={ctx.icons} name={appName(w.appId)} size={14} /> : null}
-            <span className="nm">{w.title}</span>
+            {w.url ? (
+              <span className="pg">
+                <span className="hd">
+                  <span className="dm">{w.domain}</span>
+                  {w.title !== w.domain && <span className="nm">{w.title}</span>}
+                </span>
+                <a className="url" href={w.url} target="_blank" rel="noreferrer">
+                  {w.url}
+                </a>
+              </span>
+            ) : (
+              <span className="nm">{w.title}</span>
+            )}
           </li>
         ))}
       </ul>

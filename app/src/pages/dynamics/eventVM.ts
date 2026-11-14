@@ -48,7 +48,8 @@ export type FlagVM = { time: number; type: string; detail: string; app: string; 
 /** 类别标签：label 是中文原文；i18n = 它来自语言无关的键，显示时要 t()（老数据的中文标签原样显示） */
 export type CatVM = { label: string; i18n: boolean };
 export type EntityVM = { type: EntityType; name: string; note?: string };
-export type WindowVM = { appId: string | null; title: string };
+/** url / domain：浏览器扩展对上了网址时才有 */
+export type WindowVM = { appId: string | null; title: string; url?: string; domain?: string };
 export type OriginalVM = {
   id?: number;
   start: number;
@@ -266,7 +267,7 @@ function fromLegacy(seg: SegmentRow, appName: (id: string | null) => string): Ev
     steps,
     chips: legacyChips(steps),
     entities: [],
-    windows: cleanTitles(titleCounts([seg]), appName, 8).map((w) => ({ appId: w.appId, title: w.title })),
+    windows: cleanTitles(titleCounts([seg]), appName, 8).map((w) => ({ appId: w.appId, title: w.title, url: w.url, domain: w.domain })),
     notes: sec.highlights,
     flags: readKeyActions(structured?.key_actions).map((a) => flagVM(a, seg.startTime)).sort(byTime),
     cats: cats(segCategories(seg, structured)),

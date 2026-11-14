@@ -2,6 +2,8 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { openDatabase } from '../shared/db.js';
 import { readConfig } from '../shared/config.js';
 import { frameRow } from './queries.js';
+import { alignFrames, BROWSER_EVENT_COLS, browserEventFromRow, LOOKAHEAD_MS, LOOKBACK_MS } from '../shared/browser-align.js';
+import { displayDomain } from '../shared/browser-url.js';
 
 type DbRow = Record<string, any>;
 type FrameRow = ReturnType<typeof frameRow>;
@@ -43,7 +45,8 @@ type SegmentRow = {
   /** 只有 day_segments 带：当段活动聚合（动态页展示用，AI 链路不读） */
   frameCount?: number;
   apps?: { appId: string | null; frames: number }[];
-  titles?: { appId: string | null; title: string; frames: number }[];
+  /** 窗口标题按帧数降序；浏览器扩展对得上网址的帧按网址聚合，带 url / domain（显示用 Unicode 域名） */
+  titles?: { appId: string | null; title: string; frames: number; url?: string; domain?: string }[];
 };
 
 const FRAME_COLS = 'id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size, window_title';
@@ -307,11 +310,12 @@ const ACTIVITY_TITLES = 6;
 const ACTIVITY_TITLE_MAX = 200;
 
 /**
- * 动态页的当段活动聚合：真实帧数、各应用帧数、帧数最多的窗口标题。
- * 一条查询取整段时间范围内的帧（三列，不带 OCR），再按 [start, end) 二分落到各段；
+ * 动态页的当段活动聚合：真实帧数、各应用帧数、帧数最多的窗口标题（装了浏览器扩展时，网页按网址聚合并带上域名）。
+ * 一条查询取整段时间范围内的帧（四列，不带 OCR），再按 [start, end) 二分落到各段；
  * 与 plan_segments 规划窗口时一样不分设备。只读，不改表结构。
  * `device_id IN (SELECT id FROM devices)` 不筛掉任何行（device_id NOT NULL REFERENCES devices），
  * 只是让查询走 idx_screenshots_time(device_id, captured_at)：不带它就是整表扫描（连同行内的 OCR 文本页）。
+ * 浏览器事件多取前 LOOKBACK_MS（截图那一刻的标签状态要从更早的事件重放出来）和后 LOOKAHEAD_MS。
  */
 function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
   if (rows.length === 0) return;
@@ -325,6 +329,13 @@ function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
     WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ?1 AND captured_at < ?2
     ORDER BY captured_at`, [lo, hi]);
   const times = frames.map((frame) => Number(frame.captured_at));
+  const events = all(db, `SELECT ${BROWSER_EVENT_COLS} FROM browser_events
+    WHERE ts >= ?1 AND ts < ?2 AND kind <> 'download' ORDER BY ts, id`, [lo - LOOKBACK_MS, hi + LOOKAHEAD_MS]).map(browserEventFromRow);
+  const pages = events.length === 0 ? [] : alignFrames(frames.map((frame, i) => ({
+    capturedAt: times[i],
+    appId: (frame.app_id as string | null) ?? null,
+    windowTitle: typeof frame.window_title === 'string' ? frame.window_title : null,
+  })), events);
   const lowerBound = (target: number) => {
     let a = 0;
     let b = times.length;
@@ -335,15 +346,28 @@ function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
     }
     return a;
   };
+  type TitleEntry = NonNullable<SegmentRow['titles']>[number];
   for (const row of rows) {
     const apps = new Map<string, number>();
-    const titles = new Map<string, { appId: string | null; title: string; frames: number }>();
+    const titles = new Map<string, TitleEntry>();
     let count = 0;
     for (let i = lowerBound(row.startTime); i < frames.length && times[i] < row.endTime; i += 1) {
       const appId = (frames[i].app_id as string | null) ?? null;
       count += 1;
       apps.set(appId ?? '', (apps.get(appId ?? '') ?? 0) + 1);
       const raw = typeof frames[i].window_title === 'string' ? (frames[i].window_title as string).trim() : '';
+      const page = pages[i];
+      if (page?.url && page.domain) {
+        // 同一网址算一条；标题取扩展给的标签标题（不带「- Google Chrome」这类后缀）
+        const key = `${appId ?? ''}\u0000url\u0000${page.url}`;
+        const hit = titles.get(key);
+        if (hit) hit.frames += 1;
+        else {
+          const title = (page.title ?? raw).slice(0, ACTIVITY_TITLE_MAX);
+          titles.set(key, { appId, title, frames: 1, url: page.url, domain: displayDomain(page.domain) ?? page.domain });
+        }
+        continue;
+      }
       if (!raw) continue;
       const title = raw.length > ACTIVITY_TITLE_MAX ? raw.slice(0, ACTIVITY_TITLE_MAX) : raw;
       const key = `${appId ?? ''}\u0000${title}`;

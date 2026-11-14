@@ -152,7 +152,8 @@ export function cleanTitle(raw: string | null | undefined, appDisplayName?: stri
   return t.length > 200 ? `${t.slice(0, 199)}…` : t;
 }
 
-export type TitleCount = { appId: string | null; title: string; frames: number };
+/** url / domain：浏览器扩展对上了网址的那几条（没装扩展时没有） */
+export type TitleCount = { appId: string | null; title: string; frames: number; url?: string; domain?: string };
 
 /** 样本里的窗口标题按出现次数降序（后端没给聚合时用） */
 export function titlesFromSamples(samples: readonly FrameRow[]): TitleCount[] {
@@ -174,18 +175,21 @@ export function titleCounts(segs: readonly SegmentRow[]): TitleCount[] {
   for (const s of segs) {
     const src = s.titles && s.titles.length ? s.titles : titlesFromSamples(s.samples);
     for (const t of src) {
-      const key = `${t.appId ?? ""}\u0000${t.title}`;
+      const key = t.url ? `${t.appId ?? ""}\u0000url\u0000${t.url}` : `${t.appId ?? ""}\u0000${t.title}`;
       const cur = m.get(key);
       if (cur) cur.frames += t.frames;
-      else m.set(key, { appId: t.appId ?? null, title: t.title, frames: t.frames });
+      else m.set(key, { appId: t.appId ?? null, title: t.title, frames: t.frames, ...(t.url ? { url: t.url, domain: t.domain } : {}) });
     }
   }
   return [...m.values()].sort((a, b) => b.frames - a.frames);
 }
 
-export type CleanTitle = { appId: string | null; title: string; frames: number };
+export type CleanTitle = { appId: string | null; title: string; frames: number; url?: string; domain?: string };
 
-/** 清洗 + 去重后的窗口标题（按帧数降序，最多 max 条） */
+/**
+ * 清洗 + 去重后的窗口标题（按帧数降序，最多 max 条）。
+ * 带网址的条目：清洗后标题为空时用域名当标题；同一标题、同一网站（或没有网址）的几条并成一条，留帧数最多的网址。
+ */
 export function cleanTitles(
   counts: readonly TitleCount[],
   appName: (id: string | null) => string,
@@ -195,16 +199,19 @@ export function cleanTitles(
   const index = new Map<string, CleanTitle>();
   for (const t of counts) {
     const c = cleanTitle(t.title, appName(t.appId), t.appId);
-    if (!c) continue;
-    const key = c.toLowerCase();
+    const web = t.url && t.domain ? { url: t.url, domain: t.domain } : null;
+    if (!c && !web) continue;
+    const title = c || web!.domain;
+    const key = title.toLowerCase();
     const hit = index.get(key);
-    if (hit) {
+    if (hit && (!web || !hit.domain || hit.domain === web.domain)) {
       hit.frames += t.frames;
+      if (web && !hit.url) Object.assign(hit, web);
       continue;
     }
     if (out.length >= max) continue;
-    const item = { appId: t.appId, title: c, frames: t.frames };
-    index.set(key, item);
+    const item: CleanTitle = { appId: t.appId, title, frames: t.frames, ...(web ?? {}) };
+    if (!hit) index.set(key, item);
     out.push(item);
   }
   return out;

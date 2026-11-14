@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { readBrowserPolicy, type BrowserPolicy } from "../shared/browser-policy.js";
 
 export type ImageFormat = "webp" | "jpeg" | "png";
 
@@ -104,6 +105,7 @@ export class CaptureRules {
   private readonly path: string;
   private modified: string | null = null;
   private config: CaptureConfig = { excluded_apps: [], apps: {} };
+  private browser: BrowserPolicy = readBrowserPolicy({});
   private loaded = false;
 
   constructor(directory: string) {
@@ -114,6 +116,8 @@ export class CaptureRules {
   get captureIntervalMs(): number | undefined { return this.config.capture_interval_ms; }
   get phashThreshold(): number | undefined { return this.config.phash_threshold; }
   get ocrModel(): string | undefined { return this.config.ocr_model; }
+  /** 按域名排除、无痕窗口（浏览器扩展装了才用得上，见 browser-guard.ts） */
+  get browserPolicy(): BrowserPolicy { return this.browser; }
 
   refresh(): boolean {
     let modified: string;
@@ -127,13 +131,16 @@ export class CaptureRules {
       }
       this.modified = null;
       this.config = { excluded_apps: [], apps: {} };
+      this.browser = readBrowserPolicy({});
       this.loaded = true;
       return true;
     }
     if (modified === this.modified) return this.loaded;
     try {
-      const config = parseConfig(JSON.parse(readFileSync(this.path, "utf8")));
+      const raw = JSON.parse(readFileSync(this.path, "utf8"));
+      const config = parseConfig(raw);
       this.config = config;
+      this.browser = readBrowserPolicy(raw);
       this.modified = modified;
       this.loaded = true;
       console.info("采集规则已加载", { excluded: config.excluded_apps.length, intervalMs: config.capture_interval_ms });

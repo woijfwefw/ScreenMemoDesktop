@@ -274,6 +274,36 @@ function migrate(db: DatabaseSync, path: string): void {
     if (!hasColumn(db, "ai_conversations", "context_json")) {
       db.exec("ALTER TABLE ai_conversations ADD COLUMN context_json TEXT");
     }
+
+    // 可选的浏览器扩展经 Native Messaging 宿主写入（desktop/browser/host.ts）；没装扩展时一直是空表。
+    // 和截图按时间 + 前台窗口标题对齐（desktop/shared/browser-align.ts），不和 screenshots 建外键。
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS browser_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        received_at INTEGER NOT NULL,
+        device_id TEXT,
+        source TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        browser TEXT,
+        kind TEXT NOT NULL,
+        window_id INTEGER,
+        tab_id INTEGER,
+        focused INTEGER,
+        url TEXT,
+        domain TEXT,
+        title TEXT,
+        incognito INTEGER NOT NULL DEFAULT 0,
+        excluded INTEGER NOT NULL DEFAULT 0,
+        audible INTEGER,
+        transition TEXT,
+        search_engine TEXT,
+        search_query TEXT,
+        detail_json TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_browser_events_ts ON browser_events(ts);
+      CREATE INDEX IF NOT EXISTS idx_browser_events_domain ON browser_events(domain, ts);
+    `);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec("COMMIT");
   } catch (error) {

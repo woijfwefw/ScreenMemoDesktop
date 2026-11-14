@@ -1063,6 +1063,7 @@ const EN: Record<string, string> = {
   "{time} 这一步的截图": "Screenshots for the step at {time}",
   "涉及": "Involved",
   "来自窗口标题": "from window titles",
+  "来自窗口标题和浏览器扩展": "from window titles and the browser extension",
   "记下的": "Noted",
   "全部看大图": "Open in viewer",
   "截图，←→ 切换，Enter 看大图": "Screenshots: ←→ to move, Enter to view full size",

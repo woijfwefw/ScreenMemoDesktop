@@ -1,0 +1,19 @@
+{
+  "extName": { "message": "ScreenMemo 浏览器伴侣" },
+  "extDescription": { "message": "把网址、标签切换和下载记进本机的 ScreenMemo 屏幕记忆。数据只留在这台电脑上。" },
+  "actionTitle": { "message": "ScreenMemo" },
+  "popupConnected": { "message": "已连接 ScreenMemo" },
+  "popupConnecting": { "message": "正在连接…" },
+  "popupDisconnected": { "message": "未连接" },
+  "popupPaused": { "message": "已在 ScreenMemo 设置里暂停，不会记录任何内容" },
+  "popupHostMissing": { "message": "这台电脑上还没有设置好 ScreenMemo。请安装 ScreenMemo 桌面应用并打开浏览器集成，然后点「重新连接」。" },
+  "popupSent": { "message": "本次已发送事件" },
+  "popupQueued": { "message": "等待发送" },
+  "popupBrowser": { "message": "浏览器" },
+  "popupPrivate": { "message": "无痕窗口" },
+  "popupPrivateSkipped": { "message": "不记录" },
+  "popupPrivateRecorded": { "message": "记录" },
+  "popupError": { "message": "最近的错误" },
+  "popupReconnect": { "message": "重新连接" },
+  "popupPrivacy": { "message": "只采集网址、标题、标签和窗口切换以及下载记录，不读取网页内容、表单和你输入的文字。" }
+}

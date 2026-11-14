@@ -10,6 +10,7 @@ import { recognizeVision } from "./ocr.js";
 import type { OcrTier } from "./ocr-models.js";
 import { Store } from "./store.js";
 import { acquireInstance, filePid } from "./instance.js";
+import { BrowserGuard } from "./browser-guard.js";
 
 function envInteger(key: string, fallback: number): number {
   const value = process.env[key];
@@ -96,6 +97,24 @@ async function main(): Promise<void> {
     const fallbackThreshold = envInteger("SM_PHASH_THRESHOLD", 12);
     const deduper = new FrameDeduper(rules.phashThreshold ?? fallbackThreshold);
     const lastPerApp = new Map<string, number>();
+    // 装了浏览器扩展时：排除的域名、无痕窗口在前台就不截（没装扩展时永远放行）
+    const guard = new BrowserGuard(store.db);
+    let browserSkipping = false;
+    const browserBlocked = (app: { appId: string | null; windowTitle: string | null }) => {
+      guard.poll();
+      const blocked = guard.blocks(app, rules.browserPolicy);
+      if (blocked !== browserSkipping) {
+        browserSkipping = blocked;
+        console.info(blocked ? "浏览器当前页面已排除，暂停截图" : "浏览器排除页面已离开，恢复截图");
+      }
+      return blocked;
+    };
+    // 截图期间切到了排除的页面：再核对一次前台窗口，变了就丢掉这一帧
+    const stillAllowed = async (app: { appId: string | null; windowTitle: string | null }) => {
+      if (!guard.covers(app)) return true;
+      const after = await frontmost();
+      return !rules.isExcluded(after.appId) && !browserBlocked(after);
+    };
     let saved = 0;
     console.info("采集引擎已启动", { pid: process.pid, dataDir: directory });
     while (!stopping) {
@@ -109,13 +128,13 @@ async function main(): Promise<void> {
       if (loaded) {
         try {
           const app = await frontmost();
-          if (!stopping && !rules.isExcluded(app.appId)) {
+          if (!stopping && !rules.isExcluded(app.appId) && !browserBlocked(app)) {
             const capturedAt = Date.now();
             const customInterval = rules.appIntervalMs(app.appId);
             const last = app.appId === null ? undefined : lastPerApp.get(app.appId);
             if (customInterval === undefined || last === undefined || capturedAt - last >= customInterval) {
               const image = await capture();
-              if (!stopping && await deduper.changed(image.bytes)) {
+              if (!stopping && await stillAllowed(app) && await deduper.changed(image.bytes)) {
                 const id = await store.saveFrame(image.bytes, capturedAt, app.appId, app.windowTitle, rules.encodeFor(app.appId));
                 if (id !== null) {
                   saved += 1;

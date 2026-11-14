@@ -469,6 +469,26 @@
 .dy-ent > .tw-icon { flex: none; border-radius: 3px; }
 .dy-ent .nm { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dy-ent .nt { flex: 0 1 auto; max-width: 45%; margin-left: auto; padding-left: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--text-muted); text-align: right; }
+/* 窗口 · 网页（浏览器扩展给了网址）：第一行域名 + 标签标题，第二行网址 */
+.dy-ent.web { align-items: flex-start; }
+.dy-ent.web > .tw-icon { margin-top: 2px; }
+.dy-ent .pg { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
+.dy-ent .pg .hd { display: flex; gap: 6px; min-width: 0; }
+.dy-ent .pg .dm { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.dy-ent .pg .url {
+  align-self: flex-start;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  color: var(--text-muted);
+  text-decoration: none;
+  border-radius: 3px;
+}
+.dy-ent .pg .url:hover { color: var(--accent); text-decoration: underline; }
+.dy-ent .pg .url:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
 
 .dy-notes { list-style: none; margin: 0; padding: 0; }
 .dy-notes li { position: relative; padding-left: 14px; font-size: 13.5px; line-height: 1.7; color: var(--text-primary); overflow-wrap: anywhere; }

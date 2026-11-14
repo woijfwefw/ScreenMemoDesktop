@@ -1,0 +1,243 @@
+/**
+ * 浏览器事件 → 截图帧的对齐（browser-align.ts）。帧只知道前台进程、窗口标题和时间；
+ * 这里覆盖：标签切换前后、多窗口、两种浏览器同时开、标题晚到、会话断开 / 过期、无标题帧、排除 / 无痕标签。
+ */
+import { describe, expect, it } from "vitest";
+import {
+  alignFrames,
+  browserFamilyOf,
+  BrowserTimeline,
+  compatibleBrowser,
+  LOOKAHEAD_MS,
+  STALE_MS,
+  titleMatches,
+  type AlignFrame,
+  type BrowserEvent,
+} from "./browser-align.js";
+import { domainOf } from "./browser-url.js";
+
+const T0 = new Date(2026, 10, 14, 10, 0, 0).getTime();
+const at = (sec: number) => T0 + sec * 1000;
+
+let nextId = 1;
+function ev(ts: number, kind: string, extra: Partial<BrowserEvent> = {}): BrowserEvent {
+  return {
+    id: nextId++,
+    ts,
+    source: "profile-a",
+    sessionId: "s1",
+    browser: "chrome",
+    kind,
+    windowId: null,
+    tabId: null,
+    focused: null,
+    url: null,
+    domain: null,
+    title: null,
+    incognito: false,
+    excluded: false,
+    ...extra,
+  };
+}
+function tab(ts: number, kind: string, windowId: number, tabId: number, url: string, title: string, extra: Partial<BrowserEvent> = {}): BrowserEvent {
+  return ev(ts, kind, { windowId, tabId, url, domain: domainOf(url), title, ...extra });
+}
+const chrome = (sec: number, title: string | null): AlignFrame => ({ capturedAt: at(sec), appId: "chrome.exe", windowTitle: title });
+
+describe("browserFamilyOf / compatibleBrowser", () => {
+  it("认得 Windows exe 名和 macOS bundle id，别的应用返回 null", () => {
+    expect(browserFamilyOf("chrome.exe")).toBe("chrome");
+    expect(browserFamilyOf("C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe")).toBe("edge");
+    expect(browserFamilyOf("com.google.Chrome")).toBe("chrome");
+    expect(browserFamilyOf("org.mozilla.firefox")).toBe("firefox");
+    expect(browserFamilyOf("code.exe")).toBeNull();
+    expect(browserFamilyOf(null)).toBeNull();
+  });
+
+  it("扩展认不出品牌（chromium）时可以配任何 Chromium 系进程，但不配 Firefox", () => {
+    expect(compatibleBrowser("chrome", "chrome")).toBe(true);
+    expect(compatibleBrowser("chrome", "edge")).toBe(false);
+    expect(compatibleBrowser("chromium", "vivaldi")).toBe(true);
+    expect(compatibleBrowser("chromium", "firefox")).toBe(false);
+    expect(compatibleBrowser(null, "firefox")).toBe(true);
+  });
+});
+
+describe("titleMatches", () => {
+  it("窗口标题 = 标签标题 + 浏览器后缀；Edge 的零宽字符、「和另外 N 个页面」也认", () => {
+    expect(titleMatches("GitHub - Google Chrome", "GitHub")).toBe(true);
+    expect(titleMatches("Inbox (3) - Personal - Microsoft\u200b Edge", "Inbox (3)")).toBe(true);
+    expect(titleMatches("Docs and 4 more pages - Work - Microsoft Edge", "Docs")).toBe(true);
+    expect(titleMatches("Rust — Mozilla Firefox", "Rust")).toBe(true);
+    expect(titleMatches("  github  -  google chrome ", "GitHub")).toBe(true);
+  });
+
+  it("只是前缀相同、后面不是分隔符的不算；空标题不算", () => {
+    expect(titleMatches("GitHubber - Google Chrome", "GitHub")).toBe(false);
+    expect(titleMatches("Other page - Google Chrome", "GitHub")).toBe(false);
+    expect(titleMatches("GitHub - Google Chrome", "")).toBe(false);
+    expect(titleMatches(null, "GitHub")).toBe(false);
+  });
+});
+
+describe("alignFrames", () => {
+  it("标签切换前的帧对到旧标签，切换后的对到新标签；别的应用的帧不对", () => {
+    const events = [
+      ev(at(0), "hello"),
+      tab(at(1), "checkpoint", 1, 10, "https://github.com/acme/app", "acme/app", { focused: true }),
+      tab(at(30), "tab_activated", 1, 11, "https://www.youtube.com/watch?v=abc", "Cat video - YouTube", { focused: true }),
+    ];
+    const frames = [
+      chrome(5, "acme/app - Google Chrome"),
+      chrome(29, "acme/app - Google Chrome"),
+      chrome(35, "Cat video - YouTube - Google Chrome"),
+      { capturedAt: at(40), appId: "code.exe", windowTitle: "acme/app - Visual Studio Code" },
+    ];
+    const out = alignFrames(frames, events);
+    expect(out.map((m) => m?.url ?? null)).toEqual([
+      "https://github.com/acme/app",
+      "https://github.com/acme/app",
+      "https://www.youtube.com/watch?v=abc",
+      null,
+    ]);
+    expect(out[2]).toMatchObject({ domain: "youtube.com", how: "title", tabId: 11 });
+  });
+
+  it("frames 乱序传进来，结果按原顺序返回", () => {
+    const events = [
+      tab(at(0), "tab_activated", 1, 10, "https://a.example/", "Page A", { focused: true }),
+      tab(at(20), "tab_activated", 1, 11, "https://b.example/", "Page B", { focused: true }),
+    ];
+    const out = alignFrames([chrome(25, "Page B - Google Chrome"), chrome(5, "Page A - Google Chrome")], events);
+    expect(out.map((m) => m?.url)).toEqual(["https://b.example/", "https://a.example/"]);
+  });
+
+  it("两个窗口：标题对上的那个窗口胜出，即使焦点事件还没到", () => {
+    const events = [
+      tab(at(0), "checkpoint", 1, 10, "https://news.example/", "News", { focused: true }),
+      tab(at(0), "checkpoint", 2, 20, "https://mail.example/inbox", "Inbox", { focused: false }),
+    ];
+    const out = alignFrames([chrome(10, "Inbox - Google Chrome"), chrome(11, "News - Google Chrome")], events);
+    expect(out[0]).toMatchObject({ windowId: 2, url: "https://mail.example/inbox" });
+    expect(out[1]).toMatchObject({ windowId: 1, url: "https://news.example/" });
+  });
+
+  it("Chrome 和 Edge 同时开着：按前台进程选会话，标题一样也不串", () => {
+    const events = [
+      tab(at(0), "checkpoint", 1, 10, "https://chrome-side.example/", "Dashboard", { focused: true }),
+      tab(at(0), "checkpoint", 1, 10, "https://edge-side.example/", "Dashboard", {
+        focused: true, sessionId: "s2", source: "profile-b", browser: "edge",
+      }),
+    ];
+    const out = alignFrames([
+      chrome(5, "Dashboard - Google Chrome"),
+      { capturedAt: at(6), appId: "msedge.exe", windowTitle: "Dashboard - Personal - Microsoft\u200b Edge" },
+    ], events);
+    expect(out.map((m) => m?.url)).toEqual(["https://chrome-side.example/", "https://edge-side.example/"]);
+  });
+
+  it("标题后来才更新（tab_updated）：之前的帧不认，之后的帧认新标题", () => {
+    const events = [
+      tab(at(0), "tab_activated", 1, 10, "https://docs.example/a", "Loading…", { focused: true }),
+      tab(at(8), "tab_updated", 1, 10, "https://docs.example/a", "Design notes"),
+    ];
+    const out = alignFrames([chrome(4, "Design notes - Google Chrome"), chrome(9, "Design notes - Google Chrome")], events);
+    // 第一帧的窗口标题已经是新标题，但事件 4 秒后才到，超出 LOOKAHEAD：不认
+    expect(out[0]).toBeNull();
+    expect(out[1]?.url).toBe("https://docs.example/a");
+  });
+
+  it("事件比截图晚几百毫秒落库：往后看 LOOKAHEAD_MS 内标题对得上的事件", () => {
+    const events = [
+      tab(at(0), "tab_activated", 1, 10, "https://old.example/", "Old", { focused: true }),
+      ev(at(10) + 300, "tab_activated", { windowId: 1, tabId: 11, url: "https://new.example/", domain: "new.example", title: "New", focused: true }),
+    ];
+    const out = alignFrames([chrome(10, "New - Google Chrome")], events);
+    expect(out[0]).toMatchObject({ url: "https://new.example/", tabId: 11 });
+    const late = alignFrames([chrome(10, "New - Google Chrome")], [
+      events[0],
+      { ...events[1], ts: at(10) + LOOKAHEAD_MS + 1 },
+    ]);
+    expect(late[0]).toBeNull();
+  });
+
+  it("导航换了网站：标题等 tab_updated 再认，不把旧标题安到新网址上", () => {
+    const events = [
+      tab(at(0), "tab_activated", 1, 10, "https://search.example/?q=x", "x - Search", { focused: true }),
+      ev(at(10), "navigation", { tabId: 10, windowId: 1, url: "https://result.example/page", domain: "result.example" }),
+      tab(at(12), "tab_updated", 1, 10, "https://result.example/page", "Result page"),
+    ];
+    const out = alignFrames([
+      chrome(11, "x - Search - Google Chrome"),
+      chrome(13, "Result page - Google Chrome"),
+    ], events);
+    expect(out[0]).toBeNull();
+    expect(out[1]?.url).toBe("https://result.example/page");
+  });
+
+  it("同一网站内导航（SPA）：标题暂时不变，网址跟着变", () => {
+    const events = [
+      tab(at(0), "tab_activated", 1, 10, "https://app.example/inbox", "Mail", { focused: true }),
+      ev(at(10), "navigation", { tabId: 10, windowId: 1, url: "https://app.example/inbox/42", domain: "app.example" }),
+    ];
+    const out = alignFrames([chrome(11, "Mail - Google Chrome")], events);
+    expect(out[0]?.url).toBe("https://app.example/inbox/42");
+  });
+
+  it("disconnect 之后、或超过 STALE_MS 没有任何事件：会话不再参与对齐", () => {
+    const base = [tab(at(0), "tab_activated", 1, 10, "https://a.example/", "Page A", { focused: true })];
+    const ended = alignFrames([chrome(20, "Page A - Google Chrome")], [...base, ev(at(10), "disconnect")]);
+    expect(ended[0]).toBeNull();
+    const stale = alignFrames([{ ...chrome(0, "Page A - Google Chrome"), capturedAt: at(0) + STALE_MS + 1000 }], base);
+    expect(stale[0]).toBeNull();
+    const checkpointed = alignFrames(
+      [{ ...chrome(0, "Page A - Google Chrome"), capturedAt: at(0) + STALE_MS + 1000 }],
+      [...base, tab(at(0) + STALE_MS - 60_000, "checkpoint", 1, 10, "https://a.example/", "Page A", { focused: true })],
+    );
+    expect(checkpointed[0]?.url).toBe("https://a.example/");
+  });
+
+  it("同一扩展实例重新 hello：旧会话结束，新会话从头开始", () => {
+    const events = [
+      ev(at(0), "hello"),
+      tab(at(1), "tab_activated", 1, 10, "https://a.example/", "Page A", { focused: true }),
+      ev(at(10), "hello", { sessionId: "s2" }),
+    ];
+    const out = alignFrames([chrome(5, "Page A - Google Chrome"), chrome(15, "Page A - Google Chrome")], events);
+    expect(out[0]?.url).toBe("https://a.example/");
+    expect(out[1]).toBeNull();
+  });
+
+  it("帧没有窗口标题：只有一个候选会话时按有焦点窗口的活动标签认（how=focus）", () => {
+    const events = [tab(at(0), "window_focus", 3, 30, "https://video.example/live", "Live", { focused: true })];
+    const out = alignFrames([chrome(5, null)], events);
+    expect(out[0]).toMatchObject({ url: "https://video.example/live", how: "focus" });
+    const blurred = alignFrames([chrome(5, null)], [...events, ev(at(2), "window_focus", { windowId: -1, focused: false })]);
+    expect(blurred[0]).toBeNull();
+  });
+
+  it("排除域名、无痕标签没有网址和标题，帧对不上（截图本来也不该有）", () => {
+    const events = [
+      ev(at(0), "tab_activated", { windowId: 1, tabId: 10, focused: true, excluded: true }),
+      ev(at(10), "tab_activated", { windowId: 2, tabId: 20, focused: true, incognito: true }),
+    ];
+    const out = alignFrames([chrome(5, "My Bank - Google Chrome"), chrome(15, "Secret - Google Chrome")], events);
+    expect(out).toEqual([null, null]);
+  });
+
+  it("没有事件、没有帧：全是 null / 空数组", () => {
+    expect(alignFrames([chrome(1, "x - Google Chrome")], [])).toEqual([null]);
+    expect(alignFrames([], [ev(at(0), "hello")])).toEqual([]);
+  });
+});
+
+describe("BrowserTimeline.focusedTabs", () => {
+  it("采集引擎用：前台是浏览器时返回有焦点窗口的活动标签（含排除的）", () => {
+    const timeline = new BrowserTimeline();
+    timeline.apply(ev(at(0), "tab_activated", { windowId: 1, tabId: 10, focused: true, excluded: true }));
+    expect(timeline.focusedTabs("chrome.exe", at(1))).toMatchObject([{ tabId: 10, excluded: true }]);
+    expect(timeline.focusedTabs("msedge.exe", at(1))).toEqual([]);
+    timeline.apply(ev(at(2), "window_removed", { windowId: 1 }));
+    expect(timeline.focusedTabs("chrome.exe", at(3))).toEqual([]);
+  });
+});

@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ScreenMemo</title>
+  <style>
+    :root { color-scheme: light dark; --fg: #1f1e1c; --muted: #6b6862; --line: #e4e1d9; --ok: #2e7d4f; --bad: #b3261e; --bg: #faf9f5; }
+    @media (prefers-color-scheme: dark) { :root { --fg: #ecebe6; --muted: #a3a09a; --line: #3a3833; --ok: #6fcf97; --bad: #f2b8b5; --bg: #1f1e1c; } }
+    body { margin: 0; width: 300px; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+    main { padding: 14px 16px 16px; }
+    .state { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+    .dot.ok { background: var(--ok); }
+    .dot.bad { background: var(--bad); }
+    .hint { margin: 8px 0 0; color: var(--muted); }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 12px 0 0; padding: 10px 0 0; border-top: 1px solid var(--line); }
+    dt { color: var(--muted); }
+    dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+    button { margin-top: 12px; width: 100%; padding: 6px 10px; font: inherit; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+    button:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); }
+    .privacy { margin: 12px 0 0; font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="state"><span class="dot" id="dot"></span><span id="state"></span></div>
+    <p class="hint" id="hint" hidden></p>
+    <dl>
+      <dt data-i18n="popupBrowser"></dt><dd id="browser"></dd>
+      <dt data-i18n="popupSent"></dt><dd id="sent"></dd>
+      <dt data-i18n="popupQueued"></dt><dd id="queued"></dd>
+      <dt data-i18n="popupPrivate"></dt><dd id="private"></dd>
+      <dt data-i18n="popupError" id="errorLabel" hidden></dt><dd id="error" hidden></dd>
+    </dl>
+    <button type="button" id="reconnect" data-i18n="popupReconnect"></button>
+    <p class="privacy" data-i18n="popupPrivacy"></p>
+  </main>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

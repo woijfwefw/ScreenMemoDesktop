@@ -1,0 +1,19 @@
+{
+  "extName": { "message": "ScreenMemo Browser Companion" },
+  "extDescription": { "message": "Adds page addresses, tab switches and downloads to your local ScreenMemo history. Data stays on this computer." },
+  "actionTitle": { "message": "ScreenMemo" },
+  "popupConnected": { "message": "Connected to ScreenMemo" },
+  "popupConnecting": { "message": "Connecting…" },
+  "popupDisconnected": { "message": "Not connected" },
+  "popupPaused": { "message": "Paused in ScreenMemo settings — nothing is recorded" },
+  "popupHostMissing": { "message": "ScreenMemo isn't set up on this computer yet. Install the ScreenMemo desktop app and turn on browser integration, then click Reconnect." },
+  "popupSent": { "message": "Events sent this session" },
+  "popupQueued": { "message": "Waiting to send" },
+  "popupBrowser": { "message": "Browser" },
+  "popupPrivate": { "message": "Private windows" },
+  "popupPrivateSkipped": { "message": "Not recorded" },
+  "popupPrivateRecorded": { "message": "Recorded" },
+  "popupError": { "message": "Last error" },
+  "popupReconnect": { "message": "Reconnect" },
+  "popupPrivacy": { "message": "Only addresses, titles, tab and window switches and downloads are collected. Page content, form fields and what you type are never read." }
+}

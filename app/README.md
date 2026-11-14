@@ -39,6 +39,7 @@ npm run dev
 | `desktop/data-worker.ts`、`desktop/data/` | 数据查询、动态分段、图片与历史维护 |
 | `desktop/shared/` | 共享配置、数据库、原生桥接、路径和运行时 |
 | `desktop/engine/` | 采集引擎与 OCR Worker |
+| `desktop/browser/`、`browser-extension/` | 可选浏览器扩展（MV3）与它的 Native Messaging 宿主，见 `docs/浏览器扩展.md` |
 | `native/windows/`、`native/macos/` | 平台 helper 源码 |
 | `scripts/` | 开发、编译与运行时准备脚本 |
 | `electron-builder.json` | 安装包配置 |

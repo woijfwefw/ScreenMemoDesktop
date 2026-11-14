@@ -1,0 +1,322 @@
+/**
+ * 把 browser_events 里的标签 / 焦点事件对到截图帧上。
+ *
+ * 帧只有前台进程（app_id，如 chrome.exe）、窗口标题和时间；扩展知道每个浏览器窗口的活动标签
+ * （网址、标题）和哪个窗口有焦点。对齐分三步：
+ *   1. 按时间重放事件，得到截图那一刻每个浏览器会话的状态（各窗口的活动标签、有焦点的窗口）；
+ *   2. 只看和前台进程同一种浏览器、仍然在线的会话；
+ *   3. 帧的窗口标题以某个活动标签的标题开头（「标题 - Google Chrome」「标题 和另外 3 个页面 - 个人 - Microsoft Edge」）
+ *      就是它，有焦点的窗口优先；帧没有标题时才退回「有焦点窗口的活动标签」，且只在唯一一个候选会话时。
+ * 标题对不上就不认：宁可这一帧没有网址，也不把网址安到别的页面上。
+ *
+ * 纯函数 + 小状态机，数据层（动态抽屉）和采集引擎（按域名 / 无痕跳过截图）共用。
+ */
+
+/** 扩展每 5 分钟发一次 checkpoint；超过这么久没有任何事件就当会话已经不在了（宿主崩溃、睡眠） */
+export const STALE_MS = 15 * 60_000;
+/** 对齐一段时间的帧时，从这段开始前多久的事件重放起（要盖住至少一次 checkpoint） */
+export const LOOKBACK_MS = 20 * 60_000;
+/** 帧抓到的标题已经是新标签、事件晚几百毫秒才落库：往后看这么久找标题对得上的事件 */
+export const LOOKAHEAD_MS = 1500;
+
+export type BrowserEvent = {
+  id?: number;
+  ts: number;
+  source: string;
+  sessionId: string;
+  browser: string | null;
+  kind: string;
+  windowId: number | null;
+  tabId: number | null;
+  /** 这一行描述的窗口是否有焦点；不知道时为 null */
+  focused: boolean | null;
+  url: string | null;
+  domain: string | null;
+  title: string | null;
+  incognito: boolean;
+  excluded: boolean;
+};
+
+export type TabState = {
+  tabId: number;
+  windowId: number | null;
+  url: string | null;
+  domain: string | null;
+  title: string | null;
+  incognito: boolean;
+  excluded: boolean;
+  at: number;
+};
+
+export type BrowserMatch = TabState & {
+  sessionId: string;
+  source: string;
+  browser: string | null;
+  /** title：窗口标题对上了；focus：帧没有标题，按有焦点窗口的活动标签认 */
+  how: "title" | "focus";
+};
+
+export type AlignFrame = { capturedAt: number; appId: string | null; windowTitle: string | null };
+
+type Session = {
+  id: string;
+  source: string;
+  browser: string | null;
+  lastAt: number;
+  ended: boolean;
+  tabs: Map<number, TabState>;
+  /** windowId → 活动标签 id */
+  active: Map<number, number>;
+  /** 有焦点的窗口；-1 = 浏览器不在前台；null = 还不知道 */
+  focused: number | null;
+};
+
+const CHROMIUM = new Set(["chrome", "edge", "brave", "vivaldi", "opera", "chromium", "arc", "360", "qq", "sogou", "yandex"]);
+
+/** 前台进程 → 浏览器种类。Windows 是 exe 名，macOS 是 bundle id；不是已知浏览器返回 null。 */
+const BROWSER_APPS: Record<string, string> = {
+  "chrome": "chrome", "com.google.chrome": "chrome", "com.google.chrome.beta": "chrome", "com.google.chrome.canary": "chrome",
+  "msedge": "edge", "com.microsoft.edgemac": "edge", "com.microsoft.edgemac.beta": "edge", "com.microsoft.edgemac.dev": "edge",
+  "brave": "brave", "com.brave.browser": "brave",
+  "vivaldi": "vivaldi", "com.vivaldi.vivaldi": "vivaldi",
+  "opera": "opera", "com.operasoftware.opera": "opera", "com.operasoftware.operagx": "opera",
+  "chromium": "chromium", "org.chromium.chromium": "chromium", "thorium": "chromium",
+  "arc": "arc", "company.thebrowser.browser": "arc",
+  "360chrome": "360", "360se": "360", "qqbrowser": "qq", "sogouexplorer": "sogou",
+  "firefox": "firefox", "org.mozilla.firefox": "firefox", "org.mozilla.firefoxdeveloperedition": "firefox",
+  "waterfox": "firefox", "librewolf": "firefox", "floorp": "firefox", "zen": "firefox",
+};
+
+export function browserFamilyOf(appId: string | null | undefined): string | null {
+  if (!appId) return null;
+  const base = appId.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, "");
+  return BROWSER_APPS[base] ?? null;
+}
+
+/** 扩展报的浏览器（来自 userAgentData）和前台进程是不是同一种。认不出品牌的 Chromium 系扩展可以配任何 Chromium 系进程。 */
+export function compatibleBrowser(sessionBrowser: string | null, family: string): boolean {
+  if (!sessionBrowser || sessionBrowser === family) return true;
+  return sessionBrowser === "chromium" && CHROMIUM.has(family);
+}
+
+const INVISIBLE = /[​-‏‪-‮⁠-⁤﻿]/g;
+
+export function normalizeTitle(value: string | null | undefined): string {
+  return value ? value.normalize("NFC").replace(INVISIBLE, "").replace(/\s+/g, " ").trim().toLowerCase() : "";
+}
+
+/** 窗口标题是不是这个标签的：相同，或以标签标题开头、紧跟分隔（空格 / 横线 / 竖线…） */
+export function titleMatches(windowTitle: string | null | undefined, tabTitle: string | null | undefined): boolean {
+  const w = normalizeTitle(windowTitle);
+  const t = normalizeTitle(tabTitle);
+  if (!w || !t) return false;
+  if (w === t) return true;
+  return w.startsWith(t) && /[\s\-–—|·:]/.test(w.charAt(t.length));
+}
+
+const TAB_KINDS = new Set(["tab_activated", "tab_updated", "window_focus", "checkpoint"]);
+
+export class BrowserTimeline {
+  private readonly sessions = new Map<string, Session>();
+
+  apply(e: BrowserEvent): void {
+    if (e.kind === "hello") {
+      // 同一个扩展实例（同一浏览器配置）重新连上：之前的会话到此为止
+      for (const s of this.sessions.values()) if (s.source === e.source && s.id !== e.sessionId) s.ended = true;
+    }
+    let s = this.sessions.get(e.sessionId);
+    if (!s) {
+      s = { id: e.sessionId, source: e.source, browser: e.browser, lastAt: e.ts, ended: false, tabs: new Map(), active: new Map(), focused: null };
+      this.sessions.set(e.sessionId, s);
+    }
+    s.lastAt = Math.max(s.lastAt, e.ts);
+    switch (e.kind) {
+      case "disconnect":
+        s.ended = true;
+        return;
+      case "window_focus":
+        s.focused = e.windowId ?? -1;
+        if (e.windowId !== null && e.windowId >= 0 && e.tabId !== null) this.setTab(s, e, true);
+        return;
+      case "tab_activated":
+      case "tab_updated":
+      case "checkpoint":
+        if (e.tabId !== null) this.setTab(s, e, true);
+        if (e.focused === true && e.windowId !== null) s.focused = e.windowId;
+        else if (e.focused === false && s.focused === e.windowId) s.focused = -1;
+        return;
+      case "navigation": {
+        if (e.tabId === null) return;
+        const tab = s.tabs.get(e.tabId);
+        // 换了网址，新标题等随后的 tab_updated：换了网站就先当标题未知（宁可这几百毫秒的帧不认，也不把旧标题安到新网址上）；
+        // 无痕 / 排除以这一行为准
+        const keepTitle = !e.excluded && !e.incognito && tab !== undefined && tab.domain === e.domain;
+        s.tabs.set(e.tabId, {
+          tabId: e.tabId,
+          windowId: e.windowId ?? tab?.windowId ?? null,
+          url: e.url,
+          domain: e.domain,
+          title: keepTitle ? tab.title : null,
+          incognito: e.incognito,
+          excluded: e.excluded,
+          at: e.ts,
+        });
+        return;
+      }
+      case "window_removed":
+        if (e.windowId === null) return;
+        s.active.delete(e.windowId);
+        if (s.focused === e.windowId) s.focused = -1;
+        return;
+      default:
+        return;
+    }
+  }
+
+  private setTab(s: Session, e: BrowserEvent, activate: boolean): void {
+    const tabId = e.tabId!;
+    s.tabs.set(tabId, {
+      tabId,
+      windowId: e.windowId,
+      url: e.url,
+      domain: e.domain,
+      title: e.title,
+      incognito: e.incognito,
+      excluded: e.excluded,
+      at: e.ts,
+    });
+    if (activate && e.windowId !== null) s.active.set(e.windowId, tabId);
+  }
+
+  private live(at: number, family: string): Session[] {
+    const out: Session[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.ended || at - s.lastAt > STALE_MS || !compatibleBrowser(s.browser, family)) continue;
+      out.push(s);
+    }
+    return out;
+  }
+
+  private focusedTab(s: Session): TabState | null {
+    if (s.focused === null || s.focused < 0) return null;
+    const tabId = s.active.get(s.focused);
+    return tabId === undefined ? null : s.tabs.get(tabId) ?? null;
+  }
+
+  private static result(s: Session, tab: TabState, how: BrowserMatch["how"]): BrowserMatch {
+    return { ...tab, sessionId: s.id, source: s.source, browser: s.browser, how };
+  }
+
+  /** 这一帧对应哪个标签；对不上返回 null。 */
+  match(frame: Pick<AlignFrame, "appId" | "windowTitle">, at: number): BrowserMatch | null {
+    const family = browserFamilyOf(frame.appId);
+    if (!family) return null;
+    const candidates = this.live(at, family);
+    if (candidates.length === 0) return null;
+    if (normalizeTitle(frame.windowTitle)) {
+      for (const s of candidates) {
+        const tab = this.focusedTab(s);
+        if (tab && titleMatches(frame.windowTitle, tab.title)) return BrowserTimeline.result(s, tab, "title");
+      }
+      for (const s of candidates) {
+        for (const tabId of s.active.values()) {
+          const tab = s.tabs.get(tabId);
+          if (tab && titleMatches(frame.windowTitle, tab.title)) return BrowserTimeline.result(s, tab, "title");
+        }
+      }
+      return null;
+    }
+    const focused = candidates.flatMap((s) => {
+      const tab = this.focusedTab(s);
+      return tab ? [BrowserTimeline.result(s, tab, "focus")] : [];
+    });
+    return focused.length === 1 ? focused[0] : null;
+  }
+
+  /**
+   * 采集引擎用：前台是浏览器、标题对不上任何已知标签时，有焦点窗口的活动标签（可能有几个会话）。
+   * 排除域名 / 无痕的标签没有标题，只能这样认出来。
+   */
+  focusedTabs(appId: string | null, at: number): TabState[] {
+    const family = browserFamilyOf(appId);
+    if (!family) return [];
+    return this.live(at, family).flatMap((s) => {
+      const tab = this.focusedTab(s);
+      return tab ? [tab] : [];
+    });
+  }
+
+  /** 结束很久的会话不再参与任何判断，丢掉 */
+  prune(at: number): void {
+    for (const [id, s] of this.sessions) if (s.ended || at - s.lastAt > STALE_MS * 4) this.sessions.delete(id);
+  }
+}
+
+/**
+ * 一批帧逐一对上标签。frames 顺序随意，返回同样顺序的结果；events 须覆盖
+ * [最早一帧 − LOOKBACK_MS, 最晚一帧 + LOOKAHEAD_MS]。
+ */
+export function alignFrames(frames: readonly AlignFrame[], events: readonly BrowserEvent[]): (BrowserMatch | null)[] {
+  const out: (BrowserMatch | null)[] = new Array(frames.length).fill(null);
+  if (frames.length === 0 || events.length === 0) return out;
+  const sorted = [...events].sort((a, b) => a.ts - b.ts || (a.id ?? 0) - (b.id ?? 0));
+  const order = frames.map((_, i) => i).sort((a, b) => frames[a].capturedAt - frames[b].capturedAt);
+  const timeline = new BrowserTimeline();
+  let next = 0;
+  for (const index of order) {
+    const frame = frames[index];
+    while (next < sorted.length && sorted[next].ts <= frame.capturedAt) timeline.apply(sorted[next++]);
+    out[index] = timeline.match(frame, frame.capturedAt) ?? lookahead(frame, sorted, next);
+  }
+  return out;
+}
+
+function lookahead(frame: AlignFrame, events: readonly BrowserEvent[], from: number): BrowserMatch | null {
+  const family = browserFamilyOf(frame.appId);
+  if (!family || !normalizeTitle(frame.windowTitle)) return null;
+  for (let k = from; k < events.length && events[k].ts <= frame.capturedAt + LOOKAHEAD_MS; k += 1) {
+    const e = events[k];
+    if (!TAB_KINDS.has(e.kind) || e.tabId === null || !compatibleBrowser(e.browser, family)) continue;
+    if (!titleMatches(frame.windowTitle, e.title)) continue;
+    return {
+      tabId: e.tabId,
+      windowId: e.windowId,
+      url: e.url,
+      domain: e.domain,
+      title: e.title,
+      incognito: e.incognito,
+      excluded: e.excluded,
+      at: e.ts,
+      sessionId: e.sessionId,
+      source: e.source,
+      browser: e.browser,
+      how: "title",
+    };
+  }
+  return null;
+}
+
+/** browser_events 一行 → BrowserEvent（数据层与引擎共用） */
+export function browserEventFromRow(row: Record<string, unknown>): BrowserEvent {
+  const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+  const str = (v: unknown) => (typeof v === "string" ? v : null);
+  return {
+    id: Number(row.id),
+    ts: Number(row.ts),
+    source: String(row.source ?? ""),
+    sessionId: String(row.session_id ?? ""),
+    browser: str(row.browser),
+    kind: String(row.kind ?? ""),
+    windowId: num(row.window_id),
+    tabId: num(row.tab_id),
+    focused: row.focused === null || row.focused === undefined ? null : Number(row.focused) !== 0,
+    url: str(row.url),
+    domain: str(row.domain),
+    title: str(row.title),
+    incognito: Number(row.incognito ?? 0) !== 0,
+    excluded: Number(row.excluded ?? 0) !== 0,
+  };
+}
+
+/** 对齐要用的列（下载事件不参与对齐） */
+export const BROWSER_EVENT_COLS = "id, ts, source, session_id, browser, kind, window_id, tab_id, focused, url, domain, title, incognito, excluded";
