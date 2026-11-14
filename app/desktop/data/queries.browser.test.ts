@@ -10,11 +10,40 @@ vi.mock("../shared/paths.js", () => ({ dataDir: () => tmp.dir, resourcesDir: () 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "../shared/db.js";
 import { browserEventScope, queryCommands } from "./queries.js";
 
 const NOW = new Date(2026, 10, 14, 12, 0, 0).getTime();
 const MIN = 60_000;
+
+/** 跑 action，记下期间 prepare 过的每条 SQL */
+function recordPrepared<T>(action: () => T): { result: T; statements: string[] } {
+  const statements: string[] = [];
+  const original = DatabaseSync.prototype.prepare;
+  const spy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, sql: string) {
+    statements.push(sql);
+    return original.call(this, sql);
+  });
+  try {
+    return { result: action(), statements };
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+/** 这条 SQL 的查询计划里整表扫描 browser_events 的步骤（参数一律当 NULL） */
+function fullScans(sql: string): string[] {
+  if (!/^\s*SELECT/i.test(sql)) return [];
+  const db = openDatabase();
+  try {
+    return db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all()
+      .map((row) => String(row.detail))
+      .filter((detail) => /^SCAN browser_events\b/.test(detail));
+  } finally {
+    db.close();
+  }
+}
 
 beforeAll(() => {
   tmp.dir = mkdtempSync(join(tmpdir(), "sm-q-browser-"));
@@ -68,11 +97,39 @@ describe("browser_sources", () => {
     expect(rows[1]).toMatchObject({ browser: "edge", lastKind: "disconnect", incognitoAllowed: null, rows: 2 });
     expect(rows[2]).toMatchObject({ browser: null, browserVersion: null, extensionVersion: null, lastKind: "hello", rows: 1 });
   });
+
+  it("设置页每 5 秒轮询一次：之后的轮询只读新行（按主键往后读），不再整表 GROUP BY；新行照样算进去", () => {
+    queryCommands.browser_sources({});
+    const { result: rows, statements } = recordPrepared(() => {
+      const db = openDatabase();
+      try {
+        db.prepare(`INSERT INTO browser_events (ts, received_at, device_id, source, session_id, browser, kind)
+          VALUES (?, ?, 'd1', 'profile-b', 'profile-b-session-2', 'edge', 'hello')`).run(NOW - 400 * MIN, NOW - MIN);
+      } finally {
+        db.close();
+      }
+      return queryCommands.browser_sources({});
+    });
+    expect(rows.map((r: { source: string }) => r.source)).toEqual(["profile-b", "profile-a", "anon-1234"]);
+    expect(rows[0]).toMatchObject({ lastKind: "hello", rows: 3, kinds: { hello: 2, disconnect: 1 }, lastReceivedAt: NOW - MIN });
+    expect(rows[1]).toMatchObject({ rows: 6, kinds: { hello: 2, tab_activated: 1, checkpoint: 2, download: 1 } });
+    const scans = statements.filter((sql) => /browser_events/.test(sql)).flatMap((sql) => fullScans(sql));
+    expect(scans).toEqual([]);
+  });
 });
 
 describe("browser_events_stats", () => {
-  it("不带参数：全部条数与最早 / 最晚时间", () => {
-    expect(queryCommands.browser_events_stats({})).toEqual({ count: 9, earliest: NOW - 300 * MIN, latest: NOW - 2 * MIN });
+  it("不带参数：全部条数、最早 / 最晚时间和按类型的条数（诊断里的 events by kind）", () => {
+    expect(queryCommands.browser_events_stats({})).toEqual({
+      count: 10, earliest: NOW - 400 * MIN, latest: NOW - 2 * MIN,
+      byKind: { hello: 5, tab_activated: 1, checkpoint: 2, download: 1, disconnect: 1 },
+    });
+  });
+
+  it("带范围时 byKind 也只数这个范围", () => {
+    expect(queryCommands.browser_events_stats({ from: NOW - 30 * MIN, to: NOW - 10 * MIN })).toEqual({
+      count: 3, earliest: NOW - 30 * MIN, latest: NOW - 10 * MIN, byKind: { tab_activated: 1, checkpoint: 1, download: 1 },
+    });
   });
 
   it("按网站：含子域名和来源是它的下载，不含只是名字相近的网站；网址、Unicode 写法都行", () => {
@@ -86,7 +143,7 @@ describe("browser_events_stats", () => {
   });
 
   it("空库", () => {
-    expect(queryCommands.browser_events_stats({ from: NOW + MIN })).toEqual({ count: 0, earliest: null, latest: null });
+    expect(queryCommands.browser_events_stats({ from: NOW + MIN })).toEqual({ count: 0, earliest: null, latest: null, byKind: {} });
   });
 });
 

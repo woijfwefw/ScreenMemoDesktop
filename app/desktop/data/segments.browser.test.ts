@@ -14,7 +14,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "../shared/db.js";
 import { blankRow, insertRows, readPolicy, rowsFor } from "../browser/record.js";
-import { searchQueryOf } from "../shared/browser-url.js";
+import { domainOf, searchQueryOf, stripSearchQuery } from "../shared/browser-url.js";
 import {
   browserReadPolicy, downloadState, excludedByPolicy, isAppNameTitle, SEARCH_ENGINE_NAMES, searchEngineName, segmentCommands, visiblePage,
 } from "./segments.js";
@@ -427,6 +427,26 @@ describe("共享过滤函数", () => {
     expect(excludedByPolicy(match(), browserReadPolicy({ browser_extension_enabled: false, excluded_domains: ["bank.example"] }))).toBe(false);
     expect(visiblePage(match({ incognito: true }), open)).toBeNull();
     expect(visiblePage(match({ url: "file:///C:/x.pdf", domain: null }), open)).toBeNull();
+  });
+
+  it("关掉「记录搜索词」：读取时和宿主落库时删同一组参数（oq、bs、pq 这类原始输入 / 上一次搜索也是搜索词）", () => {
+    const policy = browserReadPolicy({ browser_record_search: false });
+    const shown = (url: string) => visiblePage(match({ url, domain: domainOf(url) }), policy)?.url;
+    expect(shown("https://www.google.com/search?q=rust+async+runtime&oq=rust+asy&sourceid=chrome"))
+      .toBe("https://www.google.com/search?sourceid=chrome");
+    expect(shown("https://www.baidu.com/s?wd=new+query&bs=previous+secret+search&oq=previous+secret+search"))
+      .toBe("https://www.baidu.com/s");
+    expect(shown("https://www.bing.com/search?q=abc&pq=ab&form=QBRE")).toBe("https://www.bing.com/search?form=QBRE");
+    expect(shown("https://search.naver.com/search.naver?query=new&oquery=old&where=nexearch"))
+      .toBe("https://search.naver.com/search.naver?where=nexearch");
+    expect(shown("https://www.google.com/search?as_q=all+words&as_epq=exact+phrase&hl=en")).toBe("https://www.google.com/search?hl=en");
+    // 每个已知引擎都和宿主（stripSearchQuery）一致；不是搜索页的网址原样保留
+    for (const url of [
+      "https://www.youtube.com/results?search_query=a+b&oq=a&sp=x", "https://www.so.com/s?q=a&pq=b&src=c",
+      "https://www.sogou.com/web?query=a&oq=b&ie=utf8", "https://search.seznam.cz/?q=a&oq=b&sourceid=x",
+      "https://www.amazon.de/s?k=a&field-keywords=a&ref=nb", "https://duckduckgo.com/?q=a&t=h_&ia=web",
+    ]) expect(shown(url)).toBe(stripSearchQuery(url));
+    expect(shown("https://example.com/list?q=1&oq=2")).toBe("https://example.com/list?q=1&oq=2");
   });
 
   it("默认值与约定一致", () => {

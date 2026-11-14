@@ -6,6 +6,7 @@ import { dataDir } from "../shared/paths.js";
 import { nativeModule } from "../shared/runtime.js";
 import { getHistorySettings, persistHistorySettings } from "../settings.js";
 import { browserEventScope } from "./queries.js";
+import { deleteBrowserEventsKeepingExclusions } from "./segments.js";
 
 const sharp = nativeModule<typeof import("sharp").default>("sharp");
 
@@ -273,23 +274,25 @@ function cleanupEmptySegments(database: Database): void {
 /**
  * 删掉 [from, to) 这段时间的帧时一起删的浏览器记录：ts ∈ [from − LOOKBACK_MS, to)。
  * 往前多删 LOOKBACK_MS，是因为这段帧的网页状态是从这么早的事件重放出来的（见 browser-align.ts）。
- * from 为 null = 从最早开始（历史过期）。返回删掉的条数。
+ * from 为 null = 从最早开始（历史过期）。先删帧再调它：留下来的帧（收藏的、范围外的）里对上排除网站的会先记下
+ * （deleteBrowserEventsKeepingExclusions）。返回删掉的条数。
  */
 export function deleteBrowserEventsForFrames(database: Database, from: number | null, to: number): number {
-  const result = from === null
-    ? database.prepare("DELETE FROM browser_events WHERE ts < ?").run(to)
-    : database.prepare("DELETE FROM browser_events WHERE ts >= ? AND ts < ?").run(from - LOOKBACK_MS, to);
-  return Number(result.changes);
+  return deleteBrowserEventsKeepingExclusions(database, from === null
+    ? { sql: "ts < ?", params: [to] }
+    : { sql: "ts >= ? AND ts < ?", params: [from - LOOKBACK_MS, to] });
 }
 
-/** 清除浏览器记录：{from, to}（按 ts，含两端）| {domain}（含子域名）| {all: true}。截图不受影响。 */
+/**
+ * 清除浏览器记录：{from, to}（按 ts，含两端）| {domain}（含子域名）| {all: true}。截图不受影响；
+ * 截图里对上排除网站的，删了记录也照样不发给 AI（deleteBrowserEventsKeepingExclusions）。
+ */
 function deleteBrowserEvents(args: any): { deleted: number } {
   const scope = browserEventScope(args);
   if (!scope) throw new Error("没有指定要删除的浏览器记录范围");
   const database = openDatabase();
   try {
-    const result = database.prepare(`DELETE FROM browser_events WHERE ${scope.sql}`).run(...scope.params);
-    return { deleted: Number(result.changes) };
+    return { deleted: deleteBrowserEventsKeepingExclusions(database, scope) };
   } finally {
     database.close();
   }
@@ -299,6 +302,7 @@ function deleteFrameRecord(database: Database, id: number): number {
   database.exec("BEGIN IMMEDIATE");
   try {
     database.prepare("DELETE FROM segment_samples WHERE screenshot_id = ?").run(id);
+    database.prepare("DELETE FROM browser_frame_exclusions WHERE screenshot_id = ?").run(id);
     const deleted = database.prepare("DELETE FROM screenshots WHERE id = ?").run(id);
     cleanupEmptySegments(database);
     database.exec("COMMIT");
@@ -320,8 +324,6 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
   try {
     if (settings.expireAfterDays > 0) {
       const cutoff = historyCutoff(settings.expireAfterDays, now);
-      // 浏览器记录的保留期限跟随历史过期：早于截止时间的一律删（收藏的帧不影响它）
-      result.browserEventsDeleted = deleteBrowserEventsForFrames(database, null, cutoff);
       const expired = database.prepare(
         `SELECT id, file_path, file_size FROM screenshots WHERE captured_at < ?${starFilter}`,
       ).all(cutoff) as unknown as FrameFile[];
@@ -339,6 +341,9 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
         if (removed) result.bytesFreed += actualSize;
         purgeFrameThumbnails(frame.id);
       }
+      // 浏览器记录的保留期限跟随历史过期：早于截止时间的一律删（收藏的帧不影响它）。
+      // 放在删帧之后：只需要替留下来的帧（收藏的）记下排除网站
+      result.browserEventsDeleted = deleteBrowserEventsForFrames(database, null, cutoff);
     }
 
     if (settings.compressAfterDays > 0) {
@@ -417,17 +422,14 @@ function browserNamesFor(appId: string): string[] {
 }
 
 /**
- * 删掉一个应用的全部帧，返回删掉的帧数。这个应用是浏览器时，同一种浏览器的浏览器记录先一起删
+ * 删掉一个应用的全部帧，返回删掉的帧数。这个应用是浏览器时，同一种浏览器的浏览器记录随后一起删
  * （扩展认不出品牌、记成 chromium 的浏览器连 chromium 的记录一起删；Chrome / Edge 这类认得出的不动别人的记录）。
+ * 先删帧再删记录：别的应用的帧（同样记成 chromium 的其他浏览器）里对上排除网站的，删记录前先记下。
  */
 function deleteAppFrames(appId: string): number {
   const directory = dataDir();
   const database = openDatabase();
   try {
-    const names = browserNamesFor(appId);
-    if (names.length > 0) {
-      database.prepare(`DELETE FROM browser_events WHERE browser IN (${names.map(() => "?").join(",")})`).run(...names);
-    }
     const files = database.prepare(
       "SELECT id, file_path, file_size FROM screenshots WHERE app_id = ?",
     ).all(appId) as unknown as FrameFile[];
@@ -436,6 +438,10 @@ function deleteAppFrames(appId: string): number {
       removeFile(path.join(directory, frame.file_path));
       deleted += deleteFrameRecord(database, frame.id);
       purgeFrameThumbnails(frame.id);
+    }
+    const names = browserNamesFor(appId);
+    if (names.length > 0) {
+      deleteBrowserEventsKeepingExclusions(database, { sql: `browser IN (${names.map(() => "?").join(",")})`, params: names });
     }
     return deleted;
   } finally {
