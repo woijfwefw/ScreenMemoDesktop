@@ -12,6 +12,26 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 type FakeSegment = { outputText: string | null; structuredJson: string | null; samples: number[] };
 
+/** 数据层 ai_segment_frame_refs 的假实现用：v2 结果里引用到的帧 id（经过、敏感操作、代表截图、逐图描述），同 desktop/data/aiFrames.ts */
+const refsOf = vi.hoisted(() => (json: string | null): { seen: unknown[] | null; refs: number[] } => {
+  let o: any = null;
+  try {
+    o = json ? JSON.parse(json) : null;
+  } catch {
+    o = null;
+  }
+  if (!o || o.v !== 2) return { seen: null, refs: [] };
+  const out = new Set<number>();
+  const add = (v: unknown) => {
+    if (typeof v === "string" && /^\d+$/.test(v.trim())) out.add(Number(v));
+  };
+  for (const s of o.steps ?? []) [s.from_frame, s.to_frame].forEach(add);
+  for (const a of o.key_actions ?? []) add(a.ref_image);
+  for (const f of o.frames ?? []) add(f.frame);
+  for (const d of o.image_descriptions ?? []) [d.from_file, d.to_file].forEach(add);
+  return { seen: Array.isArray(o.seen_frames) ? o.seen_frames : null, refs: [...out] };
+});
+
 const host = vi.hoisted(() => ({
   policy: null as unknown,
   ctxFails: false,
@@ -20,8 +40,10 @@ const host = vi.hoisted(() => ({
   imageMeta: null as unknown,
   segments: {} as Record<number, FakeSegment>,
   segmentItems: [] as Record<string, unknown>[],
-  /** ai_segment_result 读不到的段 */
+  /** ai_segment_result / ai_segment_frame_refs 读不到的段（合并进了别的事件、被删除） */
   segmentFails: new Set<number>(),
+  /** ai_segment_frame_refs 命令失败 */
+  refsFails: false,
   invoke: [] as { cmd: string; args: Record<string, any> }[],
 }));
 
@@ -58,6 +80,19 @@ vi.mock("../platform", () => ({
       }
       case "segment_samples":
         return byIds(host.segments[args.segmentId]?.samples ?? []);
+      case "ai_frame_times":
+        return byIds(args.ids).map((fr) => ({ id: fr.id, capturedAt: fr.capturedAt }));
+      case "ai_segment_frame_refs": {
+        if (host.refsFails) throw new Error("data worker busy");
+        const segments = (args.segmentIds as number[]).flatMap((segmentId) => {
+          const seg = host.segments[segmentId];
+          if (!seg || host.segmentFails.has(segmentId)) return [];
+          const { seen, refs } = refsOf(seg.structuredJson);
+          return [{ segmentId, seenFrames: seen, sampleIds: seg.samples, refIds: refs }];
+        });
+        const wanted = new Set(segments.flatMap((s) => [...(s.seenFrames ?? []).map(Number), ...s.sampleIds, ...s.refIds]));
+        return { segments, frames: byIds([...wanted]).map((fr) => ({ id: fr.id, capturedAt: fr.capturedAt })) };
+      }
       case "frame_image_base64":
         return `img-${args.id}`;
       default:
@@ -85,7 +120,7 @@ vi.mock("./provider", async (importOriginal) => {
 import { buildChatAgent } from "./agent";
 import { buildMemoryContext } from "./cliModel";
 import { BROWSER_CHECK_FAILED, clearScreeningCache, exclusionKey } from "./browserExclusion";
-import { SEGMENT_UNVERIFIED_NOTE, clearSegmentSampleCache } from "./segmentExclusion";
+import { SEGMENT_FRAMES_DELETED_NOTE, SEGMENT_UNVERIFIED_NOTE, clearSegmentSampleCache } from "./segmentExclusion";
 import type { AiSettings } from "./provider";
 import type { FrameRow } from "../types";
 
@@ -117,6 +152,7 @@ beforeEach(() => {
   host.segments = {};
   host.segmentItems = [];
   host.segmentFails = new Set();
+  host.refsFails = false;
   host.invoke.length = 0;
   cached = [];
   clearScreeningCache();
@@ -257,6 +293,26 @@ describe("带 OCR 文字的工具", () => {
     expect(unsure.frames).toEqual([]);
     expect(unsure.unverified_note).toBe(BROWSER_CHECK_FAILED);
   });
+
+  it("中途删了截图又改了规则：删掉的那帧看不出是不是排除的网站，重放时它的文字不发，写明截图已删除", async () => {
+    host.policy = { ...POLICY, excludedDomains: [] };
+    host.excluded = new Set();
+    const out = await run("get_frame_text", { ids: [1, 2, 3] });
+    host.frames = [FRAMES[0], FRAMES[2]];
+    host.policy = POLICY;
+    const sent = (await toModel("get_frame_text", out)).value;
+    expect(sent.frames.map((f: any) => f.id)).toEqual([1, 3]);
+    expect(sent.skipped_deleted).toBe(1);
+    expect(sent.deleted_note).toContain("已经删除");
+    expect(sent.skipped_excluded).toBeUndefined();
+    expect(JSON.stringify(sent)).not.toContain("4,812.33");
+    // get_images：删掉的不去读图
+    const images = await run("get_images", { ids: [1, 3] });
+    host.invoke.length = 0;
+    const model = await toModel("get_images", { ...images, frame_ids: [1, 2, 3], exclusion_key: "stale" });
+    expect(sentImages()).toEqual([1, 3]);
+    expect(model.value.find((p: any) => p.type === "text").text).toContain("已经删除");
+  });
 });
 
 describe("search_ai_image_meta", () => {
@@ -361,8 +417,10 @@ describe("动态摘要：search_segments / get_segment_result", () => {
     expect(out.summary_withheld).toBeUndefined();
     expect(out.skipped_excluded).toBeUndefined();
     expect(out.output_text).toContain("看线性代数网课");
-    expect(host.invoke.some((c) => c.cmd === "segment_samples")).toBe(false);
-    expect(host.invoke.find((c) => c.cmd === "frames_by_ids")?.args.ids).toEqual([1, 3]);
+    // 只筛这段看过的 1、3；只读 id 和拍摄时间，不读整行帧
+    expect(host.invoke.find((c) => c.cmd === "ai_segment_frame_refs")?.args.segmentIds).toEqual([8]);
+    expect(host.invoke.find((c) => c.cmd === "segment_browser_context")?.args.frameIds).toEqual([1, 3]);
+    expect(host.invoke.some((c) => c.cmd === "segment_samples" || c.cmd === "frames_by_ids")).toBe(false);
     const sent = await modelJson("get_segment_result", out);
     expect(sent).toContain("看线性代数网课");
     expect(sent).not.toContain("seen_frames");
@@ -392,14 +450,110 @@ describe("动态摘要：search_segments / get_segment_result", () => {
     expect(sent).not.toContain("exclusion_check");
   });
 
-  it("search_segments：某一段读不到这段看过哪些截图：那段当作无法确认，不发；整个判断读不到：报错", async () => {
+  it("search_segments：某一段在检索和读截图之间不在了：那段当作无法确认，不发；读不到截图 id / 判断读不到：报错", async () => {
     host.segmentFails = new Set([9]);
     const out = await run("search_segments", {});
     expect(out.segments[2]).toMatchObject({ segment_id: 9, summary_withheld: true });
     expect(out.unverified_segments).toBe(1);
-    expect(out.unverified_note).toBe(BROWSER_CHECK_FAILED);
+    expect(out.unverified_note).toBe(SEGMENT_UNVERIFIED_NOTE);
+    host.segmentFails = new Set();
+    host.refsFails = true;
+    expect((await run("search_segments", {})).error).toBe(BROWSER_CHECK_FAILED);
+    host.refsFails = false;
     host.ctxFails = true;
     expect((await run("search_segments", {})).error).toBe(BROWSER_CHECK_FAILED);
+  });
+
+  it("search_segments：一页只发一条只读 id 的命令（ai_segment_frame_refs），不逐段读结果、不读带 OCR 的整行帧", async () => {
+    const out = await run("search_segments", {});
+    expect(out.segments).toHaveLength(3);
+    expect(host.invoke.map((c) => c.cmd)).toEqual(["ai_search_segments", "ai_segment_frame_refs", "browser_settings", "segment_browser_context"]);
+    expect(host.invoke[1].args.segmentIds).toEqual([7, 8, 9]);
+    // 三段看过的截图一起筛（同一个时间簇），数据层按 id 自己读帧
+    expect(host.invoke[3].args.frameIds).toEqual([1, 2, 3]);
+  });
+
+  /*
+   * 截图删掉以后：删帧会连 browser_frame_exclusions 里的记号一起删，数据层再也看不出它是不是排除的网站。
+   * 场景：14:00 这段有网银（2）和网课（1、3）的截图，加排除规则之前归纳过；之后用户删了网银那几张截图（或者历史过期清理时
+   * 只留下收藏的那张）。这段还在，数据层只剩 1、3，都不属于排除的网站——但摘要是看着 2 写的。
+   */
+  describe("看过的截图有删掉的：无法确认，摘要不发", () => {
+    const SEEN = JSON.stringify({ ...JSON.parse(OLD), seen_frames: ["1", "2", "3"] });
+    beforeEach(() => {
+      host.frames = [FRAMES[0], FRAMES[2]];
+      host.excluded = new Set();
+      host.segments = {
+        10: { outputText: "网银和网课\n查看余额 4,812.33，接着看线性代数网课。", structuredJson: SEEN, samples: [1, 3] },
+        11: { outputText: "网银和网课\n查看余额 4,812.33，接着看线性代数网课。", structuredJson: OLD, samples: [1, 3] },
+        9: host.segments[9],
+      };
+      host.segmentItems = [item(10, "网银和网课\n查看余额 4,812.33"), item(11, "网银和网课\n查看余额 4,812.33"), item(9, "记笔记")];
+    });
+
+    it("search_segments：seen_frames 里有、数据层已经没有的截图：那段摘要和类别不发，写明截图删了、可以重新归纳；老数据结果里引用到的帧删了也一样", async () => {
+      const out = await run("search_segments", {});
+      expect(out.segments.map((s: any) => [s.segment_id, s.summary_withheld === true, s.summary ?? null])).toEqual([
+        [10, true, null],
+        [11, true, null],
+        [9, false, "记笔记"],
+      ]);
+      expect(out.skipped_segments).toBe(2);
+      expect(out.unverified_segments).toBe(2);
+      expect(out.unverified_note).toBe(SEGMENT_FRAMES_DELETED_NOTE);
+      expect(out.skipped_excluded).toBeUndefined();
+      expect(out.segments[0].categories).toBeUndefined();
+      const sent = await modelJson("search_segments", out);
+      for (const secret of ["4,812.33", "网银"]) expect(sent).not.toContain(secret);
+      expect(sent).toContain("重新归纳");
+    });
+
+    it("get_segment_result：标题、正文不发；经过和逐图描述只留不涉及删掉那张的；写明 skipped_deleted 和原因", async () => {
+      const out = await run("get_segment_result", { segment_id: 10 });
+      expect(out.summary_withheld).toBe(true);
+      expect(out.output_text).toBe("");
+      expect(out.skipped_deleted).toBe(1);
+      expect(out.unverified_note).toBe(SEGMENT_FRAMES_DELETED_NOTE);
+      expect(out.skipped_excluded).toBeUndefined();
+      const s = JSON.parse(out.structured_json);
+      expect(s.title).toBeUndefined();
+      expect(s.steps.map((x: any) => x.label)).toEqual(["看网课", "记笔记"]);
+      expect(s.image_descriptions.map((d: any) => d.description)).toEqual(["lecture slides"]);
+      expect(s.frames).toEqual([{ frame: "1" }]);
+      const sent = await modelJson("get_segment_result", out);
+      for (const secret of ["4,812.33", "张三", "余额", "bank statement"]) expect(sent).not.toContain(secret);
+    });
+
+    it("历史重放：执行时截图都在（摘要照发），之后删了截图又改了规则：按记下的 id 重筛，删掉的算无法确认，不发", async () => {
+      host.frames = FRAMES;
+      host.policy = { ...POLICY, excludedDomains: [] };
+      host.segments[10] = { ...host.segments[10], samples: [1, 2, 3] };
+      const list = await run("search_segments", {});
+      const detail = await run("get_segment_result", { segment_id: 10 });
+      expect(list.segments[0].summary).toContain("4,812.33");
+      expect(detail.output_text).toContain("4,812.33");
+
+      // 删掉网银那张（记号一起删了，数据层认不出它），再加上排除规则
+      host.frames = [FRAMES[0], FRAMES[2]];
+      host.policy = POLICY;
+      const sentList = (await toModel("search_segments", list)).value;
+      expect(sentList.segments[0]).toMatchObject({ segment_id: 10, summary_withheld: true });
+      expect(sentList.unverified_note).toContain(SEGMENT_FRAMES_DELETED_NOTE);
+      expect(JSON.stringify(sentList)).not.toContain("4,812.33");
+      const sentDetail = (await toModel("get_segment_result", detail)).value;
+      expect(sentDetail).toMatchObject({ summary_withheld: true, output_text: "", skipped_deleted: 1, unverified_note: SEGMENT_FRAMES_DELETED_NOTE });
+      expect(JSON.stringify(sentDetail)).not.toContain("4,812.33");
+      expect(JSON.stringify(sentDetail)).toContain("lecture slides");
+      expect(host.invoke.some((c) => c.cmd === "frames_by_ids")).toBe(false);
+    });
+
+    it("在动态页重新归纳之后（新的 seen_frames 只有还在的截图）：照常发", async () => {
+      host.segments[10] = { ...host.segments[10], structuredJson: JSON.stringify({ ...JSON.parse(CLEAN), seen_frames: ["1", "3"] }) };
+      host.segmentItems[0] = item(10, "看网课\n看线性代数网课。");
+      const out = await run("search_segments", {});
+      expect(out.segments[0].summary).toBe("看网课\n看线性代数网课。");
+      expect(out.segments[0].summary_withheld).toBeUndefined();
+    });
   });
 
   it("关了接收：照样按网站扣下摘要", async () => {
@@ -430,7 +584,7 @@ describe("动态摘要：search_segments / get_segment_result", () => {
     expect(sentDetail.output_text).toBe("");
     expect(JSON.stringify(sentDetail)).not.toContain("4,812.33");
     expect(JSON.stringify(sentDetail)).toContain("lecture slides");
-    expect(host.invoke.some((c) => c.cmd === "ai_segment_result" || c.cmd === "segment_samples")).toBe(false);
+    expect(host.invoke.some((c) => ["ai_segment_result", "segment_samples", "ai_segment_frame_refs", "frames_by_ids"].includes(c.cmd))).toBe(false);
   });
 
   it("升级前的历史结果（没有指纹、没记截图 id）：按这些段现在的样本筛；段已经不在了就当作无法确认", async () => {
@@ -447,6 +601,9 @@ describe("动态摘要：search_segments / get_segment_result", () => {
     expect(sent.segments.map((s: any) => s.summary ?? null)).toEqual([null, null, "记笔记"]);
     expect(sent.unverified_segments).toBe(1);
     expect(sent.unverified_note).toBe(SEGMENT_UNVERIFIED_NOTE);
+    // 一条只读 id 的命令问完这一页，不逐段读整行样本
+    expect(host.invoke.filter((c) => c.cmd === "ai_segment_frame_refs").map((c) => c.args.segmentIds)).toEqual([[7, 42, 9]]);
+    expect(host.invoke.some((c) => c.cmd === "segment_samples" || c.cmd === "frames_by_ids")).toBe(false);
     const oldDetail = { tool: "get_segment_result", segment_id: 42, output_text: "已经合并掉的一段", structured_json: "" };
     const sentDetail = (await toModel("get_segment_result", oldDetail)).value;
     expect(sentDetail.output_text).toBe("");

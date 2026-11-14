@@ -383,7 +383,12 @@ function readSeenFrames(v: unknown): string[] | null {
 export function seenFramesOf(json: string | null | undefined | Record<string, unknown>): number[] | null {
   const o = typeof json === "string" || json == null ? parseResultJson(json) : json;
   if (!o || o.v !== RESULT_VERSION) return null;
-  const seen = readSeenFrames(o.seen_frames);
+  return seenFrameIdsOf(o.seen_frames);
+}
+
+/** seen_frames 字段的原始值（数据层 ai_segment_frame_refs 原样给的）→ 帧 id；规则同 readV2，读不出来为 null */
+export function seenFrameIdsOf(v: unknown): number[] | null {
+  const seen = readSeenFrames(v);
   return seen ? seen.map(Number) : null;
 }
 

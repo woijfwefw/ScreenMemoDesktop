@@ -2,8 +2,9 @@ import { parentPort } from "node:worker_threads";
 import { queryCommands } from "./data/queries.js";
 import { segmentCommands } from "./data/segments.js";
 import { mediaCommands } from "./data/media.js";
+import { aiFrameCommands } from "./data/aiFrames.js";
 
-const commands = { ...queryCommands, ...segmentCommands, ...mediaCommands };
+const commands = { ...queryCommands, ...segmentCommands, ...mediaCommands, ...aiFrameCommands };
 let work = Promise.resolve();
 
 parentPort?.on("message", (message: { id: string; command: string; args: Record<string, any> }) => {
