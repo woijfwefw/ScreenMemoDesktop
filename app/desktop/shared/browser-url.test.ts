@@ -142,4 +142,46 @@ describe("searchQueryOf / stripSearchQuery", () => {
     expect(stripSearchQuery(null)).toBeNull();
     expect(searchQueryOf(stripSearchQuery("https://www.bing.com/search?q=a&pq=a"))).toBeNull();
   });
+
+  it("Google 结果页只留不含输入内容的参数：gs_lp 这类把搜索词编码在里面的参数、片段都去掉", () => {
+    // gs_lp 是 base64 的 protobuf，解码后就是 "divorce lawyer near me"
+    const google = "https://www.google.com/search?q=divorce+lawyer+near+me&source=hp&ei=abc&iflsig=x&oq=divorce+law"
+      + "&gs_lp=Egdnd3Mtd2l6IhZkaXZvcmNlIGxhd3llciBuZWFyIG1l&sclient=gws-wiz&gs_ssp=eJzj4tVP1zc0TEsqTi6vKj&si=AKbGX_x&kgmid=/m/0x&hl=en&tbm=isch#imgrc=abc";
+    expect(stripSearchQuery(google)).toBe("https://www.google.com/search?hl=en&tbm=isch");
+    expect(stripSearchQuery("https://www.google.de/search?q=a&udm=2&start=10&sca_esv=1&stick=H4sI")).toBe("https://www.google.de/search?udm=2&start=10");
+  });
+
+  it("图片、视频、新闻搜索也是搜索：认得出搜索词，关掉时同样去掉", () => {
+    const cases: [string, string, string, string][] = [
+      ["https://www.bing.com/images/search?q=hiv+test+clinic&qpvt=hiv+test+clinic&form=HDRSC3&first=1", "bing", "hiv test clinic",
+        "https://www.bing.com/images/search?form=HDRSC3&first=1"],
+      ["https://www.bing.com/videos/search?q=a+b&FORM=HDRSC4", "bing", "a b", "https://www.bing.com/videos/search?FORM=HDRSC4"],
+      ["https://www.bing.com/news/search?q=x&qft=interval", "bing", "x", "https://www.bing.com/news/search?qft=interval"],
+      ["https://www.bing.com/shop?q=shoes&FORM=SHOPTB", "bing", "shoes", "https://www.bing.com/shop?FORM=SHOPTB"],
+      ["https://image.baidu.com/search/index?tn=baiduimage&ie=utf-8&word=%E7%8C%AB", "baidu", "猫", "https://image.baidu.com/search/index?tn=baiduimage&ie=utf-8"],
+      ["https://yandex.ru/images/search?text=cats&from=tabbar", "yandex", "cats", "https://yandex.ru/images/search?from=tabbar"],
+      ["https://yandex.com/video/search?text=cats", "yandex", "cats", "https://yandex.com/video/search"],
+      ["https://images.search.yahoo.com/search/images?p=cats&fr=yfp", "yahoo", "cats", "https://images.search.yahoo.com/search/images?fr=yfp"],
+      ["https://uk.search.yahoo.com/search?p=cats&fr=yfp", "yahoo", "cats", "https://uk.search.yahoo.com/search?fr=yfp"],
+      ["https://search.yahoo.co.jp/image/search?p=%E7%8C%AB&ei=UTF-8", "yahoo", "猫", "https://search.yahoo.co.jp/image/search?ei=UTF-8"],
+      ["https://www.ecosia.org/images?q=cats", "ecosia", "cats", "https://www.ecosia.org/images"],
+      ["https://search.brave.com/videos?q=cats&source=web", "brave", "cats", "https://search.brave.com/videos?source=web"],
+      ["https://kagi.com/images?q=cats", "kagi", "cats", "https://kagi.com/images"],
+      ["https://pic.sogou.com/pics?query=%E7%8C%AB&w=05009900", "sogou", "猫", "https://pic.sogou.com/pics?w=05009900"],
+      ["https://image.so.com/i?q=%E7%8C%AB&src=srp", "so360", "猫", "https://image.so.com/i?src=srp"],
+    ];
+    for (const [url, engine, query, stripped] of cases) {
+      expect(searchQueryOf(url)).toEqual({ engine, query });
+      expect(stripSearchQuery(url)).toBe(stripped);
+      expect(searchQueryOf(stripSearchQuery(url))).toBeNull();
+    }
+    // 同一网站的别的页面不动
+    expect(stripSearchQuery("https://www.bing.com/maps?q=paris")).toBe("https://www.bing.com/maps?q=paris");
+    expect(stripSearchQuery("https://image.baidu.com/user/fav?word=x")).toBe("https://image.baidu.com/user/fav?word=x");
+  });
+
+  it("值和搜索词一模一样的别的参数也去掉（引擎另带的一份）", () => {
+    expect(stripSearchQuery("https://www.youtube.com/results?search_query=lofi+beats&sp=x&copy=lofi%20beats"))
+      .toBe("https://www.youtube.com/results?sp=x");
+  });
 });

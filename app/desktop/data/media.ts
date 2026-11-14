@@ -6,7 +6,7 @@ import { dataDir } from "../shared/paths.js";
 import { nativeModule } from "../shared/runtime.js";
 import { getHistorySettings, persistHistorySettings } from "../settings.js";
 import { browserEventScope } from "./queries.js";
-import { deleteBrowserEventsKeepingExclusions } from "./segments.js";
+import { browserFrameExclusionCount, clearBrowserFrameExclusions, deleteBrowserEventsKeepingExclusions } from "./segments.js";
 
 const sharp = nativeModule<typeof import("sharp").default>("sharp");
 
@@ -298,6 +298,31 @@ function deleteBrowserEvents(args: any): { deleted: number } {
   }
 }
 
+/**
+ * 删网页记录时记下的「对上排除网站的截图」（browser_frame_exclusions）：
+ *   browser_frame_exclusions_stats → { count }   设置页显示有多少张
+ *   browser_frame_exclusions_clear → { cleared }  全部清掉：这些截图之后只按剩下的记录和现在的规则判断，
+ *                                                 对应的记录已经删了，多半认不出原来是哪个网站，会照常发给 AI。
+ *                                                 只在用户明确确认后调；记号只能全清，不能按网站清（记号不带网站）。
+ */
+function browserFrameExclusionsStats(): { count: number } {
+  const database = openDatabase();
+  try {
+    return { count: browserFrameExclusionCount(database) };
+  } finally {
+    database.close();
+  }
+}
+
+function browserFrameExclusionsClear(): { cleared: number } {
+  const database = openDatabase();
+  try {
+    return { cleared: clearBrowserFrameExclusions(database) };
+  } finally {
+    database.close();
+  }
+}
+
 function deleteFrameRecord(database: Database, id: number): number {
   database.exec("BEGIN IMMEDIATE");
   try {
@@ -466,4 +491,6 @@ export const mediaCommands: Record<string, (args: any) => any> = {
   },
   delete_app_frames: ({ appId }) => deleteAppFrames(appId),
   delete_browser_events: (args = {}) => deleteBrowserEvents(args),
+  browser_frame_exclusions_stats: () => browserFrameExclusionsStats(),
+  browser_frame_exclusions_clear: () => browserFrameExclusionsClear(),
 };

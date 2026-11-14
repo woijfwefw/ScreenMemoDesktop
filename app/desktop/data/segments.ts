@@ -336,9 +336,13 @@ export function browserReadPolicy(config: Record<string, any> = readConfig()): B
 /** 套过当前策略、可以显示 / 交给 AI 的网页；domain 是存储用的 ASCII（punycode）写法 */
 export type VisiblePage = { url: string; domain: string; title: string | null; how: BrowserMatch['how'] };
 
-/** 当前策略下这一页算「排除的网站」：落库时就排除的，或命中现在的 excluded_domains（含子域名）。关闭接收时什么都不算。 */
+/**
+ * 当前策略下这一帧的截图不能发给 AI：落库时就排除的、命中现在的 excluded_domains（含子域名）的，
+ * 以及跳过无痕时的无痕页面。不看接收开关：关了「接收浏览器扩展的网页记录」也照样算（只是不再给网址、标题这些），
+ * 免得关掉接收后，以前拦下的截图又发给服务商。
+ */
 export function excludedByPolicy(match: BrowserMatch | null | undefined, policy: BrowserReadPolicy): boolean {
-  return policy.enabled && !!match && (match.excluded || domainMatches(match.domain, policy.excludedDomains));
+  return !!match && (match.excluded || (match.incognito && policy.skipIncognito) || domainMatches(match.domain, policy.excludedDomains));
 }
 
 /**
@@ -347,7 +351,7 @@ export function excludedByPolicy(match: BrowserMatch | null | undefined, policy:
  *   - 排除的网站（落库时或现在的清单，以及删记录前记下的帧，见 alignWithPolicy）、跳过无痕时的无痕页面：
  *     不给网址、域名、标题，帧照常按窗口标题统计；
  *   - 关掉「记录搜索词」：网址里的搜索词参数去掉（和宿主落库时同一组，见 withoutSearchTerms）；只记域名：网址只留到网站。
- * 返回 null = 这一帧当作没对上网页。
+ * 返回 null = 这一帧当作没对上网页。截图能不能发给 AI 另看 excludedByPolicy（不看接收开关）。
  */
 export function visiblePage(match: BrowserMatch | null | undefined, policy: BrowserReadPolicy): VisiblePage | null {
   if (!policy.enabled || !match || !match.url || !match.domain) return null;
@@ -521,74 +525,192 @@ function alignWithPolicy(db: DatabaseSync, frames: readonly AlignableFrame[], po
   return matches;
 }
 
+/**
+ * 现在有没有可能有帧算排除（excludedByPolicy）：清单不空，或者有删记录时记下的帧、落库时就标了排除的行、
+ * 跳过无痕时的无痕行。都是索引上的一次查找；全都没有时不用对齐。
+ */
+function exclusionPossible(db: DatabaseSync, policy: BrowserReadPolicy): boolean {
+  return policy.excludedDomains.length > 0
+    || db.prepare('SELECT 1 AS x FROM browser_frame_exclusions LIMIT 1').get() !== undefined
+    || db.prepare('SELECT 1 AS x FROM browser_events WHERE excluded <> 0 LIMIT 1').get() !== undefined
+    || (policy.skipIncognito && db.prepare('SELECT 1 AS x FROM browser_events WHERE incognito <> 0 LIMIT 1').get() !== undefined);
+}
+
+/**
+ * 这些帧里截图现在不能发给 AI 的（excludedByPolicy，不看接收开关）。帧按拍摄时间切簇（相邻两帧隔了超过 LOOKBACK_MS
+ * 就另起一簇），每簇对齐一次：帧可能横跨几个月，整批一起对齐要把中间的事件全读出来。
+ */
+function excludedFrameIdsOf(db: DatabaseSync, ids: readonly number[]): Set<number> {
+  const out = new Set<number>();
+  if (ids.length === 0) return out;
+  const policy: BrowserReadPolicy = { ...browserReadPolicy(), enabled: true };
+  if (!exclusionPossible(db, policy)) return out;
+  const frames = framesByIds(db, [...new Set(ids)]).sort((a, b) => a.capturedAt - b.capturedAt);
+  let cluster: AlignableFrame[] = [];
+  const flush = () => {
+    const matches = alignWithPolicy(db, cluster, policy);
+    cluster.forEach((frame, i) => {
+      if (excludedByPolicy(matches[i], policy)) out.add(frame.id);
+    });
+    cluster = [];
+  };
+  for (const frame of frames) {
+    if (cluster.length > 0 && frame.capturedAt - cluster[cluster.length - 1].capturedAt > LOOKBACK_MS) flush();
+    cluster.push(frame);
+  }
+  if (cluster.length > 0) flush();
+  return out;
+}
+
 /** 删除浏览器记录的条件（WHERE 子句，不带 WHERE；参数用 ?），只引用 browser_events 自己的列 */
 export type BrowserEventScope = { sql: string; params: SQLInputValue[] };
 
-/** 找「删了就认不出是排除网站」的帧时，一次对齐多长时间的帧（事件另外往前多读 LOOKBACK_MS） */
+/** 找「删了就认不出是排除网站」的帧时，一次对齐最多多长时间的帧（事件另外往前多读 LOOKBACK_MS） */
 const KEEP_CHUNK_MS = 6 * 3600_000;
 
 /**
- * 删前算排除、删后不再算排除的浏览器帧（按当前排除清单；不管现在开没开接收，免得关着接收时删记录、再打开后漏掉）。
- * 只看可能受影响的帧：被删的行最早一条往前 LOOKAHEAD_MS、最晚一条往后 LOOKBACK_MS（对齐从这么早重放起）。
- * 按 KEEP_CHUNK_MS 一块一块算，每块的事件取 [块开头 − LOOKBACK_MS, 块结尾 + LOOKAHEAD_MS]，和读取时的对齐一样；
- * 块里没有要删的行就跳过。
+ * 现在可能让帧算排除的事件时间（升序）：落库时就标了排除的行、域名命中现在清单的行、跳过无痕时的无痕行；只看 id ≤ ceiling。
+ * 全走索引，不读整表：excluded / incognito 各有一个只收这些行的部分索引（shared/db.ts）；域名沿 (domain, ts) 索引
+ * 一次一跳地列出不同的域名（每跳一次 B 树查找），命中清单的再按域名取时间。
+ * 条件里不写 id ≤ ceiling：写了 SQLite 会改走主键整表扫描，所以取出 id 在这里比。
  */
-function framesLosingExclusion(db: DatabaseSync, scope: BrowserEventScope, ceiling: number): number[] {
-  const policy: BrowserReadPolicy = { ...browserReadPolicy(), enabled: true };
-  const range = db.prepare(`SELECT min(ts) AS lo, max(ts) AS hi FROM browser_events
-    WHERE (${scope.sql}) AND id <= ? AND kind <> 'download'`).get(...scope.params, ceiling);
-  if (range?.lo == null || range.hi == null) return [];
-  const first = Math.floor((Number(range.lo) - LOOKAHEAD_MS) / KEEP_CHUNK_MS) * KEEP_CHUNK_MS;
-  const last = Number(range.hi) + LOOKBACK_MS;
-  // 没有排除规则时，只有落库时就标了排除的行能让帧算排除：这些块读到的事件里一条都没有就不用算
-  if (policy.excludedDomains.length === 0 && !db.prepare(`SELECT 1 AS x FROM browser_events
-    WHERE ts >= ? AND ts < ? AND excluded <> 0 AND id <= ? LIMIT 1`)
-    .get(first - LOOKBACK_MS, last + KEEP_CHUNK_MS + LOOKAHEAD_MS + 1, ceiling)) return [];
-  const frameRows = db.prepare(`SELECT id, captured_at, app_id, window_title, device_id FROM screenshots
-    WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ? AND captured_at < ? ORDER BY captured_at`);
-  const eventRows = db.prepare(`SELECT ${BROWSER_EVENT_COLS}, device_id, CASE WHEN (${scope.sql}) THEN 1 ELSE 0 END AS doomed
-    FROM browser_events WHERE ts >= ? AND ts < ? AND id <= ? AND kind <> 'download' ORDER BY ts, id`);
+function sensitiveEventTimes(db: DatabaseSync, policy: BrowserReadPolicy, ceiling: number): number[] {
   const out: number[] = [];
-  for (let start = first; start <= last; start += KEEP_CHUNK_MS) {
-    const end = start + KEEP_CHUNK_MS;
-    const frames = frameRows.all(start, end).map(alignableFrame).filter((frame) => browserFamilyOf(frame.appId));
-    if (frames.length === 0) continue;
-    const rows = eventRows.all(...scope.params, start - LOOKBACK_MS, end + LOOKAHEAD_MS + 1, ceiling);
-    if (!rows.some((row) => Number(row.doomed) !== 0)) continue;
-    const events = rows.map((row) => ({
-      ...browserEventFromRow(row), deviceId: (row.device_id as string | null) ?? null, doomed: Number(row.doomed) !== 0,
-    }));
-    const before = alignBrowserFrames(frames, events);
-    const after = alignBrowserFrames(frames, events.filter((event) => !event.doomed));
-    frames.forEach((frame, i) => {
-      if (excludedByPolicy(before[i], policy) && !excludedByPolicy(after[i], policy)) out.push(frame.id);
-    });
+  const take = (rows: Iterable<DbRow>) => {
+    for (const row of rows) if (Number(row.id) <= ceiling) out.push(Number(row.ts));
+  };
+  take(db.prepare('SELECT id, ts FROM browser_events WHERE excluded <> 0').iterate());
+  if (policy.skipIncognito) take(db.prepare('SELECT id, ts FROM browser_events WHERE incognito <> 0').iterate());
+  if (policy.excludedDomains.length > 0) {
+    const next = db.prepare('SELECT domain FROM browser_events WHERE domain > ? ORDER BY domain LIMIT 1');
+    const byDomain = db.prepare('SELECT id, ts FROM browser_events WHERE domain = ?');
+    for (let row = next.get(''); row; row = next.get(String(row.domain))) {
+      if (domainMatches(String(row.domain), policy.excludedDomains)) take(byDomain.iterate(String(row.domain)));
+    }
+  }
+  return out.sort((a, b) => a - b);
+}
+
+/**
+ * 敏感事件 t 能让 [t − LOOKAHEAD_MS, t + LOOKBACK_MS] 里的帧对上排除的标签：往后最多 LOOKBACK_MS，是因为扩展每 5 分钟
+ * 发一次 checkpoint 重报每个窗口的活动标签（排除 / 无痕照样标着），对齐的回看窗口也就这么长（见 browser-align.ts）。
+ * 重叠的合并，再切成不超过 KEEP_CHUNK_MS 的块；返回半开区间 [start, end)。
+ */
+function candidateWindows(times: readonly number[]): [number, number][] {
+  const merged: [number, number][] = [];
+  for (const t of times) {
+    const lo = t - LOOKAHEAD_MS;
+    const hi = t + LOOKBACK_MS + 1;
+    const last = merged[merged.length - 1];
+    if (last && lo <= last[1]) last[1] = Math.max(last[1], hi);
+    else merged.push([lo, hi]);
+  }
+  const out: [number, number][] = [];
+  for (const [lo, hi] of merged) {
+    for (let start = lo; start < hi; start += KEEP_CHUNK_MS) out.push([start, Math.min(hi, start + KEEP_CHUNK_MS)]);
   }
   return out;
 }
 
 /**
- * 删浏览器记录而截图留着：清除浏览器记录（按时间 / 网站 / 全部）、历史过期后留下的收藏帧、删别的浏览器应用的记录。
- * 帧对的是哪个网页，只在读取时由这些行算出来；行一删，原来对上「排除的网站」的帧就认不出来了——截图会重新发给 AI，
- * 按焦点认的帧还可能被安到更早的别的网页上。所以删之前先找出这样的帧（framesLosingExclusion），记进
- * browser_frame_exclusions，读取时照旧当排除网站处理（alignWithPolicy）。只存帧 id，不存网站、网址、标题；
- * 记下的帧不再跟着排除清单变：以后把网站移出清单，这些截图也不会再发给 AI（宁可少发）。截图删掉时记号一起删。
- * 只删开始时已经在表里的行（id ≤ 当时最大的 id）：计算和删除对的是同一批行，期间宿主新写的行不动。
- * 返回删掉的条数。
+ * 删前算排除、删后不再算排除的浏览器帧（按当前策略；不管现在开没开接收，免得关着接收时删记录、再打开后漏掉）。
+ * 帧要算排除，回看窗口里得有一条敏感事件（sensitiveEventTimes），所以只看这些事件附近的帧（candidateWindows），
+ * 删一个没排除的网站、或者清单里的网站很少去时，绝大多数历史根本不读。每块再按顺序做便宜的判断：
+ *   1. 事件窗口 [块开头 − LOOKBACK_MS, 块结尾 + LOOKAHEAD_MS) 里没有要删的行（按 ts 索引的 EXISTS）→ 删了也不变，跳过；
+ *   2. 读块里的帧（非浏览器帧不对齐）和事件，对齐一遍，删前算排除的帧才是候选；
+ *   3. 候选帧再拿删后还在的事件对齐一遍（对齐结果只看截图那一刻之前的事件，和同批还有哪些帧无关）；
+ *      删后一条事件都不剩（清除全部就是这样）就不用对齐，全部记下。
  */
-export function deleteBrowserEventsKeepingExclusions(db: DatabaseSync, scope: BrowserEventScope): number {
-  const ceiling = Number(db.prepare('SELECT max(id) AS v FROM browser_events').get()?.v ?? 0);
-  if (ceiling <= 0) return 0;
-  const keep = framesLosingExclusion(db, scope, ceiling);
+function framesLosingExclusion(db: DatabaseSync, scope: BrowserEventScope, ceiling: number): number[] {
+  const policy: BrowserReadPolicy = { ...browserReadPolicy(), enabled: true };
+  const times = sensitiveEventTimes(db, policy, ceiling);
+  if (times.length === 0) return [];
+  const doomedNear = db.prepare(`SELECT 1 AS x FROM browser_events
+    WHERE ts >= ? AND ts < ? AND id <= ? AND kind <> 'download' AND (${scope.sql}) LIMIT 1`);
+  const frameRows = db.prepare(`SELECT id, captured_at, app_id, window_title, device_id FROM screenshots
+    WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ? AND captured_at < ? ORDER BY captured_at`);
+  const eventRows = db.prepare(`SELECT ${BROWSER_EVENT_COLS}, device_id, CASE WHEN (${scope.sql}) THEN 1 ELSE 0 END AS doomed
+    FROM browser_events WHERE ts >= ? AND ts < ? AND id <= ? AND kind <> 'download' ORDER BY ts, id`);
+  const out = new Set<number>();
+  for (const [start, end] of candidateWindows(times)) {
+    const from = start - LOOKBACK_MS;
+    const to = end + LOOKAHEAD_MS;
+    if (!doomedNear.get(from, to, ceiling, ...scope.params)) continue;
+    const frames = frameRows.all(start, end).map(alignableFrame).filter((frame) => browserFamilyOf(frame.appId));
+    if (frames.length === 0) continue;
+    const events = eventRows.all(...scope.params, from, to, ceiling).map((row) => ({
+      ...browserEventFromRow(row), deviceId: (row.device_id as string | null) ?? null, doomed: Number(row.doomed) !== 0,
+    }));
+    const before = alignBrowserFrames(frames, events);
+    const losing = frames.filter((_frame, i) => excludedByPolicy(before[i], policy));
+    if (losing.length === 0) continue;
+    const rest = events.filter((event) => !event.doomed);
+    if (rest.length === 0) {
+      for (const frame of losing) out.add(frame.id);
+      continue;
+    }
+    const after = alignBrowserFrames(losing, rest);
+    losing.forEach((frame, i) => {
+      if (!excludedByPolicy(after[i], policy)) out.add(frame.id);
+    });
+  }
+  return [...out];
+}
+
+/** 每批删多少行按上一批的耗时调，让一批持写锁大约这么久 */
+const DELETE_BATCH_TARGET_MS = 100;
+/** 连着删（批与批之间只有极短的空档）累计这么久，就停 DELETE_YIELD_MS */
+const DELETE_YIELD_EVERY_MS = 400;
+/**
+ * 让出写锁多久：要长过 SQLite 忙等时最长的轮询间隔（100 ms），等着写库的引擎、宿主（busy_timeout 5 秒）才一定能插进来。
+ * 这样别人最多等五六百毫秒，远低于 busy_timeout。
+ */
+const DELETE_YIELD_MS = 120;
+const DELETE_BATCH_MIN = 100;
+const DELETE_BATCH_MAX = 20_000;
+
+const pauseCell = new Int32Array(new SharedArrayBuffer(4));
+/** 同步地停一会儿（数据 worker 本来就是串行的，停的时候没有别的命令要跑） */
+function pause(ms: number): void {
+  Atomics.wait(pauseCell, 0, 0, ms);
+}
+
+/**
+ * 按升序的主键分批删：每批一条语句（自动提交，一批一个短事务），run(第一个 id, 最后一个 id) 返回删掉的行数。
+ * 写锁一次只持有一批的时间，累计到 DELETE_YIELD_EVERY_MS 就停 DELETE_YIELD_MS 让别的连接写进去。返回删掉的总行数。
+ */
+function deleteSortedIdsInBatches(ids: ArrayLike<number>, run: (first: number, last: number) => number): number {
+  let deleted = 0;
+  let size = 1000;
+  let held = 0;
+  for (let i = 0; i < ids.length;) {
+    const j = Math.min(ids.length, i + size);
+    const began = performance.now();
+    deleted += run(ids[i], ids[j - 1]);
+    const took = performance.now() - began;
+    i = j;
+    if (i >= ids.length) break;
+    size = Math.min(DELETE_BATCH_MAX, Math.max(DELETE_BATCH_MIN,
+      Math.round(size * Math.min(2, DELETE_BATCH_TARGET_MS / Math.max(1, took)))));
+    held += took;
+    if (held >= DELETE_YIELD_EVERY_MS) {
+      pause(DELETE_YIELD_MS);
+      held = 0;
+    }
+  }
+  return deleted;
+}
+
+/** 记下这些帧（INSERT OR IGNORE），每 2000 帧一个短事务 */
+function markFramesExcluded(db: DatabaseSync, ids: readonly number[]): void {
+  if (ids.length === 0) return;
   const now = Date.now();
-  try {
+  const mark = db.prepare('INSERT OR IGNORE INTO browser_frame_exclusions (screenshot_id, created_at) VALUES (?, ?)');
+  for (let start = 0; start < ids.length; start += 2000) {
     db.exec('BEGIN IMMEDIATE');
     try {
-      const mark = db.prepare('INSERT OR IGNORE INTO browser_frame_exclusions (screenshot_id, created_at) VALUES (?, ?)');
-      for (const id of keep) mark.run(id, now);
-      const result = db.prepare(`DELETE FROM browser_events WHERE (${scope.sql}) AND id <= ?`).run(...scope.params, ceiling);
+      for (const id of ids.slice(start, start + 2000)) mark.run(id, now);
       db.exec('COMMIT');
-      return Number(result.changes);
     } catch (error) {
       try {
         db.exec('ROLLBACK');
@@ -597,9 +719,53 @@ export function deleteBrowserEventsKeepingExclusions(db: DatabaseSync, scope: Br
       }
       throw error;
     }
+  }
+}
+
+/**
+ * 删浏览器记录而截图留着：清除浏览器记录（按时间 / 网站 / 全部）、历史过期后留下的收藏帧、删别的浏览器应用的记录。
+ * 帧对的是哪个网页，只在读取时由这些行算出来；行一删，原来对上「排除的网站」（或跳过无痕时的无痕页面）的帧就认不出来了——
+ * 截图会重新发给 AI，按焦点认的帧还可能被安到更早的别的网页上。所以删之前先找出这样的帧（framesLosingExclusion），记进
+ * browser_frame_exclusions，读取时照旧当排除网站处理（alignWithPolicy）。只存帧 id，不存网站、网址、标题；
+ * 记下的帧不再跟着排除清单变：以后把网站移出清单，这些截图也不会再发给 AI（宁可少发），要放开只能在设置里清掉全部记号
+ * （browser_frame_exclusions_clear）。截图删掉时记号一起删。
+ * 先把记号提交，再按主键分批删（deleteSortedIdsInBatches）：写锁不会一次持有好几秒，引擎、宿主照常写库；
+ * 中途出错时记号已经在了，已删的那部分照样认得出排除。
+ * 只删开始时已经在表里的行（id ≤ 当时最大的 id）：计算和删除对的是同一批行，期间宿主新写的行不动。
+ * 返回删掉的条数。
+ */
+export function deleteBrowserEventsKeepingExclusions(db: DatabaseSync, scope: BrowserEventScope): number {
+  const ceiling = Number(db.prepare('SELECT max(id) AS v FROM browser_events').get()?.v ?? 0);
+  if (ceiling <= 0) return 0;
+  try {
+    markFramesExcluded(db, framesLosingExclusion(db, scope, ceiling));
+    const doomed: number[] = [];
+    for (const row of db.prepare(`SELECT id FROM browser_events WHERE (${scope.sql}) AND id <= ?`).iterate(...scope.params, ceiling)) {
+      doomed.push(Number(row.id));
+    }
+    const ids = Float64Array.from(doomed).sort();
+    // 范围里不在 scope 内的行由条件再挡一次；范围里 scope 内的行正好是这一批（ids 是全部要删的行、按升序切的）
+    const remove = db.prepare(`DELETE FROM browser_events WHERE id >= ? AND id <= ? AND (${scope.sql})`);
+    return deleteSortedIdsInBatches(ids, (first, last) => Number(remove.run(first, last, ...scope.params).changes));
   } finally {
     invalidateBrowserSourcesCache();
   }
+}
+
+/** 删记录时记下的帧有多少（设置页显示，见 browser_frame_exclusions_clear） */
+export function browserFrameExclusionCount(db: DatabaseSync): number {
+  return Number(db.prepare('SELECT count(*) AS n FROM browser_frame_exclusions').get()?.n ?? 0);
+}
+
+/**
+ * 清掉删记录时记下的全部帧：这些截图之后只按还剩下的浏览器记录和现在的规则判断——对应的记录已经删了，
+ * 多半认不出原来是哪个网站，会照常发给 AI。用户明确确认后才调。分批删，返回清掉的条数。
+ */
+export function clearBrowserFrameExclusions(db: DatabaseSync): number {
+  const ids = Float64Array.from(db.prepare('SELECT screenshot_id FROM browser_frame_exclusions ORDER BY screenshot_id').all()
+    .map((row) => Number(row.screenshot_id)));
+  const remove = db.prepare('DELETE FROM browser_frame_exclusions WHERE screenshot_id >= ? AND screenshot_id <= ?');
+  return deleteSortedIdsInBatches(ids, (first, last) => Number(remove.run(first, last).changes));
 }
 
 const clip = (value: string, max: number) => {
@@ -728,8 +894,8 @@ type BrowserContext = {
   searches: { ts: number; engine: string | null; query: string }[];
   downloads: { ts: number; filename: string; domain: string | null; state: DownloadState | null }[];
   /**
-   * 对上了现在排除的网站的帧（excludedByPolicy），以及删浏览器记录前记下的帧（browser_frame_exclusions）：
-   * AI 请求里要把这些图整张拿掉。哪张图不能发，以这一项为准
+   * 对上了现在排除的网站的帧、跳过无痕时的无痕页面（excludedByPolicy），以及删浏览器记录前记下的帧（browser_frame_exclusions）：
+   * AI 请求里要把这些图整张拿掉。哪张图不能发，以这一项为准；关了接收也照样给
    */
   excludedFrameIds: number[];
 };
@@ -816,22 +982,25 @@ function framesByIds(db: DatabaseSync, ids: readonly number[]): AlignableFrame[]
  *             按时间排、去掉连续重复，最多 8 条、每条 100 字；engine 是显示名（Google、Bing、Baidu…）
  *   downloads includeDownloads 且开着「记录下载」时：[start, end] 里的下载（同一下载取最后的状态），最多 8 条；
  *             state 是 'complete' | 'interrupted' | 'in_progress'（认不出为 null）
- *   excludedFrameIds 对上了排除网站的样本帧（含删浏览器记录前记下的帧）：哪张图不能发给 AI 以它为准（pages 里不会出现这些帧）
- * 全部先过当前策略（visiblePage / excludedByPolicy）；关闭接收时四项都是空的。
+ *   excludedFrameIds 对上了排除网站的样本帧（含删浏览器记录前记下的帧、跳过无痕时的无痕页面）：哪张图不能发给 AI
+ *             以它为准（pages 里不会出现这些帧）
+ * 全部先过当前策略（visiblePage / excludedByPolicy）。关闭接收时 pages、searches、downloads 是空的，
+ * excludedFrameIds 照样算（不看接收开关，见 excludedByPolicy）：关掉接收不能让以前拦下的截图发出去。
  */
 function segmentBrowserContext(args: any = {}): BrowserContext {
   const policy = browserReadPolicy();
   const result: BrowserContext = { pages: [], searches: [], downloads: [], excludedFrameIds: [] };
-  if (!policy.enabled) return result;
   const ids = [...new Set((Array.isArray(args.frameIds) ? args.frameIds : [])
     .map(Number).filter((id: number) => Number.isSafeInteger(id)))] as number[];
-  const wantSearches = args.includeSearches === true && policy.recordSearch;
-  const wantDownloads = args.includeDownloads === true && policy.recordDownloads;
+  if (!policy.enabled && ids.length === 0) return result;
+  const wantSearches = policy.enabled && args.includeSearches === true && policy.recordSearch;
+  const wantDownloads = policy.enabled && args.includeDownloads === true && policy.recordDownloads;
   const db = openDatabase();
   try {
+    if (!policy.enabled && !exclusionPossible(db, policy)) return result;
     const byId = new Map(framesByIds(db, ids).map((frame) => [frame.id, frame]));
     const frames = ids.flatMap((id) => byId.get(id) ?? []);
-    const matches = alignWithPolicy(db, frames, policy);
+    const matches = alignWithPolicy(db, frames, { ...policy, enabled: true });
     const fallbackSearches: BrowserContext['searches'] = [];
     frames.forEach((frame, i) => {
       const match = matches[i];
@@ -839,6 +1008,7 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
         result.excludedFrameIds.push(frame.id);
         return;
       }
+      if (!policy.enabled) return;
       const page = visiblePage(match, policy);
       if (!page) return;
       if (page.how === 'focus' && normalizeTitle(frame.windowTitle) && !isAppNameTitle(frame.windowTitle, frame.appId)) return;
@@ -852,6 +1022,7 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
       if (hit) fallbackSearches.push({ ts: frame.capturedAt, engine: searchEngineName(hit.engine), query: hit.query });
     });
 
+    if (!policy.enabled) return result;
     const times = frames.map((frame) => frame.capturedAt);
     const start = finiteNumber(args.start) ?? (times.length ? Math.min(...times) : null);
     const end = finiteNumber(args.end) ?? (times.length ? Math.max(...times) : null);
@@ -1062,8 +1233,26 @@ function parseImageReference(value: any): number | null {
   return /^[+-]?\d+$/.test(raw) ? Number(raw) : null;
 }
 
+/** 逐图描述带回的 frameIds（给模型引用、取图）最多几个 */
+const IMAGE_META_FRAME_IDS = 8;
+
+/**
+ * 逐图描述检索。每条带：
+ *   frameIds         描述范围里的前 IMAGE_META_FRAME_IDS 张样本帧（模型引用、取图用）；范围里后面的帧现在属于排除的网站时，
+ *                    把这些帧也追加进来——渲染端（agent.ts search_ai_image_meta）只按 frameIds 筛，看到它们就整条不发。
+ *   coveredFrameIds  描述范围里的全部样本帧（筛查用：任何一帧现在不能发给 AI，整条描述都不该发）。
+ * 只给这一页的条目做排除判断（excludedFrameIdsOf，不看接收开关）。
+ */
 function aiSearchImageMeta(args: any = {}) {
   const db = openDatabase();
+  try {
+    return searchImageMeta(db, args);
+  } finally {
+    db.close();
+  }
+}
+
+function searchImageMeta(db: DatabaseSync, args: any) {
   const query = (args.query ?? '').trim().toLowerCase();
   const app = (args.app ?? '').trim().toLowerCase();
   const rows = all(db, `SELECT s.id, s.start_time, s.end_time, r.structured_json, r.ai_provider, r.ai_model
@@ -1101,18 +1290,18 @@ function aiSearchImageMeta(args: any = {}) {
       if (query && !description.toLowerCase().includes(query) && !keywords.some((k: string) => k.toLowerCase().includes(query))) continue;
       const from = parseImageReference(item?.from_file);
       const to = parseImageReference(item?.to_file);
-      let frameIds: number[];
+      let covered: number[];
       if (from !== null && to !== null) {
         const lo = Math.min(from, to);
         const hi = Math.max(from, to);
-        frameIds = sampleIds.filter((id) => id >= lo && id <= hi).slice(0, 8);
+        covered = sampleIds.filter((id) => id >= lo && id <= hi);
       } else {
         const id = from ?? to;
-        frameIds = id === null ? [] : [id];
+        covered = id === null ? [] : [id];
       }
-      if (frameIds.length === 0) {
+      if (covered.length === 0) {
         const id = from ?? to;
-        if (id !== null) frameIds.push(id);
+        if (id !== null) covered.push(id);
       }
       hits.push({
         segmentId: row.id,
@@ -1120,7 +1309,8 @@ function aiSearchImageMeta(args: any = {}) {
         endTime: row.end_time,
         description: firstCharacters(description, 1600),
         ...(keywords.length ? { keywords } : {}),
-        frameIds,
+        frameIds: covered.slice(0, IMAGE_META_FRAME_IDS),
+        coveredFrameIds: covered,
         apps: [...apps],
         aiProvider: row.ai_provider ?? null,
         aiModel: row.ai_model ?? null,
@@ -1131,6 +1321,14 @@ function aiSearchImageMeta(args: any = {}) {
   const offset = args.offset ?? 0;
   const limit = Math.min(50, Math.max(1, args.limit ?? 20));
   const items = hits.slice(offset, offset + limit);
+  const excluded = excludedFrameIdsOf(db, items.flatMap((item) => item.coveredFrameIds as number[]));
+  if (excluded.size > 0) {
+    for (const item of items) {
+      const shown = new Set<number>(item.frameIds);
+      const extra = (item.coveredFrameIds as number[]).filter((id) => excluded.has(id) && !shown.has(id));
+      if (extra.length > 0) item.frameIds = [...item.frameIds, ...extra];
+    }
+  }
   return { totalCount, hasMore: offset + items.length < totalCount, items };
 }
 

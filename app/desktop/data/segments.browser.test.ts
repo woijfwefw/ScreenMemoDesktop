@@ -216,6 +216,14 @@ describe("读取时套用当前策略", () => {
     expect(s.titles.some((t: { url?: string; domain?: string }) => t.url !== undefined || t.domain !== undefined)).toBe(false);
     expect(s.titles[0]).toEqual({ appId: "chrome.exe", title: "Pull requests · acme/app - Google Chrome", frames: 3, frameIds: [2, 3, 4] });
     expect(segmentCommands.frame_page({ frameId: 2 })).toBeNull();
+    // 不能发给 AI 的帧照样算（跳过无痕默认开：102 是当时记下的无痕页），别的什么都不给
+    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [102] });
+  });
+
+  it("关闭接收时，排除的网站照样不发给 AI（以前拦下的截图不会因为关了接收就放出去）", () => {
+    config({ browser_extension_enabled: false, excluded_domains: ["google.com", "news.example"] });
+    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [101, 102, 103, 104] });
+    config({ browser_extension_enabled: false, browser_skip_incognito: false });
     expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [] });
   });
 
@@ -289,7 +297,8 @@ describe("segment_browser_context（AI 归纳）", () => {
         { ts: T(10, 3, 30), engine: "Bing", query: "rust sqlite" },
       ],
       downloads: [],
-      excludedFrameIds: [],
+      // 102 是当时没跳过的无痕页：现在跳过无痕（默认），截图不发给 AI
+      excludedFrameIds: [102],
     });
   });
 
@@ -318,7 +327,7 @@ describe("segment_browser_context（AI 归纳）", () => {
   it("对上排除网站的帧：不给上下文，列进 excludedFrameIds；它的搜索词也不给", () => {
     config({ excluded_domains: ["google.com", "bing.com"] });
     const r = context();
-    expect(r.excludedFrameIds).toEqual([101]);
+    expect(r.excludedFrameIds).toEqual([101, 102]);
     expect(r.pages.map((p: { frameId: number }) => p.frameId)).toEqual([103, 104]);
     expect(r.searches).toEqual([]);
   });
@@ -327,13 +336,18 @@ describe("segment_browser_context（AI 归纳）", () => {
     // 规则按宿主同一套写法规范化（www. 去掉）；103（标题就是浏览器名）、104（没有标题）是按焦点认出的
     config({ excluded_domains: ["news.example", "www.google.com"] });
     const r = context();
-    expect(r.excludedFrameIds).toEqual([101, 103, 104]);
+    expect(r.excludedFrameIds).toEqual([101, 102, 103, 104]);
     expect(r.pages).toEqual([]);
-    // 默认跳过的无痕页不在 pages 里，但它不是「排除的网站」
+    // 默认跳过的无痕页不在 pages 里，截图也不发给 AI（和排除的网站一样列进 excludedFrameIds）
     config(null);
     const open = context();
-    expect(open.excludedFrameIds).toEqual([]);
+    expect(open.excludedFrameIds).toEqual([102]);
     expect(open.pages.some((p: { frameId: number }) => p.frameId === 102)).toBe(false);
+    // 关掉「跳过无痕」：当时记下的无痕页照常给
+    config({ browser_skip_incognito: false });
+    const shown = context();
+    expect(shown.excludedFrameIds).toEqual([]);
+    expect(shown.pages.some((p: { frameId: number }) => p.frameId === 102)).toBe(true);
     // 后来排除了无痕页的网站：算排除；另一台设备的同名网站对不到本机的帧上，不算
     config({ excluded_domains: ["secret.example", "other-device.example"] });
     const r2 = context();
@@ -370,6 +384,61 @@ describe("segment_browser_context（AI 归纳）", () => {
     expect(r.searches).toHaveLength(8);
     expect(r.searches[0].query).toBe("x".repeat(100));
     expect(r.searches[7].query).toBe("query 7");
+  });
+});
+
+describe("ai_search_image_meta：一条描述覆盖的全部样本帧都要筛", () => {
+  const ids = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, k) => from + k);
+  const search = () => segmentCommands.ai_search_image_meta({ startMs: T(14, 0), endMs: T(14, 10) }).items as {
+    description: string; frameIds: number[]; coveredFrameIds: number[];
+  }[];
+  const find = (items: ReturnType<typeof search>, text: string) => items.find((item) => item.description.includes(text))!;
+
+  beforeAll(() => {
+    // 12 张样本：#401–#408 是 docs.example，#409–#412 是 bank.example（加排除规则之前归纳的，模型写成了一条描述）
+    const db = openDatabase();
+    try {
+      const shot = db.prepare(
+        "INSERT INTO screenshots (id, device_id, captured_at, file_path, content_hash, app_id, window_title) VALUES (?, 'd1', ?, ?, ?, 'chrome.exe', ?)",
+      );
+      const ev = { source: "profile-img", session: "s-img", windowId: 1, focused: true };
+      addEvent(db, { ts: T(14, 0, 0), kind: "hello", ...ev });
+      addEvent(db, { ts: T(14, 0, 1), kind: "checkpoint", tabId: 1, url: "https://docs.example/d", domain: "docs.example", title: "Doc", ...ev });
+      for (let k = 0; k < 8; k++) shot.run(401 + k, T(14, 0, 10 + k * 10), `f/${401 + k}.webp`, `h${401 + k}`, "Doc - Google Chrome");
+      addEvent(db, { ts: T(14, 2, 0), kind: "tab_activated", tabId: 2, url: "https://bank.example/acct", domain: "bank.example", title: "Balance", ...ev });
+      for (let k = 8; k < 12; k++) shot.run(401 + k, T(14, 2, 10 + (k - 8) * 10), `f/${401 + k}.webp`, `h${401 + k}`, "Balance - Google Chrome");
+      db.prepare("INSERT INTO segments (id, device_id, start_time, end_time, status) VALUES (40, 'd1', ?, ?, 'completed')").run(T(14, 0), T(14, 5));
+      const sample = db.prepare("INSERT INTO segment_samples (segment_id, screenshot_id, position_index) VALUES (40, ?, ?)");
+      ids(401, 412).forEach((id, k) => sample.run(id, k));
+      db.prepare("INSERT INTO segment_results (segment_id, ai_provider, ai_model, structured_json, created_at) VALUES (40, 'p', 'm', ?, 0)").run(JSON.stringify({
+        v: 2,
+        image_descriptions: [
+          { from_file: "#401", to_file: "#412", description: "在 Chrome 里改文档，然后在网银查看余额" },
+          { from_file: "401", to_file: "403", description: "只在改文档" },
+        ],
+      }));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("没有排除：frameIds 只给前 8 张，coveredFrameIds 是范围里的全部样本帧", () => {
+    const long = find(search(), "网银");
+    expect(long.frameIds).toEqual(ids(401, 408));
+    expect(long.coveredFrameIds).toEqual(ids(401, 412));
+    expect(find(search(), "只在").frameIds).toEqual(ids(401, 403));
+  });
+
+  it("范围后段的帧现在属于排除的网站：追加进 frameIds（渲染端按 frameIds 筛，整条不发）；不涉及它们的描述不变", () => {
+    config({ excluded_domains: ["bank.example"] });
+    const items = search();
+    expect(find(items, "网银").frameIds).toEqual([...ids(401, 408), ...ids(409, 412)]);
+    expect(find(items, "只在").frameIds).toEqual(ids(401, 403));
+    // 数据层自己对这些帧的判断和追加的一致
+    expect(segmentCommands.segment_browser_context({ frameIds: ids(401, 412) }).excludedFrameIds).toEqual(ids(409, 412));
+    // 关了接收也一样（不能因为关了接收就把描述放出去）
+    config({ browser_extension_enabled: false, excluded_domains: ["bank.example"] });
+    expect(find(search(), "网银").frameIds).toEqual(ids(401, 412));
   });
 });
 
@@ -426,7 +495,13 @@ describe("共享过滤函数", () => {
     expect(visiblePage(match(), strict)).toBeNull();
     expect(excludedByPolicy(match(), strict)).toBe(true);
     expect(excludedByPolicy(match({ excluded: true, url: null, domain: null }), open)).toBe(true);
-    expect(excludedByPolicy(match(), browserReadPolicy({ browser_extension_enabled: false, excluded_domains: ["bank.example"] }))).toBe(false);
+    // 排除不看接收开关：关了接收也照样算
+    expect(excludedByPolicy(match(), browserReadPolicy({ browser_extension_enabled: false, excluded_domains: ["bank.example"] }))).toBe(true);
+    expect(excludedByPolicy(match(), browserReadPolicy({ browser_extension_enabled: false }))).toBe(false);
+    // 跳过无痕（默认）时无痕页面也算；关掉跳过就不算
+    expect(excludedByPolicy(match({ incognito: true }), open)).toBe(true);
+    expect(excludedByPolicy(match({ incognito: true }), browserReadPolicy({ browser_skip_incognito: false }))).toBe(false);
+    expect(excludedByPolicy(null, strict)).toBe(false);
     expect(visiblePage(match({ incognito: true }), open)).toBeNull();
     expect(visiblePage(match({ url: "file:///C:/x.pdf", domain: null }), open)).toBeNull();
   });
@@ -442,11 +517,17 @@ describe("共享过滤函数", () => {
     expect(shown("https://search.naver.com/search.naver?query=new&oquery=old&where=nexearch"))
       .toBe("https://search.naver.com/search.naver?where=nexearch");
     expect(shown("https://www.google.com/search?as_q=all+words&as_epq=exact+phrase&hl=en")).toBe("https://www.google.com/search?hl=en");
+    // Google 把输入内容编码在 gs_lp 里；Bing 图片搜索
+    expect(shown("https://www.google.com/search?q=divorce+lawyer+near+me&gs_lp=Egdnd3Mtd2l6IhZkaXZvcmNlIGxhd3llciBuZWFyIG1l&sclient=gws-wiz&hl=en"))
+      .toBe("https://www.google.com/search?hl=en");
+    expect(shown("https://www.bing.com/images/search?q=hiv+test+clinic&form=HDRSC3")).toBe("https://www.bing.com/images/search?form=HDRSC3");
     // 每个已知引擎都和宿主（stripSearchQuery）一致；不是搜索页的网址原样保留
     for (const url of [
       "https://www.youtube.com/results?search_query=a+b&oq=a&sp=x", "https://www.so.com/s?q=a&pq=b&src=c",
       "https://www.sogou.com/web?query=a&oq=b&ie=utf8", "https://search.seznam.cz/?q=a&oq=b&sourceid=x",
       "https://www.amazon.de/s?k=a&field-keywords=a&ref=nb", "https://duckduckgo.com/?q=a&t=h_&ia=web",
+      "https://image.baidu.com/search/index?tn=baiduimage&word=a", "https://yandex.ru/images/search?text=a&from=tabbar",
+      "https://www.google.com/search?q=a&gs_ssp=x&ved=y&udm=2#imgrc=z",
     ]) expect(shown(url)).toBe(stripSearchQuery(url));
     expect(shown("https://example.com/list?q=1&oq=2")).toBe("https://example.com/list?q=1&oq=2");
   });

@@ -141,9 +141,9 @@ describe("删网页记录后，排除的网站对已有截图仍然有效", () =
     expect(columns.sort()).toEqual(["created_at", "screenshot_id"]);
   });
 
-  it("关闭接收时和别的排除一样不起作用（关了接收什么都不给）", () => {
+  it("关闭接收时记下的帧照样不发给 AI（只是不再给网站、标题）", () => {
     config({ browser_extension_enabled: false });
-    expect(context([1, 2, 3, 4])).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [] });
+    expect(context([1, 2, 3, 4])).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [1, 2] });
   });
 
   it("删一个没有排除的网站的记录：不记任何帧", () => {
@@ -205,6 +205,36 @@ describe("历史过期留下的收藏帧", () => {
     expect(context([51, 53]).excludedFrameIds).toEqual([51]);
     // 只记了留下来的那一帧（52 已经随过期删掉）
     expect(tombstones()).toEqual([51]);
+  });
+});
+
+describe("记号的数量和清除（browser_frame_exclusions_stats / clear）", () => {
+  it("能看到有几张、能全部清掉；清掉后这些截图只按剩下的记录判断（对应的记录已经删了，认不出来就会照常发给 AI）", () => {
+    config({ excluded_domains: ["bank.example"] });
+    expect(mediaCommands.browser_frame_exclusions_stats({})).toEqual({ count: 1 });
+    expect(context([51, 53]).excludedFrameIds).toEqual([51]);
+    expect(mediaCommands.browser_frame_exclusions_clear({})).toEqual({ cleared: 1 });
+    expect(mediaCommands.browser_frame_exclusions_stats({})).toEqual({ count: 0 });
+    expect(tombstones()).toEqual([]);
+    expect(context([51, 53]).excludedFrameIds).toEqual([]);
+    // 再清一次：没有可清的
+    expect(mediaCommands.browser_frame_exclusions_clear({})).toEqual({ cleared: 0 });
+  });
+
+  it("跳过无痕时，删记录前对上无痕页面的帧也记下（关了跳过无痕就不记）", () => {
+    withDb((db) => {
+      addEvent(db, { ts: T(11, 0), kind: "hello", source: "src-i", session: "i" });
+      db.prepare(`INSERT INTO browser_events (ts, received_at, device_id, source, session_id, browser, kind, window_id, tab_id, focused, incognito)
+        VALUES (?, ?, 'd1', 'src-i', 'i', 'chrome', 'checkpoint', 1, 1, 1, 1)`).run(T(11, 0, 5), T(11, 0, 5));
+      addFrame(db, 71, T(11, 0, 20), "");
+    });
+    config({ browser_skip_incognito: false });
+    expect(context([71]).excludedFrameIds).toEqual([]);
+    config({});
+    expect(context([71]).excludedFrameIds).toEqual([71]);
+    expect(mediaCommands.delete_browser_events({ from: T(11, 0), to: T(11, 1) })).toEqual({ deleted: 2 });
+    expect(tombstones()).toEqual([71]);
+    expect(context([71]).excludedFrameIds).toEqual([71]);
   });
 });
 
