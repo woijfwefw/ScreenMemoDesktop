@@ -5,6 +5,7 @@ import { fmtSize } from "../format";
 import { Select } from "../ui/Select";
 import { NumField } from "../ui/NumField";
 import { Switch } from "../ui/Switch";
+import { tf, useT } from "../i18n";
 
 export type HistoryMaintenanceSettings = {
   compressAfterDays: number;
@@ -58,6 +59,7 @@ const EXPIRE_OPTIONS = [
 ];
 
 export default function HistoryMaintenance() {
+  const t = useT();
   const [settings, setSettings] = useState<HistoryMaintenanceSettings | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [running, setRunning] = useState(false);
@@ -179,7 +181,7 @@ export default function HistoryMaintenance() {
       <div className="st-row">
         <div className="st-row-main">
           <div className="st-row-title">过期清理</div>
-          <div className="st-row-desc">超过保留时间后删除截图、OCR 文本及关联动态；执行前会再次确认</div>
+          <div className="st-row-desc">{t("超过保留时间后删除截图、OCR 文本、关联动态和同一时段的网页记录；执行前会再次确认")}</div>
         </div>
         <Select
           className="history-select"
@@ -216,7 +218,11 @@ export default function HistoryMaintenance() {
         </div>
         {confirming ? (
           <div className="history-confirm">
-            <span>{preview ? `确定永久删除 ${preview.expireCount} 帧？` : "确定永久删除所有已过期记录？"}</span>
+            <span>
+              {preview
+                ? tf("确定永久删除 {n} 帧及同一时段的网页记录？", { n: preview.expireCount })
+                : t("确定永久删除所有已过期的截图和网页记录？")}
+            </span>
             <Button size="sm" type="button" onClick={() => setConfirming(false)}>取消</Button>
             <Button variant="danger" size="sm" type="button" onClick={run}>确认维护</Button>
           </div>

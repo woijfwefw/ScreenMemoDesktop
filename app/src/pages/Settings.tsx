@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type React
 import {
   AppWindow,
   ArrowRight,
+  Globe,
   ScanText,
   Search,
   ShieldCheck,
@@ -23,6 +24,7 @@ import { PRESET_CARDS } from "../ai/presets";
 import { AiServicesSection } from "../settings/ai/AiServicesSection";
 import { updateMediaProtection, useMediaProtection } from "../mediaPrivacy";
 import { AppScope } from "../settings/AppScope";
+import { BrowserSection, refreshBrowserAlert, useBrowserAlert } from "../settings/BrowserSection";
 import { Group, Row, Status, ThemePicker } from "../settings/parts";
 import { AiAssistantIcon } from "../shell/AiIcon";
 import {
@@ -77,6 +79,7 @@ const CAT_ICON: Record<SettingsCategory, LucideIcon> = {
   general: SlidersHorizontal,
   recording: Video,
   scope: AppWindow,
+  browser: Globe,
   privacy: ShieldCheck,
   ocr: ScanText,
   // 和侧栏「AI 助手」同一个图标
@@ -242,6 +245,11 @@ export default function Settings({
   const mediaProtection = useMediaProtection();
   // AI 设置走共享 store（设置页、AI 页、动态页看到的是同一份）
   const aiLoaded = useAiSettings() != null;
+  // 「浏览器」导航项的警示点：按网站排除的承诺失效时才亮。进设置页算一次，浏览器分类打开时随连接状态轮询更新
+  const browserAlertOn = useBrowserAlert();
+  useEffect(() => {
+    void refreshBrowserAlert();
+  }, []);
 
   /* ---------------- 导航、搜索与滚动 ---------------- */
 
@@ -699,6 +707,91 @@ export default function Settings({
       jump: "set-b-apps",
     },
 
+    // —— 浏览器：四组都在 BrowserSection 里（连接状态要轮询、排除列表要撤销），搜索结果里显示成跳转行
+    {
+      id: "browserConnect",
+      cat: "browser",
+      group: "连接",
+      title: "连接浏览器",
+      desc: "连接 Chrome、Edge、Brave 等浏览器的扩展，查看每个浏览器的连接状态",
+      keywords:
+        "浏览器 扩展 插件 连接 安装 注册 断开 移除 诊断 状态 未连接 Chrome Edge Brave Chromium 谷歌 微软 " +
+        "browser extension add-on addon plugin connect install register disconnect diagnostics native messaging",
+      jump: "set-b-browser-connect",
+    },
+    {
+      id: "browserEnabled",
+      cat: "browser",
+      group: "记录",
+      title: "接收浏览器扩展的网页记录",
+      desc: "关闭后不再记录新的网页，动态、查看器和 AI 也不再使用已有记录",
+      keywords: "网页 网址 标题 浏览记录 总开关 开启 关闭 停止 web page url title browsing record receive enable disable",
+      jump: "set-row-browserEnabled",
+    },
+    {
+      id: "browserIncognito",
+      cat: "browser",
+      group: "记录",
+      title: "跳过无痕 / InPrivate 窗口",
+      desc: "不记网址和标题；扩展能看到的无痕窗口在前台时也不截图",
+      keywords: "无痕 隐身 隐私窗口 私密 InPrivate incognito private window skip",
+      jump: "set-row-browserIncognito",
+    },
+    {
+      id: "browserSearch",
+      cat: "browser",
+      group: "记录",
+      title: "记录搜索词",
+      desc: "从搜索结果页的网址里取出搜索词，只存在这台电脑上",
+      keywords: "搜索 搜索词 关键词 查询 Google Bing 百度 search query keyword terms",
+      jump: "set-row-browserSearch",
+    },
+    {
+      id: "browserDownloads",
+      cat: "browser",
+      group: "记录",
+      title: "记录下载",
+      desc: "记下文件名、来源网站和大小；不记本机文件夹",
+      keywords: "下载 文件 下载记录 download downloads file",
+      jump: "set-row-browserDownloads",
+    },
+    {
+      id: "browserUrlDetail",
+      cat: "browser",
+      group: "记录",
+      title: "网址精细度",
+      desc: "记下完整网址，或者只记网站域名",
+      keywords: "网址 完整网址 域名 路径 参数 只记域名 url domain path detail",
+      jump: "set-row-browserUrlDetail",
+    },
+    {
+      id: "browserWhat",
+      cat: "browser",
+      group: "记录",
+      title: "记录哪些内容",
+      desc: "浏览器扩展记下什么、从不读取什么",
+      keywords: "隐私 采集 收集 数据 从不 页面内容 表单 输入 密码 cookie privacy collect collected data what never",
+      jump: "set-row-browserWhat",
+    },
+    {
+      id: "browserSites",
+      cat: "browser",
+      group: "排除的网站",
+      title: "排除的网站",
+      desc: "命中的网站不记网址和标题，在前台时也不截图",
+      keywords: "排除 网站 域名 黑名单 屏蔽 不记录 不截图 银行 exclude excluded block blocklist site sites domain website",
+      jump: "set-b-browser-sites",
+    },
+    {
+      id: "browserData",
+      cat: "browser",
+      group: "浏览器记录",
+      title: "浏览器记录",
+      desc: "查看网页记录的数量，按时间范围清除",
+      keywords: "清除 删除 清空 网页记录 浏览记录 历史 clear delete erase history browsing data records",
+      jump: "set-b-browser-data",
+    },
+
     // —— 隐私
     {
       id: "dim",
@@ -1088,6 +1181,15 @@ export default function Settings({
           <Group
             id="set-b-apps"
             label={t("应用")}
+            foot={
+              <>
+                {t("只想排除某个网站？")}
+                <button type="button" className="set-foot-link" onClick={() => go("browser", "set-b-browser-sites", true)}>
+                  {t("浏览器 › 排除的网站")}
+                  <ArrowRight size={12} strokeWidth={2} aria-hidden />
+                </button>
+              </>
+            }
             aside={
               <>
                 {tf("已记录 {n} / {m}", { n: recorded, m: apps.length })}
@@ -1110,6 +1212,8 @@ export default function Settings({
             />
           </Group>
         );
+      case "browser":
+        return <BrowserSection onEngine={onEngine} />;
       case "privacy":
         return (
           <>
@@ -1221,6 +1325,9 @@ export default function Settings({
                   >
                     <Icon size={16} strokeWidth={1.75} aria-hidden />
                     <span className="set-nav-label">{t(c.label)}</span>
+                    {c.id === "browser" && browserAlertOn && (
+                      <span className="set-nav-alert" role="img" aria-label={t("按网站排除有未生效的情况")} />
+                    )}
                     {searching && n > 0 && <span className="set-nav-count">{n}</span>}
                   </button>
                 </li>
