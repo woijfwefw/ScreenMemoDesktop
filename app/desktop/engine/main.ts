@@ -98,9 +98,11 @@ async function main(): Promise<void> {
     const deduper = new FrameDeduper(rules.phashThreshold ?? fallbackThreshold);
     const lastPerApp = new Map<string, number>();
     // 装了浏览器扩展时：排除的域名、无痕窗口在前台就不截（没装扩展时只按标题认 Edge 的 InPrivate 窗口）；
+    // 刚开始 / 恢复录制、扩展的标签状态还没跟上时先不截浏览器（读宿主状态文件知道哪些扩展连着但在暂停）；
     // 守卫读库失败会自己退避重试，状态写进 browser-guard.status 给设置页看
     const guard = new BrowserGuard(store.db, Date.now(), {
       statusPath: join(directory, "browser-guard.status"),
+      hostStatusDir: join(directory, "browser-host"),
       policy: rules.browserPolicy,
     });
     let browserSkipping: GuardReason | null = null;

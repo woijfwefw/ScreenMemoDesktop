@@ -7,8 +7,9 @@
  * 什么时候写库：只在「在录制」时（browserPauseReason 为 null）。
  *   - 设置里关了接收（disabled）：hello / disconnect 都不写，照常回 welcome，状态只写进状态文件；
  *   - 引擎心跳过期（paused：停止录制、应用退出）或这个浏览器在 excluded_apps 里（app_excluded）：不写事件行。
- *   从「在录制」变成不录制时写一行 disconnect 收尾；恢复时换一个新的 session_id 再写 hello，
- *   这样数据库里每段会话都有头有尾，对齐时不会把停录之前的标签状态安到之后的帧上。
+ *   从「在录制」变成不录制时写一行 disconnect 收尾，detail_json 里带暂停原因 {reason}（真的断开——stdin 结束——不带）；
+ *   恢复时换一个新的 session_id 再写 hello，这样数据库里每段会话都有头有尾，对齐时不会把停录之前的标签状态安到之后的帧上。
+ *   引擎守卫靠这个原因把暂停前的标签状态留着（只用来拦），直到恢复后扩展补发了 checkpoint。
  *   规则每 5 秒检查一次（tick），每条消息也会检查；有变化立刻推给扩展，扩展从关变开时马上补发 checkpoint。
  *
  * 状态文件：<数据目录>/browser-host/<source>.status（每个扩展实例一份，多个浏览器不互相覆盖），
@@ -394,8 +395,9 @@ export class HostSession {
     this.helloRowWritten = true;
   }
 
+  /** 因为暂停（关了接收、停止录制、浏览器被排除）收尾：disconnect 带上原因，和浏览器关闭的 disconnect 区分开 */
   private endSession(now: number): void {
-    if (this.helloRowWritten) this.write([blankRow(now, "disconnect")], now);
+    if (this.helloRowWritten) this.write([{ ...blankRow(now, "disconnect"), detail: this.reason ? { reason: this.reason } : null }], now);
     this.helloRowWritten = false;
   }
 

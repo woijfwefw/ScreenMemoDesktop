@@ -10,6 +10,11 @@
  * 标题对不上就不认：宁可这一帧没有网址，也不把网址安到别的页面上。
  *
  * 纯函数 + 小状态机，数据层（动态抽屉）和采集引擎（按域名 / 无痕跳过截图）共用。
+ *
+ * 只有引擎守卫用到的部分（数据层的行里没有 pause，行为和以前一样）：
+ *   - 宿主因为暂停录制收尾的会话（disconnect 带 pause）照样算结束、不参与对齐，但它最后的标签状态留着，
+ *     在同一来源有新会话报过状态之前只用来拦截（heldTabs），从不用来放行；
+ *   - 状态还没跟上的来源（unsettled）：刚 hello 还没报标签和焦点，或者暂停后还没有新会话接上。
  */
 
 /** 扩展每 5 分钟发一次 checkpoint；超过这么久没有任何事件就当会话已经不在了（宿主崩溃、睡眠） */
@@ -35,7 +40,15 @@ export type BrowserEvent = {
   title: string | null;
   incognito: boolean;
   excluded: boolean;
+  /**
+   * 只有 disconnect 有：宿主因为暂停录制收尾时的原因（paused / app_excluded / disabled，见 PAUSE_REASONS）；
+   * 真的断开（浏览器关闭、扩展停用）或旧版宿主为 null。只有引擎守卫读这一列，数据层不给（undefined 当 null）。
+   */
+  pause?: string | null;
 };
+
+/** 宿主写在暂停收尾的 disconnect 行 detail_json.reason 里的原因（和 browser-policy.ts 的 BrowserPauseReason 一致） */
+const PAUSE_REASONS = new Set(["paused", "app_excluded", "disabled"]);
 
 export type TabState = {
   tabId: number;
@@ -69,7 +82,16 @@ type Session = {
   active: Map<number, number>;
   /** 有焦点的窗口；-1 = 浏览器不在前台；null = 还不知道 */
   focused: number | null;
+  /** hello 的时间；没看到 hello（早于回看窗口）时是第一条读到的事件的时间 */
+  startedAt: number;
+  /** 报过「前台是哪个标签」：checkpoint、window_focus，或带 focused=true 的标签事件 */
+  synced: boolean;
+  /** 宿主因为暂停录制写 disconnect 收尾的时间；null = 没暂停过（在线，或者是真的断开） */
+  pausedAt: number | null;
 };
+
+/** 引擎守卫用：状态还没跟上的来源。fresh = 刚 hello、还没报前台标签；paused = 暂停收尾后还没有新会话报过状态 */
+export type UnsettledSource = { source: string; browser: string | null; kind: "fresh" | "paused" };
 
 const CHROMIUM = new Set(["chrome", "edge", "brave", "vivaldi", "opera", "chromium", "arc", "360", "qq", "sogou", "yandex"]);
 
@@ -126,21 +148,29 @@ export class BrowserTimeline {
     }
     let s = this.sessions.get(e.sessionId);
     if (!s) {
-      s = { id: e.sessionId, source: e.source, browser: e.browser, lastAt: e.ts, ended: false, tabs: new Map(), active: new Map(), focused: null };
+      s = {
+        id: e.sessionId, source: e.source, browser: e.browser, lastAt: e.ts, ended: false, tabs: new Map(), active: new Map(), focused: null,
+        startedAt: e.ts, synced: false, pausedAt: null,
+      };
       this.sessions.set(e.sessionId, s);
     }
     s.lastAt = Math.max(s.lastAt, e.ts);
+    // 以 hello（宿主开会话的时间）为准：扩展连上后补发的排队事件时间更早，不算会话开始
+    if (e.kind === "hello") s.startedAt = e.ts;
     switch (e.kind) {
       case "disconnect":
         s.ended = true;
+        if (e.pause && s.pausedAt === null) s.pausedAt = e.ts;
         return;
       case "window_focus":
+        s.synced = true;
         s.focused = e.windowId ?? -1;
         if (e.windowId !== null && e.windowId >= 0 && e.tabId !== null) this.setTab(s, e, true);
         return;
       case "tab_activated":
       case "tab_updated":
       case "checkpoint":
+        if (e.kind === "checkpoint" || e.focused === true) s.synced = true;
         if (e.tabId !== null) this.setTab(s, e, true);
         if (e.focused === true && e.windowId !== null) s.focused = e.windowId;
         else if (e.focused === false && s.focused === e.windowId) s.focused = -1;
@@ -246,9 +276,73 @@ export class BrowserTimeline {
     });
   }
 
-  /** 结束很久的会话不再参与任何判断，丢掉 */
+  /** 对上的是不是那个会话有焦点窗口的活动标签（窗口标题和扩展的焦点两边都这么说） */
+  isFocusedMatch(match: BrowserMatch): boolean {
+    const s = this.sessions.get(match.sessionId);
+    return s !== undefined && this.focusedTab(s)?.tabId === match.tabId;
+  }
+
+  /** 这个来源有没有在 at 或之后开始、已经报过前台标签的会话（except 除外） */
+  syncedSince(source: string, at: number, except?: Session): boolean {
+    for (const s of this.sessions.values()) {
+      if (s !== except && s.source === source && s.synced && s.startedAt >= at) return true;
+    }
+    return false;
+  }
+
+  /** 暂停收尾、还没有同一来源的新会话报过状态 */
+  private holding(s: Session): boolean {
+    return s.pausedAt !== null && !this.syncedSince(s.source, s.pausedAt, s);
+  }
+
+  /** 这个来源有没有暂停收尾、还没有新会话接上的会话（不分浏览器种类） */
+  pausedSource(source: string): boolean {
+    for (const s of this.sessions.values()) if (s.source === source && this.holding(s)) return true;
+    return false;
+  }
+
+  /**
+   * 采集引擎用，只用来拦、不用来放行：宿主因暂停录制收尾的会话，暂停前有焦点窗口的活动标签。
+   * 暂停期间扩展什么都不发，恢复录制后宿主最多 5 秒才发现、扩展再补发 checkpoint；这段时间里前台多半还是暂停前那一页。
+   * 同一来源的新会话报过状态就作废；暂停超过 STALE_MS 也作废（和在线会话没动静多久算不在了一样）。
+   */
+  heldTabs(appId: string | null, at: number): TabState[] {
+    const family = browserFamilyOf(appId);
+    if (!family) return [];
+    const out: TabState[] = [];
+    for (const s of this.sessions.values()) {
+      if (!this.holding(s) || at - s.pausedAt! > STALE_MS || !compatibleBrowser(s.browser, family)) continue;
+      const tab = this.focusedTab(s);
+      if (tab) out.push(tab);
+    }
+    return out;
+  }
+
+  /**
+   * 采集引擎用：和前台进程同一种浏览器、状态还没跟上的来源——
+   *   fresh：在线会话刚开始（startedAt 在 freshMs 内）、还没报过前台标签（hello 之后扩展马上补发 checkpoint）；
+   *   paused：宿主因暂停录制收了尾、同一来源还没有新会话报过状态（会话留到 STALE_MS × 4，和 prune 一致）。
+   */
+  unsettled(appId: string | null, at: number, freshMs: number): UnsettledSource[] {
+    const family = browserFamilyOf(appId);
+    if (!family) return [];
+    const out: UnsettledSource[] = [];
+    for (const s of this.sessions.values()) {
+      if (!compatibleBrowser(s.browser, family) || at - s.lastAt > STALE_MS * 4) continue;
+      if (!s.ended && !s.synced && at - s.lastAt <= STALE_MS && at - s.startedAt < freshMs) {
+        out.push({ source: s.source, browser: s.browser, kind: "fresh" });
+      } else if (this.holding(s)) {
+        out.push({ source: s.source, browser: s.browser, kind: "paused" });
+      }
+    }
+    return out;
+  }
+
+  /** 结束很久的会话不再参与任何判断，丢掉（暂停收尾、还没有新会话接上的留着，见 heldTabs / unsettled） */
   prune(at: number): void {
-    for (const [id, s] of this.sessions) if (s.ended || at - s.lastAt > STALE_MS * 4) this.sessions.delete(id);
+    for (const [id, s] of this.sessions) {
+      if ((s.ended && !this.holding(s)) || at - s.lastAt > STALE_MS * 4) this.sessions.delete(id);
+    }
   }
 }
 
@@ -296,7 +390,18 @@ function lookahead(frame: AlignFrame, events: readonly BrowserEvent[], from: num
   return null;
 }
 
-/** browser_events 一行 → BrowserEvent（数据层与引擎共用） */
+/** disconnect 行 detail_json 里的暂停原因；不是认得的原因（真的断开、旧版宿主、坏 JSON）为 null */
+function pauseOf(detail: unknown): string | null {
+  if (typeof detail !== "string") return null;
+  try {
+    const reason = (JSON.parse(detail) as { reason?: unknown } | null)?.reason;
+    return typeof reason === "string" && PAUSE_REASONS.has(reason) ? reason : null;
+  } catch {
+    return null;
+  }
+}
+
+/** browser_events 一行 → BrowserEvent（数据层与引擎共用；查询带了 detail_json 时 disconnect 才解析 pause） */
 export function browserEventFromRow(row: Record<string, unknown>): BrowserEvent {
   const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
   const str = (v: unknown) => (typeof v === "string" ? v : null);
@@ -315,8 +420,11 @@ export function browserEventFromRow(row: Record<string, unknown>): BrowserEvent 
     title: str(row.title),
     incognito: Number(row.incognito ?? 0) !== 0,
     excluded: Number(row.excluded ?? 0) !== 0,
+    pause: row.kind === "disconnect" ? pauseOf(row.detail_json) : null,
   };
 }
 
 /** 对齐要用的列（下载事件不参与对齐） */
 export const BROWSER_EVENT_COLS = "id, ts, source, session_id, browser, kind, window_id, tab_id, focused, url, domain, title, incognito, excluded";
+/** 引擎守卫多读 disconnect 行的 detail_json（暂停原因）；别的行不读，免得白白解析导航 / 下载的 detail */
+export const BROWSER_GUARD_COLS = `${BROWSER_EVENT_COLS}, CASE WHEN kind = 'disconnect' THEN detail_json END AS detail_json`;

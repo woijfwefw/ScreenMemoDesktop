@@ -1,15 +1,18 @@
 /**
  * 采集引擎的浏览器守卫：宿主写进 browser_events 的事件 → 前台是排除 / 无痕页面时不截图；
- * 读库失败退避重试、browser-guard.status、关掉接收时什么都不做、Edge InPrivate 标题兜底。
+ * 读库失败退避重试、browser-guard.status、关掉接收时什么都不做、Edge InPrivate 标题兜底；
+ * 标题对上别的窗口不能盖过敏感的焦点标签；开始 / 恢复录制、扩展状态还没跟上时先不截（和真实的宿主会话一起跑）。
  */
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../shared/db.js";
+import { STALE_MS } from "../shared/browser-align.js";
 import { readBrowserPolicy } from "../shared/browser-policy.js";
 import { insertRows, readPolicy, rowsFor, blankRow, type SessionContext } from "../browser/record.js";
-import { BrowserGuard, privateWindowTitle } from "./browser-guard.js";
+import { HostSession } from "../browser/session.js";
+import { BrowserGuard, RESUME_GRACE_MS, privateWindowTitle } from "./browser-guard.js";
 
 const NOW = new Date(2026, 10, 14, 15, 0, 0).getTime();
 const ctx = { deviceId: null, source: "profile-a", sessionId: "s1", browser: "chrome" };
@@ -298,18 +301,301 @@ describe("Edge InPrivate 窗口标题", () => {
     expect(guard.verdict(edge(edgeTitle("Private stuff", "[InPrivate]")), policy, NOW)).toBe("private_title");
   });
 
-  it("扩展说焦点在它看得见的普通窗口：以扩展为准，不按标题兜底（宁可漏掉）", () => {
+  it("窗口标题是 InPrivate：即使扩展说焦点在它看得见的普通窗口（焦点事件晚到）、甚至有同名的普通标签，也不截", () => {
     const edgeCtx = { ...ctx, source: "profile-e", sessionId: "e1", browser: "edge" };
     const { db, write, policy } = setup({}, edgeCtx);
     write({ kind: "tab_activated", tab: tab(1, "https://news.example/", "News"), focused: true }, NOW - 1000);
     const guard = new BrowserGuard(db, NOW);
-    expect(guard.blocks(edge(edgeTitle("News", "[InPrivate]")), policy, NOW)).toBe(false);
-    expect(guard.blocks(edge(edgeTitle("Other", "[InPrivate]")), policy, NOW)).toBe(false);
+    expect(guard.verdict(edge(edgeTitle("News", "[InPrivate]")), policy, NOW)).toBe("private_title");
+    expect(guard.verdict(edge(edgeTitle("Other", "[InPrivate]")), policy, NOW)).toBe("private_title");
+    // 普通窗口照常
+    expect(guard.blocks(edge(edgeTitle("News", "Personal")), policy, NOW)).toBe(false);
   });
 
   it("Chrome 的无痕窗口标题没有标记：没有扩展数据时认不出来（照常截）", () => {
     const db = openDatabase(":memory:");
     const guard = new BrowserGuard(db, NOW);
     expect(guard.blocks(chrome("New Incognito tab - Google Chrome"), readBrowserPolicy({}), NOW)).toBe(false);
+  });
+});
+
+describe("BrowserGuard · 标题对上别的窗口，不能盖过敏感的焦点标签", () => {
+  it("扩展看得见的无痕窗口在前台：另一个普通窗口的活动标签同名，也不截", () => {
+    const { db, write, policy } = setup();
+    write({ kind: "checkpoint", windows: [
+      { windowId: 1, focused: false, tab: tab(1, "https://www.youtube.com/watch?v=a", "YouTube") },
+      { windowId: 9, focused: true, tab: tab(5, "https://www.youtube.com/watch?v=b", "YouTube", { windowId: 9, incognito: true }) },
+    ] }, NOW - 1000);
+    const guard = new BrowserGuard(db, NOW);
+    expect(guard.verdict(chrome("YouTube - Google Chrome"), policy, NOW)).toBe("incognito");
+  });
+
+  it("排除的网站在前台：另一个窗口里标题是它前缀的普通标签，也不截", () => {
+    const { db, write, policy } = setup({ excluded_domains: ["mail.google.com"] });
+    write({ kind: "checkpoint", windows: [
+      { windowId: 1, focused: false, tab: tab(1, "https://news.example/", "Inbox") },
+      { windowId: 2, focused: true, tab: tab(2, "https://mail.google.com/mail/u/0/#inbox", "Inbox (3) - me@gmail.com - Gmail", { windowId: 2 }) },
+    ] }, NOW - 1000);
+    const guard = new BrowserGuard(db, NOW);
+    expect(guard.verdict(chrome("Inbox (3) - me@gmail.com - Gmail - Google Chrome"), policy, NOW)).toBe("excluded");
+  });
+
+  it("扩展看不见的 InPrivate 窗口在前台（焦点报成 -1）：别的窗口里同名的普通标签不能拿来放行", () => {
+    const edgeCtx = { ...ctx, source: "profile-e", sessionId: "e1", browser: "edge" };
+    const { db, write, policy } = setup({}, edgeCtx);
+    write({ kind: "tab_activated", tab: tab(1, "https://www.youtube.com/", "YouTube"), focused: true }, NOW - 5000);
+    write({ kind: "window_focus", windowId: -1 }, NOW - 1000);
+    const guard = new BrowserGuard(db, NOW);
+    expect(guard.verdict(edge(`YouTube - [InPrivate] - Microsoft${ZWSP} Edge`), policy, NOW)).toBe("private_title");
+  });
+
+  it("排除的标签在后台窗口、前台是对上标题的普通标签：照常截", () => {
+    const { db, write, policy } = setup({ excluded_domains: ["bank.example"] });
+    write({ kind: "checkpoint", windows: [
+      { windowId: 1, focused: true, tab: tab(1, "https://docs.example/", "Docs") },
+      { windowId: 2, focused: false, tab: tab(2, "https://bank.example/", "Bank", { windowId: 2 }) },
+    ] }, NOW - 1000);
+    const guard = new BrowserGuard(db, NOW);
+    expect(guard.verdict(chrome("Docs - Google Chrome"), policy, NOW)).toBeNull();
+  });
+});
+
+describe("BrowserGuard · 开始 / 恢复录制时扩展的状态还没跟上", () => {
+  const SOURCE = "11111111-2222-3333-4444-555555555555";
+  let dir: string;
+  let clock: number;
+  let db: ReturnType<typeof openDatabase>;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "sm-guard-resume-"));
+    temps.push(dir);
+    db = openDatabase(":memory:");
+    clock = NOW;
+  });
+
+  const beat = (at = clock) => writeFileSync(join(dir, "engine.heartbeat"), String(at));
+  const config = (value: Record<string, unknown>) => writeFileSync(join(dir, "config.json"), JSON.stringify(value));
+  const host = () => new HostSession({ dataDir: dir, db, send: () => {}, now: () => clock, pid: 4242, env: {}, log: () => {} });
+  const hello = { type: "hello", v: 2, source: SOURCE, browser: "chrome", incognitoAllowed: true };
+  const checkpoint = (url: string, title: string) => ({
+    type: "event",
+    event: { kind: "checkpoint", ts: clock, windows: [{ windowId: 1, focused: true, tab: { id: 7, windowId: 1, active: true, url, title, incognito: false } }] },
+  });
+  const guardFor = () => new BrowserGuard(db, clock, { hostStatusDir: join(dir, "browser-host") });
+  const policy = readBrowserPolicy({ excluded_domains: ["bank.example"] });
+  const bank = chrome("Bank - Google Chrome");
+  const news = chrome("News - Google Chrome");
+
+  it("排除的网站停在前台时暂停（睡眠 / 停止录制）：恢复后照样不截，直到扩展补发了新的状态", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://bank.example/accounts", "Bank"));
+    const guard = guardFor();
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
+
+    // 心跳过期：宿主写 disconnect 收尾，什么都不再发
+    clock += 40_000;
+    h.tick();
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
+
+    // 引擎恢复、马上截图；宿主要到下一次检查才发现
+    beat();
+    clock += 1000;
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
+
+    // 宿主恢复：新会话 hello，但扩展的 checkpoint 还没到
+    clock += 4000;
+    h.tick();
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
+
+    // 扩展补发 checkpoint：以新状态为准
+    h.handle(checkpoint("https://news.example/", "News"));
+    clock += 1000;
+    guard.poll(clock);
+    expect(guard.verdict(news, policy, clock)).toBeNull();
+  });
+
+  it("暂停时前台是普通页面、暂停期间换成了排除的网站：恢复后先不截，等扩展报了状态再按它判断", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://news.example/", "News"));
+    const guard = guardFor();
+    clock += 40_000;
+    h.tick(); // 暂停
+    guard.poll(clock);
+
+    beat();
+    clock += 1000;
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+
+    clock += 4000;
+    h.tick(); // 宿主恢复，写 hello
+    h.handle(checkpoint("https://bank.example/", "Bank"));
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
+    clock += 5000;
+    h.handle(checkpoint("https://news.example/", "News"));
+    guard.poll(clock);
+    expect(guard.verdict(news, policy, clock)).toBeNull();
+  });
+
+  it("应用启动时浏览器早就开着（宿主一直在暂停、一行都没写过）：按宿主状态文件先不截，宿主恢复后照常判断", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat(clock - 3600_000);
+    const h = host();
+    h.handle(hello); // 心跳过期：暂停，不写 hello 行，只写状态文件
+    expect(db.prepare("SELECT count(*) AS n FROM browser_events").get()).toEqual({ n: 0 });
+
+    clock += 10_000;
+    beat();
+    const guard = guardFor();
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+    // 不是同一种浏览器不等
+    expect(guard.verdict(edge("Bank - Microsoft Edge"), policy, clock)).toBeNull();
+
+    clock += 4000;
+    h.tick(); // 宿主发现心跳：写 hello
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming"); // checkpoint 还没到
+    h.handle(checkpoint("https://bank.example/", "Bank"));
+    clock += 500;
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
+  });
+
+  it("宿主一直不恢复（扩展被卸载、浏览器不在录制范围）：从第一次拦起最多等 RESUME_GRACE_MS，不会一直不截", () => {
+    beat(clock - 3600_000);
+    const h = host();
+    h.handle(hello);
+    clock += 60_000; // 引擎过了一阵才第一次碰到这个浏览器在前台
+    const guard = guardFor();
+    expect(guard.verdict(news, policy, clock)).toBe("resuming");
+    guard.poll(clock + RESUME_GRACE_MS - 1);
+    expect(guard.verdict(news, policy, clock + RESUME_GRACE_MS - 1)).toBe("resuming");
+    guard.poll(clock + RESUME_GRACE_MS);
+    expect(guard.verdict(news, policy, clock + RESUME_GRACE_MS)).toBeNull();
+    // 没什么可拦（没有排除的网站、也不跳过无痕）时根本不等
+    const other = guardFor();
+    expect(other.verdict(news, readBrowserPolicy({ browser_skip_incognito: false }), clock)).toBeNull();
+  });
+
+  it("每次暂停都重新等：上次恢复跟上了，下次暂停再从头计时", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://news.example/", "News"));
+    const guard = guardFor();
+    const pauseAndResume = () => {
+      clock += 40_000;
+      h.tick(); // 暂停
+      beat();
+      clock += 1000;
+      guard.poll(clock);
+      expect(guard.verdict(news, policy, clock)).toBe("resuming");
+      clock += 4000;
+      h.tick(); // 恢复
+      h.handle(checkpoint("https://news.example/", "News"));
+      guard.poll(clock);
+      expect(guard.verdict(news, policy, clock)).toBeNull();
+    };
+    pauseAndResume();
+    clock += 120_000;
+    beat();
+    h.tick();
+    guard.poll(clock);
+    pauseAndResume();
+  });
+
+  it("浏览器刚启动（录制中）：hello 之后、扩展报前台标签之前先不截", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h = host();
+    h.handle(hello);
+    const guard = guardFor();
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+    // 一直没报（比如只有扩展看不见的窗口）：hello 后 RESUME_GRACE_MS 就不等了
+    expect(guard.verdict(bank, policy, clock + RESUME_GRACE_MS)).toBeNull();
+    h.handle(checkpoint("https://bank.example/", "Bank"));
+    guard.poll(clock + 500);
+    expect(guard.verdict(bank, policy, clock + 500)).toBe("excluded");
+  });
+
+  it("关掉又打开「接收」：宿主发现之前先不截", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://news.example/", "News"));
+    const guard = guardFor();
+    config({ excluded_domains: ["bank.example"], browser_extension_enabled: false });
+    clock += 5000;
+    beat();
+    h.tick(); // 宿主写 disconnect（原因 disabled）
+    const off = readBrowserPolicy({ excluded_domains: ["bank.example"], browser_extension_enabled: false });
+    guard.poll(clock, off);
+    expect(guard.verdict(bank, off, clock)).toBeNull();
+
+    config({ excluded_domains: ["bank.example"] });
+    clock += 2000;
+    guard.poll(clock, policy);
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+    clock += 3000;
+    beat();
+    h.tick(); // 宿主发现重新打开
+    h.handle(checkpoint("https://news.example/", "News"));
+    guard.poll(clock, policy);
+    expect(guard.verdict(news, policy, clock)).toBeNull();
+  });
+
+  it("浏览器真的关了（stdin 结束，disconnect 不带原因）：不留状态，和以前一样放行", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://bank.example/", "Bank"));
+    clock += 1000;
+    h.shutdown();
+    const guard = guardFor();
+    expect(guard.verdict(bank, policy, clock)).toBeNull();
+  });
+
+  it("暂停收尾留下的标签状态只拦不放，暂停超过 STALE_MS 后作废", () => {
+    insertRows(db, ctx, [blankRow(NOW - 60_000, "hello")], NOW - 60_000);
+    const write = (event: Record<string, unknown>, ts: number) => insertRows(db, ctx, rowsFor({ ...event, ts }, readPolicy({}), ts), ts);
+    write({ kind: "tab_activated", tab: tab(2, "https://bank.example/", "Bank"), focused: true }, NOW - 2000);
+    insertRows(db, ctx, [{ ...blankRow(NOW - 1000, "disconnect"), detail: { reason: "paused" } }], NOW - 1000);
+    const guard = new BrowserGuard(db, NOW);
+    expect(guard.verdict(bank, policy, NOW)).toBe("excluded");
+    // 现在的规则没排除它：暂停前的状态不拦，等过了 RESUME_GRACE_MS 也不再因为「没跟上」而拦
+    expect(guard.verdict(bank, readBrowserPolicy({}), NOW)).toBe("resuming");
+    expect(guard.verdict(bank, readBrowserPolicy({}), NOW + RESUME_GRACE_MS)).toBeNull();
+    guard.poll(NOW + STALE_MS);
+    expect(guard.verdict(bank, policy, NOW + STALE_MS)).toBeNull();
+  });
+
+  it("留下的状态比在线的弱：另一个浏览器配置在线、焦点标签和窗口标题对上了，就以它为准；对不上仍然不截", () => {
+    const other = { deviceId: null, source: "profile-b", sessionId: "b1", browser: "chrome" };
+    const write = (session: SessionContext, event: Record<string, unknown>, ts: number) =>
+      insertRows(db, session, rowsFor({ ...event, ts }, readPolicy({ excluded_domains: ["bank.example"] }), ts), ts);
+    insertRows(db, ctx, [blankRow(NOW - 60_000, "hello")], NOW - 60_000);
+    write(ctx, { kind: "tab_activated", tab: tab(2, "https://bank.example/", "Bank"), focused: true }, NOW - 50_000);
+    insertRows(db, ctx, [{ ...blankRow(NOW - 40_000, "disconnect"), detail: { reason: "paused" } }], NOW - 40_000);
+    // 配置 A 的窗口在暂停期间关了，宿主没再回来；配置 B 早就恢复、报过状态
+    insertRows(db, other, [blankRow(NOW - 30_000, "hello")], NOW - 30_000);
+    write(other, { kind: "checkpoint", windows: [{ windowId: 1, focused: true, tab: tab(1, "https://docs.example/", "Docs") }] }, NOW - 29_000);
+    const guard = new BrowserGuard(db, NOW);
+    // A 一直没接上：头 RESUME_GRACE_MS 照样先等
+    expect(guard.verdict(chrome("Docs - Google Chrome"), policy, NOW)).toBe("resuming");
+    expect(guard.verdict(chrome("Docs - Google Chrome"), policy, NOW + RESUME_GRACE_MS)).toBeNull();
+    expect(guard.verdict(chrome("Something else - Google Chrome"), policy, NOW + RESUME_GRACE_MS)).toBe("excluded");
   });
 });
