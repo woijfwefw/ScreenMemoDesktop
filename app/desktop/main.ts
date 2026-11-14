@@ -59,6 +59,8 @@ const browserIntegration = createBrowserIntegration({
       }
     : { kind: "dev", bundledLauncher: null, nodePath: devNodePath(), hostScript: join(desktopDir, "browser", "host.js") },
   devMode: !app.isPackaged,
+  // 开发版「加载已解压的扩展程序」要选的文件夹（设置页第 2 步显示、可复制）；发行版的扩展从商店装，不给
+  extensionDir: app.isPackaged ? null : join(applicationDir, "browser-extension"),
   registry: regExeRegistry(),
   fs: integrationFs,
   dataQuery: invokeData,
