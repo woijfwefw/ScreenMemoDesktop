@@ -142,6 +142,9 @@ const EN: Record<string, string> = {
   "界面外观、显示语言与首次启动引导": "Appearance, display language and the first-run guide",
   "录制引擎、屏幕权限、采集频率与截图质量": "Recording engine, screen permission, capture rate and screenshot quality",
   "选择哪些应用在前台时会被记录": "Choose which apps are recorded while they are in the foreground",
+  "浏览器": "Browser",
+  "连接浏览器扩展、按网站排除截图、无痕窗口；数据只在本机":
+    "Connect the browser extension, exclude sites from screenshots, incognito windows; data stays on this device",
   "截图在界面里的显示方式；全部在本机处理，不修改原图":
     "How screenshots are shown in the app; everything is processed on this device and originals are never modified",
   "本地 OCR 引擎把截图里的文字变成可搜索的文本": "The local OCR engine turns text in screenshots into searchable text",
@@ -405,6 +408,10 @@ const EN: Record<string, string> = {
   "这个窗口没有截图": "No screenshots for this window",
   "这个应用还没有截图记录": "No screenshots for this app yet",
   "加载更早的 {x} 天（共 {n} 天）": "Load {x} earlier days ({n} in total)",
+  // 浏览器应用的详情页：连接扩展的提示（pages/dynamics/WebEntry.tsx 的 ExtensionHint）
+  "想看到网站而不只是窗口标题？": "Want to see websites, not just window titles?",
+  "连接浏览器扩展 →": "Connect the browser extension →",
+  "不再提示": "Don't show again",
   // 动态页：工具栏
   "周日": "Sun",
   "周一": "Mon",
@@ -1126,6 +1133,274 @@ const EN: Record<string, string> = {
   "模型判定同一事件": "The model judged these to be the same activity",
   "模型判定不是同一事件": "The model judged these to be different activities",
   "强制合并失败：未找到上一事件": "Could not merge: no earlier entry found",
+  // 浏览器扩展：动态抽屉与查看器的「网页」条目（pages/dynamics/WebEntry.tsx、Drawer.tsx、timeline/Viewer.tsx）
+  "来自浏览器扩展": "from the browser extension",
+  "这段时间浏览器扩展未连接": "The browser extension wasn't connected during this time",
+  "显示原图后可见": "Reveal the original to see this",
+  "这一段的截图都来自已排除的网站，没有发给 AI": "All screenshots in this segment are from excluded sites, so nothing was sent to the AI",
+  // 浏览器扩展：设置 › 浏览器 的搜索条目（pages/Settings.tsx；组名「连接」已有词条）
+  "记录": "Recording",
+  "连接 Chrome、Edge、Brave 等浏览器的扩展，查看每个浏览器的连接状态":
+    "Connect the extension in Chrome, Edge, Brave and other browsers, and see each browser's connection status",
+  "关闭后不再记录新的网页，动态、查看器和 AI 也不再使用已有记录":
+    "When off, no new pages are recorded, and Moments, the viewer and AI stop using existing records",
+  "不记网址和标题；扩展能看到的无痕窗口在前台时也不截图":
+    "URLs and titles aren't recorded, and incognito windows the extension can see aren't captured while in the foreground",
+  "从搜索结果页的网址里取出搜索词，只存在这台电脑上": "Takes search terms from search results page URLs; stored only on this computer",
+  "记下文件名、来源网站和大小；不记本机文件夹": "Records the file name, source site and size, not the folder on this computer",
+  "记下完整网址，或者只记网站域名": "Record full URLs, or only the site's domain",
+  "浏览器扩展记下什么、从不读取什么": "What the browser extension records, and what it never reads",
+  "命中的网站不记网址和标题，在前台时也不截图":
+    "Matching sites: URLs and titles aren't recorded, and nothing is captured while they're in the foreground",
+  "查看网页记录的数量，按时间范围清除": "See how many browsing records there are and clear them by time range",
+  "只想排除某个网站？": "Only want to exclude a website?",
+  "浏览器 › 排除的网站": "Browser › Excluded sites",
+  "按网站排除有未生效的情况": "Some site exclusions aren't in effect",
+  // 浏览器扩展：设置 › 浏览器 › 连接（settings/BrowserSection.tsx）
+  "需要更新 ScreenMemo": "Update ScreenMemo",
+  "需要更新": "Update needed",
+  "设置还没读取完": "Settings are still loading",
+  "需要更新 ScreenMemo 才能保存浏览器设置": "Update ScreenMemo to save browser settings",
+  "保存失败：{e}": "Couldn't save: {e}",
+  "返回的连接状态格式不对": "The connection status came back in an unexpected format",
+  "需要更新 ScreenMemo 才能连接浏览器": "Update ScreenMemo to connect browsers",
+  "连接失败：{e}": "Couldn't connect: {e}",
+  "需要更新 ScreenMemo 才能断开浏览器": "Update ScreenMemo to disconnect browsers",
+  "断开失败：{e}": "Couldn't disconnect: {e}",
+  "需要更新 ScreenMemo 才能复制诊断信息": "Update ScreenMemo to copy diagnostics",
+  "复制失败：{e}": "Couldn't copy: {e}",
+  "当前运行的 ScreenMemo 还不能连接浏览器；更新或重启 ScreenMemo 后再试":
+    "This version of ScreenMemo can't connect browsers yet; update or restart ScreenMemo and try again",
+  "无法读取连接状态": "Couldn't read the connection status",
+  "出错": "Error",
+  "正在检查浏览器…": "Checking browsers…",
+  // 个数可能是 1：英文写成不分单复数的说法
+  "已连接 {n} 个浏览器": "{n} connected",
+  "复制的诊断信息不含任何网址和标题。和 ScreenMemo 断开期间，扩展最多暂存 10 分钟的事件，而且只放在浏览器内存里，浏览器关掉就没了。":
+    "Copied diagnostics never include URLs or titles. While disconnected from ScreenMemo, the extension holds up to 10 minutes of events, in browser memory only; they're lost when the browser closes.",
+  "没有找到支持的浏览器": "No supported browser found",
+  "目前支持 Google Chrome、Microsoft Edge、Brave 和 Chromium": "Google Chrome, Microsoft Edge, Brave and Chromium are supported",
+  "未安装": "Not installed",
+  "安装步骤": "Setup steps",
+  "复制诊断信息": "Copy diagnostics",
+  "全部断开并移除": "Disconnect all and remove",
+  "断开所有浏览器，并移除这台电脑上的连接信息？扩展仍装在浏览器里，工具栏图标会显示红色「!」；要彻底移除，请在浏览器的扩展页删除它。":
+    "Disconnect all browsers and remove the connection info from this computer? The extension stays installed and its toolbar icon will show a red “!”; to remove it completely, delete it on the browser's extensions page.",
+  "全部断开": "Disconnect all",
+  "同时清除所有网页记录（截图不受影响）": "Also clear all browsing records (screenshots aren't affected)",
+  "刷新连接状态失败：{e}": "Couldn't refresh the connection status: {e}",
+  "已连接": "Connected",
+  "未连接": "Not connected",
+  "未设置": "Not set up",
+  "录制已停止，网页记录跟着暂停": "Recording is stopped, so browsing records are paused too",
+  "这个浏览器在「记录范围」里被排除，网页记录跟着暂停": "This browser is excluded in Capture scope, so browsing records are paused too",
+  "已关闭「接收浏览器扩展的网页记录」": "Receive browsing records from the extension is turned off",
+  "扩展 {v}": "Extension {v}",
+  "浏览器 {v}": "Browser {v}",
+  "最近活动 {time}": "Last activity {time}",
+  "连接信息已损坏：点「修复」重新连接": "The connection info is damaged: click Fix to reconnect",
+  "已连接这台电脑，还没收到扩展的消息：在 {name} 里装上 ScreenMemo 扩展":
+    "Connected to this computer, but no word from the extension yet: install the ScreenMemo extension in {name}",
+  "还没有连接这台电脑": "Not connected to this computer yet",
+  "浏览器没在运行，或者扩展被停用了": "The browser isn't running, or the extension is turned off",
+  "扩展需要更新：请在浏览器的扩展页更新 ScreenMemo 扩展": "The extension needs an update: update ScreenMemo on the browser's extensions page",
+  "无痕窗口：扩展无权访问，照常截图": "Incognito windows: the extension has no access, so they're captured as usual",
+  "在 {page} 打开 ScreenMemo 扩展的「详细信息」，允许它在无痕 / InPrivate 窗口中运行（它在那里什么都不会记录）":
+    "At {page}, open Details for the ScreenMemo extension and allow it in incognito / InPrivate (it records nothing there)",
+  "无痕窗口：已保护": "Incognito windows: protected",
+  "最近错误：{e}": "Last error: {e}",
+  "{n} 个配置": "{n} profiles",
+  // 「修复」「连接浏览器」和扩展弹窗英文版的说法一致（Settings › Browser › Connect browser / Fix）
+  "修复": "Fix",
+  "断开": "Disconnect",
+  "断开 {name}？ScreenMemo 扩展仍装在浏览器里，工具栏图标会显示红色「!」；要彻底移除，请在浏览器的扩展页删除它。已有的网页记录保留。":
+    "Disconnect {name}? The ScreenMemo extension stays installed and its toolbar icon will show a red “!”; to remove it completely, delete it on the browser's extensions page. Existing browsing records are kept.",
+  "连接浏览器的步骤": "Steps to connect a browser",
+  "连接这台电脑": "Connect this computer",
+  "让浏览器扩展找得到 ScreenMemo。只写当前用户的注册表，不需要管理员权限，不联网。":
+    "Lets the browser extension find ScreenMemo. Writes only to the current user's registry; no admin rights or internet needed.",
+  "让浏览器扩展找得到 ScreenMemo。只在当前用户的浏览器配置目录里写一个说明文件，不需要管理员权限，不联网。":
+    "Lets the browser extension find ScreenMemo. Writes one small manifest file to the current user's browser profile folder; no admin rights or internet needed.",
+  "正在连接…": "Connecting…",
+  "修复连接": "Fix connection",
+  "连接浏览器": "Connect browser",
+  "获取扩展": "Get the extension",
+  "等待连接": "Wait for the connection",
+  "{names} 已连接": "{names} connected",
+  "装好扩展后会自动连上，这里每 5 秒检查一次": "Connects automatically once the extension is installed; checked every 5 seconds",
+  // 只给读屏，接在步骤标题后面
+  "（已完成）": " (done)",
+  "从{store}安装": "Install from {store}",
+  "Chrome 应用商店": "Chrome Web Store",
+  "Microsoft Edge 加载项": "Microsoft Edge Add-ons",
+  "商店打不开时，可以改用 Microsoft Edge 和它的加载项商店。": "If the store won't open, you can use Microsoft Edge and its Add-ons store instead.",
+  "开发版：加载已解压的扩展。": "Development build: load the unpacked extension.",
+  "扩展还没上架这个浏览器的商店，先加载已解压的扩展：": "The extension isn't in this browser's store yet, so load it unpacked:",
+  // 浏览器里的按钮名用 Chrome / Edge 英文界面的原词
+  "1. 在浏览器地址栏打开": "1. In the address bar, open",
+  "复制地址": "Copy address",
+  "2. 打开「开发者模式」，点「加载已解压的扩展程序」": "2. Turn on Developer mode, then click Load unpacked",
+  "3. 选择 ScreenMemo 的 browser-extension 文件夹": "3. Select ScreenMemo's browser-extension folder",
+  "复制文件夹路径": "Copy folder path",
+  "Edge 每次启动都会提示「关闭开发人员模式下的扩展」，点「关闭」会把 ScreenMemo 扩展停用；停用后到 edge://extensions 重新打开它。":
+    "Each time Edge starts, it asks you to turn off extensions in developer mode; clicking Turn off disables the ScreenMemo extension. If that happens, turn it back on at edge://extensions.",
+  "安装时浏览器会提示两项权限：读取浏览历史（记下当前标签的网址和标题）、与协作的本机应用通信（把记录交给这台电脑上的 ScreenMemo）。":
+    "During install, the browser asks for two permissions: “Read your browsing history” (to record the current tab's URL and title) and “Communicate with cooperating native applications” (to hand the records to ScreenMemo on this computer).",
+  "从不读取：页面内容、表单和输入、密码、cookie。": "Never read: page content, forms and typing, passwords, cookies.",
+  // 浏览器扩展：设置 › 浏览器 › 记录
+  "修改几秒内生效。网页记录只保存在这台电脑上。": "Changes take effect within seconds. Browsing records stay on this computer.",
+  "当前运行的 ScreenMemo 还不能修改浏览器设置；更新或重启 ScreenMemo 后再试":
+    "This version of ScreenMemo can't change browser settings yet; update or restart ScreenMemo and try again",
+  "无法读取浏览器设置": "Couldn't read browser settings",
+  "接收浏览器扩展的网页记录": "Receive browsing records from the extension",
+  "让动态和查看器显示你看过的网页。关闭后不再记录新的网页；动态、查看器和 AI 也不再使用已有记录（已有记录可在下方「浏览器记录」清除）；按网站排除和跳过无痕窗口也会一起停止。":
+    "Lets Moments and the viewer show the pages you visited. When off, no new pages are recorded; Moments, the viewer and AI stop using existing records (you can clear them under Browser records below); excluding sites and skipping incognito windows stop too.",
+  "排除的 {n} 个网站现在不生效：在浏览器里打开它们时会照常截图":
+    "Your excluded sites ({n}) aren't in effect now: they're captured as usual when opened in a browser",
+  "跳过无痕 / InPrivate 窗口": "Skip incognito / InPrivate windows",
+  "不记网址和标题；扩展能看到的无痕窗口在前台时也不截图。扩展要在浏览器里获准进入无痕窗口才看得到它们，见上方各浏览器的状态。":
+    "URLs and titles aren't recorded, and incognito windows the extension can see aren't captured while in the foreground. The extension sees them only if the browser allows it in incognito; see each browser's status above.",
+  "关闭后，扩展能看到的无痕窗口会像普通窗口一样记下网址和标题，并照常截图。确定关闭？":
+    "When off, incognito windows the extension can see are recorded like normal windows, with URLs, titles and screenshots. Turn it off?",
+  "关闭跳过": "Stop skipping",
+  "关闭期间记下的无痕页面仍保存在这台电脑上，可以在下方「浏览器记录」按时间清除。":
+    "Incognito pages recorded while this was off are still stored on this computer; you can clear them by time range under Browser records below.",
+  "知道了": "Got it",
+  "记录搜索词": "Record search terms",
+  "从搜索结果页的网址里取出搜索词，只存在这台电脑上。支持 Google、Bing、DuckDuckGo、百度、Yandex、Naver、Yahoo! JAPAN、Seznam 等搜索引擎，以及 YouTube、GitHub、Wikipedia、Amazon 等网站的站内搜索；关闭后网址里的搜索词也会去掉。":
+    "Takes search terms from search results page URLs and stores them only on this computer. Works with Google, Bing, DuckDuckGo, Baidu, Yandex, Naver, Yahoo! JAPAN, Seznam and other search engines, plus site search on YouTube, GitHub, Wikipedia, Amazon and more. When off, search terms are also removed from URLs.",
+  "记录下载": "Record downloads",
+  "记下文件名、来源网站和大小；不记本机文件夹。": "Records the file name, source site and size, not the folder on this computer.",
+  "还要在浏览器工具栏点开 ScreenMemo 扩展，点「允许记录下载」，扩展才拿得到下载权限。":
+    "Also open the ScreenMemo extension from the browser toolbar and click Allow recording downloads, so the extension gets the downloads permission.",
+  "网址精细度": "URL detail",
+  "只记网站域名，不记路径和参数；动态和查看器里只看得到是哪个网站。只对以后的记录生效。":
+    "Records only the site's domain, without the path or parameters; Moments and the viewer show only which site it was. Applies to new records only.",
+  "记下完整网址（已去掉登录令牌、会话 id 等敏感参数）；更在意隐私可以改成只记域名。":
+    "Records the full URL (with sign-in tokens, session IDs and other sensitive parameters removed); for more privacy, switch to domain only.",
+  "完整网址": "Full URL",
+  "只记域名": "Domain only",
+  "记录哪些内容": "What's recorded",
+  "会记录": "Recorded",
+  "当前标签的网址（已去掉登录令牌等敏感参数）和标题": "The current tab's URL (with sign-in tokens and other sensitive parameters removed) and title",
+  "标签和窗口的切换时间": "When you switch tabs and windows",
+  "正在发声的后台标签：只记网站，不记网址和标题": "Background tabs playing sound: the site only, not the URL or title",
+  "搜索词：开启「记录搜索词」时": "Search terms: when Record search terms is on",
+  "下载：开启「记录下载」时，只记文件名、来源网站和大小": "Downloads: when Record downloads is on, only the file name, source site and size",
+  "从不记录": "Never recorded",
+  "页面内容、表单和输入、密码、cookie": "Page content, forms and typing, passwords, cookies",
+  "以前的浏览历史：只记扩展连上之后发生的事": "Earlier browsing history: only what happens after the extension connects",
+  "所有网页记录只保存在这台电脑上。": "All browsing records stay on this computer.",
+  // 浏览器扩展：设置 › 浏览器 › 排除的网站
+  "无法识别这个网站": "Couldn't recognize this site",
+  "这不是有效的网站地址，例如 bank.example": "That isn't a valid site address; try something like bank.example",
+  "{d} 已在列表里": "{d} is already on the list",
+  "{d} 已包含在 {p} 里（含子域名）": "{d} is already covered by {p} (including subdomains)",
+  "需要更新 ScreenMemo 才能添加网站": "Update ScreenMemo to add sites",
+  "已删除 {d} 的网页记录": "Deleted browsing records for {d}",
+  "{d} 没有已存的网页记录": "No stored browsing records for {d}",
+  "已删除 {d} 的 {n} 条网页记录": "Deleted browsing records for {d}: {n}",
+  "需要更新 ScreenMemo 才能删除网页记录": "Update ScreenMemo to delete browsing records",
+  "删除失败：{e}": "Couldn't delete: {e}",
+  "重启录制引擎失败：{e}": "Couldn't restart the recording engine: {e}",
+  "排除的网站": "Excluded sites",
+  "{n} 个网站": "{n} total",
+  "命中的页面（含子域名）不记网址和标题，在前台时也不截图。只对以后生效；本地文件和浏览器内置页面不能按网站排除。":
+    "Matching pages (including subdomains) aren't recorded and aren't captured while in the foreground. Applies from now on; local files and built-in browser pages can't be excluded by site.",
+  "浏览器排除规则暂不生效（读取浏览器事件失败）": "Site exclusions aren't working right now (couldn't read browser events)",
+  "录制引擎读不到浏览器事件，排除的网站在前台时会照常截图":
+    "The recording engine can't read browser events, so excluded sites are captured as usual while in the foreground",
+  "正在重启…": "Restarting…",
+  "重启录制引擎": "Restart recording engine",
+  "{name} 未连接扩展：在 {name} 里打开这些网站仍会被截图":
+    "{name} isn't connected to the extension: these sites are still captured when opened in {name}",
+  "{name} 暂不支持浏览器扩展：在 {name} 里打开这些网站仍会被截图":
+    "{name} doesn't support the browser extension yet: these sites are still captured when opened in {name}",
+  "已关闭「接收浏览器扩展的网页记录」，排除规则现在不生效。":
+    "Receive browsing records from the extension is turned off, so site exclusions aren't in effect.",
+  "当前运行的 ScreenMemo 还不能编辑排除的网站；更新或重启 ScreenMemo 后再试":
+    "This version of ScreenMemo can't edit excluded sites yet; update or restart ScreenMemo and try again",
+  "添加网站，如 bank.example 或粘贴网址": "Add a site, such as bank.example, or paste a URL",
+  "要排除的网站": "Site to exclude",
+  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响。":
+    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected.",
+  "删除记录": "Delete records",
+  "已移除 {d}": "Removed {d}",
+  "撤销": "Undo",
+  "还没有排除任何网站。加进来的网站在前台时不截图，也不记网址和标题。":
+    "No sites excluded yet. Sites you add aren't captured while in the foreground, and their URLs and titles aren't recorded.",
+  "含子域名": "Incl. subdomains",
+  "移除 {d}": "Remove {d}",
+  "从最近访问的网站中选择": "Choose from recently visited sites",
+  "默认收起：展开后会列出今天和昨天访问过的网站，共享屏幕时请留意。":
+    "Collapsed by default: expanding it lists sites visited today and yesterday, so take care when sharing your screen.",
+  "读取最近访问的网站失败": "Couldn't read recently visited sites",
+  "正在读取…": "Loading…",
+  "已关闭接收网页记录，没有可选的网站": "Receiving browsing records is turned off, so there are no sites to choose from",
+  "今天和昨天没有可选的网站": "No sites to choose from today or yesterday",
+  "最近访问的网站": "Recently visited sites",
+  "排除 {d}": "Exclude {d}",
+  // 浏览器扩展：设置 › 浏览器 › 浏览器记录
+  "最近一小时": "Last hour",
+  "最近 7 天": "Last 7 days",
+  "永久删除最近一小时的网页记录？": "Permanently delete browsing records from the last hour?",
+  "永久删除今天的网页记录？": "Permanently delete today's browsing records?",
+  "永久删除最近 7 天的网页记录？": "Permanently delete browsing records from the last 7 days?",
+  "永久删除全部网页记录？": "Permanently delete all browsing records?",
+  // 直接拼在上面几句后面（中文不用空格），英文前面留一个空格
+  "删除后无法恢复；截图不受影响。": " This can't be undone; screenshots aren't affected.",
+  "永久删除": "Delete permanently",
+  "已清除": "Cleared",
+  "已删除 {n} 条网页记录": "Browsing records deleted: {n}",
+  "需要更新 ScreenMemo 才能清除网页记录": "Update ScreenMemo to clear browsing records",
+  "清除失败：{e}": "Couldn't clear: {e}",
+  "需要更新 ScreenMemo 才能查看和清除网页记录": "Update ScreenMemo to view and clear browsing records",
+  "无法读取网页记录的统计": "Couldn't read browsing record stats",
+  "正在统计…": "Counting…",
+  "还没有网页记录": "No browsing records yet",
+  "共 {n} 条，最早 {date}": "{n} in total, earliest {date}",
+  "共 {n} 条": "{n} in total",
+  "浏览器记录": "Browser records",
+  "网页记录": "Browsing records",
+  "清除只删除网页记录，截图不受影响。保留期限跟随「存储 › 历史压缩与过期清理」：过期截图被清理时，同一时段的网页记录一起删除。":
+    "Clearing deletes only browsing records; screenshots aren't affected. Retention follows Storage › History compression and cleanup: when expired screenshots are cleaned up, browsing records from the same time go with them.",
+  "清除浏览器记录": "Clear browsing records",
+  // 浏览器扩展：存储页与历史维护（pages/StorageViz.tsx、HistoryMaintenance.tsx）
+  "浏览器扩展记下的网址和标题，只占很少空间；在 设置 › 浏览器 里可以清除":
+    "URLs and titles recorded by the browser extension; they take very little space. You can clear them in Settings › Browser",
+  // 存储页「网页记录」一行的数值：标题已经说了是记录，英文只写数字（也免得 1 条时写成复数）
+  "{n} 条": "{n}",
+  "管理": "Manage",
+  "超过保留时间后删除截图、OCR 文本、关联动态和同一时段的网页记录；执行前会再次确认":
+    "After the retention period, deletes screenshots, OCR text, related moments and browsing records from the same time; asks again before running",
+  "确定永久删除 {n} 帧及同一时段的网页记录？": "Permanently delete {n} frames and the browsing records from the same time?",
+  "确定永久删除所有已过期的截图和网页记录？": "Permanently delete all expired screenshots and browsing records?",
+  // 浏览器扩展：设置 › AI 的「浏览器信息」（settings/ai/BrowserAiToggle.tsx）
+  "浏览器信息": "Browser info",
+  "用于动态归纳": "For Moment summaries",
+  "在归纳中使用浏览器扩展信息": "Use browser extension info in summaries",
+  "已关闭接收": "Receiving off",
+  "扩展未连接": "Extension not connected",
+  "给浏览器的截图附上站点名和标签标题，标题和正文能写得更具体；这些信息截图里本来就有":
+    "Adds the site name and tab title to browser screenshots so titles and narratives can be more specific; this information is already in the screenshots",
+  "已在「设置 › 浏览器」关闭接收浏览器扩展的网页记录，归纳也不再使用":
+    "Receiving browsing records from the extension is turned off in Settings › Browser, so summaries don't use them either",
+  "在「设置 › 浏览器」连接浏览器扩展后，可以给浏览器的截图附上站点名和标签标题":
+    "Once you connect the browser extension in Settings › Browser, the site name and tab title can be added to browser screenshots",
+  "「设置 › 浏览器」里排除的网站：它们的截图不会发给服务商，与这里的开关无关":
+    "Screenshots of sites excluded in Settings › Browser are never sent to the provider, whatever these switches say",
+  "包含搜索词和下载": "Include search terms and downloads",
+  "搜索词和下载的文件名截图里不一定看得到，打开后会和截图一起发给动态归纳所选的服务商；服务商在远程时，这些数据会离开本机。只包含「设置 › 浏览器」里开启了记录的内容":
+    "Search terms and download file names aren't always visible in screenshots. When on, they're sent with the screenshots to the provider chosen for Moment summaries; if that provider is remote, this data leaves this device. Only includes what's turned on in Settings › Browser",
+  // 浏览器扩展：主进程回给界面的报错（desktop/settings.ts normalize_domain_rule、desktop/browser-integration.ts browser_register）
+  "请输入网站": "Enter a website",
+  "本地文件和浏览器内置页面不能按网站排除": "Local files and built-in browser pages can't be excluded by site",
+  "暂不支持按 IPv6 地址排除": "Excluding by IPv6 address isn't supported yet",
+  "请输入完整的域名，如 example.com": "Enter a full domain, such as example.com",
+  "不是有效的网站或网址": "Not a valid website or URL",
+  "找不到 Node.js 24+，无法生成浏览器助手的启动器": "Couldn't find Node.js 24+, so the browser helper's launcher can't be created",
+  "安装包里缺少浏览器助手的启动器": "The browser helper's launcher is missing from the installation",
+  "没有找到浏览器助手（browser/host.js）": "Couldn't find the browser helper (browser/host.js)",
 };
 
 let pref: LangPref = (() => {
