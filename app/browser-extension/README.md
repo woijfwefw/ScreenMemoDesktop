@@ -6,7 +6,7 @@
 
 1. 在 ScreenMemo 里打开「设置 › 浏览器 › 连接浏览器」。应用把 Native Messaging 宿主注册到当前用户（Windows 写 HKCU，不需要管理员权限，不联网），一次注册所有支持的浏览器；以后应用换了位置或更新，启动时会静默修好注册。
 2. 装扩展。上架商店之前用「加载已解压的扩展」：在 `chrome://extensions` 或 `edge://extensions` 打开「开发者模式」→「加载已解压的扩展程序」→ 选这个目录。Edge 每次启动都会提示「关闭开发人员模式下的扩展」，点「关闭」会把它停用，要回扩展页重新打开。
-3. 回到设置页等它打勾（每 5 秒检查一次）。之后在每个浏览器一行里看状态、修复或断开。
+3. 回到设置页等它打勾（每 5 秒检查一次）。之后在每个浏览器一行里看状态、修复或断开。断开立刻生效：正在运行的宿主几秒内（多半立刻）退出，工具栏图标显示红色「!」；Windows 上 Opera、Vivaldi 等借用 Google Chrome 的连接信息，断开 Chrome 时会一起断开（确认里会列出来）。
 
 安装时浏览器只提示两项权限：读取浏览历史、与协作的本机应用通信。要记下载：先在「设置 › 浏览器」打开「记录下载」，再点工具栏上的 ScreenMemo 图标，在弹窗里点「允许记录下载」，浏览器这时才申请下载权限。想让无痕 / InPrivate 窗口在前台时也不截图：在扩展的「详细信息」里允许它在无痕模式下运行（它在那里什么都不记），设置页会显示「无痕窗口：已保护」。
 
@@ -28,7 +28,7 @@
 
 - 要在普通终端里运行：从 MSIX 打包的程序（例如某些桌面版开发工具）里写 HKCU 会被虚拟化，浏览器看不到。
 - 开发版的扩展 id 由 `manifest.json` 里的 `key` 固定为 `lpikklijgkhnmdkbjkepaochifccofef`，和 `desktop/browser-integration.ts` 的 `DEV_EXTENSION_ID` 一致（测试会检查，改 `key` 要一起改）。上架商店时去掉 `key`，商店分配的 id 填进 `STORE_EXTENSION_IDS`（临时测试可用脚本的 `--extension-id`）。
-- 提高 `manifest.json` 的版本、且新协议字段是必需的时候，同步提高 `browser-integration.ts` 的 `MIN_EXTENSION_VERSION`，设置页才会提示「扩展需要更新」。
+- 提高 `manifest.json` 的版本、且新协议字段或新行为是必需的时候，同步提高 `browser-integration.ts` 的 `MIN_EXTENSION_VERSION`，设置页才会提示「扩展需要更新」。现在是 0.2.1：0.2.0 不截短超长网址、断线重连后整批补发，宿主会跳过超过 4 MiB 的整批。
 - 改了 `background.js` 要在扩展管理页点「重新加载」，Service Worker 才会换成新代码。
 
 ## 什么时候不记录
@@ -53,8 +53,8 @@
 ## 协议（v2）
 
 - 扩展 → 宿主：`hello`（实例 id、浏览器、版本、`incognitoAllowed`、`downloadsAllowed`）、`event` / `batch`、`state`（权限变化）、`ping`。
-- 宿主 → 扩展：`welcome`（`sessionId`、`policy`）、`policy`（规则变了，几秒内推送）、`pong`、`error`（`fatal: true` 表示宿主启动失败、随后退出）。
+- 宿主 → 扩展：`welcome`（`sessionId`、`policy`）、`policy`（规则变了，几秒内推送）、`pong`、`error`（`fatal: true` 表示宿主启动失败、随后退出；`code: "revoked"`（`fatal: false`）表示这个浏览器在 ScreenMemo 的设置里被断开了：宿主先发一条 `enabled: false` 的 `policy`，再发这条，然后退出）。
 - `policy`：`{ enabled, skipIncognito, recordDownloads, reason }`，`reason` 为 `"disabled" | "app_excluded" | "paused" | null`。排除的网站清单不发给扩展。
 - 标签信息和导航事件带 `active`（是不是窗口里的前台标签）；checkpoint 带 `incognitoAllowed`、`downloadsAllowed`。后台标签的导航（`active` 不是 `true`）宿主只记域名，不记网址、搜索词和导航来源。
-- 大小：扩展发之前把网址截到 8192 字、标题 2048 字、下载文件名留最后 1024 字，checkpoint 最多带 100 个窗口（超过时有焦点的排第一），补发的队列按 2 MiB 一批拆开。宿主收到超过 4 MiB 的单条消息（或坏掉的 JSON）时整条跳过、回一条 `error`（`code: "message_too_large"` / `"message_invalid"`，`fatal: false`）并记进状态文件，接着收后面的消息，不退出。
+- 大小：扩展发之前把网址截到 8192 字、标题 2048 字、下载文件名留最后 1024 字，checkpoint 最多带 100 个窗口（超过时有焦点的排第一），补发的队列按 2 MiB 一批拆开。宿主收到超过 4 MiB 的单条消息（或坏掉的 JSON）时整条跳过、回一条 `error`（`code: "message_too_large"` / `"message_invalid"`，`fatal: false`），在状态文件里计数（`skippedMessages`、`skippedAt`，不算错误，设置页提示一小时），接着收后面的消息，不退出。
 - 弹窗计数：每个收到的事件都落进「已发送」或某个「未发送」原因里；被之后的变化并掉的网址 / 标题变化记成 `merged`，太大没发的记成 `too_large`。

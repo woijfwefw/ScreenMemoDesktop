@@ -74,6 +74,11 @@ export type SourceInfo = {
   paused: boolean | null;
   reason: PauseReason | null;
   error: string | null;
+  /** 宿主跳过的超长 / 坏掉的消息条数和最近一次的时间（不算错误，见 skipNotice）；旧主进程不给 → 0 / null */
+  skippedMessages: number;
+  skippedAt: number | null;
+  /** 宿主因为在设置里断开而退出（状态文件；这个来源下次连上时清掉） */
+  revoked: boolean;
 };
 
 export type BrowserStatus = {
@@ -104,6 +109,11 @@ export type IntegrationStatus = {
   browsers: BrowserStatus[];
   /** Opera、Vivaldi 等不在上面四个里的浏览器的来源（借用 Chrome 等的注册连上来；只留有品牌、不是 anon- 的） */
   otherSources: SourceInfo[];
+  /**
+   * 它们借用哪个浏览器的注册：Windows 上读 Google Chrome 的（"chrome"），断开 Chrome 会一起断开它们（复审 settings#3）；
+   * 别的平台不确定、或旧主进程没给时为 null（不在确认里列出它们，也不说它们用谁的连接信息）。
+   */
+  otherVia: BrowserId | null;
   guard: GuardStatus | null;
   extensionId: string | null;
   devMode: boolean;
@@ -139,6 +149,9 @@ export function coerceSource(raw: unknown): SourceInfo | null {
     paused: optBool(r.paused),
     reason: REASONS.includes(r.reason as PauseReason) ? (r.reason as PauseReason) : null,
     error: str(r.error),
+    skippedMessages: Math.max(0, Math.round(num(r.skippedMessages) ?? 0)),
+    skippedAt: num(r.skippedAt),
+    revoked: r.revoked === true,
   };
 }
 
@@ -177,6 +190,7 @@ export function coerceIntegrationStatus(raw: unknown): IntegrationStatus | null 
     browsers,
     // 主进程已经去掉了隐藏来源和四个已知浏览器；这里再防一遍（不然 Opera 会被当成「暂不支持」，#17 #22）
     otherSources: visibleSources(coerceSources(r.otherSources)).filter((s) => !isBrowserId(s.browser)),
+    otherVia: isBrowserId(r.otherVia) ? r.otherVia : null,
     guard: g
       ? {
           failed: g.failed === true,
@@ -242,16 +256,32 @@ export function otherBrowsers(status: IntegrationStatus | null): OtherBrowser[] 
   }));
 }
 
-const isOn = (state: ConnState) => state === "connected" || state === "paused";
+export const isOn = (state: ConnState) => state === "connected" || state === "paused";
 
-/** 设置向导第几步做完了：1 连接本机（注册且清单完好）；2 拿到扩展（见过至少一个来源）；3 连上（有在线 / 暂停的浏览器） */
+/** Opera、Vivaldi 等借用的那个浏览器的状态行（Windows 上是 Google Chrome 的；不知道时 null） */
+export function otherRegistration(status: IntegrationStatus | null): BrowserStatus | null {
+  if (!status?.otherVia) return null;
+  return status.browsers.find((b) => b.id === status.otherVia) ?? null;
+}
+
+/**
+ * 设置向导第几步做完了：1 连接本机（注册且清单完好）；2 拿到扩展（见过至少一个来源）；3 连上（有在线 / 暂停的浏览器）。
+ * 第 1 步只看界面上列出的浏览器（装了的、来过数据的）的注册，加上 Opera 等借用的那份注册：
+ * 隐藏的、没装的浏览器剩下的注册（例如断开 Edge 后只剩 Brave 的键）不算，不然已装的浏览器都没连上时这一步也打勾（复审 settings#6）。
+ */
 export function setupProgress(status: IntegrationStatus | null): { registered: boolean; broken: boolean; seen: boolean; connected: boolean } {
   const list = status?.browsers ?? [];
-  const reg = list.filter((b) => b.registered);
   const others = otherBrowsers(status);
+  const regs = listedBrowsers(status).filter((b) => b.registered);
+  if (others.length > 0) {
+    const via = otherRegistration(status);
+    // 不知道借用谁的注册（macOS / Linux、旧主进程）：任何一份注册都可能是它们在用的
+    const borrowed = via ? [via] : list;
+    for (const b of borrowed) if (b.registered && !regs.includes(b)) regs.push(b);
+  }
   return {
-    registered: reg.length > 0 && reg.every((b) => b.manifestOk),
-    broken: reg.some((b) => !b.manifestOk),
+    registered: regs.length > 0 && regs.every((b) => b.manifestOk),
+    broken: regs.some((b) => !b.manifestOk),
     seen: list.some((b) => visibleSources(b.sources).length > 0) || others.length > 0,
     connected: list.some((b) => isOn(b.state)) || others.some((o) => isOn(o.state)),
   };
@@ -279,6 +309,45 @@ export function alsoDisconnected(status: IntegrationStatus | null, target: Brows
   return listedBrowsers(status)
     .filter((b) => b.id !== target && canDisconnect(b) && b.unregisterKeys.every((key) => removed.has(key)))
     .map((b) => b.id);
+}
+
+/**
+ * 断开 target 会一起断开的 Opera、Vivaldi 等（复审 settings#3 / cross#4）：它们借用的注册（Windows 上是 Google Chrome 的键）
+ * 在这次删除之内——断开 Chrome，或者带 fallback 断开 Edge 时连带删掉 Chrome 的键。列出连过扩展的这些浏览器的品牌。
+ */
+export function othersDisconnected(status: IntegrationStatus | null, target: BrowserId): string[] {
+  const self = status?.browsers.find((b) => b.id === target);
+  const via = otherRegistration(status);
+  if (!self || !via || !canDisconnect(via)) return [];
+  const removed = new Set(self.unregisterKeys);
+  if (!via.unregisterKeys.every((key) => removed.has(key))) return [];
+  return otherBrowsers(status).map((o) => o.id);
+}
+
+/**
+ * 「连接信息已移除，这个浏览器还在记录」：注册已经删了，来源却还在线。本版宿主几秒内就会因为断开标记退出；
+ * 更新 ScreenMemo 之前就在运行的旧宿主要等浏览器重启（复审 settings#1）。
+ */
+export function stillRecordingAfterRemoval(registered: boolean, state: ConnState): boolean {
+  return !registered && isOn(state);
+}
+
+/**
+ * 这个浏览器最近一次断开是不是在设置里断开的（宿主写的 revoked；连着时不算）。
+ * 看最近有动静的那个来源：之后另一个配置正常连上又断开过，就按正常断开说
+ */
+export function revokedInSettings(sources: readonly SourceInfo[], state: ConnState): boolean {
+  return !isOn(state) && latestSource(sources)?.revoked === true;
+}
+
+/** 跳过的消息提示显示多久：只提醒最近发生的，连接和写库本身都正常（复审 host#2） */
+export const SKIP_NOTICE_MS = 60 * 60_000;
+
+/** 最近跳过的消息：有就返回条数（最近 SKIP_NOTICE_MS 内跳过过的来源的合计），没有返回 null */
+export function skipNotice(sources: readonly SourceInfo[], now: number): number | null {
+  let total = 0;
+  for (const s of sources) if (s.skippedAt !== null && s.skippedMessages > 0 && now - s.skippedAt <= SKIP_NOTICE_MS) total += s.skippedMessages;
+  return total > 0 ? total : null;
 }
 
 /** browser_register / browser_unregister 回的 errors：写注册表失败的浏览器（不抛，跟着状态一起回来，#9） */
@@ -406,7 +475,8 @@ export type Unprotected = { family: string; supported: boolean };
  * 最近在前台出现过、却没有在线扩展会话的浏览器：排除列表对它们不生效（打开排除的网站照样截图）。
  * 暂停（录制停止 / 浏览器被排除）的会话算受保护：那时本来就不截图。
  * 认不出品牌的 Chromium 系扩展（browser = chromium）能配任何 Chromium 系进程，和 compatibleBrowser 一致。
- * Opera、Vivaldi 等在 otherSources 里：它们连着时引擎守卫同样按品牌保护（compatibleBrowser("opera", "opera")），不能报成没保护（#17 #22）。
+ * Opera、Vivaldi 等在 otherSources 里：它们连着时引擎守卫同样按品牌保护（compatibleBrowser("opera", "opera")），不能报成没保护（#17 #22）；
+ * 连过扩展、现在没连着的，和四个浏览器一样说「未连接扩展」，不说「暂不支持」（连接组里明明有它们一行，复审 settings#5）。
  */
 export function unprotectedBrowsers(status: IntegrationStatus | null, apps: readonly AppUse[], now: number): Unprotected[] {
   const live = new Set<string>();
@@ -418,7 +488,8 @@ export function unprotectedBrowsers(status: IntegrationStatus | null, apps: read
     }
     if (rowLive && b.sources.length === 0) live.add(b.id);
   }
-  for (const o of otherBrowsers(status)) if (isOn(o.state)) live.add(o.id);
+  const others = otherBrowsers(status);
+  for (const o of others) if (isOn(o.state)) live.add(o.id);
   const used = new Map<string, number>();
   for (const a of apps) {
     const family = browserFamily(a.appId);
@@ -428,7 +499,7 @@ export function unprotectedBrowsers(status: IntegrationStatus | null, apps: read
   const out: Unprotected[] = [];
   for (const [family] of [...used.entries()].sort((a, b) => b[1] - a[1])) {
     if (live.has(family) || (live.has("chromium") && CHROMIUM_FAMILIES.has(family))) continue;
-    out.push({ family, supported: BROWSER_IDS.includes(family as BrowserId) });
+    out.push({ family, supported: BROWSER_IDS.includes(family as BrowserId) || others.some((o) => o.id === family) });
   }
   return out;
 }
@@ -490,6 +561,17 @@ export function coerceStats(raw: unknown): EventStats | null {
 export function deletedCount(raw: unknown): number | null {
   if (!raw || typeof raw !== "object") return null;
   return num((raw as Record<string, unknown>).deleted);
+}
+
+/**
+ * 删网页记录时记下的「当时属于排除网站」的截图（数据层 browser_frame_exclusions，只存截图 id，不存网站）：
+ * browser_frame_exclusions_stats → { count }、browser_frame_exclusions_clear → { cleared }（复审 data#4，约定 C2）。
+ * 格式不对返回 null。
+ */
+export function frameExclusionCount(raw: unknown, field: "count" | "cleared" = "count"): number | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = num((raw as Record<string, unknown>)[field]);
+  return value == null ? null : Math.max(0, Math.round(value));
 }
 
 /* ---------------- 排除规则 ---------------- */

@@ -39,19 +39,25 @@ import {
   errorText,
   extensionHelpPlan,
   extensionOutdated,
+  frameExclusionCount,
   isMissingCommand,
   latestSource,
   listedBrowsers,
   otherBrowsers,
+  otherRegistration,
+  othersDisconnected,
   recentDayKeys,
   recentDomains,
   restoreAt,
+  revokedInSettings,
   sameJson,
   setBrowserAlert,
   setupProgress,
   setupStepsView,
+  skipNotice,
   sourceLive,
   stepsOpenAfter,
+  stillRecordingAfterRemoval,
   subscribeBrowserAlert,
   toUnicodeDomain,
   unprotectedBrowsers,
@@ -485,7 +491,8 @@ const ConnectionGroup = memo(function ConnectionGroup({
       "unregister",
       async () => {
         // 单个浏览器带 fallback：连同它会退回去读的注册一起删（Windows 上 Edge 会读 Chromium / Chrome 的），
-        // 会一起断开的浏览器确认里已经列出来了（#7 #10）
+        // 会一起断开的浏览器（含借用 Chrome 注册的 Opera 等）确认里已经列出来了（#7 #10、复审 settings#3）。
+        // 主进程删完注册会写断开标记、等还连着的宿主退出再返回（复审 settings#1），所以之后再清除记录不会被宿主收尾的行补上
         const raw = await invoke("browser_unregister", target === "all" ? {} : { browsers: [target], fallback: true });
         if (target === "all" && alsoClear) {
           await invoke("delete_browser_events", { all: true });
@@ -539,6 +546,7 @@ const ConnectionGroup = memo(function ConnectionGroup({
 
   const listed = listedBrowsers(status);
   const others = otherBrowsers(status);
+  const via = otherRegistration(status);
   const prog = setupProgress(status);
   const connectedCount =
     status.browsers.filter((b) => b.state === "connected").length + others.filter((o) => o.state === "connected").length;
@@ -566,6 +574,8 @@ const ConnectionGroup = memo(function ConnectionGroup({
           key={b.id}
           b={b}
           also={confirm === b.id ? alsoDisconnected(status, b.id) : []}
+          alsoOthers={confirm === b.id ? othersDisconnected(status, b.id) : []}
+          otherVia={status.otherVia}
           now={now}
           skipIncognito={skipIncognito}
           disabled={disabled}
@@ -578,7 +588,15 @@ const ConnectionGroup = memo(function ConnectionGroup({
         />
       ))}
       {others.map((o) => (
-        <OtherBrowserRow key={o.id} o={o} now={now} skipIncognito={skipIncognito} />
+        <OtherBrowserRow
+          key={o.id}
+          o={o}
+          via={via}
+          now={now}
+          skipIncognito={skipIncognito}
+          disabled={disabled}
+          onConnect={via ? () => void register([via.id]) : undefined}
+        />
       ))}
 
       {steps.toggle && (
@@ -660,14 +678,30 @@ function sourceMeta(latest: SourceInfo | null, now: number): string | null {
   return meta.length ? meta.join(" · ") : null;
 }
 
-/** 来源的说明行：暂停原因、扩展过旧、无痕窗口、最近错误（四个浏览器行和 Opera 等只读行共用）。page = 扩展管理页，不知道时 null */
+/**
+ * 来源的说明行：暂停原因、扩展过旧、最近跳过的消息、无痕窗口、最近错误（四个浏览器行和 Opera 等只读行共用）。
+ * page = 扩展管理页，不知道时 null
+ */
 function sourceNotes(sources: SourceInfo[], state: ConnState, now: number, skipIncognito: boolean, page: string | null): ReactNode[] {
   const lines: ReactNode[] = [];
   const live = sources.filter((s) => sourceLive(s, now) || s.paused === true);
   const reason = sources.find((s) => s.paused && s.reason)?.reason ?? null;
   if (state === "paused" && reason) lines.push(t(PAUSE_TEXT[reason]));
-  if (sources.some((s) => extensionOutdated(s, now))) {
+  const outdated = sources.some((s) => extensionOutdated(s, now));
+  if (outdated) {
     lines.push(<Warn key="old">{t("扩展需要更新：请在浏览器的扩展页更新 ScreenMemo 扩展")}</Warn>);
+  }
+  // 宿主跳过了超长 / 坏掉的消息（多半是 0.2.0 及更早的扩展整批补发）：只提醒最近一小时的，连接和写库本身正常（复审 host#2）
+  const skipped = skipNotice(sources, now);
+  if (skipped !== null) {
+    lines.push(
+      <Warn key="skip">
+        {skipped === 1
+          ? t("扩展发来的 1 批记录太大或无法读取，已跳过，这批网页记录没有保存。")
+          : tf("扩展发来的 {n} 批记录太大或无法读取，已跳过，这些网页记录没有保存。", { n: skipped })}
+        {!outdated && <>{currentLang() === "en" ? " " : ""}{t("如果扩展不是最新版，请在浏览器的扩展页更新它。")}</>}
+      </Warn>,
+    );
   }
   if (skipIncognito && live.length > 0) {
     const denied = live.some((s) => s.incognitoAllowed === false);
@@ -719,9 +753,23 @@ function rowTitle(name: string, profiles: number): ReactNode {
   );
 }
 
+/**
+ * 断开之后的说明（四个浏览器行和 Opera 等只读行共用；复审 settings#1）：
+ * 注册删了来源却还在线（旧宿主要等浏览器重启）、在设置里断开过（还没重新连接 / 重新连接了、等扩展自己重连）。没有返回 null
+ */
+function disconnectNote(registered: boolean, sources: SourceInfo[], state: ConnState): string | null {
+  if (stillRecordingAfterRemoval(registered, state)) return t("连接信息已移除，但这个浏览器还在记录；最晚在浏览器重启后停止");
+  if (!revokedInSettings(sources, state)) return null;
+  return registered
+    ? t("已重新连接这台电脑：扩展会自动连上（最长约 10 分钟）；也可以在浏览器工具栏点开 ScreenMemo 扩展，点「重新连接」")
+    : t("已断开，ScreenMemo 不再接收这个浏览器的网页记录");
+}
+
 function BrowserRow({
   b,
   also,
+  alsoOthers,
+  otherVia,
   now,
   skipIncognito,
   disabled,
@@ -735,6 +783,9 @@ function BrowserRow({
   b: BrowserStatus;
   /** 确认断开时，会一起断开的其他浏览器（Edge 会退回读 Chromium / Chrome 的注册） */
   also: BrowserId[];
+  /** 确认断开时，会一起断开的 Opera、Vivaldi 等（它们借用 otherVia 的注册） */
+  alsoOthers: string[];
+  otherVia: BrowserId | null;
   now: number;
   skipIncognito: boolean;
   disabled: boolean;
@@ -752,8 +803,11 @@ function BrowserRow({
 
   const meta = sourceMeta(latestSource(sources), now);
   if (meta) lines.push(meta);
+  const afterDisconnect = disconnectNote(b.registered, sources, b.state);
   if (b.registered && !b.manifestOk) {
     lines.push(<Warn key="broken">{t("连接信息已损坏：点「修复」重新连接")}</Warn>);
+  } else if (afterDisconnect) {
+    lines.push(stillRecordingAfterRemoval(b.registered, b.state) ? <Warn key="removed">{afterDisconnect}</Warn> : afterDisconnect);
   } else if (b.state === "not_set_up") {
     lines.push(
       b.registered
@@ -771,12 +825,18 @@ function BrowserRow({
     "断开 {name}？ScreenMemo 扩展仍装在浏览器里，工具栏图标会显示红色「!」；要彻底移除，请在浏览器的扩展页删除它。已有的网页记录保留。",
     { name },
   );
-  const alsoText =
+  // 会一起断开的浏览器：Edge 的回落（#7 #10），以及借用 Chrome 注册的 Opera、Vivaldi 等（复审 settings#3 / cross#4）
+  const alsoParts = [
     also.length > 0
-      ? tf(
-          "会同时断开 {others}：Microsoft Edge 找不到自己的连接信息时，会改用 Chromium 或 Google Chrome 的。只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。",
-          { others: joinNames(also) },
-        )
+      ? tf("会同时断开 {others}：Microsoft Edge 找不到自己的连接信息时，会改用 Chromium 或 Google Chrome 的。", { others: joinNames(also) })
+      : null,
+    alsoOthers.length > 0 && otherVia
+      ? tf("{names} 使用 {via} 的连接信息，也会一起断开。", { names: joinNames(alsoOthers), via: browserName(otherVia) })
+      : null,
+  ].filter((part): part is string => part !== null);
+  const alsoText =
+    alsoParts.length > 0
+      ? [...alsoParts, t("只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。")].join(currentLang() === "en" ? " " : "")
       : null;
 
   return (
@@ -827,13 +887,44 @@ function BrowserRow({
   );
 }
 
-/** Opera、Vivaldi 等借用别的浏览器的注册连上来的浏览器：只读，没有自己的注册可断开（#17 #22） */
-function OtherBrowserRow({ o, now, skipIncognito }: { o: OtherBrowser; now: number; skipIncognito: boolean }) {
+/**
+ * Opera、Vivaldi 等借用别的浏览器的注册连上来的浏览器：没有自己的注册可断开（#17 #22）。
+ * via = 它们借用的那个浏览器的状态行（Windows 上是 Google Chrome；不知道时 null）：说明用的是谁的连接信息；
+ * 那份注册被删了（断开了 Chrome，或带 fallback 断开了 Edge）就说清楚原因，并给「立即连接」把它补回来（复审 settings#3 / cross#4）。
+ */
+function OtherBrowserRow({
+  o,
+  via,
+  now,
+  skipIncognito,
+  disabled,
+  onConnect,
+}: {
+  o: OtherBrowser;
+  via: BrowserStatus | null;
+  now: number;
+  skipIncognito: boolean;
+  disabled: boolean;
+  onConnect?: () => void;
+}) {
   const t = useT();
   const lines: ReactNode[] = [];
   const meta = sourceMeta(latestSource(o.sources), now);
   if (meta) lines.push(meta);
-  if (o.state === "disconnected") lines.push(t("浏览器没在运行，或者扩展被停用了"));
+  const viaName = via ? browserName(via.id) : null;
+  // 不知道借用谁的注册时（macOS / Linux），按「还注册着」算，只看自己的连接状态
+  const registered = via ? via.registered : true;
+  const afterDisconnect = disconnectNote(registered, o.sources, o.state);
+  if (stillRecordingAfterRemoval(registered, o.state) && afterDisconnect) {
+    lines.push(<Warn key="removed">{afterDisconnect}</Warn>);
+  } else if (via && viaName && !via.registered) {
+    lines.push(tf("使用 {via} 的连接信息，它已被移除：点「立即连接」恢复（{via} 也会一起连接）", { via: viaName }));
+  } else if (afterDisconnect) {
+    lines.push(afterDisconnect);
+  } else if (o.state === "disconnected") {
+    lines.push(t("浏览器没在运行，或者扩展被停用了"));
+  }
+  if (via && viaName && via.registered) lines.push(tf("使用 {name} 的连接信息", { name: viaName }));
   lines.push(...sourceNotes(o.sources, o.state, now, skipIncognito, OTHER_EXTENSION_PAGES[o.id] ?? null));
   if (o.state !== "disconnected") lines.push(t("要断开，请在这个浏览器的扩展页停用 ScreenMemo 扩展"));
   return (
@@ -842,7 +933,13 @@ function OtherBrowserRow({ o, now, skipIncognito }: { o: OtherBrowser; now: numb
       title={rowTitle(browserName(o.id), o.sources.length)}
       desc={rowDesc(lines)}
       status={<Status tone={STATE_TONE[o.state]}>{t(STATE_LABEL[o.state])}</Status>}
-    />
+    >
+      {via && !via.registered && onConnect && (
+        <Button size="sm" onClick={onConnect} disabled={disabled}>
+          {t("立即连接")}
+        </Button>
+      )}
+    </Row>
   );
 }
 
@@ -1019,7 +1116,7 @@ const RecordGroup = memo(function RecordGroup({
       id="set-b-browser-record"
       label={t("记录")}
       foot={t(
-        "修改几秒内生效。网页记录只保存在这台电脑上；开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商。",
+        "修改几秒内生效。网页记录只保存在这台电脑上；开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商，再打开那里的「包含搜索词和下载」时，搜索词和下载的文件名也会一起发送。",
       )}
     >
       {state === "missing" && <UpdateRow desc={t("当前运行的 ScreenMemo 还不能修改浏览器设置；更新或重启 ScreenMemo 后再试")} />}
@@ -1104,7 +1201,7 @@ const RecordGroup = memo(function RecordGroup({
           id="browserSearch"
           title={t("记录搜索词")}
           desc={t(
-            "从搜索结果页的网址里取出搜索词，只存在这台电脑上。支持 Google、Bing、DuckDuckGo、百度、Yandex、Naver、Yahoo! JAPAN、Seznam 等搜索引擎，以及 YouTube、GitHub、Wikipedia、Amazon 等网站的站内搜索；关闭后网址里的搜索词也会去掉。",
+            "从搜索结果页的网址里取出搜索词，保存在这台电脑上；只有在「设置 › AI」打开「包含搜索词和下载」时，才会和截图一起发给动态归纳所选的服务商。支持 Google、Bing、DuckDuckGo、百度、Yandex、Naver、Yahoo! JAPAN、Seznam 等搜索引擎，以及 YouTube、GitHub、Wikipedia、Amazon 等网站的站内搜索；关闭后网址里的搜索词也会去掉。",
           )}
         >
           <Switch
@@ -1120,7 +1217,9 @@ const RecordGroup = memo(function RecordGroup({
           title={t("记录下载")}
           desc={
             <>
-              <span className="set-bw-line">{t("记下文件名、来源网站和大小；不记本机文件夹。")}</span>
+              <span className="set-bw-line">
+              {t("记下文件名、来源网站和大小；不记本机文件夹。只有在「设置 › AI」打开「包含搜索词和下载」时，文件名才会发给动态归纳所选的服务商。")}
+            </span>
               {ready && s.recordDownloads && (
                 <span className="set-bw-line">
                   {t("还要在浏览器工具栏点开 ScreenMemo 扩展，点「允许记录下载」，扩展才拿得到下载权限。")}
@@ -1179,7 +1278,7 @@ const RecordGroup = memo(function RecordGroup({
             </ul>
             <p>
               {t(
-                "网页记录只保存在这台电脑上。开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商。",
+                "网页记录只保存在这台电脑上。开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商；再打开那里的「包含搜索词和下载」时，搜索词和下载的文件名也会一起发送。",
               )}
             </p>
           </div>
@@ -1419,7 +1518,10 @@ const SitesGroup = memo(function SitesGroup({
       )}
       {offer && (
         <Confirm
-          text={tf("{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响，也仍不会发给 AI。", { d: offer.display })}
+          text={tf(
+            "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样（可以在下方「浏览器记录」里解除）。",
+            { d: offer.display },
+          )}
           confirmLabel={t("删除记录")}
           busy={deleting}
           onCancel={() => {
@@ -1686,6 +1788,99 @@ const DataGroup = memo(function DataGroup() {
           {error}
         </div>
       )}
+      <WithheldFrames />
     </Group>
   );
 });
+
+/**
+ * 删网页记录时记下的「当时属于排除网站」的截图（复审 data#4，约定 C2）：网页记录删了，ScreenMemo 只记下这些截图（不记网站），
+ * 它们照旧不发给 AI，之后把网站移出排除清单也一样。这里说明有多少张，并在确认后解除，让它们像普通截图一样可以发给 AI。
+ * 数据进程还没有这组命令（旧版本）或者一张都没有时不显示。
+ */
+function WithheldFrames() {
+  const t = useT();
+  const [count, setCount] = useState<number | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    const load = () =>
+      invoke("browser_frame_exclusions_stats")
+        .then((raw) => live && setCount(frameExclusionCount(raw)))
+        .catch(() => live && setCount(null));
+    void load();
+    window.addEventListener(STORAGE_EVENT, load);
+    return () => {
+      live = false;
+      window.removeEventListener(STORAGE_EVENT, load);
+    };
+  }, []);
+
+  const clear = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const cleared = frameExclusionCount(await invoke("browser_frame_exclusions_clear"), "cleared");
+      setConfirming(false);
+      setCount(0);
+      setNote(cleared == null ? t("已解除") : tf("已解除 {n} 张截图，它们之后可以发给 AI", { n: cleared }));
+      window.dispatchEvent(new Event(STORAGE_EVENT));
+    } catch (e) {
+      setError(isMissingCommand(e) ? t("需要更新 ScreenMemo 才能解除") : tf("解除失败：{e}", { e: errorText(e) }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!count && !note && !error) return null;
+  return (
+    <>
+      {!!count && (
+        <Row
+          id="browserWithheld"
+          title={t("不发给 AI 的截图")}
+          desc={tf(
+            "删除网页记录时，有 {n} 张截图当时来自排除的网站。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站），它们仍不会发给 AI，即使之后把网站移出排除清单。",
+            { n: count },
+          )}
+        >
+          <Button
+            onClick={() => {
+              setNote(null);
+              setConfirming(true);
+            }}
+            disabled={busy || confirming}
+          >
+            {t("允许发给 AI")}
+          </Button>
+        </Row>
+      )}
+      {confirming && !!count && (
+        <Confirm
+          text={tf(
+            "允许把这 {n} 张截图发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站；之后会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。",
+            { n: count },
+          )}
+          confirmLabel={t("允许发给 AI")}
+          busy={busy}
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => void clear()}
+        />
+      )}
+      {note && (
+        <p className="set-bw-note" role="status">
+          {note}
+        </p>
+      )}
+      {error && (
+        <div className="set-row-error" role="alert">
+          {error}
+        </div>
+      )}
+    </>
+  );
+}

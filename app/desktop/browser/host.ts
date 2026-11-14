@@ -6,13 +6,18 @@
  * stdin 结束，在录制就写一行 disconnect 后退出。只写本机的 screenmemo.db 和数据目录里的状态文件，不开任何端口、不联网。
  * 会话逻辑（什么时候写、规则、状态文件）见 session.ts。
  *
+ * 「设置 › 浏览器」断开了这个浏览器（browser-host/revoked.json，见 revocation.ts）：收到每条消息、每 5 秒、目录有变化时检查，
+ * 被断开就告诉扩展别再发、在录制就写 disconnect 收尾，然后退出；扩展重连时找不到宿主，图标显示红色「!」。
+ *
  * stdout 只能写协议消息：所有日志改走 stderr（浏览器带 --enable-logging 时会记下）。
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { dataDir } from "../shared/paths.js";
 import { encodeMessage, MessageReader, skippedFrameError } from "./protocol.js";
+import { browserName } from "./record.js";
+import { RevocationCheck, REVOCATION_FILE, revokedReplies } from "./revocation.js";
 import { HostSession, POLICY_POLL_MS, type StartupError } from "./session.js";
 
 for (const level of ["log", "info", "debug"] as const) {
@@ -60,9 +65,18 @@ const session = new HostSession({
   send: (message) => process.stdout.write(encodeMessage(message)),
 });
 
+const hostDir = join(directory, "browser-host");
+const revocation = new RevocationCheck(join(hostDir, REVOCATION_FILE));
+/** hello 之后才知道是哪个浏览器；之前不查（hello 本身在交给会话之前按它报的品牌查） */
+const helloSeen = () => session.ctx.source !== "";
+
 // 每 5 秒检查一次 config.json 和引擎心跳：设置改了、录制停了，几秒内就推给扩展；不让定时器拖住进程退出
 const timer = setInterval(() => {
   try {
+    if (helloSeen() && revocation.revoked(session.ctx.browser)) {
+      revoke();
+      return;
+    }
     session.tick();
   } catch (error) {
     console.error("宿主定时检查失败", error);
@@ -70,11 +84,32 @@ const timer = setInterval(() => {
 }, POLICY_POLL_MS);
 timer.unref();
 
+// 设置页断开时立刻反应，不用等下一次定时检查；目录还不在、或者这个平台看不了目录变化时只靠上面的定时器
+let watcher: FSWatcher | null = null;
+try {
+  watcher = watch(hostDir, { persistent: false }, (_event, name) => {
+    if (name && !String(name).startsWith(REVOCATION_FILE)) return;
+    try {
+      if (helloSeen() && revocation.revoked(session.ctx.browser)) revoke();
+    } catch (error) {
+      console.error("检查断开标记失败", error);
+    }
+  });
+  watcher.on("error", () => {
+    watcher?.close();
+    watcher = null;
+  });
+} catch {
+  watcher = null;
+}
+
 let closed = false;
 function shutdown(code: number): void {
   if (closed) return;
   closed = true;
   clearInterval(timer);
+  watcher?.close();
+  watcher = null;
   try {
     session.shutdown();
   } catch (error) {
@@ -96,12 +131,31 @@ function reply(message: unknown): void {
   }
 }
 
-// 超长（旧版扩展把几 MB 的 data: 网址整批发来）或坏掉的单条消息：跳过它、回一条非致命 error、记进状态文件，接着收后面的消息。
-// 以前这里会让宿主退出，扩展重连后又发同一批，就一直起不来。
+/** 在「设置 › 浏览器」里断开了这个浏览器：告诉扩展别再发、别排队，在录制就写 disconnect 收尾，然后退出 */
+function revoke(): void {
+  if (closed) return;
+  console.error("这个浏览器已在 ScreenMemo 的设置里断开，宿主退出");
+  session.noteRevoked();
+  for (const message of revokedReplies(session.extensionPolicy())) reply(message);
+  shutdown(0);
+  process.stdin.destroy();
+}
+
+/** 这条消息来之前，这个浏览器是不是已经被断开了 */
+function revokedBefore(message: unknown): boolean {
+  if (message !== null && typeof message === "object" && (message as { type?: unknown }).type === "hello") {
+    return revocation.revoked(browserName((message as { browser?: unknown }).browser));
+  }
+  return helloSeen() && revocation.revoked(session.ctx.browser);
+}
+
+// 超长（旧版扩展把几 MB 的 data: 网址整批发来）或坏掉的单条消息：跳过它、回一条非致命 error，接着收后面的消息。
+// 以前这里会让宿主退出，扩展重连后又发同一批，就一直起不来。只在状态文件里计数（skippedMessages / skippedAt）：
+// 连接和写库都正常，不记成一直挂着的「最近错误」，设置页按它显示一段时间的本地化提示。
 const reader = new MessageReader((frame) => {
   const error = skippedFrameError(frame);
   console.error("Native Messaging 消息无法处理，已跳过", error.message);
-  session.noteError(error.code, error.message);
+  session.noteSkipped();
   reply(error);
 });
 process.stdin.on("data", (chunk: Buffer) => {
@@ -115,6 +169,10 @@ process.stdin.on("data", (chunk: Buffer) => {
     return;
   }
   for (const message of messages) {
+    if (revokedBefore(message)) {
+      revoke();
+      return;
+    }
     let result: "exit" | undefined;
     try {
       result = session.handle(message);

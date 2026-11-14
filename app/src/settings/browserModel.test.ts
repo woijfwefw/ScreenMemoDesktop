@@ -18,20 +18,27 @@ import {
   errorText,
   extensionHelpPlan,
   extensionOutdated,
+  frameExclusionCount,
   isMissingCommand,
   latestSource,
   listedBrowsers,
   otherBrowsers,
+  otherRegistration,
+  othersDisconnected,
   recentDayKeys,
   recentDomains,
   restoreAt,
+  revokedInSettings,
   sameJson,
   setBrowserAlert,
   setupProgress,
   setupStepsView,
+  skipNotice,
+  SKIP_NOTICE_MS,
   sourceLive,
   startOfLocalDay,
   stepsOpenAfter,
+  stillRecordingAfterRemoval,
   subscribeBrowserAlert,
   toUnicodeDomain,
   unprotectedBrowsers,
@@ -58,6 +65,9 @@ const source = (patch: Partial<SourceInfo> = {}): SourceInfo => ({
   paused: false,
   reason: null,
   error: null,
+  skippedMessages: 0,
+  skippedAt: null,
+  revoked: false,
   ...patch,
 });
 
@@ -295,7 +305,8 @@ describe("browsers outside the four rows: Opera, Vivaldi… (#17 #22)", () => {
       { appId: "opera.exe", lastCapturedAt: NOW - MIN },
       { appId: "vivaldi.exe", lastCapturedAt: NOW - 2 * MIN },
     ];
-    expect(unprotectedBrowsers(status, apps, NOW)).toEqual([{ family: "vivaldi", supported: false }]);
+    // Vivaldi has connected before (its row says "Not connected"), so it's "not connected", not "not supported" (settings#5)
+    expect(unprotectedBrowsers(status, apps, NOW)).toEqual([{ family: "vivaldi", supported: true }]);
     const paused = coerceIntegrationStatus({
       browsers: [],
       otherSources: [source({ source: "op-1", browser: "opera", live: true, paused: true, lastReceivedAt: NOW - 3600_000 })],
@@ -306,6 +317,129 @@ describe("browsers outside the four rows: Opera, Vivaldi… (#17 #22)", () => {
 
   it("an Opera-only setup counts as seen and connected for the setup steps", () => {
     expect(setupProgress(status)).toMatchObject({ seen: true, connected: true });
+  });
+
+  it("an Opera that connected before but is offline now is reported as not connected, a brand never seen as not supported (settings#5)", () => {
+    const offline = coerceIntegrationStatus({
+      browsers: [],
+      otherSources: [source({ source: "op-1", browser: "opera", live: false, lastKind: "disconnect", lastReceivedAt: NOW - 3600_000 })],
+    });
+    expect(otherBrowsers(offline).map((o) => o.state)).toEqual(["disconnected"]);
+    expect(
+      unprotectedBrowsers(offline, [{ appId: "opera.exe", lastCapturedAt: NOW - MIN }, { appId: "firefox.exe", lastCapturedAt: NOW - MIN }], NOW),
+    ).toEqual([
+      { family: "opera", supported: true },
+      { family: "firefox", supported: false },
+    ]);
+  });
+});
+
+describe("Opera / Vivaldi borrow Google Chrome's registration on Windows (settings#3 cross#4)", () => {
+  const withOpera = (browsers: unknown[], otherVia: unknown = "chrome") =>
+    coerceIntegrationStatus({
+      browsers,
+      otherVia,
+      otherSources: [source({ source: "op-1", browser: "opera", live: true }), source({ source: "vi-1", browser: "vivaldi", live: false, lastKind: "disconnect" })],
+    });
+  const chrome = { id: "chrome", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["chrome"], manifestOk: true };
+  const edge = { id: "edge", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["edge", "chromium", "chrome"], manifestOk: true };
+  const brave = { id: "brave", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["brave"], manifestOk: true };
+
+  it("reads otherVia only when it is one of the four browsers", () => {
+    expect(withOpera([chrome])!.otherVia).toBe("chrome");
+    expect(withOpera([chrome], "opera")!.otherVia).toBeNull();
+    expect(coerceIntegrationStatus({ browsers: [] })!.otherVia).toBeNull();
+    expect(otherRegistration(withOpera([chrome]))?.id).toBe("chrome");
+    expect(otherRegistration(withOpera([chrome], null))).toBeNull();
+  });
+
+  it("disconnecting Chrome, or Edge with its fallback to Chrome's key, names the borrowing browsers in the confirmation", () => {
+    const st = withOpera([chrome, edge, brave]);
+    expect(othersDisconnected(st, "chrome")).toEqual(["opera", "vivaldi"]);
+    expect(othersDisconnected(st, "edge")).toEqual(["opera", "vivaldi"]);
+    expect(othersDisconnected(st, "brave")).toEqual([]);
+    // Edge only deletes its own key when Chromium's key belongs to someone else: Chrome's key (and Opera) stay
+    expect(othersDisconnected(withOpera([chrome, { ...edge, unregisterKeys: ["edge"] }]), "edge")).toEqual([]);
+    // Chrome's key is already gone: nothing more to disconnect
+    expect(othersDisconnected(withOpera([{ ...chrome, registered: false, ownRegistration: false, unregisterKeys: [] }, edge]), "edge")).toEqual([]);
+    // unknown platform rule / old main process: don't claim anything
+    expect(othersDisconnected(withOpera([chrome, edge], null), "chrome")).toEqual([]);
+  });
+
+  it("step 1 counts the registration Opera borrows when only Opera has connected", () => {
+    // Chrome isn't installed and has no sources, so it isn't listed, but Opera connects through its key
+    const st = withOpera([{ ...chrome, installed: false }]);
+    expect(listedBrowsers(st)).toEqual([]);
+    expect(setupProgress(st)).toMatchObject({ registered: true, broken: false });
+    const removed = withOpera([{ ...chrome, installed: false, registered: false, ownRegistration: false, unregisterKeys: [] }]);
+    expect(setupProgress(removed).registered).toBe(false);
+  });
+});
+
+describe("step 1 ignores registrations of hidden browsers (settings#6)", () => {
+  it("after disconnecting Edge only the hidden, not installed Brave key is left: step 1 is not done", () => {
+    const st = coerceIntegrationStatus({
+      browsers: [
+        { id: "chrome", installed: false, registered: false, sources: [], state: "not_set_up" },
+        { id: "edge", installed: true, registered: false, sources: [source({ browser: "edge", lastKind: "disconnect", lastReceivedAt: NOW - 3600_000 })], state: "not_set_up" },
+        { id: "chromium", installed: false, registered: false, sources: [], state: "not_set_up" },
+        { id: "brave", installed: false, registered: true, manifestOk: true, sources: [], state: "not_set_up" },
+      ],
+    });
+    expect(listedBrowsers(st).map((b) => b.id)).toEqual(["edge"]);
+    expect(setupProgress(st)).toMatchObject({ registered: false, broken: false, connected: false });
+    // a damaged hidden registration doesn't flag "fix connection" either
+    const damaged = coerceIntegrationStatus({
+      browsers: [
+        { id: "edge", installed: true, registered: true, manifestOk: true, sources: [], state: "not_set_up" },
+        { id: "brave", installed: false, registered: true, manifestOk: false, sources: [], state: "not_set_up" },
+      ],
+    });
+    expect(setupProgress(damaged)).toMatchObject({ registered: true, broken: false });
+  });
+});
+
+describe("after disconnecting (settings#1)", () => {
+  it("flags a browser still recording after its registration was removed", () => {
+    expect(stillRecordingAfterRemoval(false, "connected")).toBe(true);
+    expect(stillRecordingAfterRemoval(false, "paused")).toBe(true);
+    expect(stillRecordingAfterRemoval(true, "connected")).toBe(false);
+    expect(stillRecordingAfterRemoval(false, "not_set_up")).toBe(false);
+  });
+
+  it("knows a browser was disconnected in settings until it connects again", () => {
+    const st = coerceIntegrationStatus({ browsers: [{ id: "edge", sources: [{ source: "e-1", browser: "edge", revoked: true }, { source: "e-2", browser: "edge", revoked: "yes" }] }] });
+    expect(st!.browsers[0].sources.map((s) => s.revoked)).toEqual([true, false]);
+    expect(revokedInSettings(st!.browsers[0].sources, "not_set_up")).toBe(true);
+    expect(revokedInSettings(st!.browsers[0].sources, "connected")).toBe(false);
+    expect(revokedInSettings([source()], "disconnected")).toBe(false);
+    // another profile connected and closed normally afterwards: that's the latest disconnect
+    const later = [source({ source: "e-1", revoked: true, lastReceivedAt: NOW - 3600_000 }), source({ source: "e-2", lastKind: "disconnect", lastReceivedAt: NOW - 60_000 })];
+    expect(revokedInSettings(later, "disconnected")).toBe(false);
+    expect(revokedInSettings(later.slice(0, 1), "disconnected")).toBe(true);
+  });
+});
+
+describe("skipped messages are a time-limited notice, not a lasting error (host#2)", () => {
+  it("reads the counters and shows them only for a while", () => {
+    const parsed = coerceIntegrationStatus({
+      browsers: [{ id: "chrome", sources: [{ source: "c-1", browser: "chrome", skippedMessages: 2, skippedAt: NOW - MIN }, { source: "c-2", browser: "chrome", skippedMessages: "x" }] }],
+    })!.browsers[0].sources;
+    expect(parsed.map((s) => [s.skippedMessages, s.skippedAt])).toEqual([[2, NOW - MIN], [0, null]]);
+    expect(skipNotice(parsed, NOW)).toBe(2);
+    expect(skipNotice([...parsed, source({ source: "c-3", skippedMessages: 3, skippedAt: NOW - 5 * MIN })], NOW)).toBe(5);
+    expect(skipNotice(parsed, NOW - MIN + SKIP_NOTICE_MS + 1)).toBeNull();
+    expect(skipNotice([source()], NOW)).toBeNull();
+  });
+});
+
+describe("screenshots withheld from the AI after deleting records (data#4, contract C2)", () => {
+  it("parses the stats and clear replies", () => {
+    expect(frameExclusionCount({ count: 12 })).toBe(12);
+    expect(frameExclusionCount({ count: -1 })).toBe(0);
+    expect(frameExclusionCount({ cleared: 7 }, "cleared")).toBe(7);
+    expect(frameExclusionCount({ cleared: 7 })).toBeNull();
+    expect(frameExclusionCount(null)).toBeNull();
   });
 });
 

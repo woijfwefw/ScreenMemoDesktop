@@ -403,6 +403,116 @@ describe("Edge 的查找顺序与注销", () => {
   });
 });
 
+/* ---------------- 断开要立刻生效：断开标记（复审 settings#1） ---------------- */
+
+describe("断开标记 browser-host/revoked.json", () => {
+  const MARKER = `${DATA}\\browser-host\\revoked.json`;
+  const marker = (fs: MemoryFs) => JSON.parse(fs.get(MARKER) ?? "null");
+  const CHROME_HOST = "33333333-2222-4333-8444-555555555555";
+  const liveHost = (over: Record<string, unknown> = {}) => ({
+    pid: 77, connected: true, browser: "chrome", updatedAt: NOW - 2_000, revocable: true, ...over,
+  });
+
+  it("断开 Chrome：标记 Chrome 和借用它的 Opera 等；Edge 自己的键还在，不标记", async () => {
+    const { integration, fs } = setup();
+    await integration.register();
+    await integration.unregister(["chrome"], { fallback: true });
+    expect(marker(fs)).toMatchObject({ all: false, brands: ["chrome"], others: true, at: NOW });
+    const status = await integration.status();
+    expect(status.otherVia).toBe("chrome");
+  });
+
+  it("带 fallback 断开 Edge：Edge、Chromium、Chrome 和 Opera 等都标记，Brave 不动；在 Chrome 行重新连接后去掉 Chrome 和 Edge", async () => {
+    const { integration, fs } = setup();
+    await integration.register();
+    await integration.unregister(["edge"], { fallback: true });
+    expect(marker(fs)).toMatchObject({ all: false, brands: ["chrome", "edge", "chromium"], others: true });
+    // Chrome 回来了：Edge 没有自己的键时读 Chrome 的，也回来了；Opera 也一样
+    await integration.register(["chrome"]);
+    expect(marker(fs)).toMatchObject({ all: false, brands: ["chromium"], others: false });
+    await integration.register();
+    expect(fs.exists(MARKER)).toBe(false);
+  });
+
+  it("全部断开：不管什么品牌都停；重新连接后标记删掉", async () => {
+    const { integration, fs } = setup();
+    await integration.register();
+    await integration.unregister();
+    expect(marker(fs)).toMatchObject({ all: true });
+    expect(fs.exists(MANIFEST)).toBe(false);
+    await integration.register(["edge"]);
+    expect(marker(fs)).toMatchObject({ all: false, brands: ["chrome", "chromium", "brave"], others: true });
+  });
+
+  it("别的途径重新注册了（开发脚本、手动）：读状态时自己去掉标记里的品牌", async () => {
+    const { integration, fs, registry, clock } = setup();
+    await integration.register();
+    await integration.unregister(["brave"], { fallback: true });
+    expect(marker(fs)).toMatchObject({ brands: ["brave"], others: false });
+    registry.values.set(KEY.brave, MANIFEST);
+    clock.now += 31_000;
+    await integration.status();
+    expect(fs.exists(MARKER)).toBe(false);
+  });
+
+  it("断开后等还连着的宿主确认（它们几秒内退出），返回的状态里不再是已连接", async () => {
+    let sleeps = 0;
+    const { integration, fs } = await registeredWith([], { [CHROME_HOST]: liveHost() }, {
+      sleep: async () => {
+        sleeps += 1;
+        // 宿主读到标记：写断开 disconnect 收尾，状态文件标成断开
+        if (sleeps === 2) fs.put(`${DATA}\\browser-host\\${CHROME_HOST}.status`, JSON.stringify(liveHost({ connected: false, revoked: true, updatedAt: NOW })));
+      },
+    });
+    expect((await integration.status()).browsers[0].state).toBe("connected");
+    const status = await integration.unregister(["chrome"], { fallback: true });
+    expect(sleeps).toBe(2);
+    const chrome = status.browsers.find((b) => b.id === "chrome")!;
+    expect(chrome.state).toBe("not_set_up");
+    expect(chrome.sources[0]).toMatchObject({ live: false, revoked: true });
+  });
+
+  it("不等没受影响的、旧版（不检查标记）的、已经退出的宿主；一直不确认的最多等约 6 秒", async () => {
+    let sleeps = 0;
+    const sleep = async () => {
+      sleeps += 1;
+    };
+    const edgeHost = "44444444-2222-4333-8444-555555555555";
+    const oldHost = "55555555-2222-4333-8444-555555555555";
+    const goneHost = "66666666-2222-4333-8444-555555555555";
+    const quiet = await registeredWith([], {
+      [edgeHost]: liveHost({ browser: "edge" }),
+      [oldHost]: liveHost({ revocable: undefined }),
+      [goneHost]: liveHost({ pid: 4242 }),
+    }, { sleep, pidAlive: (pid) => pid !== 4242 });
+    await quiet.integration.unregister(["chrome"], { fallback: true });
+    expect(sleeps).toBe(0);
+    // 旧版宿主还在记录：界面据此说明「连接信息已移除，但这个浏览器还在记录」
+    expect((await quiet.integration.status()).browsers.find((b) => b.id === "chrome")!).toMatchObject({ registered: false, state: "connected" });
+
+    const stuck = await registeredWith([], { [CHROME_HOST]: liveHost() }, { sleep });
+    await stuck.integration.unregister(["chrome"], { fallback: true });
+    expect(sleeps).toBe(30);
+  });
+
+  it("macOS / Linux 不确定 Opera 等借用谁的注册：otherVia 为 null", async () => {
+    const fs = new MemoryFs(posix);
+    const integration = createBrowserIntegration({
+      platform: "linux",
+      dataDir: () => "/home/ana/.local/share/ScreenMemoDesktop",
+      homeDir: "/home/ana",
+      env: {},
+      customDataDir: () => false,
+      runtime: { kind: "dev", bundledLauncher: null, nodePath: null, hostScript: "/opt/host.js" },
+      devMode: true,
+      registry: new FakeRegistry(),
+      fs,
+      now: () => NOW,
+    });
+    expect((await integration.status()).otherVia).toBeNull();
+  });
+});
+
 /* ---------------- 启动时的静默修复 ---------------- */
 
 describe("启动时修复过期的注册", () => {
@@ -473,7 +583,7 @@ const row = (over: Record<string, unknown>) => ({
   source: "11111111-2222-4333-8444-555555555555",
   browser: "chrome",
   browserVersion: "157",
-  extensionVersion: "0.2.0",
+  extensionVersion: "0.2.1",
   incognitoAllowed: false,
   lastReceivedAt: NOW - 2 * 60_000,
   lastKind: "checkpoint",
@@ -582,6 +692,32 @@ describe("连接状态", () => {
     expect(compareVersions(manifest.version, MIN_EXTENSION_VERSION)).toBeGreaterThanOrEqual(0);
   });
 
+  it("0.2.0 扩展也算过旧：它断线重连后整批补发、不截短超长网址，宿主会跳过整批（复审 host#2）", async () => {
+    expect(MIN_EXTENSION_VERSION).toBe("0.2.1");
+    const { integration } = await registeredWith([row({ extensionVersion: "0.2.0" })]);
+    expect((await integration.status()).browsers[0].sources[0]).toMatchObject({ live: true, outdated: true });
+  });
+
+  it("跳过的消息不算宿主错误；旧版宿主记成错误的 message_too_large 也换算成跳过的消息（复审 host#2）", async () => {
+    const legacy = "11111111-2222-4333-8444-555555555555";
+    const current = "22222222-2222-4333-8444-555555555555";
+    const { integration } = await registeredWith([row({}), row({ source: current, browser: "edge" })], {
+      [legacy]: {
+        pid: 5, connected: true, browser: "chrome", updatedAt: NOW - 1_000, errorCode: "message_too_large", errorAt: NOW - 60_000,
+        error: "skipped a 6291456-byte message from the extension (limit 4194304 bytes)",
+      },
+      [current]: { pid: 6, connected: true, browser: "edge", updatedAt: NOW - 1_000, skippedMessages: 3, skippedAt: NOW - 30_000, revocable: true },
+    });
+    const status = await integration.status();
+    const chrome = status.browsers.find((b) => b.id === "chrome")!;
+    expect(chrome.sources[0]).toMatchObject({ error: null, errorCode: null, skippedMessages: 1, skippedAt: NOW - 60_000, revocable: false });
+    expect(chrome.diagnosis).toBeNull();
+    expect(status.browsers.find((b) => b.id === "edge")!.sources[0]).toMatchObject({ error: null, skippedMessages: 3, skippedAt: NOW - 30_000, revocable: true });
+    const text = await integration.diagnostics();
+    expect(text).toContain("skipped messages: 3");
+    expect(text).not.toContain("6291456");
+  });
+
   it("开发版给出扩展文件夹（设置页第 2 步显示、可复制）；发行版、没传或文件夹里没有 manifest.json 时为 null", async () => {
     const dir = "D:\\src\\app\\browser-extension";
     const withExtension = () => {
@@ -666,8 +802,9 @@ describe("诊断信息", () => {
     expect(text).toContain(`registry: HKCU\\${KEY.brave}: registry entry not visible`);
     expect(text).toContain("settings: enabled=true excludedDomains=1 rule(s)");
     expect(text).not.toContain("bank.example");
-    expect(text).toContain("extension=0.2.0");
+    expect(text).toContain("extension=0.2.1");
     expect(text).toContain("host error: last error text");
+    expect(text).toContain("disconnected in settings: none");
     expect(text).toContain("events by kind: checkpoint=20 window_focus=10");
     expect(text).toContain("navigation events missing");
     expect(text).toContain("source #1 (11111111…)");

@@ -12,7 +12,11 @@
  *
  * Windows 上 Edge 找不到自己的键时会退回 Chromium、Chrome 的键（只读第一个找到的），所以状态按每个浏览器的查找顺序判断，
  * 只删 Edge 自己的键时如果 Chrome 还注册着，Edge 照样连得上；设置页断开单个浏览器时带 fallback，把它会退回去读的键一起删
- * （会一起断开的浏览器先在确认里列出来，见 BrowserStatus.unregisterKeys）。
+ * （会一起断开的浏览器先在确认里列出来，见 BrowserStatus.unregisterKeys）。Opera、Vivaldi 等在 Windows 上读 Chrome 的键
+ * （IntegrationStatus.otherVia）。
+ *
+ * 断开要立刻生效：删注册拦不住已经连着的宿主，所以注销后写断开标记 browser-host/revoked.json（见 browser/revocation.ts），
+ * 宿主几秒内（多半立刻）自己退出；注销会等受影响、还连着的宿主确认（最多约 6 秒），再返回状态。重新注册时去掉标记里的品牌。
  *
  * 注意：从 MSIX 打包的程序（例如某些桌面版开发工具）里启动的进程，写 HKCU 会被重定向到那个包的私有注册表，
  * 自己读得到、浏览器却看不到。发行版的 ScreenMemo 不是 MSIX 包，用户不受影响；诊断里会写明「注册表项浏览器不可见」的可能。
@@ -24,6 +28,17 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { posix, win32 } from "node:path";
+import {
+  isRevoked,
+  narrowRevocation,
+  parseRevocation,
+  REVOCATION_FILE,
+  revocationFor,
+  sameRevocation,
+  serializeRevocation,
+  WINDOWS_BORROWED_REGISTRATION,
+  type Revocation,
+} from "./browser/revocation.js";
 import type { CommandMap } from "./shared/commands.js";
 
 export const HOST_NAME = "com.screenmemo.browser";
@@ -39,10 +54,12 @@ export const STORE_EXTENSION_IDS: Readonly<Record<"chromeWebStore" | "edgeAddons
   operaAddons: null,
 };
 /**
- * 低于这个版本的扩展缺协议字段（hello 的 incognitoAllowed、state 消息等），还会漏记导航，界面提示「扩展需要更新」。
- * 0.2.0 = 协议 v2（和本版宿主一起发布）；以后提高 manifest.json 的版本、并且新字段是必需的时，这里一起提高。
+ * 低于这个版本的扩展缺协议字段（hello 的 incognitoAllowed、state 消息等）、会漏记导航，或者会发出宿主收不了的超长批次，
+ * 界面提示「扩展需要更新」。0.2.0 = 协议 v2；0.2.1 起截短超长的网址和标题、补发排队事件时按 2 MiB 拆批
+ * （0.2.0 断线重连后整批补发，几 MB 的 data: 网址会让整批被宿主跳过，复审 host#2）。
+ * 以后提高 manifest.json 的版本、并且新行为是必需的时，这里一起提高。
  */
-export const MIN_EXTENSION_VERSION = "0.2.0";
+export const MIN_EXTENSION_VERSION = "0.2.1";
 
 export const BROWSER_IDS = ["chrome", "edge", "chromium", "brave"] as const;
 export type BrowserId = typeof BROWSER_IDS[number];
@@ -53,6 +70,11 @@ export const LIVE_WINDOW_MS = 7 * 60_000;
 const GUARD_STALE_MS = 2 * 60_000;
 /** 注册表读一次要起几个 reg.exe；设置页每 5 秒轮询一次状态，注册表结果缓存一会儿（注册 / 注销后立即作废） */
 const REGISTRY_CACHE_MS = 30_000;
+/** 注销后最多等多久让还连着的宿主确认断开：宿主每 5 秒检查一次断开标记（目录有变化时立刻检查） */
+const REVOKE_WAIT_MS = 6_000;
+const REVOKE_POLL_MS = 200;
+/** 宿主跳过超长 / 坏掉的消息时回的 error code：旧版宿主把它们记成了「最近错误」，这里改按跳过的消息算 */
+const SKIP_CODES: ReadonlySet<string> = new Set(["message_too_large", "message_invalid"]);
 
 const WINDOWS_KEYS: Record<BrowserId, string> = {
   chrome: "Software\\Google\\Chrome\\NativeMessagingHosts",
@@ -317,6 +339,15 @@ export interface HostStatusFile {
   paused: boolean | null;
   reason: string | null;
   error: string | null;
+  errorCode: string | null;
+  errorAt: number | null;
+  /** 跳过的超长 / 坏掉的消息条数和最近一次的时间（不算错误；旧版宿主记成 error 的也换算到这里） */
+  skippedMessages: number;
+  skippedAt: number | null;
+  /** 宿主会检查断开标记（本版起）；旧版宿主为 false，注销时不等它 */
+  revocable: boolean;
+  /** 宿主因为在设置里断开而退出 */
+  revoked: boolean;
 }
 
 export interface SourceStatus extends BrowserSourceRow, Omit<HostStatusFile, "browser" | "browserVersion" | "extensionVersion" | "incognitoAllowed"> {
@@ -379,6 +410,11 @@ export interface IntegrationStatus {
   browsers: BrowserStatus[];
   /** Opera、Vivaldi 等不在上面四个里的浏览器的来源（不含隐藏来源） */
   otherSources: SourceStatus[];
+  /**
+   * Opera、Vivaldi 等借用哪个浏览器的注册：Windows 上它们读 Google Chrome 的注册表键（"chrome"），
+   * 断开 Chrome（或带 fallback 断开 Edge）会一起断开它们；别的平台不确定，为 null。
+   */
+  otherVia: BrowserId | null;
   guard: GuardStatus;
   extensionId: string;
   storeExtensionIds: typeof STORE_EXTENSION_IDS;
@@ -412,6 +448,8 @@ export interface BrowserIntegrationOptions {
   /** 扩展源码文件夹：只在开发版传（设置页第 2 步显示它、可复制）；发行版不传 */
   extensionDir?: string | null;
   now?: () => number;
+  /** 注销后等宿主确认断开时用（测试换成推进假时钟） */
+  sleep?: (ms: number) => Promise<void>;
   pidAlive?: (pid: number) => boolean;
   /** 调数据进程（browser_sources、browser_events_stats） */
   dataQuery?: (command: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -475,6 +513,11 @@ export function parseSourceRow(value: unknown): BrowserSourceRow | null {
 
 export function parseHostStatus(value: Record<string, unknown> | null): HostStatusFile | null {
   if (!value) return null;
+  const errorCode = str(value.errorCode, 40);
+  const errorAt = num(value.errorAt);
+  // 旧版宿主把跳过的超长 / 坏消息记成了一直挂着的错误（英文技术文本）：换算成跳过的消息，不当错误显示（复审 host#2）
+  const legacySkip = errorCode !== null && SKIP_CODES.has(errorCode);
+  const skippedMessages = Math.max(0, Math.round(num(value.skippedMessages) ?? 0));
   return {
     pid: num(value.pid),
     connected: flag(value.connected),
@@ -487,7 +530,13 @@ export function parseHostStatus(value: Record<string, unknown> | null): HostStat
     written: num(value.written),
     paused: flag(value.paused),
     reason: str(value.reason, 40),
-    error: str(value.error, 1000),
+    error: legacySkip ? null : str(value.error, 1000),
+    errorCode: legacySkip ? null : errorCode,
+    errorAt: legacySkip ? null : errorAt,
+    skippedMessages: legacySkip ? Math.max(1, skippedMessages) : skippedMessages,
+    skippedAt: num(value.skippedAt) ?? (legacySkip ? errorAt : null),
+    revocable: value.revocable === true,
+    revoked: value.revoked === true,
   };
 }
 
@@ -537,7 +586,10 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
   const { platform, fs, registry } = options;
   const path = platform === "win32" ? win32 : posix;
   const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const pidAlive = options.pidAlive ?? defaultPidAlive;
+  /** Opera、Vivaldi 等借用的注册（见 IntegrationStatus.otherVia） */
+  const otherVia: BrowserId | null = platform === "win32" ? WINDOWS_BORROWED_REGISTRATION : null;
   const same = (a: string, b: string) => platform === "win32" || platform === "darwin"
     ? path.normalize(a).toLowerCase() === path.normalize(b).toLowerCase()
     : path.normalize(a) === path.normalize(b);
@@ -545,6 +597,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
   const hostDir = () => path.join(options.dataDir(), "browser-host");
   const manifestPath = () => path.join(hostDir(), `${HOST_NAME}.json`);
   const dataDirLauncher = () => path.join(hostDir(), bundledLauncherName(platform));
+  const revocationPath = () => path.join(hostDir(), REVOCATION_FILE);
 
   function allowedOrigins(): string[] {
     const ids = [DEV_EXTENSION_ID, ...Object.values(STORE_EXTENSION_IDS), ...(options.extraExtensionIds ?? [])]
@@ -669,6 +722,47 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
     return keys;
   }
 
+  /* ----- 断开标记（browser-host/revoked.json，见 browser/revocation.ts）----- */
+
+  const registeredNow = (own: Record<BrowserId, OwnRegistration>) => (brand: BrowserId) => resolveRegistration(brand, own).ours;
+
+  function readRevocation(): Revocation | null {
+    return parseRevocation(fs.readText(revocationPath()));
+  }
+
+  /** 写不进去不让注销失败：宿主就要等浏览器重启才停（设置页那一行会说明还在记录） */
+  function writeRevocation(next: Revocation | null): void {
+    try {
+      if (next) fs.writeText(revocationPath(), serializeRevocation(next));
+      else if (fs.exists(revocationPath())) fs.remove(revocationPath());
+    } catch {
+      // 数据目录写不进去：下次注册 / 注销再试
+    }
+  }
+
+  /** 重新注册之后（以及每次读状态时自愈）：标记里重新找得到本应用注册的品牌去掉，只减不加 */
+  function narrowRevocationTo(own: Record<BrowserId, OwnRegistration>): void {
+    const current = readRevocation();
+    if (!current) return;
+    const next = narrowRevocation(current, registeredNow(own), otherVia);
+    if (!sameRevocation(current, next)) writeRevocation(next);
+  }
+
+  /**
+   * 等受影响、还连着的宿主确认断开（它们写 connected: false / revoked: true 的状态文件）。
+   * 只等会检查标记的宿主（revocable）：更新 ScreenMemo 前就在运行的旧宿主要等浏览器重启才停，不白等。
+   */
+  async function awaitRevokedHosts(revocation: Revocation): Promise<void> {
+    for (let waited = 0; ; waited += REVOKE_POLL_MS) {
+      const pending = [...readStatusFiles().values()].some((file) => file.revocable && file.connected === true
+        && file.pid !== null && pidAlive(file.pid)
+        && file.updatedAt !== null && now() - file.updatedAt < LIVE_WINDOW_MS
+        && isRevoked(revocation, file.browser));
+      if (!pending || waited >= REVOKE_WAIT_MS) return;
+      await sleep(REVOKE_POLL_MS);
+    }
+  }
+
   /* ----- 安装检测（只看文件，不碰注册表）----- */
 
   function installed(browser: BrowserId): boolean {
@@ -773,6 +867,12 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
         paused: file?.paused === true ? fileNewer : file?.paused ?? null,
         reason: file?.reason ?? null,
         error: file?.error ?? null,
+        errorCode: file?.errorCode ?? null,
+        errorAt: file?.errorAt ?? null,
+        skippedMessages: file?.skippedMessages ?? 0,
+        skippedAt: file?.skippedAt ?? null,
+        revocable: file?.revocable ?? false,
+        revoked: file?.revoked ?? false,
         live,
         outdated: extensionVersion !== null && compareVersions(extensionVersion, MIN_EXTENSION_VERSION) < 0,
         hidden: source.startsWith("anon-") || browser === null,
@@ -825,6 +925,8 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
 
   async function collect(forceRegistry: boolean): Promise<{ result: IntegrationStatus; merged: SourceStatus[] }> {
     const [own, sources] = await Promise.all([readOwnRegistrations(forceRegistry), readSources()]);
+    // 别的途径（开发脚本、旧版本）重新注册过的品牌不该再被断开标记拦着
+    narrowRevocationTo(own);
     const merged = mergeSources(sources.rows, readStatusFiles());
     const browsers: BrowserStatus[] = BROWSER_IDS.map((id) => {
       const registration = resolveRegistration(id, own);
@@ -851,6 +953,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
     const result: IntegrationStatus = {
       browsers,
       otherSources: merged.filter((source) => !source.hidden && !known.has(source.browser ?? "")),
+      otherVia,
       guard: readGuard(),
       extensionId: DEV_EXTENSION_ID,
       storeExtensionIds: STORE_EXTENSION_IDS,
@@ -899,7 +1002,9 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
       }
     }
     registryCache = null;
-    const result = await status(true);
+    // 重新注册上的品牌从断开标记里去掉（「立即连接」之后宿主不再一启动就退出）
+    narrowRevocationTo(await readOwnRegistrations(true));
+    const result = await status();
     if (errors.length > 0) result.errors = errors;
     return result;
   }
@@ -930,6 +1035,11 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
       fs.remove(manifestPath());
       fs.remove(dataDirLauncher());
     }
+    // 删注册拦不住已经连着的宿主：写断开标记让它们自己停下，并等它们确认，返回的状态里就不再是「已连接」；
+    // 「全部断开」勾了清除记录时，界面在这之后才删，宿主收尾写的行不会留下（复审 settings#1）
+    const revocation = revocationFor(registeredNow(after), otherVia, now());
+    writeRevocation(revocation);
+    if (revocation) await awaitRevokedHosts(revocation);
     const result = await status(true);
     if (errors.length > 0) result.errors = errors;
     return result;
@@ -1001,6 +1111,10 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
       ? `engine guard: failed=${guard.failed} live=${guard.live} lastEventAt=${when(guard.lastEventAt)} updatedAt=${when(guard.updatedAt)}${guard.stale ? " [stale: engine not running?]" : ""}${guard.error ? ` error=${guard.error}` : ""}`
       : "engine guard: no browser-guard.status");
     if (result.sourcesError) lines.push(`browser_sources: unavailable (${result.sourcesError})`);
+    const revocation = readRevocation();
+    lines.push(revocation
+      ? `disconnected in settings: ${revocation.all ? "all browsers" : [...revocation.brands, ...(revocation.others ? ["other brands"] : [])].join(", ")} (${when(revocation.at)})`
+      : "disconnected in settings: none");
     lines.push("");
 
     let index = 0;
@@ -1015,8 +1129,9 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
         `lastReceived=${when(source.lastReceivedAt)} kind=${source.lastKind ?? "-"} rows=${source.rows}`,
       ];
       if (source.hasStatusFile) {
-        parts.push(`host: pid=${source.pid ?? "-"}${source.pid !== null ? (pidAlive(source.pid) ? " (running)" : " (exited)") : ""} connected=${source.connected ?? "-"} paused=${source.paused ?? "-"} reason=${source.reason ?? "-"} written=${source.written ?? "-"} updated=${when(source.updatedAt)}`);
-        if (source.error) parts.push(`host error: ${source.error}`);
+        parts.push(`host: pid=${source.pid ?? "-"}${source.pid !== null ? (pidAlive(source.pid) ? " (running)" : " (exited)") : ""} connected=${source.connected ?? "-"} paused=${source.paused ?? "-"} reason=${source.reason ?? "-"} written=${source.written ?? "-"} updated=${when(source.updatedAt)}${source.revoked ? " [disconnected in settings]" : ""}${source.revocable ? "" : " [host predates revocation]"}`);
+        if (source.error) parts.push(`host error: ${source.errorCode ? `[${source.errorCode}] ` : ""}${source.error}`);
+        if (source.skippedMessages > 0) parts.push(`skipped messages: ${source.skippedMessages} (last ${when(source.skippedAt)})`);
       }
       lines.push(parts.join("\n    "));
     };
