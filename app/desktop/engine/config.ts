@@ -101,12 +101,21 @@ function parseConfig(value: unknown): CaptureConfig {
   };
 }
 
+/**
+ * config.json 里两类规则，读法不同：
+ *   - 截图规则（排除的应用、间隔、编码…）：整份校验，有一个字段不合法就整份拒收、沿用上一份；
+ *   - 浏览器策略（排除的网站、无痕、总开关）：先于截图规则、单独读，坏条目只忽略那一条（readBrowserPolicy）。
+ *     宿主也是这么读的，所以截图字段写错时两边仍然按同一份排除清单工作（引擎不截 = 宿主不记）。
+ * 只有整个文件读不出来（写到一半、不是 JSON）时两类都沿用上一份，和宿主一致。
+ */
 export class CaptureRules {
   private readonly path: string;
   private modified: string | null = null;
   private config: CaptureConfig = { excluded_apps: [], apps: {} };
   private browser: BrowserPolicy = readBrowserPolicy({});
   private loaded = false;
+  /** 同一份坏文件只警告一次（截图规则拒收时每轮都会重读这份文件） */
+  private readonly warned = new Set<string>();
 
   constructor(directory: string) {
     this.path = join(directory, "config.json");
@@ -136,18 +145,41 @@ export class CaptureRules {
       return true;
     }
     if (modified === this.modified) return this.loaded;
+    let raw: unknown;
     try {
-      const raw = JSON.parse(readFileSync(this.path, "utf8"));
+      raw = JSON.parse(readFileSync(this.path, "utf8"));
+    } catch (error) {
+      // 写到一半 / 不是 JSON：截图规则和浏览器策略都沿用上一份，下一轮再读
+      this.warn(modified, "采集配置暂不可解析，沿用上一份规则", error);
+      return this.loaded;
+    }
+    try {
+      this.browser = readBrowserPolicy(raw);
+    } catch (error) {
+      this.warn(`${modified}:browser`, "浏览器策略暂不可解析，沿用上一份", error);
+    }
+    try {
       const config = parseConfig(raw);
       this.config = config;
-      this.browser = readBrowserPolicy(raw);
       this.modified = modified;
       this.loaded = true;
-      console.info("采集规则已加载", { excluded: config.excluded_apps.length, intervalMs: config.capture_interval_ms });
+      this.warned.clear();
+      console.info("采集规则已加载", {
+        excluded: config.excluded_apps.length,
+        intervalMs: config.capture_interval_ms,
+        excludedDomains: this.browser.excludedDomains.length,
+      });
     } catch (error) {
-      console.warn("采集配置暂不可解析，沿用上一份规则", error);
+      this.warn(modified, "采集配置暂不可解析，沿用上一份截图规则（浏览器排除规则已按新配置更新）", error);
     }
     return this.loaded;
+  }
+
+  private warn(key: string, message: string, error: unknown): void {
+    if (this.warned.has(key)) return;
+    if (this.warned.size >= 16) this.warned.clear();
+    this.warned.add(key);
+    console.warn(message, error);
   }
 
   isExcluded(appId: string | null): boolean {
