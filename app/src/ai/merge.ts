@@ -29,6 +29,7 @@ import {
   L,
   MAX_REQUEST_RETRIES,
   REQUEST_TIMEOUT_MS,
+  excludedBrowserFrames,
   generationSchema,
   withTimeout,
   type SegmentRow,
@@ -77,6 +78,8 @@ const IMAGE_HARD_LIMIT = 16;
 const MAX_MERGE_ROUNDS = 50;
 /** 代表截图候选最多列多少张（每段原始事件的代表截图，按时间） */
 const MAX_CANDIDATES = 30;
+/** 判定要看图，但两段的截图都属于当前被排除的网站：一张都不发，不判定（判定原因经 t() 显示） */
+export const MERGE_ALL_EXCLUDED = "两段的截图都来自已排除的网站，没有发给 AI，无法判定";
 
 export type MergeLimits = {
   mergeEnabled?: boolean | null;
@@ -799,11 +802,18 @@ async function mergeLoop(
       return stop(prev.id, `触发图片数量限制：${unionSamples.length} 张 > ${maxImages} 张，系统禁止合并`);
     }
 
-    const aiSamples = evenPick(unionSamples, IMAGE_HARD_LIMIT);
     const mergeAddon = settings.promptAddons?.merge?.trim().slice(0, 500);
+    const start = Math.min(prev.startTime, cur.startTime);
+    const end = Math.max(prev.endTime, cur.endTime);
 
     if (!forced) {
-      if (aiSamples.length === 0) return stop(prev.id, "两段都没有采样帧，无法判定");
+      if (unionSamples.length === 0) return stop(prev.id, "两段都没有采样帧，无法判定");
+      // 判定要看图：当前被排除的网站的截图先整张拿掉（和单段归纳同一道判断），名额留给能发的图再均匀抽。
+      // 合并总结是纯文字调用，不发图，不用筛。
+      const excluded = await excludedBrowserFrames(unionSamples, start, end, appName);
+      const aiSamples = evenPick(excluded.size ? unionSamples.filter((f) => !excluded.has(f.id)) : unionSamples, IMAGE_HARD_LIMIT);
+      if (aiSamples.length === 0) return stop(prev.id, MERGE_ALL_EXCLUDED);
+      if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
       if (opts.shouldYield?.()) break;
       opts.onProgress?.("merge_decision", "判定是否同一事件", cur.id);
       let decision: Decision;
@@ -855,8 +865,6 @@ async function mergeLoop(
     const originals = [...originalsOf(prev, appName), ...originalsOf(cur, appName)].sort((a, b) =>
       finite(a.start_ms) && finite(b.start_ms) ? a.start_ms - b.start_ms : 0,
     );
-    const start = Math.min(prev.startTime, cur.startTime);
-    const end = Math.max(prev.endTime, cur.endTime);
     const cands = mergeCandidates(originals, unionSamples, appName);
     let out: MergeSummaryOutput | null = null;
     try {
