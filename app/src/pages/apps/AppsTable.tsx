@@ -38,6 +38,7 @@ import type { FrameRow } from "../../types";
 import { FrameThumbnail } from "../../ui/FrameThumbnail";
 import { currentLang, t, tf, useT } from "../../i18n";
 import { isNsfwFrame, isPrivateFrame, useMediaProtection } from "../../mediaPrivacy";
+import { browserFamily } from "../../settings/browserModel";
 import {
   LIVE_MS,
   TREND_DAYS,
@@ -801,6 +802,8 @@ const AppRow = memo(function AppRow({
 }: AppRowProps) {
   const { appId, name } = row;
   const known = appId !== "";
+  /** 浏览器：删除全部截图时连它的网页记录一起删 */
+  const isBrowser = browserFamily(appId) !== null;
   const live = now - row.lastCapturedAt < LIVE_MS;
   const [thumbBroken, setThumbBroken] = useState(false);
   const latestId = row.latest?.id;
@@ -1014,16 +1017,34 @@ const AppRow = memo(function AppRow({
         )}
         {confirming && (
           <div className="ap-confirm" role="group" aria-label={t("删除确认")}>
-            <span className="ap-confirm-t">
+            {/* 浏览器应用：delete_app_frames 连这个浏览器的网页记录一起删（desktop/data/media.ts），确认里要说出来。
+                一行放不下时会省略号截断：完整的话放进 title */}
+            <span
+              className="ap-confirm-t"
+              title={
+                isBrowser
+                  ? tf("删除「{name}」的全部 {n} 张截图（{size}）和它的全部网页记录？不可恢复", {
+                      name,
+                      n: row.count.toLocaleString(),
+                      size: fmtSize(row.totalSize),
+                    })
+                  : undefined
+              }
+            >
               <span className="ap-confirm-long">
-                {rich("删除「{name}」的全部 {n} 张截图（{size}）？不可恢复", {
-                  name,
-                  n: <b>{row.count.toLocaleString()}</b>,
-                  size: <b>{fmtSize(row.totalSize)}</b>,
-                })}
+                {rich(
+                  isBrowser
+                    ? "删除「{name}」的全部 {n} 张截图（{size}）和它的全部网页记录？不可恢复"
+                    : "删除「{name}」的全部 {n} 张截图（{size}）？不可恢复",
+                  {
+                    name,
+                    n: <b>{row.count.toLocaleString()}</b>,
+                    size: <b>{fmtSize(row.totalSize)}</b>,
+                  },
+                )}
               </span>
               <span className="ap-confirm-short">
-                {rich("删除 {n} 帧（{size}）？", {
+                {rich(isBrowser ? "删除 {n} 帧（{size}）和网页记录？" : "删除 {n} 帧（{size}）？", {
                   n: <b>{row.count.toLocaleString()}</b>,
                   size: <b>{fmtSize(row.totalSize)}</b>,
                 })}

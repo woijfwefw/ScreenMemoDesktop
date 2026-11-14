@@ -20,7 +20,7 @@ import { X } from "lucide-react";
 import { invoke } from "../../platform";
 import { AppIcon } from "../../timeline/TodayAside";
 import { isNsfwFrame, isPrivateFrame, useMediaProtection } from "../../mediaPrivacy";
-import { openSettingsSection, type SettingsCategory } from "../../settings/model";
+import { openSettingsSection } from "../../settings/model";
 import type { FrameRow } from "../../types";
 import { t, useT } from "../../i18n";
 import { entryFrameIds, extensionBrowserOf, webLinkTip, webLinkView, type ExtensionBrowser, type WebLinkView } from "./model";
@@ -265,8 +265,7 @@ export function BrowserExtensionHint({ appId, onOpen }: { appId: string; onOpen:
         type="button"
         className="dy-link"
         onClick={() => {
-          // 「浏览器」分类由设置页那一批加进 SettingsCategory（合并之后这里的类型转换就多余了）
-          openSettingsSection("browser" as string as SettingsCategory);
+          openSettingsSection("browser");
           onOpen();
         }}
       >

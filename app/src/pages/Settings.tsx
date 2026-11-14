@@ -22,6 +22,7 @@ import { AiIntegrationsCard } from "./Ai";
 import { useAiSettings } from "../ai/settingsStore";
 import { PRESET_CARDS } from "../ai/presets";
 import { AiServicesSection } from "../settings/ai/AiServicesSection";
+import { BrowserAiToggle, BROWSER_AI_SEARCH_ENTRIES } from "../settings/ai/BrowserAiToggle";
 import { updateMediaProtection, useMediaProtection } from "../mediaPrivacy";
 import { AppScope } from "../settings/AppScope";
 import { BrowserSection, refreshBrowserAlert, useBrowserAlert } from "../settings/BrowserSection";
@@ -976,6 +977,8 @@ export default function Settings({
         PRESET_CARDS.map((c) => `${c.name} ${t(c.name)} ${c.caption} ${t(c.caption)} ${c.preset.aliases}`).join(" "),
       jump: "set-b-ai-services",
     },
+    // 浏览器信息（BrowserAiToggle 自带连接状态轮询）：搜索结果里显示成跳转行
+    ...BROWSER_AI_SEARCH_ENTRIES,
     {
       id: "merge",
       cat: "ai",
@@ -1249,6 +1252,8 @@ export default function Settings({
       <div className="set-ai">
         {/* 用途模型 → 模型服务（含编辑框）：settings/ai/AiServicesSection；读回设置前它自己显示骨架行 */}
         <AiServicesSection mode="settings" />
+        {/* 浏览器信息：动态归纳要不要用扩展的站点名 / 标签标题（settings/ai/BrowserAiToggle） */}
+        <BrowserAiToggle />
         {/* 合并参数行和搜索结果里的是同一组元素（同一个 id）：隐藏时不渲染，免得搜索时页面里出现两份 */}
         {aiVisible && (
           <Group label={t("动态合并")}>

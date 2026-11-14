@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { posix, win32 } from "node:path";
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix, win32 } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// 「和设置页的命令约定」要真的写 config.json：用临时数据目录（不碰真实的 %APPDATA%）；browser-integration.ts 本身不引用这两个模块
+const tmp = vi.hoisted(() => ({ dir: "" }));
+vi.mock("./shared/paths.js", () => ({ dataDir: () => tmp.dir }));
+vi.mock("./shared/db.js", () => ({ openDatabase: () => ({ prepare: () => ({ get: () => ({ count: 0 }) }), close() {} }) }));
+
 import {
   bundledLauncherScript,
   compareVersions,
@@ -11,6 +18,7 @@ import {
   HOST_NAME,
   launcherScript,
   launcherTargets,
+  MIN_EXTENSION_VERSION,
   parseBrowserList,
   parseRegExport,
   type BrowserIntegrationOptions,
@@ -18,6 +26,7 @@ import {
   type HostRuntime,
   type Registry,
 } from "./browser-integration.js";
+import { settingsCommands } from "./settings.js";
 
 /* ---------------- 假的文件系统和注册表（不碰真实的磁盘和 HKCU） ---------------- */
 
@@ -399,7 +408,7 @@ const row = (over: Record<string, unknown>) => ({
   source: "11111111-2222-4333-8444-555555555555",
   browser: "chrome",
   browserVersion: "157",
-  extensionVersion: "0.1.0",
+  extensionVersion: "0.2.0",
   incognitoAllowed: false,
   lastReceivedAt: NOW - 2 * 60_000,
   lastKind: "checkpoint",
@@ -407,7 +416,7 @@ const row = (over: Record<string, unknown>) => ({
   ...over,
 });
 
-async function registeredWith(rows: unknown[] | Error, statusFiles: Record<string, unknown> = {}, extra: Partial<BrowserIntegrationOptions> = {}) {
+async function registeredWith(rows: unknown[] | Error, statusFiles: Record<string, unknown> = {}, extra: Partial<Omit<BrowserIntegrationOptions, "fs" | "registry">> = {}) {
   const fs = packagedFs();
   for (const [source, value] of Object.entries(statusFiles)) fs.put(`${DATA}\\browser-host\\${source}.status`, JSON.stringify(value));
   const queries: string[] = [];
@@ -499,6 +508,30 @@ describe("连接状态", () => {
     expect(status.browsers.find((b) => b.id === "brave")!.sources[0].outdated).toBe(true);
   });
 
+  it("协议 v1 的 0.1.x 扩展算过旧（缺 incognitoAllowed、会漏记导航）；随应用发的扩展本身不会被标", async () => {
+    const { integration } = await registeredWith([row({ extensionVersion: "0.1.0", incognitoAllowed: null })]);
+    const source = (await integration.status()).browsers[0].sources[0];
+    expect(source).toMatchObject({ live: true, outdated: true });
+    expect((await integration.diagnostics())).toContain("extension=0.1.0 [outdated]");
+    const manifest = JSON.parse(readFileSync(new URL("../browser-extension/manifest.json", import.meta.url), "utf8"));
+    expect(compareVersions(manifest.version, MIN_EXTENSION_VERSION)).toBeGreaterThanOrEqual(0);
+  });
+
+  it("开发版给出扩展文件夹（设置页第 2 步显示、可复制）；发行版、没传或文件夹里没有 manifest.json 时为 null", async () => {
+    const dir = "D:\\src\\app\\browser-extension";
+    const withExtension = () => {
+      const fs = devFs();
+      fs.put(`${dir}\\manifest.json`, "{}");
+      return fs;
+    };
+    const statusOf = (overrides: Parameters<typeof setup>[0]) => setup(overrides).integration.status();
+    expect((await statusOf({ fs: withExtension(), runtime: DEV, devMode: true, extensionDir: dir })).extensionDir).toBe(dir);
+    expect((await statusOf({ fs: devFs(), runtime: DEV, devMode: true, extensionDir: dir })).extensionDir).toBeNull();
+    expect((await statusOf({ fs: withExtension(), runtime: DEV, devMode: true })).extensionDir).toBeNull();
+    // 发行版（devMode=false）就算传了、文件夹也在，也不给
+    expect((await statusOf({ fs: withExtension(), extensionDir: dir })).extensionDir).toBeNull();
+  });
+
   it("宿主状态文件里有启动错误 → host_error", async () => {
     const source = "11111111-2222-4333-8444-555555555555";
     const { integration } = await registeredWith([], {
@@ -568,7 +601,7 @@ describe("诊断信息", () => {
     expect(text).toContain(`registry: HKCU\\${KEY.brave}: registry entry not visible`);
     expect(text).toContain("settings: enabled=true excludedDomains=1 rule(s)");
     expect(text).not.toContain("bank.example");
-    expect(text).toContain("extension=0.1.0");
+    expect(text).toContain("extension=0.2.0");
     expect(text).toContain("host error: last error text");
     expect(text).toContain("events by kind: checkpoint=20 window_focus=10");
     expect(text).toContain("navigation events missing");
@@ -618,6 +651,42 @@ describe("macOS / Linux：清单放进各浏览器的 NativeMessagingHosts 目�
     const after = await integration.unregister();
     expect(fs.exists(chromeManifest)).toBe(false);
     expect(after.browsers.every((b) => !b.registered)).toBe(true);
+  });
+});
+
+/* ---------------- 和设置页的命令约定 ---------------- */
+
+describe("和设置页的命令约定（main.ts 把设置命令和浏览器命令合在一张表里）", () => {
+  beforeEach(() => {
+    tmp.dir = mkdtempSync(join(tmpdir(), "sm-browser-contract-"));
+  });
+  afterEach(() => {
+    rmSync(tmp.dir, { recursive: true, force: true });
+  });
+  const config = () => JSON.parse(readFileSync(join(tmp.dir, "config.json"), "utf8"));
+
+  it("save_browser_settings 收到设置页的 {...patch, settings: patch}：只写已知键、不多出 settings 键，返回完整设置", () => {
+    writeFileSync(join(tmp.dir, "config.json"), JSON.stringify({ capture_interval_ms: 3000 }));
+    const patch = { recordDownloads: true, excludedDomains: ["https://www.Bank.example/login"] };
+    const saved = settingsCommands.save_browser_settings({ ...patch, settings: patch });
+    expect(saved).toEqual({
+      enabled: true,
+      skipIncognito: true,
+      excludedDomains: ["bank.example"],
+      recordSearch: true,
+      recordDownloads: true,
+      urlDetail: "full",
+    });
+    expect(config()).toEqual({ capture_interval_ms: 3000, browser_record_downloads: true, excluded_domains: ["bank.example"] });
+    expect(config()).not.toHaveProperty("settings");
+    // 单个开关也一样（设置页每次只发改动的那一项）
+    expect(settingsCommands.save_browser_settings({ enabled: false, settings: { enabled: false } })).toMatchObject({ enabled: false, recordDownloads: true });
+    expect(Object.keys(config()).sort()).toEqual(["browser_extension_enabled", "browser_record_downloads", "capture_interval_ms", "excluded_domains"]);
+  });
+
+  it("浏览器命令和设置命令不重名（main.ts 里后展开的会盖掉先展开的）", () => {
+    const { integration } = setup();
+    expect(Object.keys(integration.commands).filter((name) => Object.hasOwn(settingsCommands, name))).toEqual([]);
   });
 });
 

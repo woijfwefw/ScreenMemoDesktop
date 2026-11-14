@@ -662,7 +662,15 @@ function MainApp() {
 
         {page === "apps" && (
           <main className="hm-canvas">
-            <Apps appName={appName} icons={icons} requestIcons={requestIcons} onOpenFrame={openViewer} onOpenDynamics={openSegment} />
+            <Apps
+              appName={appName}
+              icons={icons}
+              requestIcons={requestIcons}
+              onOpenFrame={openViewer}
+              onOpenDynamics={openSegment}
+              // 应用详情「连接浏览器扩展 →」：AppDetail 先 openSettingsSection("browser") 选好分类，这里只切页
+              onOpenSettings={() => setPage("settings")}
+            />
           </main>
         )}
 
@@ -755,7 +763,15 @@ function MainApp() {
                   </span>
                 </div>
               </section>
-              <StorageViz appName={appName} icons={icons} requestIcons={requestIcons} />
+              <StorageViz
+                appName={appName}
+                icons={icons}
+                requestIcons={requestIcons}
+                onOpenBrowserSettings={() => {
+                  openSettingsSection("browser", "set-b-browser-data");
+                  setPage("settings");
+                }}
+              />
               <HistoryMaintenance />
             </div>
           </main>

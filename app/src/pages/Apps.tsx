@@ -53,6 +53,7 @@ export default function Apps({
   requestIcons,
   onOpenFrame,
   onOpenDynamics,
+  onOpenSettings,
 }: {
   appName: (id: string | null) => string;
   icons: Record<string, string>;
@@ -61,6 +62,8 @@ export default function Apps({
   onOpenFrame: (f: FrameRow, list?: FrameRow[]) => void;
   /** 详情页的「相关动态」：到动态页那一天并定位到这一段 */
   onOpenDynamics?: (day: string, segmentId: number) => void;
+  /** 详情页「连接浏览器扩展 →」：切到设置页（分类由 AppDetail 先选好）；没有就不显示那条提示 */
+  onOpenSettings?: () => void;
 }) {
   // 列表数据放在页面这一级：进详情再返回时表格同步渲染出来（不闪骨架），滚动位置才能还原
   const [overview, setOverview] = useState<OverviewData | null>(null);
@@ -251,6 +254,7 @@ export default function Apps({
         }}
         onOpenFrame={onOpenFrame}
         onOpenDynamics={onOpenDynamics}
+        onOpenSettings={onOpenSettings}
       />
     );
   }

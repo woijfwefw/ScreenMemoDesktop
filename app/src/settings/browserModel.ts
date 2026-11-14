@@ -66,6 +66,10 @@ export type SourceInfo = {
   lastKind: string | null;
   rows: number | null;
   connected: boolean | null;
+  /** 主进程合并数据库和状态文件推出的在线状态；旧主进程不给 → null */
+  live: boolean | null;
+  /** 主进程按扩展版本号判断的「需要更新」；旧主进程不给 → null（退回看 incognitoAllowed） */
+  outdated: boolean | null;
   paused: boolean | null;
   reason: PauseReason | null;
   error: string | null;
@@ -120,6 +124,8 @@ export function coerceSource(raw: unknown): SourceInfo | null {
     lastKind: str(r.lastKind),
     rows: num(r.rows),
     connected: optBool(r.connected),
+    live: optBool(r.live),
+    outdated: optBool(r.outdated),
     paused: optBool(r.paused),
     reason: REASONS.includes(r.reason as PauseReason) ? (r.reason as PauseReason) : null,
     error: str(r.error),
@@ -183,8 +189,13 @@ export function sourceLive(s: SourceInfo, now: number): boolean {
   return now - s.lastReceivedAt <= LIVE_WINDOW_MS;
 }
 
-/** 扩展比宿主旧：在线的来源没报 incognitoAllowed（这是和本版宿主一起加的 hello 字段） */
+/**
+ * 「扩展需要更新」：只看现在连着的来源（在线或暂停；很久没用的旧配置不提示，浏览器下次打开它时扩展会自己更新）。
+ * 主进程给了 outdated（按扩展版本号和 MIN_EXTENSION_VERSION 比）就以它为准；
+ * 旧主进程没有这个字段时，退回看在线的来源有没有报 incognitoAllowed（这是和本版宿主一起加的 hello 字段）。
+ */
 export function extensionOutdated(s: SourceInfo, now: number): boolean {
+  if (s.outdated !== null) return s.outdated && (s.live === true || sourceLive(s, now) || s.paused === true);
   return sourceLive(s, now) && s.incognitoAllowed === null;
 }
 

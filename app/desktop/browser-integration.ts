@@ -37,8 +37,11 @@ export const STORE_EXTENSION_IDS: Readonly<Record<"chromeWebStore" | "edgeAddons
   edgeAddons: null,
   operaAddons: null,
 };
-/** 低于这个版本的扩展缺协议字段（incognitoAllowed 等），界面提示「扩展需要更新」 */
-export const MIN_EXTENSION_VERSION = "0.1.0";
+/**
+ * 低于这个版本的扩展缺协议字段（hello 的 incognitoAllowed、state 消息等），还会漏记导航，界面提示「扩展需要更新」。
+ * 0.2.0 = 协议 v2（和本版宿主一起发布）；以后提高 manifest.json 的版本、并且新字段是必需的时，这里一起提高。
+ */
+export const MIN_EXTENSION_VERSION = "0.2.0";
 
 export const BROWSER_IDS = ["chrome", "edge", "chromium", "brave"] as const;
 export type BrowserId = typeof BROWSER_IDS[number];
@@ -379,6 +382,8 @@ export interface IntegrationStatus {
   /** 读数据进程 browser_sources 失败（还没这条命令、数据库打不开）时的错误 */
   sourcesError: string | null;
   checkedAt: number;
+  /** 开发版「加载已解压的扩展程序」要选的文件夹（app/browser-extension）；发行版、或文件夹不在时为 null */
+  extensionDir: string | null;
   /** browser_register / browser_unregister 写注册表失败的浏览器 */
   errors?: { browser: BrowserId; error: string }[];
 }
@@ -397,6 +402,8 @@ export interface BrowserIntegrationOptions {
   fs: FsLayer;
   /** 额外允许的扩展 id（开发脚本的 --extension-id） */
   extraExtensionIds?: readonly string[];
+  /** 扩展源码文件夹：只在开发版传（设置页第 2 步显示它、可复制）；发行版不传 */
+  extensionDir?: string | null;
   now?: () => number;
   pidAlive?: (pid: number) => boolean;
   /** 调数据进程（browser_sources、browser_events_stats） */
@@ -828,6 +835,10 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
       launcherPath: current.launcherPath,
       sourcesError: sources.error,
       checkedAt: now(),
+      // 只在开发版、而且文件夹真的在（有 manifest.json）时给：发行版的扩展从商店装，不让用户去选随包的文件
+      extensionDir: options.devMode && options.extensionDir && fs.exists(path.join(options.extensionDir, "manifest.json"))
+        ? options.extensionDir
+        : null,
     };
     return { result, merged };
   }

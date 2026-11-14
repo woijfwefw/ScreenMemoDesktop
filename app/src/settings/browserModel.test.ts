@@ -45,6 +45,8 @@ const source = (patch: Partial<SourceInfo> = {}): SourceInfo => ({
   lastKind: "checkpoint",
   rows: 10,
   connected: true,
+  live: null,
+  outdated: null,
   paused: false,
   reason: null,
   error: null,
@@ -102,10 +104,47 @@ describe("integration status", () => {
     expect(sourceLive(source({ lastReceivedAt: null }), NOW)).toBe(false);
   });
 
-  it("flags an extension that does not report incognito access as outdated (only while live)", () => {
+  it("without the main process's outdated flag, falls back to a live source not reporting incognito access", () => {
     expect(extensionOutdated(source({ incognitoAllowed: null }), NOW)).toBe(true);
     expect(extensionOutdated(source({ incognitoAllowed: false }), NOW)).toBe(false);
     expect(extensionOutdated(source({ incognitoAllowed: null, lastKind: "disconnect" }), NOW)).toBe(false);
+    // the fallback stays as narrow as before: a paused session with no incognito field is not flagged
+    expect(extensionOutdated(source({ incognitoAllowed: null, lastKind: "disconnect", paused: true }), NOW)).toBe(false);
+  });
+
+  it("prefers the main process's outdated flag over the incognito heuristic", () => {
+    // the flag wins in both directions
+    expect(extensionOutdated(source({ outdated: true, incognitoAllowed: true }), NOW)).toBe(true);
+    expect(extensionOutdated(source({ outdated: false, incognitoAllowed: null }), NOW)).toBe(false);
+    // only for sources that are connected now: live by the last row, live per the main process, or paused
+    const quiet = { lastReceivedAt: NOW - 30 * MIN, lastKind: "disconnect" };
+    expect(extensionOutdated(source({ outdated: true, ...quiet }), NOW)).toBe(false);
+    expect(extensionOutdated(source({ outdated: true, ...quiet, live: true }), NOW)).toBe(true);
+    expect(extensionOutdated(source({ outdated: true, ...quiet, paused: true }), NOW)).toBe(true);
+    expect(extensionOutdated(source({ outdated: true, ...quiet, live: false, paused: false }), NOW)).toBe(false);
+  });
+
+  it("reads outdated / live from the status reply only when they are booleans", () => {
+    const st = coerceIntegrationStatus({
+      browsers: [
+        {
+          id: "chrome",
+          registered: true,
+          sources: [
+            { source: "a", browser: "chrome", outdated: true, live: false },
+            { source: "b", browser: "chrome", outdated: "yes", live: 1 },
+            { source: "c", browser: "chrome" },
+          ],
+        },
+      ],
+      extensionDir: "D:\\src\\app\\browser-extension",
+    });
+    expect(st?.browsers[0].sources.map((s) => [s.outdated, s.live])).toEqual([
+      [true, false],
+      [null, null],
+      [null, null],
+    ]);
+    expect(st?.extensionDir).toBe("D:\\src\\app\\browser-extension");
   });
 
   it("picks the most recent source", () => {
