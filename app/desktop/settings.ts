@@ -1,5 +1,8 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { domainToASCII, domainToUnicode } from "node:url";
+import { readBrowserPolicy } from "./shared/browser-policy.js";
+import { normalizeDomainRule } from "./shared/browser-url.js";
 import { readConfig, updateConfig, writeConfig } from "./shared/config.js";
 import { openDatabase } from "./shared/db.js";
 import { dataDir } from "./shared/paths.js";
@@ -222,6 +225,145 @@ export function engineStopsOnQuit(map: Record<string, any> = readConfig()): bool
   return bool(map.stop_on_quit) ?? true;
 }
 
+/* ---------------- 浏览器扩展（config.json 里的 browser_* / excluded_domains） ----------------
+   宿主（desktop/browser/host.ts）、采集引擎（engine/browser-guard.ts）和数据进程都直接读 config.json，
+   这里只负责界面读写。保存时只动这几个键，其余设置原样保留（updateConfig：读出整份 → 改键 → 临时文件 + 改名）。 */
+
+export type BrowserUrlDetail = "full" | "domain";
+
+export interface BrowserSettings {
+  /** browser_extension_enabled：接收浏览器扩展的网页记录（默认开） */
+  enabled: boolean;
+  /** browser_skip_incognito：跳过无痕 / InPrivate 窗口（默认开） */
+  skipIncognito: boolean;
+  /** excluded_domains：规范化后的 ASCII（punycode）主机名，含子域名 */
+  excludedDomains: string[];
+  /** browser_record_search：记录搜索词（默认开，只存本机） */
+  recordSearch: boolean;
+  /** browser_record_downloads：记录下载（默认关） */
+  recordDownloads: boolean;
+  /** browser_url_detail：完整网址 / 只记域名（默认完整） */
+  urlDetail: BrowserUrlDetail;
+}
+
+/** 排除清单的上限：宿主每条事件、引擎每次截图都要逐条比对 */
+export const MAX_EXCLUDED_DOMAINS = 1000;
+const MAX_HOST_LENGTH = 253;
+
+const BROWSER_KEYS = {
+  enabled: "browser_extension_enabled",
+  skipIncognito: "browser_skip_incognito",
+  excludedDomains: "excluded_domains",
+  recordSearch: "browser_record_search",
+  recordDownloads: "browser_record_downloads",
+  urlDetail: "browser_url_detail",
+} as const satisfies Record<keyof BrowserSettings, string>;
+
+/** 默认值和宿主、引擎读 config 的规则一致：只有明确写 false（或 true / 'domain'）才偏离默认 */
+export function getBrowserSettings(map: Record<string, any> = readConfig()): BrowserSettings {
+  const policy = readBrowserPolicy(map);
+  return {
+    enabled: policy.enabled,
+    skipIncognito: policy.skipIncognito,
+    excludedDomains: policy.excludedDomains,
+    recordSearch: map.browser_record_search !== false,
+    recordDownloads: map.browser_record_downloads === true,
+    urlDetail: map.browser_url_detail === "domain" ? "domain" : "full",
+  };
+}
+
+function expectBool(value: unknown, name: string): boolean {
+  if (typeof value !== "boolean") throw new Error(`浏览器设置 ${name} 需要是布尔值`);
+  return value;
+}
+
+/** 只改传进来的字段；类型不对直接报错（界面 bug 不能悄悄存成默认值）。 */
+export function saveBrowserSettings(patch: unknown): BrowserSettings {
+  if (patch === null || typeof patch !== "object" || Array.isArray(patch)) throw new Error("浏览器设置格式不对");
+  const input = patch as Partial<Record<keyof BrowserSettings, unknown>>;
+  const changes: Record<string, unknown> = {};
+  if (input.enabled !== undefined) changes[BROWSER_KEYS.enabled] = expectBool(input.enabled, "enabled");
+  if (input.skipIncognito !== undefined) changes[BROWSER_KEYS.skipIncognito] = expectBool(input.skipIncognito, "skipIncognito");
+  if (input.recordSearch !== undefined) changes[BROWSER_KEYS.recordSearch] = expectBool(input.recordSearch, "recordSearch");
+  if (input.recordDownloads !== undefined) changes[BROWSER_KEYS.recordDownloads] = expectBool(input.recordDownloads, "recordDownloads");
+  if (input.urlDetail !== undefined) {
+    if (input.urlDetail !== "full" && input.urlDetail !== "domain") throw new Error("浏览器设置 urlDetail 只能是 full 或 domain");
+    changes[BROWSER_KEYS.urlDetail] = input.urlDetail;
+  }
+  if (input.excludedDomains !== undefined) {
+    if (!Array.isArray(input.excludedDomains)) throw new Error("浏览器设置 excludedDomains 需要是数组");
+    const domains: string[] = [];
+    for (const entry of input.excludedDomains) {
+      const result = normalizeDomainInput(entry);
+      // 界面添加时已经过 normalize_domain_rule；这里再规范一遍，坏条目丢掉，不让整次保存失败
+      if (result.ok && !domains.includes(result.domain)) domains.push(result.domain);
+    }
+    if (domains.length > MAX_EXCLUDED_DOMAINS) throw new Error(`排除的网站最多 ${MAX_EXCLUDED_DOMAINS} 个`);
+    changes[BROWSER_KEYS.excludedDomains] = domains;
+  }
+  if (Object.keys(changes).length > 0) updateConfig(changes);
+  return getBrowserSettings();
+}
+
+export type DomainRuleError = "empty" | "not_web" | "ipv6" | "incomplete" | "invalid";
+export type DomainRuleResult =
+  | { ok: true; domain: string; display: string; subdomains: boolean }
+  | { ok: false; code: DomainRuleError; error: string };
+
+/** 这些协议的地址不是网站（浏览器内置页、本地文件、邮件链接…），按网站排除管不到 */
+const NON_WEB_SCHEME = /^(about|blob|brave|chrome|chrome-extension|chrome-search|chrome-untrusted|data|devtools|edge|extension|file|filesystem|intent|javascript|mailto|moz-extension|opera|sms|tel|view-source|vivaldi):/i;
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+const ruleError = (code: DomainRuleError): DomainRuleResult => ({
+  ok: false,
+  code,
+  error: {
+    empty: "请输入网站",
+    not_web: "本地文件和浏览器内置页面不能按网站排除",
+    ipv6: "暂不支持按 IPv6 地址排除",
+    incomplete: "请输入完整的域名，如 example.com",
+    invalid: "不是有效的网站或网址",
+  }[code],
+});
+
+/**
+ * 用户输入的排除规则（主机名或粘贴的网址）→ 规范域名。
+ *   - 接受 `example.com`、`*.example.com`、`https://www.example.com:8443/path?q`、Unicode 域名、全角字符；
+ *   - 域名转成小写 ASCII（punycode，url.domainToASCII），去掉 www.、端口、路径、末尾的点；
+ *   - display 用 domainToUnicode 转回来给界面显示；
+ *   - IPv4 地址接受（路由器、内网页面），只精确匹配这个地址；IPv6 不接受：宿主算出的域名带方括号，规则表达不了；
+ *   - 没有点的单段主机名（除了 localhost）拒绝，免得一条规则吞掉一整片内网或顶级域。
+ * 结果一定是 shared/browser-url.ts normalizeDomainRule 的不动点，宿主和引擎读 config.json 时不会再改写或丢掉它。
+ * error 是中文原文，渲染端用 t(error) 显示（i18n 的 key 就是中文原文）。
+ */
+export function normalizeDomainInput(input: unknown): DomainRuleResult {
+  if (typeof input !== "string") return ruleError("empty");
+  let text = input.trim();
+  if (!text) return ruleError("empty");
+  if (text.length > 2048) return ruleError("invalid");
+  text = text.replace(/^\*\./, "");
+  if (NON_WEB_SCHEME.test(text)) return ruleError("not_web");
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
+  let url: URL;
+  try {
+    url = new URL(hasScheme ? text : `http://${text}`);
+  } catch {
+    return ruleError("invalid");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:" && url.protocol !== "ftp:") return ruleError("not_web");
+  let host = url.hostname;
+  if (!host) return ruleError("invalid");
+  if (host.startsWith("[")) return ruleError("ipv6");
+  host = domainToASCII(host).toLowerCase().replace(/\.+$/, "");
+  if (!host) return ruleError("invalid");
+  if (host.startsWith("www.")) host = host.slice(4);
+  if (host !== "localhost" && !host.includes(".")) return ruleError("incomplete");
+  if (host.length > MAX_HOST_LENGTH || host.split(".").some((label) => !label || label.length > 63)) return ruleError("invalid");
+  if (normalizeDomainRule(host) !== host) return ruleError("invalid");
+  const ip = IPV4.test(host);
+  return { ok: true, domain: host, display: ip ? host : domainToUnicode(host) || host, subdomains: !ip };
+}
+
 function saveOptional(map: Record<string, any>, key: string, value: any): void {
   if (value === null || value === undefined) delete map[key];
   else map[key] = value;
@@ -301,4 +443,10 @@ export const settingsCommands: Record<string, (args: any) => any> = {
   },
   history_maintenance_settings: () => getHistorySettings(),
   save_history_maintenance_settings: ({ settings }) => persistHistorySettings({ ...settings, lastRunAt: getHistorySettings().lastRunAt }),
+  browser_settings: () => getBrowserSettings(),
+  // 参数可以直接是部分设置，也可以包一层 { settings }（和其他 save_* 命令的写法一致）
+  save_browser_settings: (args) => saveBrowserSettings(
+    args?.settings !== null && typeof args?.settings === "object" && !Array.isArray(args.settings) ? args.settings : args,
+  ),
+  normalize_domain_rule: ({ input }) => normalizeDomainInput(input),
 };
