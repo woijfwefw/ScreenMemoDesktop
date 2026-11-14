@@ -23,9 +23,12 @@ import { Group, Row, Status, type StatusTone } from "./parts";
 import {
   CLEAR_RANGES,
   DEFAULT_BROWSER_SETTINGS,
+  actionErrors,
+  alsoDisconnected,
   browserAlert,
   browserAlertSnapshot,
   browserName,
+  canDisconnect,
   clearArgs,
   coerceBrowserSettings,
   coerceIntegrationStatus,
@@ -34,17 +37,21 @@ import {
   coveredBy,
   deletedCount,
   errorText,
+  extensionHelpPlan,
   extensionOutdated,
   isMissingCommand,
   latestSource,
   listedBrowsers,
+  otherBrowsers,
   recentDayKeys,
   recentDomains,
   restoreAt,
   sameJson,
   setBrowserAlert,
   setupProgress,
+  setupStepsView,
   sourceLive,
+  stepsOpenAfter,
   subscribeBrowserAlert,
   toUnicodeDomain,
   unprotectedBrowsers,
@@ -57,6 +64,8 @@ import {
   type ConnState,
   type EventStats,
   type IntegrationStatus,
+  type OtherBrowser,
+  type SourceInfo,
   type Unprotected,
   type UrlDetail,
 } from "./browserModel";
@@ -80,10 +89,15 @@ const EXTENSION_PAGES: Record<BrowserId, string> = {
   brave: "brave://extensions",
   chromium: "chrome://extensions",
 };
+/** Opera、Vivaldi 等只读行的扩展管理页；不认识的品牌不写地址，只说「浏览器的扩展页」 */
+const OTHER_EXTENSION_PAGES: Record<string, string> = {
+  opera: "opera://extensions",
+  vivaldi: "vivaldi://extensions",
+};
 
 /**
  * 扩展上架后在这里填各浏览器的商店详情页（Edge 加载项、Chrome 应用商店；Brave / Chromium 用 Chrome 应用商店）。
- * 没填的浏览器、以及开发版，第 2 步显示「加载已解压的扩展程序」。
+ * 没填的浏览器：开发版（主进程给了扩展文件夹）第 2 步显示「加载已解压的扩展程序」；发行版只说扩展还没上架、暂时装不了（#11）。
  */
 const STORE_URLS: Partial<Record<BrowserId, string>> = {};
 const STORE_NAMES: Record<BrowserId, string> = {
@@ -136,6 +150,7 @@ function Warn({ children, role }: { children: ReactNode; role?: "alert" | "note"
 /** 行内确认：说明 + 取消 / 确认。出现时焦点落在「取消」（不可撤销的操作默认停在安全的一侧） */
 function Confirm({
   text,
+  label,
   confirmLabel,
   onCancel,
   onConfirm,
@@ -143,6 +158,8 @@ function Confirm({
   children,
 }: {
   text: ReactNode;
+  /** text 不是纯文字时给读屏用的整句 */
+  label?: string;
   confirmLabel: string;
   onCancel: () => void;
   onConfirm: () => void;
@@ -151,7 +168,7 @@ function Confirm({
 }) {
   const t = useT();
   return (
-    <div className="set-bw-confirm" role="group" aria-label={typeof text === "string" ? text : undefined}>
+    <div className="set-bw-confirm" role="group" aria-label={label ?? (typeof text === "string" ? text : undefined)}>
       <span className="set-bw-confirm-text">{text}</span>
       {children}
       <span className="set-bw-confirm-actions">
@@ -418,6 +435,13 @@ const ConnectionGroup = memo(function ConnectionGroup({
   const [alsoClear, setAlsoClear] = useState(false);
   const [copied, setCopied] = useState(false);
   const [stepsOpen, setStepsOpen] = useState<boolean | null>(null);
+  // 连上 / 掉线时安装步骤回到默认（没连上就展开）：连着时收起过、掉线后修复步骤也要看得到（#25）
+  const connectedNow = setupProgress(status).connected;
+  const [stepsFor, setStepsFor] = useState(connectedNow);
+  if (stepsFor !== connectedNow) {
+    setStepsFor(connectedNow);
+    setStepsOpen((open) => stepsOpenAfter(open, stepsFor, connectedNow));
+  }
 
   useEffect(() => {
     if (!copied) return;
@@ -437,21 +461,32 @@ const ConnectionGroup = memo(function ConnectionGroup({
     }
   };
 
+  /** 写 / 删注册表失败不抛，跟着状态回来（#9）：「Brave：ERROR: …」逐个列出；没有返回 null */
+  const failures = (raw: unknown): string | null => {
+    const list = actionErrors(raw).map((e) => tf("{name}：{e}", { name: browserName(e.browser), e: t(e.error) }));
+    return list.length > 0 ? list.join(currentLang() === "en" ? "; " : "；") : null;
+  };
+
   const register = (browsers?: BrowserId[]) =>
     run(
       "register",
       async () => {
-        onStatus(await invoke("browser_register", browsers ? { browsers } : {}));
+        const raw = await invoke("browser_register", browsers ? { browsers } : {});
+        onStatus(raw);
         await onRefresh();
+        const failed = failures(raw);
+        if (failed) setActionError(tf("连接失败：{e}", { e: failed }));
       },
-      (e) => (isMissingCommand(e) ? t("需要更新 ScreenMemo 才能连接浏览器") : tf("连接失败：{e}", { e: errorText(e) })),
+      (e) => (isMissingCommand(e) ? t("需要更新 ScreenMemo 才能连接浏览器") : tf("连接失败：{e}", { e: t(errorText(e)) })),
     );
 
   const unregister = (target: BrowserId | "all") =>
     run(
       "unregister",
       async () => {
-        const raw = await invoke("browser_unregister", target === "all" ? {} : { browsers: [target] });
+        // 单个浏览器带 fallback：连同它会退回去读的注册一起删（Windows 上 Edge 会读 Chromium / Chrome 的），
+        // 会一起断开的浏览器确认里已经列出来了（#7 #10）
+        const raw = await invoke("browser_unregister", target === "all" ? {} : { browsers: [target], fallback: true });
         if (target === "all" && alsoClear) {
           await invoke("delete_browser_events", { all: true });
           window.dispatchEvent(new Event(STORAGE_EVENT));
@@ -459,10 +494,12 @@ const ConnectionGroup = memo(function ConnectionGroup({
         setConfirm(null);
         setAlsoClear(false);
         onStatus(raw);
-        // Edge 找不到自己的注册会退回去读 Chromium / Chrome 的：删完重新检测一遍，状态以检测为准
+        // 删完重新检测一遍，状态以检测为准
         await onRefresh();
+        const failed = failures(raw);
+        if (failed) setActionError(tf("断开失败：{e}", { e: failed }));
       },
-      (e) => (isMissingCommand(e) ? t("需要更新 ScreenMemo 才能断开浏览器") : tf("断开失败：{e}", { e: errorText(e) })),
+      (e) => (isMissingCommand(e) ? t("需要更新 ScreenMemo 才能断开浏览器") : tf("断开失败：{e}", { e: t(errorText(e)) })),
     );
 
   const copyDiagnostics = () =>
@@ -473,7 +510,7 @@ const ConnectionGroup = memo(function ConnectionGroup({
         await navigator.clipboard.writeText(String(text ?? ""));
         setCopied(true);
       },
-      (e) => (isMissingCommand(e) ? t("需要更新 ScreenMemo 才能复制诊断信息") : tf("复制失败：{e}", { e: errorText(e) })),
+      (e) => (isMissingCommand(e) ? t("需要更新 ScreenMemo 才能复制诊断信息") : tf("复制失败：{e}", { e: t(errorText(e)) })),
     );
 
   const head = { id: "set-b-browser-connect", label: t("连接") };
@@ -501,10 +538,12 @@ const ConnectionGroup = memo(function ConnectionGroup({
   }
 
   const listed = listedBrowsers(status);
+  const others = otherBrowsers(status);
   const prog = setupProgress(status);
-  const connectedCount = status.browsers.filter((b) => b.state === "connected").length;
+  const connectedCount =
+    status.browsers.filter((b) => b.state === "connected").length + others.filter((o) => o.state === "connected").length;
   const anyRegistered = status.browsers.some((b) => b.registered);
-  const showSteps = stepsOpen ?? !prog.connected;
+  const steps = setupStepsView(stepsOpen, prog.connected);
   const disabled = busy !== null;
 
   return (
@@ -515,7 +554,7 @@ const ConnectionGroup = memo(function ConnectionGroup({
         "复制的诊断信息不含任何网址和标题。和 ScreenMemo 断开期间，扩展最多暂存 10 分钟的事件，而且只放在浏览器内存里，浏览器关掉就没了。",
       )}
     >
-      {listed.length === 0 && (
+      {listed.length === 0 && others.length === 0 && (
         <Row
           title={t("没有找到支持的浏览器")}
           desc={t("目前支持 Google Chrome、Microsoft Edge、Brave 和 Chromium")}
@@ -526,6 +565,7 @@ const ConnectionGroup = memo(function ConnectionGroup({
         <BrowserRow
           key={b.id}
           b={b}
+          also={confirm === b.id ? alsoDisconnected(status, b.id) : []}
           now={now}
           skipIncognito={skipIncognito}
           disabled={disabled}
@@ -537,17 +577,21 @@ const ConnectionGroup = memo(function ConnectionGroup({
           busy={busy === "unregister"}
         />
       ))}
+      {others.map((o) => (
+        <OtherBrowserRow key={o.id} o={o} now={now} skipIncognito={skipIncognito} />
+      ))}
 
-      {prog.connected && (
+      {steps.toggle && (
         <div className="set-bw-block">
-          <Disclosure open={showSteps} onToggle={() => setStepsOpen(!showSteps)} controls="set-bw-steps">
+          <Disclosure open={steps.open} onToggle={() => setStepsOpen(!steps.open)} controls="set-bw-steps">
             {t("安装步骤")}
           </Disclosure>
         </div>
       )}
-      {showSteps && (
+      {steps.open && (
         <SetupSteps
           status={status}
+          others={others}
           prog={prog}
           busy={busy === "register"}
           disabled={disabled}
@@ -601,8 +645,83 @@ const ConnectionGroup = memo(function ConnectionGroup({
   );
 });
 
+/** 中文用顿号、英文用逗号连起几个浏览器名 */
+const joinNames = (ids: readonly string[]) => ids.map(browserName).join(currentLang() === "en" ? ", " : "、");
+
+/** 版本和最近活动：「扩展 0.2.0 · 浏览器 157 · 最近活动 …」 */
+function sourceMeta(latest: SourceInfo | null, now: number): string | null {
+  if (!latest) return null;
+  const major = latest.browserVersion?.split(".")[0];
+  const meta = [
+    latest.extensionVersion ? tf("扩展 {v}", { v: latest.extensionVersion }) : null,
+    major ? tf("浏览器 {v}", { v: major }) : null,
+    latest.lastReceivedAt ? tf("最近活动 {time}", { time: fmtLast(latest.lastReceivedAt, now, fmt) }) : null,
+  ].filter(Boolean);
+  return meta.length ? meta.join(" · ") : null;
+}
+
+/** 来源的说明行：暂停原因、扩展过旧、无痕窗口、最近错误（四个浏览器行和 Opera 等只读行共用）。page = 扩展管理页，不知道时 null */
+function sourceNotes(sources: SourceInfo[], state: ConnState, now: number, skipIncognito: boolean, page: string | null): ReactNode[] {
+  const lines: ReactNode[] = [];
+  const live = sources.filter((s) => sourceLive(s, now) || s.paused === true);
+  const reason = sources.find((s) => s.paused && s.reason)?.reason ?? null;
+  if (state === "paused" && reason) lines.push(t(PAUSE_TEXT[reason]));
+  if (sources.some((s) => extensionOutdated(s, now))) {
+    lines.push(<Warn key="old">{t("扩展需要更新：请在浏览器的扩展页更新 ScreenMemo 扩展")}</Warn>);
+  }
+  if (skipIncognito && live.length > 0) {
+    const denied = live.some((s) => s.incognitoAllowed === false);
+    const allowed = live.every((s) => s.incognitoAllowed === true);
+    if (denied) {
+      lines.push(
+        <span key="inc" className="set-bw-line">
+          <Warn>{t("无痕窗口：扩展无权访问，照常截图")}</Warn>
+          <span className="set-bw-line">
+            {page
+              ? tf("在 {page} 打开 ScreenMemo 扩展的「详细信息」，允许它在无痕 / InPrivate 窗口中运行（它在那里什么都不会记录）", { page })
+              : t("在浏览器的扩展页打开 ScreenMemo 扩展的「详细信息」，允许它在无痕窗口中运行（它在那里什么都不会记录）")}
+          </span>
+        </span>,
+      );
+    } else if (allowed) {
+      lines.push(t("无痕窗口：已保护"));
+    }
+  }
+  const lastError = latestSource(sources)?.error;
+  if (lastError) lines.push(<Warn key="err">{tf("最近错误：{e}", { e: lastError })}</Warn>);
+  return lines;
+}
+
+function rowDesc(lines: ReactNode[]): ReactNode {
+  if (lines.length === 0) return undefined;
+  return (
+    <>
+      {lines.map((line, i) => (
+        <span key={i} className="set-bw-line">
+          {line}
+        </span>
+      ))}
+    </>
+  );
+}
+
+function rowTitle(name: string, profiles: number): ReactNode {
+  return (
+    <>
+      {name}
+      {profiles > 1 && (
+        <span className="set-bw-muted">
+          <span aria-hidden> · </span>
+          {tf("{n} 个配置", { n: profiles })}
+        </span>
+      )}
+    </>
+  );
+}
+
 function BrowserRow({
   b,
+  also,
   now,
   skipIncognito,
   disabled,
@@ -614,6 +733,8 @@ function BrowserRow({
   onDisconnect,
 }: {
   b: BrowserStatus;
+  /** 确认断开时，会一起断开的其他浏览器（Edge 会退回读 Chromium / Chrome 的注册） */
+  also: BrowserId[];
   now: number;
   skipIncognito: boolean;
   disabled: boolean;
@@ -627,19 +748,10 @@ function BrowserRow({
   const t = useT();
   const name = browserName(b.id);
   const sources = visibleSources(b.sources);
-  const latest = latestSource(sources);
-  const live = sources.filter((s) => sourceLive(s, now) || s.paused === true);
   const lines: ReactNode[] = [];
 
-  if (latest) {
-    const major = latest.browserVersion?.split(".")[0];
-    const meta = [
-      latest.extensionVersion ? tf("扩展 {v}", { v: latest.extensionVersion }) : null,
-      major ? tf("浏览器 {v}", { v: major }) : null,
-      latest.lastReceivedAt ? tf("最近活动 {time}", { time: fmtLast(latest.lastReceivedAt, now, fmt) }) : null,
-    ].filter(Boolean);
-    if (meta.length) lines.push(meta.join(" · "));
-  }
+  const meta = sourceMeta(latestSource(sources), now);
+  if (meta) lines.push(meta);
   if (b.registered && !b.manifestOk) {
     lines.push(<Warn key="broken">{t("连接信息已损坏：点「修复」重新连接")}</Warn>);
   } else if (b.state === "not_set_up") {
@@ -651,58 +763,28 @@ function BrowserRow({
   } else if (b.state === "disconnected") {
     lines.push(t("浏览器没在运行，或者扩展被停用了"));
   }
-  const reason = sources.find((s) => s.paused && s.reason)?.reason ?? null;
-  if (b.state === "paused" && reason) lines.push(t(PAUSE_TEXT[reason]));
-  if (sources.some((s) => extensionOutdated(s, now))) {
-    lines.push(<Warn key="old">{t("扩展需要更新：请在浏览器的扩展页更新 ScreenMemo 扩展")}</Warn>);
-  }
-  if (skipIncognito && live.length > 0) {
-    const denied = live.some((s) => s.incognitoAllowed === false);
-    const allowed = live.every((s) => s.incognitoAllowed === true);
-    if (denied) {
-      lines.push(
-        <span key="inc" className="set-bw-line">
-          <Warn>{t("无痕窗口：扩展无权访问，照常截图")}</Warn>
-          <span className="set-bw-line">
-            {tf("在 {page} 打开 ScreenMemo 扩展的「详细信息」，允许它在无痕 / InPrivate 窗口中运行（它在那里什么都不会记录）", {
-              page: EXTENSION_PAGES[b.id],
-            })}
-          </span>
-        </span>,
-      );
-    } else if (allowed) {
-      lines.push(t("无痕窗口：已保护"));
-    }
-  }
-  const lastError = latest?.error;
-  if (lastError) lines.push(<Warn key="err">{tf("最近错误：{e}", { e: lastError })}</Warn>);
+  // Windows 上 Edge 找不到自己的注册时读 Chromium / Chrome 的：说清楚它连着的是谁的（#7 #10）
+  if (b.registered && b.via && b.via !== b.id) lines.push(tf("使用 {name} 的连接信息", { name: browserName(b.via) }));
+  lines.push(...sourceNotes(sources, b.state, now, skipIncognito, EXTENSION_PAGES[b.id]));
+
+  const confirmText = tf(
+    "断开 {name}？ScreenMemo 扩展仍装在浏览器里，工具栏图标会显示红色「!」；要彻底移除，请在浏览器的扩展页删除它。已有的网页记录保留。",
+    { name },
+  );
+  const alsoText =
+    also.length > 0
+      ? tf(
+          "会同时断开 {others}：Microsoft Edge 找不到自己的连接信息时，会改用 Chromium 或 Google Chrome 的。只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。",
+          { others: joinNames(also) },
+        )
+      : null;
 
   return (
     <>
       <Row
         id={`browser-${b.id}`}
-        title={
-          <>
-            {name}
-            {sources.length > 1 && (
-              <span className="set-bw-muted">
-                <span aria-hidden> · </span>
-                {tf("{n} 个配置", { n: sources.length })}
-              </span>
-            )}
-          </>
-        }
-        desc={
-          lines.length > 0 ? (
-            <>
-              {lines.map((line, i) => (
-                <span key={i} className="set-bw-line">
-                  {line}
-                </span>
-              ))}
-            </>
-          ) : undefined
-        }
+        title={rowTitle(name, sources.length)}
+        desc={rowDesc(lines)}
         status={<Status tone={STATE_TONE[b.state]}>{t(STATE_LABEL[b.state])}</Status>}
       >
         {b.registered && !b.manifestOk ? (
@@ -714,7 +796,7 @@ function BrowserRow({
             {t("立即连接")}
           </Button>
         ) : null}
-        {b.registered && (
+        {canDisconnect(b) && (
           <Button size="sm" variant="ghost" onClick={onAskDisconnect} disabled={disabled || confirming}>
             {t("断开")}
           </Button>
@@ -722,10 +804,19 @@ function BrowserRow({
       </Row>
       {confirming && (
         <Confirm
-          text={tf(
-            "断开 {name}？ScreenMemo 扩展仍装在浏览器里，工具栏图标会显示红色「!」；要彻底移除，请在浏览器的扩展页删除它。已有的网页记录保留。",
-            { name },
-          )}
+          text={
+            alsoText ? (
+              <>
+                <span className="set-bw-line">{confirmText}</span>
+                <span className="set-bw-line">
+                  <Warn>{alsoText}</Warn>
+                </span>
+              </>
+            ) : (
+              confirmText
+            )
+          }
+          label={alsoText ? `${confirmText} ${alsoText}` : undefined}
           confirmLabel={t("断开")}
           busy={busy}
           onCancel={onCancel}
@@ -736,15 +827,36 @@ function BrowserRow({
   );
 }
 
+/** Opera、Vivaldi 等借用别的浏览器的注册连上来的浏览器：只读，没有自己的注册可断开（#17 #22） */
+function OtherBrowserRow({ o, now, skipIncognito }: { o: OtherBrowser; now: number; skipIncognito: boolean }) {
+  const t = useT();
+  const lines: ReactNode[] = [];
+  const meta = sourceMeta(latestSource(o.sources), now);
+  if (meta) lines.push(meta);
+  if (o.state === "disconnected") lines.push(t("浏览器没在运行，或者扩展被停用了"));
+  lines.push(...sourceNotes(o.sources, o.state, now, skipIncognito, OTHER_EXTENSION_PAGES[o.id] ?? null));
+  if (o.state !== "disconnected") lines.push(t("要断开，请在这个浏览器的扩展页停用 ScreenMemo 扩展"));
+  return (
+    <Row
+      id={`browser-${o.id.replace(/[^a-z0-9-]/gi, "")}`}
+      title={rowTitle(browserName(o.id), o.sources.length)}
+      desc={rowDesc(lines)}
+      status={<Status tone={STATE_TONE[o.state]}>{t(STATE_LABEL[o.state])}</Status>}
+    />
+  );
+}
+
 /** 三步清单：连接这台电脑 → 获取扩展 → 等待连接（#28） */
 function SetupSteps({
   status,
+  others,
   prog,
   busy,
   disabled,
   onRegister,
 }: {
   status: IntegrationStatus;
+  others: OtherBrowser[];
   prog: ReturnType<typeof setupProgress>;
   busy: boolean;
   disabled: boolean;
@@ -753,7 +865,8 @@ function SetupSteps({
   const t = useT();
   const installed = status.browsers.filter((b) => b.installed).map((b) => b.id);
   const targets: BrowserId[] = installed.length ? installed : status.browsers.map((b) => b.id);
-  const connected = status.browsers.filter((b) => b.state === "connected" || b.state === "paused");
+  const on = (state: ConnState) => state === "connected" || state === "paused";
+  const connected = [...status.browsers.filter((b) => on(b.state)).map((b) => b.id), ...others.filter((o) => on(o.state)).map((o) => o.id)];
   return (
     <ol className="set-bw-steps" id="set-bw-steps" aria-label={t("连接浏览器的步骤")}>
       <Step
@@ -784,9 +897,7 @@ function SetupSteps({
         title={t("等待连接")}
         desc={
           <span role="status">
-            {prog.connected
-              ? tf("{names} 已连接", { names: connected.map((b) => browserName(b.id)).join(currentLang() === "en" ? ", " : "、") })
-              : t("装好扩展后会自动连上，这里每 5 秒检查一次")}
+            {prog.connected ? tf("{names} 已连接", { names: joinNames(connected) }) : t("装好扩展后会自动连上，这里每 5 秒检查一次")}
           </span>
         }
       />
@@ -815,11 +926,18 @@ function Step({ n, done, title, desc, children }: { n: number; done: boolean; ti
 
 function ExtensionHelp({ targets, devMode, extensionDir }: { targets: BrowserId[]; devMode: boolean; extensionDir: string | null }) {
   const t = useT();
-  const stores = devMode ? [] : targets.filter((id) => STORE_URLS[id]);
-  const unpacked = devMode ? targets : targets.filter((id) => !STORE_URLS[id]);
+  // 「加载已解压的扩展」只在主进程给了扩展文件夹时（开发版）出现：发行版不带这个文件夹，没上架的浏览器只说暂时装不了（#11）
+  const { stores, unpacked, unavailable } = extensionHelpPlan(targets, devMode, extensionDir, STORE_URLS);
   const pages = [...new Set(unpacked.map((id) => EXTENSION_PAGES[id]))];
   return (
     <>
+      {unavailable.length > 0 && (
+        <span className="set-bw-line">
+          {stores.length === 0
+            ? t("ScreenMemo 扩展还没有上架浏览器的扩展商店，暂时还不能安装；上架后这里会出现安装按钮。")
+            : tf("ScreenMemo 扩展还没有上架 {names} 的扩展商店；上架后这里会出现安装按钮。", { names: joinNames(unavailable) })}
+        </span>
+      )}
       {stores.length > 0 && (
         <span className="set-bw-line set-bw-links">
           {stores.map((id) => (
@@ -897,7 +1015,13 @@ const RecordGroup = memo(function RecordGroup({
     requestAnimationFrame(() => document.querySelector<HTMLElement>(`#set-row-${row} [role="switch"]`)?.focus());
 
   return (
-    <Group id="set-b-browser-record" label={t("记录")} foot={t("修改几秒内生效。网页记录只保存在这台电脑上。")}>
+    <Group
+      id="set-b-browser-record"
+      label={t("记录")}
+      foot={t(
+        "修改几秒内生效。网页记录只保存在这台电脑上；开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商。",
+      )}
+    >
       {state === "missing" && <UpdateRow desc={t("当前运行的 ScreenMemo 还不能修改浏览器设置；更新或重启 ScreenMemo 后再试")} />}
       {state === "error" && (
         <Row title={t("无法读取浏览器设置")} status={<Status tone="warn">{t("出错")}</Status>} />
@@ -1053,7 +1177,11 @@ const RecordGroup = memo(function RecordGroup({
               <li>{t("页面内容、表单和输入、密码、cookie")}</li>
               <li>{t("以前的浏览历史：只记扩展连上之后发生的事")}</li>
             </ul>
-            <p>{t("所有网页记录只保存在这台电脑上。")}</p>
+            <p>
+              {t(
+                "网页记录只保存在这台电脑上。开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商。",
+              )}
+            </p>
           </div>
         )}
       </div>

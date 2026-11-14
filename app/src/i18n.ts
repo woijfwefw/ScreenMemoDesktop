@@ -143,8 +143,8 @@ const EN: Record<string, string> = {
   "录制引擎、屏幕权限、采集频率与截图质量": "Recording engine, screen permission, capture rate and screenshot quality",
   "选择哪些应用在前台时会被记录": "Choose which apps are recorded while they are in the foreground",
   "浏览器": "Browser",
-  "连接浏览器扩展、按网站排除截图、无痕窗口；数据只在本机":
-    "Connect the browser extension, exclude sites from screenshots, incognito windows; data stays on this device",
+  "连接浏览器扩展、按网站排除截图、无痕窗口；网页记录只保存在本机":
+    "Connect the browser extension, exclude sites from screenshots, incognito windows; browsing records are stored only on this device",
   "截图在界面里的显示方式；全部在本机处理，不修改原图":
     "How screenshots are shown in the app; everything is processed on this device and originals are never modified",
   "本地 OCR 引擎把截图里的文字变成可搜索的文本": "The local OCR engine turns text in screenshots into searchable text",
@@ -1221,6 +1221,16 @@ const EN: Record<string, string> = {
   "断开": "Disconnect",
   "断开 {name}？ScreenMemo 扩展仍装在浏览器里，工具栏图标会显示红色「!」；要彻底移除，请在浏览器的扩展页删除它。已有的网页记录保留。":
     "Disconnect {name}? The ScreenMemo extension stays installed and its toolbar icon will show a red “!”; to remove it completely, delete it on the browser's extensions page. Existing browsing records are kept.",
+  // 写 / 删注册表失败时逐个浏览器列出（拼在「连接失败：」「断开失败：」后面）
+  "{name}：{e}": "{name}: {e}",
+  // Windows 上 Edge 找不到自己的注册时读 Chromium / Chrome 的
+  "使用 {name} 的连接信息": "Uses {name}'s connection info",
+  "会同时断开 {others}：Microsoft Edge 找不到自己的连接信息时，会改用 Chromium 或 Google Chrome 的。只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。":
+    "This also disconnects {others}: when Microsoft Edge can't find its own connection info, it uses Chromium's or Google Chrome's. To stop recording in just one browser, turn off the ScreenMemo extension on that browser's extensions page.",
+  // Opera、Vivaldi 等借用别的浏览器注册连上来的只读行
+  "在浏览器的扩展页打开 ScreenMemo 扩展的「详细信息」，允许它在无痕窗口中运行（它在那里什么都不会记录）":
+    "On the browser's extensions page, open Details for the ScreenMemo extension and allow it in private windows (it records nothing there)",
+  "要断开，请在这个浏览器的扩展页停用 ScreenMemo 扩展": "To disconnect, turn off the ScreenMemo extension on this browser's extensions page",
   "连接浏览器的步骤": "Steps to connect a browser",
   "连接这台电脑": "Connect this computer",
   "让浏览器扩展找得到 ScreenMemo。只写当前用户的注册表，不需要管理员权限，不联网。":
@@ -1240,6 +1250,11 @@ const EN: Record<string, string> = {
   "Chrome 应用商店": "Chrome Web Store",
   "Microsoft Edge 加载项": "Microsoft Edge Add-ons",
   "商店打不开时，可以改用 Microsoft Edge 和它的加载项商店。": "If the store won't open, you can use Microsoft Edge and its Add-ons store instead.",
+  // 发行版没有随包的扩展文件夹：扩展上架前只说暂时装不了
+  "ScreenMemo 扩展还没有上架浏览器的扩展商店，暂时还不能安装；上架后这里会出现安装按钮。":
+    "The ScreenMemo extension isn't in any browser's extension store yet, so it can't be installed for now. An install button will appear here once it is.",
+  "ScreenMemo 扩展还没有上架 {names} 的扩展商店；上架后这里会出现安装按钮。":
+    "The ScreenMemo extension isn't in the extension store for {names} yet. An install button will appear here once it is.",
   "开发版：加载已解压的扩展。": "Development build: load the unpacked extension.",
   "扩展还没上架这个浏览器的商店，先加载已解压的扩展：": "The extension isn't in this browser's store yet, so load it unpacked:",
   // 浏览器里的按钮名用 Chrome / Edge 英文界面的原词
@@ -1254,7 +1269,8 @@ const EN: Record<string, string> = {
     "During install, the browser asks for two permissions: “Read your browsing history” (to record the current tab's URL and title) and “Communicate with cooperating native applications” (to hand the records to ScreenMemo on this computer).",
   "从不读取：页面内容、表单和输入、密码、cookie。": "Never read: page content, forms and typing, passwords, cookies.",
   // 浏览器扩展：设置 › 浏览器 › 记录
-  "修改几秒内生效。网页记录只保存在这台电脑上。": "Changes take effect within seconds. Browsing records stay on this computer.",
+  "修改几秒内生效。网页记录只保存在这台电脑上；开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商。":
+    "Changes take effect within seconds. Browsing records are stored only on this computer; when Settings › AI › Use browser extension info in summaries is on, site names and tab titles are sent with screenshots to the provider chosen for Moment summaries.",
   "当前运行的 ScreenMemo 还不能修改浏览器设置；更新或重启 ScreenMemo 后再试":
     "This version of ScreenMemo can't change browser settings yet; update or restart ScreenMemo and try again",
   "无法读取浏览器设置": "Couldn't read browser settings",
@@ -1296,7 +1312,8 @@ const EN: Record<string, string> = {
   "从不记录": "Never recorded",
   "页面内容、表单和输入、密码、cookie": "Page content, forms and typing, passwords, cookies",
   "以前的浏览历史：只记扩展连上之后发生的事": "Earlier browsing history: only what happens after the extension connects",
-  "所有网页记录只保存在这台电脑上。": "All browsing records stay on this computer.",
+  "网页记录只保存在这台电脑上。开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商。":
+    "Browsing records are stored only on this computer. When Settings › AI › Use browser extension info in summaries is on, site names and tab titles are sent with screenshots to the provider chosen for Moment summaries.",
   // 浏览器扩展：设置 › 浏览器 › 排除的网站
   "无法识别这个网站": "Couldn't recognize this site",
   "这不是有效的网站地址，例如 bank.example": "That isn't a valid site address; try something like bank.example",
@@ -1387,8 +1404,8 @@ const EN: Record<string, string> = {
   "在归纳中使用浏览器扩展信息": "Use browser extension info in summaries",
   "已关闭接收": "Receiving off",
   "扩展未连接": "Extension not connected",
-  "给浏览器的截图附上站点名和标签标题，标题和正文能写得更具体；这些信息截图里本来就有":
-    "Adds the site name and tab title to browser screenshots so titles and narratives can be more specific; this information is already in the screenshots",
+  "给浏览器的截图附上站点名和标签标题，和截图一起发给动态归纳所选的服务商，标题和正文能写得更具体；这些信息截图里本来就有。网页记录本身只保存在这台电脑上":
+    "Adds the site name and tab title to browser screenshots and sends them along to the provider chosen for Moment summaries, so titles and narratives can be more specific; this information is already in the screenshots. The browsing records themselves are stored only on this computer",
   "已在「设置 › 浏览器」关闭接收浏览器扩展的网页记录，归纳也不再使用":
     "Receiving browsing records from the extension is turned off in Settings › Browser, so summaries don't use them either",
   "在「设置 › 浏览器」连接浏览器扩展后，可以给浏览器的截图附上站点名和标签标题":

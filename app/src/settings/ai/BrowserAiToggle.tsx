@@ -1,10 +1,12 @@
 /**
  * 设置 › AI：动态归纳里要不要用浏览器扩展的信息。
  *
- * - 「在归纳中使用浏览器扩展信息」：给浏览器截图附上站点名和标签标题（截图里本来就有，不多发信息）。
+ * - 「在归纳中使用浏览器扩展信息」：给浏览器截图附上站点名和标签标题，和截图一起发给动态归纳所选的服务商（截图里本来就有）。
  *   扩展连接过就默认开；从没连接过就禁用，状态写「扩展未连接」；「设置 › 浏览器」关了接收时也禁用。
+ *   说法和「设置 › 浏览器」的「网页记录只保存在这台电脑上；开启…时会发给服务商」一致（#26）。
  * - 「包含搜索词和下载」：默认关。搜索词和下载的文件名截图里不一定看得到，打开后会一起发给所选的服务商。
- * 值存在 ai.json 的 browserContext（settingsStore.setBrowserAi）。只在这一组显示着时每 10 秒重读一次连接状态。
+ * 值存在 ai.json 的 browserContext（settingsStore.setBrowserAi）。只在这一组显示着时重读连接状态：
+ * 切回 AI 分类、窗口回到前台时立即读一次，之后每 10 秒一次（#27，见 browserModel 的 visibilityRefresher）。
  *
  * 由 Settings.tsx 的 AI 分类挂载；这里只导出组件和设置搜索用的条目。
  */
@@ -13,6 +15,7 @@ import { t, useT } from "../../i18n";
 import { invoke } from "../../platform";
 import { effectiveBrowserAi, extensionEverConnected, setBrowserAi, useAiSettings } from "../../ai/settingsStore";
 import { Switch } from "../../ui/Switch";
+import { visibilityRefresher } from "../browserModel";
 import { Group, Row, Status } from "../parts";
 import "../settings.css";
 
@@ -26,7 +29,7 @@ export const BROWSER_AI_SEARCH_ENTRIES = [
     cat: "ai" as const,
     group: "浏览器信息",
     title: "在归纳中使用浏览器扩展信息",
-    desc: "给浏览器的截图附上站点名和标签标题，标题和正文能写得更具体；这些信息截图里本来就有",
+    desc: "给浏览器的截图附上站点名和标签标题，和截图一起发给动态归纳所选的服务商，标题和正文能写得更具体；这些信息截图里本来就有。网页记录本身只保存在这台电脑上",
     keywords: "浏览器 扩展 网站 站点 网页 标签 标题 归纳 动态 browser extension site website tab title chrome edge summary",
     jump: "set-row-aiBrowser",
   },
@@ -52,7 +55,10 @@ async function probe(): Promise<Probe> {
   return { connected: extensionEverConnected(rows), receiving: policy?.enabled !== false };
 }
 
-/** 连接状态：挂载时读一次，之后只在这一组真的显示着（分类可见、窗口在前台）时轮询 */
+/**
+ * 连接状态：挂载时读一次；之后只在这一组真的显示着（分类可见、窗口在前台）时读：
+ * 刚变得可见就立即读（切到「设置 › 浏览器」关了接收再切回来，不用等 10 秒才更新，#27），显示期间每 10 秒一次。
+ */
 function useBrowserProbe(): Probe | null {
   const [state, setState] = useState<Probe | null>(null);
   useEffect(() => {
@@ -63,17 +69,26 @@ function useBrowserProbe(): Probe | null {
         setState((prev) => (prev && prev.connected === p.connected && prev.receiving === p.receiving ? prev : p));
       });
     };
-    run();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      // AI 分类切走后整块是 hidden 的：offsetParent 为 null 时不查
+    // AI 分类切走后整块是 hidden 的（offsetParent 为 null）；窗口在后台也不算显示着
+    const shown = () => {
+      if (document.visibilityState !== "visible") return false;
       const el = document.getElementById(GROUP_ID);
-      if (!el || el.offsetParent === null) return;
-      run();
-    }, POLL_MS);
+      return !!el && el.offsetParent !== null;
+    };
+    const refresher = visibilityRefresher({ isVisible: shown, refresh: run, intervalMs: POLL_MS });
+    if (!refresher.check()) run();
+    const check = () => void refresher.check();
+    const timer = window.setInterval(check, POLL_MS);
+    document.addEventListener("visibilitychange", check);
+    // 分类从 hidden 变回显示时，IntersectionObserver 会报一次进入视口：借它立即重读
+    const el = document.getElementById(GROUP_ID);
+    const observer = el && typeof IntersectionObserver !== "undefined" ? new IntersectionObserver(check) : null;
+    if (el && observer) observer.observe(el);
     return () => {
       alive = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+      observer?.disconnect();
     };
   }, []);
   return state;
@@ -96,7 +111,9 @@ export function BrowserAiToggle() {
   ) : undefined;
   const mainDesc =
     !ready || available
-      ? t("给浏览器的截图附上站点名和标签标题，标题和正文能写得更具体；这些信息截图里本来就有")
+      ? t(
+          "给浏览器的截图附上站点名和标签标题，和截图一起发给动态归纳所选的服务商，标题和正文能写得更具体；这些信息截图里本来就有。网页记录本身只保存在这台电脑上",
+        )
       : !receiving
         ? t("已在「设置 › 浏览器」关闭接收浏览器扩展的网页记录，归纳也不再使用")
         : t("在「设置 › 浏览器」连接浏览器扩展后，可以给浏览器的截图附上站点名和标签标题");

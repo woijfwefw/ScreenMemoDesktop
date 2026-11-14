@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BROWSER_SETTINGS,
+  actionErrors,
+  alsoDisconnected,
   browserAlert,
   browserAlertSnapshot,
   browserFamily,
+  canDisconnect,
   clearArgs,
   coerceBrowserSettings,
   coerceIntegrationStatus,
@@ -13,21 +16,26 @@ import {
   decodePunycodeLabel,
   deletedCount,
   errorText,
+  extensionHelpPlan,
   extensionOutdated,
   isMissingCommand,
   latestSource,
   listedBrowsers,
+  otherBrowsers,
   recentDayKeys,
   recentDomains,
   restoreAt,
   sameJson,
   setBrowserAlert,
   setupProgress,
+  setupStepsView,
   sourceLive,
   startOfLocalDay,
+  stepsOpenAfter,
   subscribeBrowserAlert,
   toUnicodeDomain,
   unprotectedBrowsers,
+  visibilityRefresher,
   visibleSources,
   type SourceInfo,
 } from "./browserModel";
@@ -165,6 +173,216 @@ describe("integration status", () => {
     expect(setupProgress(st)).toEqual({ registered: false, broken: true, seen: true, connected: true });
     expect(listedBrowsers(st).map((b) => b.id)).toEqual(["chrome", "edge"]);
     expect(setupProgress(null)).toEqual({ registered: false, broken: false, seen: false, connected: false });
+  });
+
+  it("does not list browsers that are only registered: one-click connect on Windows registers all four (#24)", () => {
+    const st = coerceIntegrationStatus({
+      browsers: [
+        { id: "chrome", installed: true, registered: true, manifestOk: true, sources: [], state: "not_set_up" },
+        { id: "edge", installed: true, registered: true, manifestOk: true, sources: [], state: "not_set_up" },
+        { id: "brave", installed: false, registered: true, manifestOk: true, sources: [], state: "not_set_up" },
+        // not detected as installed (portable build) but the extension has reported in: listed
+        { id: "chromium", installed: false, registered: true, manifestOk: true, sources: [source({ browser: "chromium" })], state: "connected" },
+      ],
+    });
+    expect(listedBrowsers(st).map((b) => b.id)).toEqual(["chrome", "edge", "chromium"]);
+  });
+});
+
+describe("disconnecting with Edge's registry fallback (#7 #10)", () => {
+  // Windows one-click connect: all four keys are ours; Edge reads edge → chromium → chrome
+  const oneClick = coerceIntegrationStatus({
+    browsers: [
+      { id: "chrome", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["chrome"], registration: { via: "chrome" }, manifestOk: true, sources: [] },
+      { id: "edge", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["edge", "chromium", "chrome"], registration: { via: "edge" }, manifestOk: true, sources: [] },
+      { id: "chromium", installed: false, registered: true, ownRegistration: true, unregisterKeys: ["chromium"], registration: { via: "chromium" }, manifestOk: true, sources: [] },
+      { id: "brave", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["brave"], registration: { via: "brave" }, manifestOk: true, sources: [] },
+    ],
+  });
+
+  it("carries ownRegistration, registration.via and unregisterKeys through", () => {
+    const edge = oneClick!.browsers.find((b) => b.id === "edge")!;
+    expect(edge).toMatchObject({ ownRegistration: true, via: "edge", unregisterKeys: ["edge", "chromium", "chrome"] });
+    const viaChrome = coerceIntegrationStatus({
+      browsers: [{ id: "edge", registered: true, ownRegistration: false, registration: { via: "chrome" }, unregisterKeys: ["chrome", "chrome", "opera"] }],
+    })!.browsers[0];
+    expect(viaChrome).toMatchObject({ ownRegistration: false, via: "chrome", unregisterKeys: ["chrome"] });
+  });
+
+  it("disconnecting Edge also disconnects the installed browsers whose keys it falls back to", () => {
+    // Chromium isn't installed, so it isn't mentioned; Brave has its own key and is untouched
+    expect(alsoDisconnected(oneClick, "edge")).toEqual(["chrome"]);
+    // Edge still has its own key, so disconnecting Chrome leaves Edge connected
+    expect(alsoDisconnected(oneClick, "chrome")).toEqual([]);
+    expect(alsoDisconnected(oneClick, "brave")).toEqual([]);
+  });
+
+  it("an Edge row registered only through Chrome's key can be disconnected, and Chrome's confirm names Edge", () => {
+    const st = coerceIntegrationStatus({
+      browsers: [
+        { id: "chrome", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["chrome"], manifestOk: true },
+        { id: "edge", installed: true, registered: true, ownRegistration: false, registration: { via: "chrome" }, unregisterKeys: ["chrome"], manifestOk: true },
+      ],
+    });
+    const edge = st!.browsers.find((b) => b.id === "edge")!;
+    expect(canDisconnect(edge)).toBe(true);
+    expect(alsoDisconnected(st, "edge")).toEqual(["chrome"]);
+    expect(alsoDisconnected(st, "chrome")).toEqual(["edge"]);
+  });
+
+  it("falls back to the old behaviour when the main process doesn't send the new fields", () => {
+    const st = coerceIntegrationStatus({
+      browsers: [
+        { id: "chrome", installed: true, registered: true, manifestOk: true },
+        { id: "edge", installed: true, registered: true, manifestOk: true },
+        { id: "brave", installed: true, registered: false },
+      ],
+    });
+    expect(st!.browsers.map((b) => [b.id, b.ownRegistration, b.via, b.unregisterKeys])).toEqual([
+      ["chrome", true, null, ["chrome"]],
+      ["edge", true, null, ["edge"]],
+      ["brave", false, null, []],
+    ]);
+    expect(st!.browsers.map(canDisconnect)).toEqual([true, true, false]);
+    expect(alsoDisconnected(st, "edge")).toEqual([]);
+    expect(alsoDisconnected(st, "firefox" as never)).toEqual([]);
+  });
+
+  it("reads registry write failures that come back with the status instead of being thrown (#9)", () => {
+    expect(
+      actionErrors({
+        browsers: [],
+        errors: [
+          { browser: "brave", error: "ERROR: Access is denied.\r\n" },
+          { browser: "edge" },
+          "nope",
+          { browser: "chrome", error: "  multi\n line  " },
+        ],
+      }),
+    ).toEqual([
+      { browser: "brave", error: "ERROR: Access is denied." },
+      { browser: "chrome", error: "multi line" },
+    ]);
+    expect(actionErrors({ browsers: [] })).toEqual([]);
+    expect(actionErrors(null)).toEqual([]);
+  });
+});
+
+describe("browsers outside the four rows: Opera, Vivaldi… (#17 #22)", () => {
+  const status = coerceIntegrationStatus({
+    browsers: [{ id: "chrome", installed: true, registered: true, manifestOk: true, sources: [], state: "not_set_up" }],
+    otherSources: [
+      source({ source: "op-1", browser: "opera", live: true, paused: false }),
+      source({ source: "op-2", browser: "opera", live: false, lastReceivedAt: NOW - 3 * 24 * 3600_000 }),
+      source({ source: "vi-1", browser: "vivaldi", live: false, lastKind: "disconnect" }),
+      source({ source: "anon-9", browser: "opera", live: true }),
+      source({ source: "x", browser: null, live: true }),
+      source({ source: "c-1", browser: "chrome", live: true }),
+    ],
+  });
+
+  it("keeps their sources (no anon- / brandless / known-browser ones) and groups them by brand", () => {
+    expect(status!.otherSources.map((s) => s.source)).toEqual(["op-1", "op-2", "vi-1"]);
+    expect(otherBrowsers(status).map((o) => [o.id, o.state, o.sources.length])).toEqual([
+      ["opera", "connected", 2],
+      ["vivaldi", "disconnected", 1],
+    ]);
+    expect(coerceIntegrationStatus({ browsers: [] })!.otherSources).toEqual([]);
+  });
+
+  it("a connected or paused Opera counts as protected; a disconnected Vivaldi does not", () => {
+    const apps = [
+      { appId: "opera.exe", lastCapturedAt: NOW - MIN },
+      { appId: "vivaldi.exe", lastCapturedAt: NOW - 2 * MIN },
+    ];
+    expect(unprotectedBrowsers(status, apps, NOW)).toEqual([{ family: "vivaldi", supported: false }]);
+    const paused = coerceIntegrationStatus({
+      browsers: [],
+      otherSources: [source({ source: "op-1", browser: "opera", live: true, paused: true, lastReceivedAt: NOW - 3600_000 })],
+    });
+    expect(otherBrowsers(paused)[0].state).toBe("paused");
+    expect(unprotectedBrowsers(paused, apps.slice(0, 1), NOW)).toEqual([]);
+  });
+
+  it("an Opera-only setup counts as seen and connected for the setup steps", () => {
+    expect(setupProgress(status)).toMatchObject({ seen: true, connected: true });
+  });
+});
+
+describe("setup steps (#11 #25)", () => {
+  it("packaged builds without store links say the extension isn't available yet instead of the unpacked-folder steps", () => {
+    const all = ["chrome", "edge"] as const;
+    expect(extensionHelpPlan(all, false, null, {})).toEqual({ stores: [], unpacked: [], unavailable: ["chrome", "edge"] });
+    expect(extensionHelpPlan(all, false, null, { edge: "https://store.example/edge" })).toEqual({
+      stores: ["edge"],
+      unpacked: [],
+      unavailable: ["chrome"],
+    });
+    // the developer flow only when the main process hands over the extension folder
+    expect(extensionHelpPlan(all, true, "D:\\src\\app\\browser-extension", { edge: "https://store.example/edge" })).toEqual({
+      stores: [],
+      unpacked: ["chrome", "edge"],
+      unavailable: [],
+    });
+    expect(extensionHelpPlan(all, true, null, {})).toEqual({ stores: [], unpacked: [], unavailable: ["chrome", "edge"] });
+  });
+
+  it("keeps the steps reachable after the user collapsed them and the connection dropped", () => {
+    // connected: collapsed by default, toggle shown
+    expect(setupStepsView(null, true)).toEqual({ open: false, toggle: true });
+    // user expands, then collapses
+    expect(setupStepsView(false, true)).toEqual({ open: false, toggle: true });
+    // connection drops: back to the default, which shows the steps
+    const after = stepsOpenAfter(false, true, false);
+    expect(after).toBeNull();
+    expect(setupStepsView(after, false)).toEqual({ open: true, toggle: false });
+    // even before the reset lands, a choice the user made keeps the toggle on screen
+    expect(setupStepsView(false, false)).toEqual({ open: false, toggle: true });
+    // unchanged connection keeps the user's choice
+    expect(stepsOpenAfter(true, true, true)).toBe(true);
+    expect(stepsOpenAfter(true, false, true)).toBeNull();
+  });
+});
+
+describe("visibilityRefresher (#27)", () => {
+  it("refreshes right away when it becomes visible again, then at most once per interval while visible", () => {
+    let visible = true;
+    let at = 0;
+    let runs = 0;
+    const r = visibilityRefresher({ isVisible: () => visible, refresh: () => runs++, intervalMs: 10_000, now: () => at });
+    expect(r.check()).toBe(true);
+    at = 3_000;
+    expect(r.check()).toBe(false);
+    // hidden (another settings category): no refresh
+    visible = false;
+    at = 4_000;
+    expect(r.check()).toBe(false);
+    at = 20_000;
+    expect(r.check()).toBe(false);
+    // shown again: refresh immediately, without waiting for the interval
+    visible = true;
+    at = 20_500;
+    expect(r.check()).toBe(true);
+    at = 25_000;
+    expect(r.check()).toBe(false);
+    at = 30_500;
+    expect(r.check()).toBe(true);
+    expect(runs).toBe(3);
+  });
+
+  it("a quick switch away and back within the interval still refreshes", () => {
+    let visible = true;
+    let at = 0;
+    let runs = 0;
+    const r = visibilityRefresher({ isVisible: () => visible, refresh: () => runs++, intervalMs: 10_000, now: () => at });
+    r.check();
+    visible = false;
+    at = 1_000;
+    r.check();
+    visible = true;
+    at = 2_000;
+    expect(r.check()).toBe(true);
+    expect(runs).toBe(2);
   });
 });
 

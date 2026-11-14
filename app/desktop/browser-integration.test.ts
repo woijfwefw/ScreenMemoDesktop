@@ -24,6 +24,7 @@ import {
   type BrowserIntegrationOptions,
   type FsLayer,
   type HostRuntime,
+  type IntegrationStatus,
   type Registry,
 } from "./browser-integration.js";
 import { settingsCommands } from "./settings.js";
@@ -318,6 +319,70 @@ describe("Edge 的查找顺序与注销", () => {
     expect(status.browsers.find((b) => b.id === "edge")!.registered).toBe(false);
     // 一个注册都不剩：清单删掉
     expect(fs.exists(MANIFEST)).toBe(false);
+  });
+
+  it("unregisterKeys：断开每个浏览器要删的键，按查找顺序删到第一个别人的注册为止", async () => {
+    const registry = new FakeRegistry();
+    const { integration, clock } = setup({ registry });
+    let status = await integration.register();
+    const keysOf = (id: string) => status.browsers.find((b) => b.id === id)!.unregisterKeys;
+    // 注册表结果缓存 30 秒：直接改假注册表后把时钟往后拨，让 status() 重读
+    const reread = async () => {
+      clock.now += 31_000;
+      status = await integration.status();
+    };
+    // 一键连接后四个键都是本应用的：只删 Edge 自己的不够，它还会读 Chromium、Chrome 的
+    expect(keysOf("edge")).toEqual(["edge", "chromium", "chrome"]);
+    expect(keysOf("chrome")).toEqual(["chrome"]);
+    expect(keysOf("brave")).toEqual(["brave"]);
+    // Chromium 的键是别人的：Edge 删了自己的就读到别人的，连不上本应用，不用碰 Chrome
+    registry.values.set(KEY.chromium, "D:\\other\\com.screenmemo.browser.json");
+    await reread();
+    expect(keysOf("edge")).toEqual(["edge"]);
+    // 只靠 Chrome 的键连着（自己的键不在）
+    registry.values.delete(KEY.chromium);
+    registry.values.delete(KEY.edge);
+    await reread();
+    expect(keysOf("edge")).toEqual(["chrome"]);
+    status = await integration.unregister();
+    expect(status.browsers.every((b) => b.unregisterKeys.length === 0)).toBe(true);
+  });
+
+  it("带 fallback 断开 Edge：连同它会退回去读的 Chromium、Chrome 键一起删，Edge 真的断开（#7 #10）", async () => {
+    const { integration, registry } = setup();
+    await integration.register();
+    const status = await integration.unregister(["edge"], { fallback: true });
+    const edge = status.browsers.find((b) => b.id === "edge")!;
+    expect(edge.registered).toBe(false);
+    expect(registry.values.has(KEY.edge)).toBe(false);
+    expect(registry.values.has(KEY.chromium)).toBe(false);
+    expect(registry.values.has(KEY.chrome)).toBe(false);
+    // 和 Edge 无关的 Brave 不动
+    expect(registry.values.get(KEY.brave)).toBe(MANIFEST);
+    expect(status.browsers.find((b) => b.id === "brave")!.registered).toBe(true);
+  });
+
+  it("设置页的 browser_unregister 命令把 fallback 传下去；不带时照旧只删自己的键", async () => {
+    const plain = setup();
+    await plain.integration.register();
+    const context = { emit() {} };
+    await plain.integration.commands.browser_unregister({ browsers: ["edge"] }, context);
+    expect(plain.registry.values.has(KEY.chrome)).toBe(true);
+    const withFallback = setup();
+    await withFallback.integration.register();
+    const status = await withFallback.integration.commands.browser_unregister({ browsers: ["edge"], fallback: true }, context) as IntegrationStatus;
+    expect(status.browsers.find((b) => b.id === "edge")!.registered).toBe(false);
+    expect(withFallback.registry.values.has(KEY.chrome)).toBe(false);
+  });
+
+  it("删注册表失败的浏览器放进 errors，界面据此报错（#9）", async () => {
+    const registry = new FakeRegistry();
+    const { integration } = setup({ registry });
+    await integration.register(["chrome"]);
+    registry.remove = async () => "ERROR: Access is denied.";
+    const status = await integration.unregister(["chrome"]);
+    expect(status.errors).toEqual([{ browser: "chrome", error: "ERROR: Access is denied." }]);
+    expect(status.browsers.find((b) => b.id === "chrome")!.registered).toBe(true);
   });
 
   it("注销只删指向本应用清单的键；别的数据目录的注册和宿主状态文件留着", async () => {
