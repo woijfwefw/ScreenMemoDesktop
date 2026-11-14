@@ -351,6 +351,60 @@ export async function fillMissingPrices(): Promise<void> {
   });
 }
 
+/* ---------------- 动态归纳里的浏览器扩展信息（ai.json 的 browserContext） ---------------- */
+
+/**
+ * 存在 ai.json 的 browserContext 里（主进程的 parseAiSettings 要认这个键，否则存不下来）：
+ * - use：在归纳中使用浏览器扩展信息（站点名 + 标签标题）。没写过 = 默认开；扩展从没连接过时本来就没有数据，
+ *   设置页把开关禁用、写「扩展未连接」。
+ * - searchesAndDownloads：包含搜索词和下载。默认关：截图里不一定有，而且会发给所选的服务商（服务商在远程时离开本机）。
+ * 后台归纳（segments.ts）每次自己读 ai.json，用同一个 browserAiSettingsOf / effectiveBrowserAi 取值。
+ */
+export type BrowserAiSettings = { use?: boolean; searchesAndDownloads?: boolean };
+
+export function browserAiSettingsOf(s: AiSettings | null | undefined): BrowserAiSettings {
+  const raw = (s as { browserContext?: unknown } | null | undefined)?.browserContext;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const r = raw as Record<string, unknown>;
+  const out: BrowserAiSettings = {};
+  if (typeof r.use === "boolean") out.use = r.use;
+  if (typeof r.searchesAndDownloads === "boolean") out.searchesAndDownloads = r.searchesAndDownloads;
+  return out;
+}
+
+/**
+ * 实际生效的值。available = 扩展连接过、而且「设置 › 浏览器」没有关掉接收（设置页按 browser_sources / browser_settings 判断）；
+ * 后台归纳传 true —— 没有数据或关了接收时，数据层本来就什么都不给。
+ */
+export function effectiveBrowserAi(s: AiSettings | null | undefined, available = true): { use: boolean; searchesAndDownloads: boolean } {
+  const b = browserAiSettingsOf(s);
+  const use = available && b.use !== false;
+  return { use, searchesAndDownloads: use && b.searchesAndDownloads === true };
+}
+
+/**
+ * 扩展连接过：browser_sources 里有正常的来源。anon- 来源和没报浏览器的来源不算（手动冒烟测试之类），
+ * 和「设置 › 浏览器」的显示规则一致。
+ */
+export function extensionEverConnected(rows: unknown): boolean {
+  if (!Array.isArray(rows)) return false;
+  return rows.some((r) => {
+    if (!r || typeof r !== "object") return false;
+    const { source, browser } = r as { source?: unknown; browser?: unknown };
+    return typeof browser === "string" && browser.trim() !== "" && typeof source === "string" && source !== "" && !source.startsWith("anon-");
+  });
+}
+
+/** 改浏览器信息的开关（整份保存，promptAddons / version 不丢） */
+export async function setBrowserAi(patch: BrowserAiSettings): Promise<void> {
+  await updateAiSettings((s) => {
+    const cur = browserAiSettingsOf(s);
+    const next = clean({ ...cur, ...patch });
+    if (next.use === cur.use && next.searchesAndDownloads === cur.searchesAndDownloads) return s;
+    return { ...s, browserContext: next } as AiSettings;
+  });
+}
+
 /* ---------------- 跨页面请求 ---------------- */
 
 /** 「去修复」：让设置页的 AI 分区打开这个服务的编辑框（并聚焦密钥） */

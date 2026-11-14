@@ -1,0 +1,208 @@
+/**
+ * 单段归纳 + 浏览器扩展（#13 / #15）用假的提供商跑一遍：不调任何真实模型。
+ * - 构建前重读策略：当前被排除的网站的截图整张不发（不读图、不进索引），warnings 里记 browser_excluded；
+ * - 浏览器的图在索引里写成「应用 | 站点 | 标签标题」；
+ * - 「在归纳中使用浏览器扩展信息」关掉：照样不发排除网站的图，但不加站点；
+ * - 「包含搜索词和下载」打开：数据层按「设置 › 浏览器」的记录开关取，提示词里出现「本时段搜索 / 下载」；
+ * - 旧版主进程 / 数据 worker 没有这些命令：和以前一模一样。
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const host = vi.hoisted(() => ({
+  policy: null as unknown,
+  ctx: null as unknown,
+  policyFails: false,
+  ctxFails: false,
+  invoke: [] as { cmd: string; args: Record<string, unknown> }[],
+  stream: [] as { prompt: string; images: number }[],
+}));
+
+vi.mock("../platform", () => ({
+  invoke: vi.fn(async (cmd: string, args: Record<string, unknown> = {}) => {
+    host.invoke.push({ cmd, args });
+    switch (cmd) {
+      case "browser_settings":
+        if (host.policyFails) throw new Error("unknown command browser_settings");
+        return host.policy;
+      case "segment_browser_context":
+        if (host.ctxFails) throw new Error("unknown command segment_browser_context");
+        return host.ctx;
+      case "frame_image_base64":
+        return "aGVsbG8=";
+      case "day_segments":
+        return [];
+      default:
+        return null;
+    }
+  }),
+  Channel: class {
+    onmessage: ((m: unknown) => void) | null = null;
+  },
+}));
+
+vi.mock("../i18n", () => ({ currentLang: () => "zh" }));
+
+vi.mock("./provider", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./provider")>();
+  return {
+    ...real,
+    resolveContext: () => ({ entry: { id: "fake", name: "fake", provider: "fake-provider", baseUrl: "" }, model: "fake-model", inputPricePerMillion: 0, outputPricePerMillion: 0 }),
+    isCliProviderType: () => false,
+    isContextConfigured: () => true,
+    buildModel: () => ({}),
+  };
+});
+
+vi.mock("ai", async (importOriginal) => {
+  const real = await importOriginal<typeof import("ai")>();
+  return {
+    ...real,
+    streamObject: vi.fn((opts: { schema: { validate?: (v: unknown) => unknown }; messages: { content: { type: string; text?: string }[] }[] }) => {
+      const content = opts.messages[0].content;
+      const prompt = content.find((c) => c.type === "text")?.text ?? "";
+      const images = content.filter((c) => c.type === "image").length;
+      host.stream.push({ prompt, images });
+      const value = {
+        title: "看视频",
+        overall_summary: "看了一集线性代数网课。",
+        steps: [],
+        entities: [],
+        notes: [],
+        key_actions: [],
+        categories: ["study"],
+        frames: [{ image: "#1" }],
+        image_descriptions: [{ from_file: "#1", to_file: `#${images}`, description: "网课画面", keywords: [] }],
+      };
+      const validated = Promise.resolve(opts.schema.validate?.(value)).then((r) => {
+        const res = r as { success: boolean; value?: unknown; error?: Error } | undefined;
+        if (res && !res.success) throw res.error;
+        return res?.value ?? value;
+      });
+      return {
+        partialObjectStream: (async function* () {
+          yield value;
+        })(),
+        object: validated,
+        usage: Promise.resolve({}),
+        providerMetadata: Promise.resolve(undefined),
+      };
+    }),
+  };
+});
+
+import { ALL_EXCLUDED_ERROR, BROWSER_EXCLUDED_WARNING, runSegment, type SegmentRow } from "./segments";
+import type { FrameRow } from "../types";
+import type { AiSettings } from "./provider";
+
+const T = (h: number, m: number, s = 0) => new Date(2026, 10, 12, h, m, s).getTime();
+const appName = (id: string | null) => (id === "chrome.exe" ? "Google Chrome" : (id ?? "?"));
+const frame = (id: number, s: number, windowTitle: string): FrameRow =>
+  ({ id, capturedAt: T(14, 0, s), absPath: `/f/${id}.webp`, appId: "chrome.exe", windowTitle }) as FrameRow;
+
+const seg = (): SegmentRow => ({
+  id: 7,
+  startTime: T(14, 0),
+  endTime: T(14, 5),
+  status: "pending",
+  error: null,
+  result: null,
+  samples: [
+    frame(1, 0, "Linear algebra: eigenvalues - bilibili - Google Chrome"),
+    frame(2, 20, ""),
+    frame(3, 40, "Statement - Bank - Google Chrome"),
+    frame(4, 50, "Linear algebra: eigenvalues - bilibili - Google Chrome"),
+  ],
+  samplesTotal: 4,
+  merged: false,
+  mergeAttempted: false,
+  mergePrevId: null,
+  mergeDecisionReason: null,
+  mergeForced: false,
+});
+
+const settings = (browserContext?: unknown) => ({ providers: [], contexts: {}, ...(browserContext ? { browserContext } : {}) }) as AiSettings;
+const POLICY = { enabled: true, skipIncognito: true, excludedDomains: ["bank.example"], recordSearch: true, recordDownloads: false, urlDetail: "full" };
+const CTX = {
+  pages: [
+    { frameId: 1, domain: "bilibili.com", title: "Linear algebra: eigenvalues - bilibili", how: "title" },
+    { frameId: 2, domain: null, title: null, how: "focus", excluded: true },
+    { frameId: 3, domain: "online.bank.example", title: "Statement - Bank", how: "title" },
+    { frameId: 4, domain: "bilibili.com", title: "Linear algebra: eigenvalues - bilibili", how: "title" },
+  ],
+  searches: [{ ts: T(14, 0, 5), engine: "bilibili", query: "线性代数 特征值" }],
+  downloads: [],
+};
+
+const images = () => host.invoke.filter((c) => c.cmd === "frame_image_base64").map((c) => c.args.id);
+const saved = () => host.invoke.find((c) => c.cmd === "save_segment_result")?.args as { structuredJson: string } | undefined;
+const ctxCall = () => host.invoke.find((c) => c.cmd === "segment_browser_context")?.args;
+
+beforeEach(() => {
+  host.policy = POLICY;
+  host.ctx = CTX;
+  host.policyFails = false;
+  host.ctxFails = false;
+  host.invoke.length = 0;
+  host.stream.length = 0;
+});
+
+describe("单段归纳 + 浏览器扩展", () => {
+  it("排除网站的截图整张不发；其余浏览器的图带站点 + 标签标题；warnings 记一笔", async () => {
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(ctxCall()).toMatchObject({ frameIds: [1, 2, 3, 4], start: T(14, 0), end: T(14, 5), includeSearches: false, includeDownloads: false });
+    expect(images()).toEqual([1, 4]);
+    expect(host.stream).toHaveLength(1);
+    expect(host.stream[0].images).toBe(2);
+    const prompt = host.stream[0].prompt;
+    expect(prompt).toContain("[#1] 14:00:00 | Google Chrome | bilibili.com | Linear algebra: eigenvalues - bilibili");
+    expect(prompt).toContain("[#2] 14:00:50 | Google Chrome | bilibili.com | Linear algebra: eigenvalues - bilibili");
+    expect(prompt).not.toContain("[#3]");
+    expect(prompt).not.toContain("Bank");
+    expect(prompt).not.toContain("本时段搜索");
+    const structured = JSON.parse(saved()!.structuredJson);
+    expect(structured.warnings).toContain(BROWSER_EXCLUDED_WARNING);
+    // 引用落回的是真正发出去的帧
+    expect(structured.frames).toEqual([{ frame: "1" }]);
+  });
+
+  it("关了「在归纳中使用浏览器扩展信息」：照样不发排除网站的图，但不加站点", async () => {
+    await runSegment(settings({ use: false }), seg(), appName, undefined, undefined, { merge: false });
+    expect(images()).toEqual([1, 4]);
+    expect(host.stream[0].prompt).toContain("[#1] 14:00:00 | Google Chrome | Linear algebra: eigenvalues - bilibili - Google Chrome");
+    expect(host.stream[0].prompt).not.toContain("bilibili.com");
+  });
+
+  it("打开「包含搜索词和下载」：按「设置 › 浏览器」的记录开关取，提示词里出现本时段搜索", async () => {
+    await runSegment(settings({ searchesAndDownloads: true }), seg(), appName, undefined, undefined, { merge: false });
+    expect(ctxCall()).toMatchObject({ includeSearches: true, includeDownloads: false });
+    expect(host.stream[0].prompt).toContain("本时段搜索（浏览器扩展记录的搜索词，按时间顺序）：\n- 14:00:05 bilibili：「线性代数 特征值」");
+    expect(host.stream[0].prompt).not.toContain("本时段下载");
+  });
+
+  it("关了接收：不读上下文、不排除，提示词和以前一样", async () => {
+    host.policy = { ...POLICY, enabled: false };
+    await runSegment(settings({ searchesAndDownloads: true }), seg(), appName, undefined, undefined, { merge: false });
+    expect(ctxCall()).toBeUndefined();
+    expect(images()).toEqual([1, 2, 3, 4]);
+    expect(host.stream[0].prompt).not.toContain("bilibili.com");
+    expect(host.stream[0].prompt).not.toContain("浏览器扩展");
+    expect(JSON.parse(saved()!.structuredJson).warnings).not.toContain(BROWSER_EXCLUDED_WARNING);
+  });
+
+  it("旧版主进程 / 数据 worker 没有这些命令：照常归纳，和以前一样", async () => {
+    host.policyFails = true;
+    host.ctxFails = true;
+    await runSegment(settings({ searchesAndDownloads: true }), seg(), appName, undefined, undefined, { merge: false });
+    expect(images()).toEqual([1, 2, 3, 4]);
+    expect(host.stream[0].prompt).toContain("[#1] 14:00:00 | Google Chrome | Linear algebra: eigenvalues - bilibili - Google Chrome");
+    expect(saved()).toBeDefined();
+  });
+
+  it("截图全都属于排除的网站：不调模型，标记失败并说明原因", async () => {
+    host.ctx = { ...CTX, pages: CTX.pages.map((p) => ({ ...p, excluded: true })) };
+    await expect(runSegment(settings(), seg(), appName, undefined, undefined, { merge: false })).rejects.toThrow(ALL_EXCLUDED_ERROR);
+    expect(host.stream).toHaveLength(0);
+    expect(images()).toEqual([]);
+    expect(host.invoke.find((c) => c.cmd === "mark_segment_failed")?.args).toMatchObject({ segmentId: 7, error: ALL_EXCLUDED_ERROR });
+  });
+});

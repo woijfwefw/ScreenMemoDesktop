@@ -2,7 +2,8 @@
  * 动态归纳执行器：把一个时间窗的采样截图发给视觉模型，产出结构化事件卡片。
  *
  * 遵循安卓端动态链路的约定：
- * 1. 不喂 OCR 文本——只发图片本体 + 「时间 | 应用名 | 窗口标题」索引清单；
+ * 1. 不喂 OCR 文本——只发图片本体 + 「时间 | 应用名 | 窗口标题」索引清单；装了浏览器扩展时，浏览器的图换成
+ *    「时间 | 应用名 | 站点 | 标签标题」，用户打开「包含搜索词和下载」时再附本时段的搜索词和下载（见 loadBrowserPlan）；
  * 2. 模型用 #序号 引用图片，落库前归一化回真实帧 id（时间也由代码从索引里取，模型不写时间）；
  * 3. 输出是 schema v2（segmentSchemaV2）：一行标题 + 纯文本正文 + 经过 / 涉及 / 记下的 / 敏感操作 /
  *    代表截图 / 逐图描述，各字段分工不同、不设字数限制；提示词见 segmentPrompt.ts，落库前的修复见 segmentFinalize.ts。
@@ -24,11 +25,17 @@ import {
   PREV_MAX_GAP_MS,
   SCHEMA_TEXT,
   buildSegmentPrompt,
+  windowTitleForPrompt,
   type Frame,
   type PrevEvent,
+  type PromptDownload,
+  type PromptPage,
+  type PromptSearch,
 } from "./segmentPrompt";
 import { finalizeSegmentV2 } from "./segmentFinalize";
 import { previewSegment } from "./segmentResult";
+import { redactSecrets } from "./redact";
+import { effectiveBrowserAi } from "./settingsStore";
 import { toDaySegment } from "../timeline/segmentsView";
 
 export { finalizeSegmentV2 } from "./segmentFinalize";
@@ -413,6 +420,175 @@ async function loadPreviousEvent(seg: SegmentRow): Promise<PrevEvent | null> {
   const rows = await invoke<SegmentRow[]>("day_segments", { day: localDay(seg.startTime) }).catch(() => [] as SegmentRow[]);
   return previousEventFor(seg, Array.isArray(rows) ? rows : []);
 }
+
+/* ---------------- 浏览器扩展上下文（站点 + 标签标题、本时段搜索 / 下载） ---------------- */
+
+/**
+ * 数据 worker 的 segment_browser_context 返回（已按当前策略过滤：关了接收什么都不给；排除的网站、跳过的无痕页面
+ * 不带站点和标题）。excluded / incognito 是可选标记：数据层把「对上了、但这个页面现在被排除 / 是无痕」的帧也列出来，
+ * 归纳才知道要把这张图从请求里拿掉。
+ */
+export type SegmentBrowserContext = {
+  pages: {
+    frameId: number;
+    domain: string | null;
+    title: string | null;
+    how: "title" | "focus";
+    excluded?: boolean;
+    incognito?: boolean;
+  }[];
+  searches: { ts: number; engine: string | null; query: string }[];
+  downloads: { ts: number; filename: string; domain: string | null; state: string | null }[];
+};
+
+/** 主进程 browser_settings 的返回（只用到这几项） */
+export type BrowserPolicySnapshot = {
+  enabled: boolean;
+  skipIncognito?: boolean;
+  excludedDomains?: string[];
+  recordSearch?: boolean;
+  recordDownloads?: boolean;
+};
+
+export type BrowserPlan = {
+  /** 当前被排除的网站的帧：整张图不发 */
+  excluded: Set<number>;
+  /** 帧 id → 索引里要写的站点 + 标签标题 */
+  pages: Map<number, PromptPage>;
+  searches: PromptSearch[];
+  downloads: PromptDownload[];
+};
+
+const emptyPlan = (): BrowserPlan => ({ excluded: new Set(), pages: new Map(), searches: [], downloads: [] });
+
+/** 域名 → 小写 ASCII（punycode）主机名，和排除规则同一种写法；浏览器的 URL 会做 IDNA 转换 */
+function asciiHost(domain: string): string {
+  const d = domain.trim().toLowerCase().replace(/\.$/, "");
+  if (!d) return "";
+  try {
+    return new URL(`http://${d}`).hostname.replace(/^www\./, "");
+  } catch {
+    return d.replace(/^www\./, "");
+  }
+}
+
+/** 命中规则本身或它的子域名（mail.example.com 命中 example.com，notexample.com 不命中） */
+export function domainExcluded(domain: string | null | undefined, rules: readonly string[] | undefined): boolean {
+  if (!domain || !rules?.length) return false;
+  const host = asciiHost(domain);
+  return !!host && rules.some((rule) => host === rule || host.endsWith(`.${rule}`));
+}
+
+/**
+ * 构建提示词前重读策略后，决定每张图带什么浏览器信息（纯函数，单测在 segmentPrompt.test.ts）：
+ * - 关了接收（policy.enabled=false）：什么都不加，也不按网站排除（和「设置 › 浏览器」的说明一致）；
+ * - 当前被排除的网站：不加，并把那张图整个拿掉（数据层标了 excluded，或者站点命中现在的排除列表）；
+ * - 无痕页面：不加任何浏览器信息；
+ * - 只认按标题对上的帧；按焦点对上的只在窗口标题为空、或者就是应用名时才用（这时窗口标题本来就没有信息）；
+ * - 用户关了「在归纳中使用浏览器扩展信息」：只排除，不加；
+ * - 搜索词 / 下载只在「包含搜索词和下载」打开时才带，并且过一遍秘密遮蔽。
+ * policy = null 表示没读到（旧版主进程）：以数据层的过滤为准。
+ */
+export function planBrowserContext(input: {
+  samples: readonly Pick<FrameRow, "id" | "appId" | "windowTitle">[];
+  appName: (id: string | null) => string;
+  policy: BrowserPolicySnapshot | null;
+  ai: { use: boolean; searchesAndDownloads: boolean };
+  ctx: SegmentBrowserContext | null;
+  lang: string;
+}): BrowserPlan {
+  const plan = emptyPlan();
+  const { policy, ai, ctx } = input;
+  if (!ctx || policy?.enabled === false) return plan;
+  const byFrame = new Map(input.samples.map((f) => [f.id, f]));
+  for (const p of Array.isArray(ctx.pages) ? ctx.pages : []) {
+    const f = byFrame.get(p.frameId);
+    if (!f) continue;
+    if (p.excluded === true || domainExcluded(p.domain, policy?.excludedDomains)) {
+      plan.excluded.add(f.id);
+      continue;
+    }
+    if (!ai.use || p.incognito === true || !p.domain) continue;
+    if (p.how !== "title" && !(p.how === "focus" && !windowTitleForPrompt(f.windowTitle, input.appName(f.appId)))) continue;
+    plan.pages.set(f.id, { site: p.domain, tabTitle: p.title });
+  }
+  if (ai.use && ai.searchesAndDownloads && policy) {
+    if (policy.recordSearch !== false) {
+      for (const s of Array.isArray(ctx.searches) ? ctx.searches : []) {
+        if (typeof s?.query !== "string" || !Number.isFinite(s.ts)) continue;
+        plan.searches.push({ ts: s.ts, engine: s.engine, query: redactSecrets(s.query, input.lang) });
+      }
+    }
+    if (policy.recordDownloads === true) {
+      for (const d of Array.isArray(ctx.downloads) ? ctx.downloads : []) {
+        if (typeof d?.filename !== "string" || !Number.isFinite(d.ts)) continue;
+        if (domainExcluded(d.domain, policy.excludedDomains)) continue;
+        plan.downloads.push({ ts: d.ts, filename: redactSecrets(d.filename, input.lang), site: d.domain, state: d.state });
+      }
+    }
+  }
+  return plan;
+}
+
+/**
+ * 读当前策略和这一段的浏览器上下文。任何一步读不到（旧版主进程 / 数据 worker 没有这些命令）都退回「不加任何浏览器信息」，
+ * 归纳照常进行。
+ */
+export async function loadBrowserPlan(
+  settings: AiSettings,
+  seg: Pick<SegmentRow, "startTime" | "endTime">,
+  samples: readonly FrameRow[],
+  appName: (id: string | null) => string,
+  lang: string,
+): Promise<BrowserPlan> {
+  if (samples.length === 0) return emptyPlan();
+  const policy = await invoke<BrowserPolicySnapshot>("browser_settings").catch(() => null);
+  if (policy?.enabled === false) return emptyPlan();
+  const ai = effectiveBrowserAi(settings);
+  const extras = ai.searchesAndDownloads && policy !== null;
+  const ctx = await invoke<SegmentBrowserContext>("segment_browser_context", {
+    frameIds: samples.map((f) => f.id),
+    start: seg.startTime,
+    end: seg.endTime,
+    includeSearches: extras && policy?.recordSearch !== false,
+    includeDownloads: extras && policy?.recordDownloads === true,
+  }).catch(() => null);
+  return planBrowserContext({ samples, appName, policy, ai, ctx: ctx && typeof ctx === "object" ? ctx : null, lang });
+}
+
+/**
+ * 一批帧里哪些属于当前被排除的网站（合并判定也看图，发图前用它筛掉）。读不到策略或上下文时返回空集合。
+ */
+export async function excludedBrowserFrames(
+  samples: readonly FrameRow[],
+  start: number,
+  end: number,
+  appName: (id: string | null) => string = () => "",
+): Promise<Set<number>> {
+  if (samples.length === 0) return new Set();
+  const policy = await invoke<BrowserPolicySnapshot>("browser_settings").catch(() => null);
+  if (policy?.enabled === false) return new Set();
+  const ctx = await invoke<SegmentBrowserContext>("segment_browser_context", {
+    frameIds: samples.map((f) => f.id),
+    start,
+    end,
+    includeSearches: false,
+    includeDownloads: false,
+  }).catch(() => null);
+  return planBrowserContext({
+    samples,
+    appName,
+    policy,
+    ai: { use: false, searchesAndDownloads: false },
+    ctx: ctx && typeof ctx === "object" ? ctx : null,
+    lang: "",
+  }).excluded;
+}
+
+/** 这一段的截图都属于已排除的网站：不发给模型（标记失败，说明原因） */
+export const ALL_EXCLUDED_ERROR = "这一段的截图都来自已排除的网站，没有发给 AI";
+/** 有截图因为属于排除的网站没有发出去（finalize 的 warnings 里记一笔，诊断用） */
+export const BROWSER_EXCLUDED_WARNING = "browser_excluded";
 
 /** "#3" / "3" → 采样帧 id；解析失败原样保留。 */
 export function normalizeSegmentRefs(structured: SegmentStructured, samples: FrameRow[]): SegmentStructured {
@@ -866,28 +1042,41 @@ export async function runSegment(
 ): Promise<void> {
   let timeout: { signal: AbortSignal; done: () => void } | null = null;
   try {
-    // 采样超上限时均匀抽稀
-    let samples = seg.samples;
-    if (samples.length > IMAGE_HARD_LIMIT) {
-      const stride = samples.length / IMAGE_HARD_LIMIT;
-      samples = Array.from({ length: IMAGE_HARD_LIMIT }, (_, i) => samples[Math.floor(i * stride)]);
-    }
-    if (samples.length === 0) throw new Error("该窗口没有采样帧");
-
+    if (seg.samples.length === 0) throw new Error("该窗口没有采样帧");
     const ctx = resolveContext(settings, "segments");
     if (!ctx) throw new Error("尚未配置动态归纳的提供商");
 
     // 输出语言跟随界面语言；上一条动态（≤30 分钟）给模型做「接着」的衔接
     const lang = await resolveOutputLanguage();
+
+    // 浏览器扩展：构建前重读策略。当前被排除的网站的截图整张拿掉（在抽稀之前，名额留给能发的图），
+    // 其余按设置给浏览器的图附上站点 + 标签标题
+    const browser = await loadBrowserPlan(settings, seg, seg.samples, appName, lang.tag);
+    let samples = browser.excluded.size ? seg.samples.filter((f) => !browser.excluded.has(f.id)) : seg.samples;
+    if (samples.length === 0) throw new Error(ALL_EXCLUDED_ERROR);
+    // 采样超上限时均匀抽稀
+    if (samples.length > IMAGE_HARD_LIMIT) {
+      const all = samples;
+      const stride = all.length / IMAGE_HARD_LIMIT;
+      samples = Array.from({ length: IMAGE_HARD_LIMIT }, (_, i) => all[Math.floor(i * stride)]);
+    }
+
     const prev = await loadPreviousEvent(seg);
     const addon = settings.promptAddons?.segments?.trim().slice(0, 500);
     const prompt = buildSegmentPrompt({
       lang,
       start: seg.startTime,
       end: seg.endTime,
-      samples: samples.map((f) => ({ capturedAt: f.capturedAt, app: appName(f.appId), title: f.windowTitle })),
+      samples: samples.map((f) => ({
+        capturedAt: f.capturedAt,
+        app: appName(f.appId),
+        title: f.windowTitle,
+        page: browser.pages.get(f.id) ?? null,
+      })),
       prev,
       addon,
+      searches: browser.searches,
+      downloads: browser.downloads,
     });
 
     let object: SegmentModelOutputV2;
@@ -972,6 +1161,9 @@ export async function runSegment(
     // 只有标题和正文都为空才算失败（"null" 字面量也算空：存进去卡片会显示 "null"）。
     // 逐图描述漏图、序号越界、类别不是键之类的问题都在这里修好并记进 warnings，不再让整段失败重跑
     const finalized = finalizeSegmentV2(object, samples, { lang: lang.tag, appName, segEnd: seg.endTime });
+    if (browser.excluded.size && !finalized.structured.warnings.includes(BROWSER_EXCLUDED_WARNING)) {
+      finalized.structured.warnings.push(BROWSER_EXCLUDED_WARNING);
+    }
     const saved = ctx;
     const structuredJson = JSON.stringify(finalized.structured);
     await invoke("save_segment_result", {
