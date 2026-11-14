@@ -1,0 +1,99 @@
+/**
+ * 浏览器记录的只读查询：browser_sources（设置里每个浏览器的连接状态）与 browser_events_stats（「共 N 条」、删除前的条数）。
+ * 临时数据目录里的新库，不碰真实数据。
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+const tmp = vi.hoisted(() => ({ dir: "" }));
+vi.mock("../shared/paths.js", () => ({ dataDir: () => tmp.dir, resourcesDir: () => tmp.dir }));
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../shared/db.js";
+import { browserEventScope, queryCommands } from "./queries.js";
+
+const NOW = new Date(2026, 10, 14, 12, 0, 0).getTime();
+const MIN = 60_000;
+
+beforeAll(() => {
+  tmp.dir = mkdtempSync(join(tmpdir(), "sm-q-browser-"));
+  const db = openDatabase();
+  const insert = db.prepare(`INSERT INTO browser_events
+    (ts, received_at, device_id, source, session_id, browser, kind, url, domain, title, detail_json)
+    VALUES (?, ?, 'd1', ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const add = (ts: number, source: string, browser: string | null, kind: string, page: [string, string, string] | null = null, detail: object | null = null, received = ts) =>
+    insert.run(ts, received, source, `${source}-session`, browser, kind, page?.[0] ?? null, page?.[1] ?? null, page?.[2] ?? null, detail ? JSON.stringify(detail) : null);
+
+  // Chrome：一次旧的 hello、一次新的 hello（版本更新过），之后 checkpoint 当心跳
+  add(NOW - 300 * MIN, "profile-a", "chrome", "hello", null, { protocol: 1, browserVersion: "156.0", extensionVersion: "0.0.9" });
+  add(NOW - 60 * MIN, "profile-a", "chrome", "hello", null, { protocol: 1, browserVersion: "157.0", extensionVersion: "0.1.0", incognitoAllowed: true });
+  add(NOW - 30 * MIN, "profile-a", "chrome", "tab_activated", ["https://github.com/a", "github.com", "A"]);
+  add(NOW - 20 * MIN, "profile-a", "chrome", "checkpoint", ["https://gist.github.com/b", "gist.github.com", "B"]);
+  add(NOW - 10 * MIN, "profile-a", "chrome", "download", ["https://cdn.example/x.zip", "cdn.example", "x.zip"], { id: 1, referrerDomain: "github.com" });
+  add(NOW - 2 * MIN, "profile-a", "chrome", "checkpoint", ["https://notgithub.com/", "notgithub.com", "C"], null, NOW - 2 * MIN + 400);
+  // Edge：连过，后来断开
+  add(NOW - 50 * MIN, "profile-b", "edge", "hello", null, { protocol: 1, browserVersion: "157.0", extensionVersion: "0.1.0" });
+  add(NOW - 40 * MIN, "profile-b", "edge", "disconnect");
+  // 手动冒烟测试留下的匿名来源，没有浏览器名
+  add(NOW - 100 * MIN, "anon-1234", null, "hello");
+  db.close();
+});
+
+afterAll(() => {
+  try {
+    rmSync(tmp.dir, { recursive: true, force: true });
+  } catch {
+    /* Windows 上库文件可能还被占着 */
+  }
+});
+
+describe("browser_sources", () => {
+  it("每个来源一行：最近一次 hello 的版本、最近一行的收到时间和类型、行数；最近活动的在前", () => {
+    const rows = queryCommands.browser_sources({});
+    expect(rows.map((r: { source: string }) => r.source)).toEqual(["profile-a", "profile-b", "anon-1234"]);
+    expect(rows[0]).toEqual({
+      source: "profile-a",
+      browser: "chrome",
+      browserVersion: "157.0",
+      extensionVersion: "0.1.0",
+      incognitoAllowed: true,
+      lastReceivedAt: NOW - 2 * MIN + 400,
+      lastKind: "checkpoint",
+      rows: 6,
+      protocol: 1,
+      deviceId: "d1",
+      kinds: { hello: 2, tab_activated: 1, checkpoint: 2, download: 1 },
+    });
+    expect(rows[1]).toMatchObject({ browser: "edge", lastKind: "disconnect", incognitoAllowed: null, rows: 2 });
+    expect(rows[2]).toMatchObject({ browser: null, browserVersion: null, extensionVersion: null, lastKind: "hello", rows: 1 });
+  });
+});
+
+describe("browser_events_stats", () => {
+  it("不带参数：全部条数与最早 / 最晚时间", () => {
+    expect(queryCommands.browser_events_stats({})).toEqual({ count: 9, earliest: NOW - 300 * MIN, latest: NOW - 2 * MIN });
+  });
+
+  it("按网站：含子域名和来源是它的下载，不含只是名字相近的网站；网址、Unicode 写法都行", () => {
+    expect(queryCommands.browser_events_stats({ domain: "https://www.github.com/x" }).count).toBe(3);
+    expect(queryCommands.browser_events_stats({ domain: "例子.测试" }).count).toBe(0);
+  });
+
+  it("按时间：含两端，只给一端也行", () => {
+    expect(queryCommands.browser_events_stats({ from: NOW - 30 * MIN, to: NOW - 10 * MIN }).count).toBe(3);
+    expect(queryCommands.browser_events_stats({ from: NOW - 30 * MIN }).count).toBe(4);
+  });
+
+  it("空库", () => {
+    expect(queryCommands.browser_events_stats({ from: NOW + MIN })).toEqual({ count: 0, earliest: null, latest: null });
+  });
+});
+
+describe("browserEventScope", () => {
+  it("什么都没给是 null；不是网站的输入报错", () => {
+    expect(browserEventScope({})).toBeNull();
+    expect(() => browserEventScope({ domain: "not a site" })).toThrow();
+    expect(browserEventScope({ all: true })).toEqual({ sql: "1 = 1", params: [] });
+  });
+});

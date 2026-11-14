@@ -1,9 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { browserFamilyOf, LOOKBACK_MS } from "../shared/browser-align.js";
 import { openDatabase } from "../shared/db.js";
 import { dataDir } from "../shared/paths.js";
 import { nativeModule } from "../shared/runtime.js";
 import { getHistorySettings, persistHistorySettings } from "../settings.js";
+import { browserEventScope } from "./queries.js";
 
 const sharp = nativeModule<typeof import("sharp").default>("sharp");
 
@@ -16,6 +18,8 @@ type HistoryResult = {
   bytesFreed: number;
   failedCount: number;
   finishedAt: number;
+  /** 一起过期删掉的浏览器记录（browser_events）条数 */
+  browserEventsDeleted: number;
 };
 
 let fileSequence = 0;
@@ -185,6 +189,7 @@ function historyMaintenancePreview(settings: HistorySettings) {
     const starFilter = historyStarFilter(settings.keepStarred);
     let compress = { count: 0, bytes: 0 };
     let expire = { count: 0, bytes: 0 };
+    let expireBrowserCount = 0;
     if (settings.compressAfterDays > 0) {
       const expirationFilter = settings.expireAfterDays > 0 ? " AND captured_at >= ?" : "";
       const parameters = [historyCutoff(settings.compressAfterDays, now)];
@@ -199,8 +204,16 @@ function historyMaintenancePreview(settings: HistorySettings) {
         `SELECT count(*) AS count, coalesce(sum(file_size), 0) AS bytes FROM screenshots
          WHERE captured_at < ?${starFilter}`,
       ).get(historyCutoff(settings.expireAfterDays, now)) as typeof expire;
+      expireBrowserCount = Number(database.prepare("SELECT count(*) AS count FROM browser_events WHERE ts < ?")
+        .get(historyCutoff(settings.expireAfterDays, now))!.count);
     }
-    return { compressCount: compress.count, compressBytes: compress.bytes, expireCount: expire.count, expireBytes: expire.bytes };
+    return {
+      compressCount: compress.count,
+      compressBytes: compress.bytes,
+      expireCount: expire.count,
+      expireBytes: expire.bytes,
+      expireBrowserCount,
+    };
   } finally {
     database.close();
   }
@@ -257,6 +270,31 @@ function cleanupEmptySegments(database: Database): void {
     (SELECT 1 FROM segment_samples m WHERE m.segment_id = segments.id)`);
 }
 
+/**
+ * 删掉 [from, to) 这段时间的帧时一起删的浏览器记录：ts ∈ [from − LOOKBACK_MS, to)。
+ * 往前多删 LOOKBACK_MS，是因为这段帧的网页状态是从这么早的事件重放出来的（见 browser-align.ts）。
+ * from 为 null = 从最早开始（历史过期）。返回删掉的条数。
+ */
+export function deleteBrowserEventsForFrames(database: Database, from: number | null, to: number): number {
+  const result = from === null
+    ? database.prepare("DELETE FROM browser_events WHERE ts < ?").run(to)
+    : database.prepare("DELETE FROM browser_events WHERE ts >= ? AND ts < ?").run(from - LOOKBACK_MS, to);
+  return Number(result.changes);
+}
+
+/** 清除浏览器记录：{from, to}（按 ts，含两端）| {domain}（含子域名）| {all: true}。截图不受影响。 */
+function deleteBrowserEvents(args: any): { deleted: number } {
+  const scope = browserEventScope(args);
+  if (!scope) throw new Error("没有指定要删除的浏览器记录范围");
+  const database = openDatabase();
+  try {
+    const result = database.prepare(`DELETE FROM browser_events WHERE ${scope.sql}`).run(...scope.params);
+    return { deleted: Number(result.changes) };
+  } finally {
+    database.close();
+  }
+}
+
 function deleteFrameRecord(database: Database, id: number): number {
   database.exec("BEGIN IMMEDIATE");
   try {
@@ -275,13 +313,18 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
   const directory = dataDir();
   const database = openDatabase();
   const now = Date.now();
-  const result: HistoryResult = { compressedCount: 0, deletedCount: 0, bytesFreed: 0, failedCount: 0, finishedAt: now };
+  const result: HistoryResult = {
+    compressedCount: 0, deletedCount: 0, bytesFreed: 0, failedCount: 0, finishedAt: now, browserEventsDeleted: 0,
+  };
   const starFilter = historyStarFilter(settings.keepStarred);
   try {
     if (settings.expireAfterDays > 0) {
+      const cutoff = historyCutoff(settings.expireAfterDays, now);
+      // 浏览器记录的保留期限跟随历史过期：早于截止时间的一律删（收藏的帧不影响它）
+      result.browserEventsDeleted = deleteBrowserEventsForFrames(database, null, cutoff);
       const expired = database.prepare(
         `SELECT id, file_path, file_size FROM screenshots WHERE captured_at < ?${starFilter}`,
-      ).all(historyCutoff(settings.expireAfterDays, now)) as unknown as FrameFile[];
+      ).all(cutoff) as unknown as FrameFile[];
       for (const frame of expired) {
         const source = path.join(directory, frame.file_path);
         const actualSize = fileSize(source, frame.file_size);
@@ -363,10 +406,28 @@ function queueHistoryMaintenance(settings: HistorySettings): Promise<HistoryResu
   return task;
 }
 
+/** 扩展认得出品牌的浏览器（browser-extension/background.js 的 detectBrowser）；别的 Chromium 系浏览器记成 'chromium' */
+const BRANDED_BROWSERS = new Set(["chrome", "edge", "brave", "opera", "firefox"]);
+
+/** 删某个浏览器应用的帧时要一起删的 browser_events.browser 取值 */
+function browserNamesFor(appId: string): string[] {
+  const family = browserFamilyOf(appId);
+  if (!family) return [];
+  return BRANDED_BROWSERS.has(family) ? [family] : [family, "chromium"];
+}
+
+/**
+ * 删掉一个应用的全部帧，返回删掉的帧数。这个应用是浏览器时，同一种浏览器的浏览器记录先一起删
+ * （扩展认不出品牌、记成 chromium 的浏览器连 chromium 的记录一起删；Chrome / Edge 这类认得出的不动别人的记录）。
+ */
 function deleteAppFrames(appId: string): number {
   const directory = dataDir();
   const database = openDatabase();
   try {
+    const names = browserNamesFor(appId);
+    if (names.length > 0) {
+      database.prepare(`DELETE FROM browser_events WHERE browser IN (${names.map(() => "?").join(",")})`).run(...names);
+    }
     const files = database.prepare(
       "SELECT id, file_path, file_size FROM screenshots WHERE app_id = ?",
     ).all(appId) as unknown as FrameFile[];
@@ -398,4 +459,5 @@ export const mediaCommands: Record<string, (args: any) => any> = {
     return due ? queueHistoryMaintenance(settings) : null;
   },
   delete_app_frames: ({ appId }) => deleteAppFrames(appId),
+  delete_browser_events: (args = {}) => deleteBrowserEvents(args),
 };

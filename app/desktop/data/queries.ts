@@ -1,5 +1,6 @@
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { normalizeDomainRule } from "../shared/browser-url.js";
 import { openDatabase, searchIds } from "../shared/db.js";
 import { dataDir } from "../shared/paths.js";
 
@@ -264,6 +265,98 @@ function appDetail(db: DatabaseSync, appId: string, now: number) {
   };
 }
 
+/* ---------------- 浏览器扩展记录（browser_events）：来源、统计、删除范围 ---------------- */
+
+const finite = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+/**
+ * browser_events_stats / delete_browser_events 的范围（WHERE 子句，不带 WHERE）：
+ *   { all: true }    全部
+ *   { domain }       这个网站及其子域名（规则写法同排除清单：网址、*.x、Unicode 都行），也包括来源是它的下载
+ *   { from?, to? }   按 ts，含两端；只给一端就是另一端不设限
+ * 什么都没给返回 null；domain 不是网站时抛错。
+ */
+export function browserEventScope(args: any): { sql: string; params: SQLInputValue[] } | null {
+  if (args?.all === true) return { sql: "1 = 1", params: [] };
+  if (args?.domain !== undefined && args?.domain !== null) {
+    const domain = normalizeDomainRule(args.domain);
+    if (!domain) throw new Error("不是有效的网站");
+    const suffix = `.${domain}`;
+    const referrer = "CASE WHEN kind = 'download' AND json_valid(detail_json) THEN json_extract(detail_json, '$.referrerDomain') END";
+    return {
+      sql: `(domain = ? OR substr(domain, ?) = ? OR ${referrer} = ? OR substr(${referrer}, ?) = ?)`,
+      params: [domain, -suffix.length, suffix, domain, -suffix.length, suffix],
+    };
+  }
+  const from = finite(args?.from);
+  const to = finite(args?.to);
+  if (from === null && to === null) return null;
+  const parts: string[] = [];
+  const params: SQLInputValue[] = [];
+  if (from !== null) {
+    parts.push("ts >= ?");
+    params.push(from);
+  }
+  if (to !== null) {
+    parts.push("ts <= ?");
+    params.push(to);
+  }
+  return { sql: parts.join(" AND "), params };
+}
+
+const parseDetail = (value: unknown): Record<string, unknown> | null => {
+  if (typeof value !== "string") return null;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+const detailText = (detail: Record<string, unknown> | null, key: string) =>
+  typeof detail?.[key] === "string" ? (detail[key] as string) : null;
+
+/**
+ * 每个扩展来源（一个浏览器配置一个 source）一行：浏览器、版本（取最近一次 hello）、最近一行的收到时间和类型、行数。
+ * 是否在线由调用方按 lastReceivedAt / lastKind 判断（checkpoint 每 5 分钟一次，就是心跳）。
+ * 额外带上 protocol（扩展协议版本）、deviceId 和按类型的行数 kinds（只给诊断用）。不带网址、标题。
+ */
+function browserSources(db: DatabaseSync) {
+  const groups = db.prepare(`
+    SELECT source, count(*) AS rows, max(received_at) AS last_received_at, max(id) AS last_id,
+           max(CASE WHEN kind = 'hello' THEN id END) AS hello_id,
+           max(CASE WHEN browser IS NOT NULL THEN id END) AS browser_id
+    FROM browser_events GROUP BY source ORDER BY max(received_at) DESC, source
+  `).all();
+  const kinds = new Map<string, Record<string, number>>();
+  for (const row of db.prepare("SELECT source, kind, count(*) AS n FROM browser_events GROUP BY source, kind").all()) {
+    const source = String(row.source);
+    const map = kinds.get(source) ?? {};
+    map[String(row.kind)] = Number(row.n);
+    kinds.set(source, map);
+  }
+  const byId = db.prepare("SELECT kind, browser, device_id, detail_json FROM browser_events WHERE id = ?");
+  return groups.map((group) => {
+    const last = byId.get(Number(group.last_id));
+    const hello = group.hello_id == null ? undefined : byId.get(Number(group.hello_id));
+    const branded = group.browser_id == null ? undefined : byId.get(Number(group.browser_id));
+    const detail = parseDetail(hello?.detail_json);
+    return {
+      source: String(group.source),
+      browser: (branded?.browser as string | null | undefined) ?? null,
+      browserVersion: detailText(detail, "browserVersion"),
+      extensionVersion: detailText(detail, "extensionVersion"),
+      incognitoAllowed: typeof detail?.incognitoAllowed === "boolean" ? detail.incognitoAllowed : null,
+      lastReceivedAt: Number(group.last_received_at),
+      lastKind: last ? String(last.kind) : null,
+      rows: Number(group.rows),
+      protocol: typeof detail?.protocol === "number" ? detail.protocol : null,
+      deviceId: (last?.device_id as string | null | undefined) ?? null,
+      kinds: kinds.get(String(group.source)) ?? {},
+    };
+  });
+}
+
 export const queryCommands: Record<string, (args: any) => any> = {
   home_stats: () => withDatabase((db) => {
     const today = new Date();
@@ -294,6 +387,20 @@ export const queryCommands: Record<string, (args: any) => any> = {
       appCount: Number(usage.apps),
       totalSize: Number(usage.bytes),
       starredCount: Number(usage.starred),
+    };
+  }),
+
+  browser_sources: () => withDatabase(browserSources),
+
+  // 浏览器记录的条数与最早 / 最晚时间（ts）。可选 { domain } 或 { from, to }：只数这个范围（例如删除前的「N 条」）
+  browser_events_stats: (args = {}) => withDatabase((db) => {
+    const scope = browserEventScope(args) ?? { sql: "1 = 1", params: [] };
+    const row = db.prepare(`SELECT count(*) AS count, min(ts) AS earliest, max(ts) AS latest FROM browser_events WHERE ${scope.sql}`)
+      .get(...scope.params)!;
+    return {
+      count: Number(row.count),
+      earliest: row.earliest == null ? null : Number(row.earliest),
+      latest: row.latest == null ? null : Number(row.latest),
     };
   }),
 
