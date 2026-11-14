@@ -2,18 +2,33 @@
 
 可选扩展：把活动标签的网址和标题、标签切换和窗口焦点、导航来源、出声的标签，以及（用户在弹窗里授权、并在应用里打开「记录下载」之后的）下载记录，经 Native Messaging 交给本机的 ScreenMemo，写进 `browser_events`。不读网页内容、表单和输入，不发任何网络请求。设计见 [docs/浏览器扩展.md](../../docs/浏览器扩展.md)。
 
-## 开发时安装（Chrome / Edge）
+## 安装（Chrome / Edge / Brave / Chromium）
 
-```bash
-cd app
-node scripts/register-browser-host.mjs
-```
+1. 在 ScreenMemo 里打开「设置 › 浏览器 › 连接浏览器」。应用把 Native Messaging 宿主注册到当前用户（Windows 写 HKCU，不需要管理员权限，不联网），一次注册所有支持的浏览器；以后应用换了位置或更新，启动时会静默修好注册。
+2. 装扩展。上架商店之前用「加载已解压的扩展」：在 `chrome://extensions` 或 `edge://extensions` 打开「开发者模式」→「加载已解压的扩展程序」→ 选这个目录。Edge 每次启动都会提示「关闭开发人员模式下的扩展」，点「关闭」会把它停用，要回扩展页重新打开。
+3. 回到设置页等它打勾（每 5 秒检查一次）。之后在每个浏览器一行里看状态、修复或断开。
 
-然后在 `chrome://extensions` 或 `edge://extensions` 打开「开发者模式」→「加载已解压的扩展程序」→ 选这个目录。点工具栏上的 ScreenMemo 图标能看到连接状态；展开「各类事件计数」能看到每类事件收到、发出、没发（以及原因）的次数，用来现场核对导航、网址变化有没有送到应用。
+安装时浏览器只提示两项权限：读取浏览历史、与协作的本机应用通信。要记下载：先在「设置 › 浏览器」打开「记录下载」，再点工具栏上的 ScreenMemo 图标，在弹窗里点「允许记录下载」，浏览器这时才申请下载权限。想让无痕 / InPrivate 窗口在前台时也不截图：在扩展的「详细信息」里允许它在无痕模式下运行（它在那里什么都不记），设置页会显示「无痕窗口：已保护」。
 
-- 用独立的数据目录测试：`node scripts/register-browser-host.mjs --data-dir D:\sm-test`（和 `SCREENMEMO_DATA_DIR` 一致）。
-- 查看注册情况：`--status`；删除注册：`--unregister`。
-- 开发版的扩展 id 由 `manifest.json` 里的 `key` 固定为 `lpikklijgkhnmdkbjkepaochifccofef`。上架商店时去掉 `key`，商店分配的 id 用 `--extension-id` 加进宿主清单。
+点工具栏图标能看到连接状态、暂停原因和按错误类型的提示；展开「各类事件计数」能看到每类事件收到、发出、没发（以及原因）的次数，用来现场核对导航、网址变化有没有送到应用。
+
+## 开发
+
+- 可以照样在开发版应用的设置页连接：开发版会在数据目录的 `browser-host/` 里写一个绝对路径的启动器，需要 PATH 上有 Node 24+（宿主用 `node:sqlite`），或用 `SCREENMEMO_NODE` 指定。
+- 也可以用脚本，它复用应用的同一份注册逻辑（`desktop/browser-integration.ts`；用编译好的 `dist-desktop`，没有时自动编译，`--build` 强制重新编译）：
+
+  ```bash
+  cd app
+  node scripts/register-browser-host.mjs                     # 注册
+  node scripts/register-browser-host.mjs --data-dir D:\sm-test  # 用独立的数据目录（和 SCREENMEMO_DATA_DIR 一致）
+  node scripts/register-browser-host.mjs --browsers chrome,edge # 只注册 / 注销这几个
+  node scripts/register-browser-host.mjs --status            # 同设置页的「复制诊断信息」
+  node scripts/register-browser-host.mjs --unregister
+  ```
+
+- 要在普通终端里运行：从 MSIX 打包的程序（例如某些桌面版开发工具）里写 HKCU 会被虚拟化，浏览器看不到。
+- 开发版的扩展 id 由 `manifest.json` 里的 `key` 固定为 `lpikklijgkhnmdkbjkepaochifccofef`，和 `desktop/browser-integration.ts` 的 `DEV_EXTENSION_ID` 一致（测试会检查，改 `key` 要一起改）。上架商店时去掉 `key`，商店分配的 id 填进 `STORE_EXTENSION_IDS`（临时测试可用脚本的 `--extension-id`）。
+- 提高 `manifest.json` 的版本、且新协议字段是必需的时候，同步提高 `browser-integration.ts` 的 `MIN_EXTENSION_VERSION`，设置页才会提示「扩展需要更新」。
 - 改了 `background.js` 要在扩展管理页点「重新加载」，Service Worker 才会换成新代码。
 
 ## 什么时候不记录
@@ -22,7 +37,7 @@ node scripts/register-browser-host.mjs
 
 - 应用里关了「接收浏览器扩展的网页记录」（`reason: "disabled"`）；
 - ScreenMemo 没有在录制（引擎心跳超过 max(30 秒, 3 × 采集间隔) 没更新，`reason: "paused"`）；
-- 这个浏览器在「不记录的应用」里（`reason: "app_excluded"`）。
+- 这个浏览器在「设置 › 记录范围」里被排除（`reason: "app_excluded"`）。
 
 暂停期间扩展不发事件、也不排队；恢复录制时马上补发一次状态快照（checkpoint）。
 
@@ -40,4 +55,4 @@ node scripts/register-browser-host.mjs
 - 扩展 → 宿主：`hello`（实例 id、浏览器、版本、`incognitoAllowed`、`downloadsAllowed`）、`event` / `batch`、`state`（权限变化）、`ping`。
 - 宿主 → 扩展：`welcome`（`sessionId`、`policy`）、`policy`（规则变了，几秒内推送）、`pong`、`error`（`fatal: true` 表示宿主启动失败、随后退出）。
 - `policy`：`{ enabled, skipIncognito, recordDownloads, reason }`，`reason` 为 `"disabled" | "app_excluded" | "paused" | null`。排除的网站清单不发给扩展。
-- 标签信息和导航事件带 `active`（是不是窗口里的前台标签）；checkpoint 带 `incognitoAllowed`。
+- 标签信息和导航事件带 `active`（是不是窗口里的前台标签）；checkpoint 带 `incognitoAllowed`、`downloadsAllowed`。
