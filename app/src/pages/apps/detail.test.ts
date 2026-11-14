@@ -14,6 +14,7 @@ import {
   relatedAsSegmentRow,
   textSignature,
   titleKey,
+  windowTabs,
   type Usage,
 } from "./detail";
 import { toDaySegment } from "../../timeline/segmentsView";
@@ -133,6 +134,24 @@ describe("commonTitleSuffix / displayTitle", () => {
   it("没有过半的结尾时不动", () => {
     expect(commonTitleSuffix([{ key: "A - X", frames: 1 }, { key: "B - Y", frames: 1 }, { key: "C", frames: 5 }])).toBeNull();
     expect(commonTitleSuffix([{ key: "Claude", frames: 100 }])).toBeNull();
+  });
+});
+
+describe("windowTabs", () => {
+  const w = (key: string, min: number) => ({ key, frames: min, ms: min * MIN, lastAt: 0 });
+  it("一个主窗口 + 几个零头：不出窗口筛选", () => {
+    const wins = [w("Claude", 354), w("选择文件夹", 0.2), w("Select a folder", 0.1)];
+    expect(windowTabs(wins, 354 * MIN)).toEqual({ tabs: [wins[0]], row: false, more: false });
+  });
+  it("两个以上值得单独看的窗口：列成 tab，其余进下拉", () => {
+    const wins = [w("A", 60), w("B", 30), w("C", 20), w("D", 10), w("E", 0.5)];
+    const r = windowTabs(wins, 120 * MIN);
+    expect(r.tabs.map((x) => x.key)).toEqual(["A", "B", "C"]);
+    expect(r).toMatchObject({ row: true, more: true });
+  });
+  it("窗口很多但只有一个主窗口：仍给下拉", () => {
+    const wins = [w("Main", 240), w("x", 0.5), w("y", 0.4), w("z", 0.3)];
+    expect(windowTabs(wins, 240 * MIN)).toMatchObject({ row: true, more: true });
   });
 });
 

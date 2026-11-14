@@ -158,6 +158,23 @@ export function commonTitleSuffix(windows: readonly { key: string; frames: numbe
   return best && total > 0 && bestN / total > 0.5 ? best : null;
 }
 
+/**
+ * 工具行上直接列成 tab 的窗口：近 30 天时长占这个应用 3% 以上（且至少 1 分钟）的，最多 max 个。
+ * row = 要不要出工具行的窗口筛选：值得单独看的窗口有两个以上，或者窗口多到值得给一个「N 个窗口」下拉；
+ * 只有一个主窗口加几个零头（Claude 的「选择文件夹」）时整行不出，免得一排看起来能筛、筛了也一样的 tab。
+ * more = 还有没列成 tab 的窗口（给「N 个窗口」下拉）。
+ */
+export function windowTabs(
+  windows: readonly WindowStat[],
+  monthMs: number,
+  max = 3,
+): { tabs: WindowStat[]; row: boolean; more: boolean } {
+  const floor = Math.max(60_000, 0.03 * monthMs);
+  const tabs = windows.filter((w) => w.ms >= floor).slice(0, max);
+  const row = tabs.length >= 2 || windows.length > max;
+  return { tabs, row, more: row && windows.length > tabs.length };
+}
+
 /** 显示用的窗口标题：去掉共有结尾（去完是空的就留原样） */
 export function displayTitle(key: string, suffix: string | null): string {
   if (suffix && key.endsWith(suffix) && key.length > suffix.length) return key.slice(0, -suffix.length).trim();

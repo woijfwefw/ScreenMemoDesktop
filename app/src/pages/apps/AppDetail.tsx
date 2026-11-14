@@ -1,14 +1,16 @@
 /**
- * 应用页第二级：单应用详情。自上而下：
- *   应用头（吸顶）：返回 · 图标 · 名称与标签 · 全部历史摘要（帧数 · 占用 · 首次 · 最近）· 截图设置
- *   概览：今天 / 近 7 天 / 近 30 天的使用时长与帧数 · 占全部记录的比例与占用
- *   使用节律：近 30 天逐日柱（点一天跳到那天的截图）+ 一天中的时段（近 30 天按小时合计）
- *   常用窗口（近 30 天按窗口标题聚合，点一行只看这个窗口的截图）· 相关动态（点一条在动态页打开）
- *   截图：按天分组（日期标题吸在应用头下沿），同一窗口内容几乎相同的连续截图默认折成一叠，点角标展开
+ * 应用页第二级：单应用详情。截图是主角，统计只是旁边的添头：
+ *   应用头（吸顶）：返回 · 图标 · 名称与标签 · 一行摘要（今天用了多久 · 帧数 · 占用 · 首次 · 最近）· 概况开关 · 截图设置
+ *   主列：工具行（按窗口筛选的分段 tabs + 「更多窗口」弹层 · 合并相似画面）→ 按天分组的截图网格
+ *         （日期标题吸在应用头下沿；同一窗口内容几乎相同的连续截图默认折成一叠，点角标展开）
+ *   右栏（同时间线的右栏宽度，吸顶、自己滚；可收起）：
+ *     使用概况：今天 / 近 7 天 / 近 30 天的时长与帧数 · 近 30 天逐日小柱（点一天跳到那天）· 一天中的时段 · 占全部记录
+ *     相关动态：这个应用占了一成以上画面的动态，样子同时间线右栏的「今日动态」，点一条在动态页打开
+ *   窄窗口（本页宽度 < 800）：右栏默认收起，点「概况」以浮层盖在网格右侧，网格永远保持整列宽度。
  * 柱子沿用时间线活动条的画法（方角、按设备像素取整、1px 基线、悬停时其余柱子淡下去、提示框挂在下面），
  * 颜色是这个应用在活动条里的颜色（appColor），两边一眼对得上。
  * 时长是估算：每帧算到同一设备的下一帧，单次最多 2 分钟（desktop/data/queries.ts USAGE_GAP_CAP_MS）。
- * 样式在 apps.css 的「应用详情」段（.ap-detail / .ap-dh-* / .ap-sec-* …）。
+ * 样式在 apps.css 的「应用详情」段；工具行的分段 tabs 直接用时间线的 .tp-tabs / .tp-tab。
  */
 import {
   memo,
@@ -23,7 +25,8 @@ import {
   type MouseEvent,
   type RefObject,
 } from "react";
-import { ChevronLeft, Info, Settings2, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, Info, PanelRightClose, PanelRightOpen, Settings2 } from "lucide-react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/motion/popover";
 import { Button } from "../../ui/Button";
 import { Select } from "../../ui/Select";
 import { Switch } from "../../ui/Switch";
@@ -48,6 +51,7 @@ import {
   peakHours,
   relatedAsSegmentRow,
   titleKey,
+  windowTabs,
   type AppDetailData,
   type RelatedSegment,
   type WindowStat,
@@ -66,17 +70,29 @@ const fmt: Fmt = (zh, vars) => (vars ? tf(zh, vars) : t(zh));
 const WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const FOLD_KEY = "sm_apps_fold";
+const ASIDE_KEY = "sm_apps_aside";
+/** 本页内容宽度低于这个（CSS px）时右栏改成浮层：再窄网格就只剩一列 */
+const NARROW_PX = 800;
 /** 一天最多拉多少帧（取最新的这么多帧） */
 const DAY_LIMIT = 2000;
-/** 常用窗口 / 相关动态默认显示几行 */
-const WINDOW_ROWS = 6;
-const RELATED_ROWS = 4;
+/** 工具行上直接列出的窗口数（其余收进「更多窗口」） */
+const WINDOW_TABS = 3;
+/** 相关动态默认显示几条 */
+const RELATED_ROWS = 5;
 
-const readFold = () => {
+const readFlag = (key: string, fallback: boolean) => {
   try {
-    return localStorage.getItem(FOLD_KEY) !== "0";
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : v !== "0";
   } catch {
-    return true;
+    return fallback;
+  }
+};
+const writeFlag = (key: string, on: boolean) => {
+  try {
+    localStorage.setItem(key, on ? "1" : "0");
+  } catch {
+    /* 存不下就只在本次会话里生效 */
   }
 };
 
@@ -97,7 +113,7 @@ const nextMidnight = (start: number) => {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
 };
 
-/* ======================= 柱图（活动条的画法） ======================= */
+/* ======================= 小柱图（活动条的画法） ======================= */
 
 /** 宽度（CSS px）+ devicePixelRatio；缩放比例变了也重新量（同 Scrubber 的 useGeom） */
 function useGeom(ref: RefObject<HTMLElement | null>): { w: number; dpr: number } | null {
@@ -139,8 +155,6 @@ function useGeom(ref: RefObject<HTMLElement | null>): { w: number; dpr: number }
 type BarItem = { value: number; title: string; total: string; sub?: string };
 type AxisLabel = { at: number; text: string; strong?: boolean; align?: "start" | "center" | "end" };
 
-/** 柱区高度（CSS px） */
-const BAR_H = 52;
 const LABEL_W = 56;
 
 /**
@@ -153,6 +167,7 @@ const UsageBars = memo(function UsageBars({
   axis,
   color,
   ariaLabel,
+  barH,
   gapCss,
   onPick,
 }: {
@@ -161,6 +176,8 @@ const UsageBars = memo(function UsageBars({
   axis: readonly AxisLabel[];
   color: string;
   ariaLabel: string;
+  /** 柱区高度（CSS px，不含 1px 基线） */
+  barH: number;
   gapCss: number;
   /** 点一根有值的柱子（或键盘 Enter） */
   onPick?: (i: number) => void;
@@ -174,7 +191,7 @@ const UsageBars = memo(function UsageBars({
   const gap = Math.max(1, Math.round(gapCss * dpr));
   const layout = useMemo(() => columnLayout(width, items.length, gap), [width, items.length, gap]);
   const max = items.reduce((m, it) => Math.max(m, it.value), 0);
-  const full = Math.round(BAR_H * dpr);
+  const full = Math.round(barH * dpr);
   const min = Math.max(1, Math.round(2 * dpr));
   const [hover, setHover] = useState<number | null>(null);
   const [kbd, setKbd] = useState<number | null>(null);
@@ -202,6 +219,7 @@ const UsageBars = memo(function UsageBars({
       return;
     } else if (e.key === "Escape" && kbd !== null) {
       e.preventDefault();
+      e.stopPropagation();
       setKbd(null);
       return;
     }
@@ -234,7 +252,12 @@ const UsageBars = memo(function UsageBars({
   const label = (a: AxisLabel) => {
     const c = center(a.at) / dpr;
     const align = a.align ?? "center";
-    const left = align === "start" ? (layout.x[a.at] ?? 0) / dpr : align === "end" ? ((layout.x[a.at] ?? 0) + layout.w) / dpr - LABEL_W : c - LABEL_W / 2;
+    const left =
+      align === "start"
+        ? (layout.x[a.at] ?? 0) / dpr
+        : align === "end"
+          ? ((layout.x[a.at] ?? 0) + layout.w) / dpr - LABEL_W
+          : c - LABEL_W / 2;
     return Math.round(left * dpr) / dpr;
   };
 
@@ -253,7 +276,7 @@ const UsageBars = memo(function UsageBars({
       onBlur={() => setKbd(null)}
       style={{ "--c": color } as CSSProperties}
     >
-      <div className="ap-bars-in" ref={inRef}>
+      <div className="ap-bars-in" ref={inRef} style={{ height: barH + 1 }}>
         {geom &&
           items.map((it, i) => {
             const h = columnHeight(it.value, max, full, min);
@@ -261,7 +284,7 @@ const UsageBars = memo(function UsageBars({
             return (
               <i
                 key={i}
-                className={`ap-bar${i === active ? " on" : ""}`}
+                className={`ap-col${i === active ? " on" : ""}`}
                 style={{ left: layout.x[i] / dpr, width: layout.w / dpr, height: h / dpr }}
               />
             );
@@ -308,67 +331,20 @@ const UsageBars = memo(function UsageBars({
   );
 });
 
-/* ======================= 概览 ======================= */
+const inPeak = (h: number, p: { from: number; to: number }) =>
+  p.from < p.to ? h >= p.from && h < p.to : h >= p.from || h < p.to;
 
-function StatTiles({
+/* ======================= 右栏 · 使用概况 ======================= */
+
+function OverviewCard({
   data,
   totals,
-  note,
-}: {
-  data: AppDetailData;
-  totals: { frames: number; bytes: number } | null;
-  note: string;
-}) {
-  const t = useT();
-  const activeDays30 = data.daily.filter((d) => d.frames > 0).length;
-  const tile = (key: string, label: string, value: string, sub: string, muted = false) => (
-    <div className="ap-stat" key={key} title={note}>
-      <div className="ap-stat-l">{label}</div>
-      <div className={`ap-stat-v${muted ? " muted" : ""}`}>{value}</div>
-      <div className="ap-stat-s">{sub}</div>
-    </div>
-  );
-  const frameShare = totals && totals.frames > 0 ? data.total.frames / totals.frames : null;
-  const byteShare = totals && totals.bytes > 0 ? data.total.bytes / totals.bytes : null;
-  return (
-    <section className="ap-stats" aria-label={t("使用概览")}>
-      {tile(
-        "today",
-        t("今天"),
-        fmtUsage(data.today.ms, fmt),
-        data.today.frames ? fmtFrames(data.today.frames, fmt) : t("今天还没有使用"),
-        !data.today.ms,
-      )}
-      {tile("week", t("近 7 天"), fmtUsage(data.week.ms, fmt), fmtFrames(data.week.frames, fmt), !data.week.ms)}
-      {tile(
-        "month",
-        t("近 30 天"),
-        fmtUsage(data.month.ms, fmt),
-        data.month.frames ? `${fmtFrames(data.month.frames, fmt)} · ${tf("{n} 天有记录", { n: activeDays30 })}` : fmtFrames(0, fmt),
-        !data.month.ms,
-      )}
-      <div className="ap-stat" title={t("按帧数计算；占用 = 这个应用的截图文件大小")}>
-        <div className="ap-stat-l">{t("占全部记录")}</div>
-        <div className="ap-stat-v">{frameShare == null ? "—" : fmtPct(frameShare)}</div>
-        <div className="ap-stat-s">
-          {byteShare == null
-            ? fmtSize(data.total.bytes)
-            : tf("{size} · 占用 {pct}", { size: fmtSize(data.total.bytes), pct: fmtPct(byteShare) })}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-/* ======================= 使用节律 ======================= */
-
-function Rhythm({
-  data,
   color,
   note,
   onPickDay,
 }: {
   data: AppDetailData;
+  totals: { frames: number; bytes: number } | null;
   color: string;
   note: string;
   onPickDay: (day: string) => void;
@@ -390,17 +366,13 @@ function Rhythm({
       })),
     [series, now, t],
   );
-  const last = series.length - 1;
   const dayAxis: AxisLabel[] = useMemo(
     () => [
       { at: 0, text: fmtDayKey(series[0].day, fmt), align: "start" },
-      { at: 10, text: fmtDayKey(series[10].day, fmt) },
-      { at: 20, text: fmtDayKey(series[20].day, fmt) },
-      { at: last, text: t("今天"), strong: true, align: "end" },
+      { at: series.length - 1, text: t("今天"), strong: true, align: "end" },
     ],
-    [series, last, t],
+    [series, t],
   );
-
   const hourItems: BarItem[] = useMemo(
     () =>
       data.hours.map((h, i) => ({
@@ -412,40 +384,64 @@ function Rhythm({
     [data.hours, activeDays, t],
   );
   const hourAxis: AxisLabel[] = useMemo(
-    () => [0, 3, 6, 9, 12, 15, 18, 21].map((h) => ({ at: h, text: pad2(h), strong: !!peak && inPeak(h, peak) })),
+    () =>
+      [0, 6, 12, 18].map((h) => ({
+        at: h,
+        text: pad2(h),
+        strong: !!peak && inPeak(h, peak),
+        align: h === 0 ? ("start" as const) : ("center" as const),
+      })),
     [peak],
   );
 
+  const rows: [string, { frames: number; ms: number }][] = [
+    [t("今天"), data.today],
+    [t("近 7 天"), data.week],
+    [t("近 30 天"), data.month],
+  ];
+  const frameShare = totals && totals.frames > 0 ? data.total.frames / totals.frames : null;
+  const byteShare = totals && totals.bytes > 0 ? data.total.bytes / totals.bytes : null;
+
   return (
-    <section className="ap-card ap-rhythm" aria-labelledby="ap-rhythm-h">
-      <div className="ap-card-head">
-        <h2 id="ap-rhythm-h">{t("使用节律")}</h2>
+    <section className="ap-acard" aria-labelledby="ap-ov-h">
+      <div className="ap-acard-head">
+        <h2 id="ap-ov-h">{t("使用概况")}</h2>
         <span className="ap-hint" title={note} aria-label={note} role="img">
           <Info aria-hidden />
         </span>
       </div>
-      <div className="ap-rhythm-body">
-        <div className="ap-chart">
-          <div className="ap-chart-head">
-            <span className="ap-chart-t">{t("近 30 天")}</span>
-            <span className="ap-chart-s">
-              {activeDays ? tf("活跃日平均 {d} · {n} 天有记录", { d: fmtUsage(perDay, fmt), n: activeDays }) : t("近 30 天没有记录")}
-            </span>
+      <div className="ap-acard-body">
+        <dl className="ap-ov">
+          {rows.map(([label, u]) => (
+            <div key={label} className="ap-ov-row" title={note}>
+              <dt>{label}</dt>
+              <dd className={`ap-ov-v${u.ms ? "" : " none"}`}>{fmtUsage(u.ms, fmt)}</dd>
+              <dd className="ap-ov-n">{fmtFrames(u.frames, fmt)}</dd>
+            </div>
+          ))}
+        </dl>
+
+        <div className="ap-mini">
+          <div className="ap-mini-head">
+            <span className="ap-mini-t">{t("每天")}</span>
+            <span className="ap-mini-s">{activeDays ? tf("活跃日平均 {d}", { d: fmtUsage(perDay, fmt) }) : t("没有记录")}</span>
           </div>
           <UsageBars
             id="ap-days"
             items={dayItems}
             axis={dayAxis}
             color={color}
-            gapCss={3}
+            barH={36}
+            gapCss={2}
             ariaLabel={t("近 30 天每天的使用时长（← → 切换日期，Enter 查看那天的截图）")}
             onPick={(i) => onPickDay(series[i].day)}
           />
         </div>
-        <div className="ap-chart">
-          <div className="ap-chart-head">
-            <span className="ap-chart-t">{t("一天中的时段")}</span>
-            <span className="ap-chart-s">
+
+        <div className="ap-mini">
+          <div className="ap-mini-head">
+            <span className="ap-mini-t">{t("一天中的时段")}</span>
+            <span className="ap-mini-s">
               {peak ? tf("多在 {from}–{to}", { from: `${pad2(peak.from)}:00`, to: `${pad2(peak.to)}:00` }) : t("近 30 天合计")}
             </span>
           </div>
@@ -454,96 +450,26 @@ function Rhythm({
             items={hourItems}
             axis={hourAxis}
             color={color}
-            gapCss={3}
+            barH={36}
+            gapCss={2}
             ariaLabel={t("一天中各小时的使用时长，近 30 天合计（← → 切换小时）")}
           />
         </div>
-      </div>
-    </section>
-  );
-}
 
-const inPeak = (h: number, p: { from: number; to: number }) =>
-  p.from < p.to ? h >= p.from && h < p.to : h >= p.from || h < p.to;
-
-/* ======================= 常用窗口 ======================= */
-
-function WindowList({
-  windows,
-  total,
-  filter,
-  color,
-  now,
-  onFilter,
-}: {
-  windows: readonly WindowStat[];
-  total: number;
-  filter: string | null;
-  color: string;
-  now: number;
-  onFilter: (key: string | null) => void;
-}) {
-  const t = useT();
-  const [all, setAll] = useState(false);
-  const suffix = useMemo(() => commonTitleSuffix(windows), [windows]);
-  const max = windows.reduce((m, w) => Math.max(m, w.ms), 0);
-  // 正在筛选的窗口排在折叠线以下时也要看得见
-  const filteredAt = filter == null ? -1 : windows.findIndex((w) => w.key === filter);
-  const shown = all ? windows : windows.slice(0, Math.max(WINDOW_ROWS, filteredAt + 1));
-  return (
-    <section className="ap-card ap-windows" aria-labelledby="ap-win-h" style={{ "--c": color } as CSSProperties}>
-      <div className="ap-card-head">
-        <h2 id="ap-win-h">{t("常用窗口")}</h2>
-        <span className="ap-card-s">{tf("近 30 天 · {n} 个", { n: total })}</span>
-      </div>
-      {windows.length === 0 ? (
-        <p className="ap-card-empty">{t("近 30 天没有记录")}</p>
-      ) : (
-        <ul className="ap-win-list">
-          {shown.map((w) => {
-            const name = w.key ? displayTitle(w.key, suffix) : t("无窗口标题");
-            const on = filter === w.key;
-            const pct = max > 0 ? Math.max(2, (w.ms / max) * 100) : 0;
-            return (
-              <li key={w.key}>
-                <button
-                  type="button"
-                  className={`ap-win${on ? " on" : ""}${w.key ? "" : " untitled"}`}
-                  aria-pressed={on}
-                  title={tf("{title}\n{d} · {frames} · 最近 {time}\n点击只看这个窗口的截图", {
-                    title: w.key || t("无窗口标题"),
-                    d: fmtUsage(w.ms, fmt),
-                    frames: fmtFrames(w.frames, fmt),
-                    time: fmtLast(w.lastAt, now, fmt),
-                  })}
-                  onClick={() => onFilter(on ? null : w.key)}
-                >
-                  <span className="ap-win-name">{name}</span>
-                  <span className="ap-win-bar" aria-hidden>
-                    <i style={{ width: `${pct}%` }} />
-                  </span>
-                  <span className="ap-win-v">{fmtUsage(w.ms, fmt)}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {windows.length > WINDOW_ROWS && (
-        <div className="ap-card-foot">
-          <button type="button" className="link-quiet" onClick={() => setAll((v) => !v)}>
-            {all ? t("收起") : tf("显示全部 {n} 个", { n: windows.length })}
-          </button>
-          {all && total > windows.length && <span className="ap-card-s">{tf("只列出时长最多的 {n} 个", { n: windows.length })}</span>}
+        <div className="ap-ov-foot" title={t("按帧数计算；占用 = 这个应用的截图文件大小")}>
+          {frameShare == null
+            ? fmtSize(data.total.bytes)
+            : tf("占全部记录 {pct} · 占用 {size}", { pct: fmtPct(frameShare), size: fmtSize(data.total.bytes) })}
+          {byteShare != null && <span className="ap-ov-foot-s">{` (${fmtPct(byteShare)})`}</span>}
         </div>
-      )}
+      </div>
     </section>
   );
 }
 
-/* ======================= 相关动态 ======================= */
+/* ======================= 右栏 · 相关动态（同时间线右栏「今日动态」） ======================= */
 
-function RelatedList({
+function RelatedCard({
   items,
   color,
   now,
@@ -567,51 +493,155 @@ function RelatedList({
   if (!rows.length) return null;
   const shown = all ? rows : rows.slice(0, RELATED_ROWS);
   return (
-    <section className="ap-card ap-related" aria-labelledby="ap-rel-h" style={{ "--c": color } as CSSProperties}>
-      <div className="ap-card-head">
+    <section className="ap-acard" aria-labelledby="ap-rel-h" style={{ "--c": color } as CSSProperties}>
+      <div className="ap-acard-head">
         <h2 id="ap-rel-h">{t("相关动态")}</h2>
-        <span className="ap-card-s">{t("这个应用占一成以上画面的动态")}</span>
+        <span className="ap-acard-badge">{rows.length}</span>
       </div>
-      <ul className="ap-rel-list">
+      <ol className="ap-ev-list">
         {shown.map(({ r, seg }) => {
           const share = r.allFrames > 0 ? r.appFrames / r.allFrames : 1;
           const when = `${dayLabel(localDayKey(r.startTime), now)} ${fmtClock(r.startTime)}–${fmtClock(r.endTime)}`;
           const body = (
             <>
-              <span className="ap-rel-top">
-                <span className="ap-rel-time">{when}</span>
-                <span className="ap-rel-share" title={tf("这一段里 {pct} 的截图来自这个应用", { pct: fmtPct(share) })}>
-                  <span className="ap-rel-meter" aria-hidden>
-                    <i style={{ width: `${Math.max(4, share * 100)}%` }} />
-                  </span>
+              <span className="ap-ev-pt" aria-hidden />
+              <span className="ap-ev-row">
+                <time className="ap-ev-when">{when}</time>
+                <span className="ap-ev-share" title={tf("这一段里 {pct} 的截图来自这个应用", { pct: fmtPct(share) })}>
                   {fmtPct(share)}
                 </span>
               </span>
-              <span className="ap-rel-title">{seg.title}</span>
-              {seg.summary && <span className="ap-rel-sum">{seg.summary}</span>}
+              <span className="ap-ev-title">{seg.title}</span>
+              {seg.summary && <span className="ap-ev-sum">{seg.summary}</span>}
             </>
           );
           return (
             <li key={r.id}>
               {onOpen ? (
-                <button type="button" className="ap-rel" title={t("在动态页打开")} onClick={() => onOpen(localDayKey(r.startTime), r.id)}>
+                <button
+                  type="button"
+                  className="ap-ev"
+                  title={`${seg.title}\n${t("在动态页打开")}`}
+                  onClick={() => onOpen(localDayKey(r.startTime), r.id)}
+                >
                   {body}
                 </button>
               ) : (
-                <div className="ap-rel">{body}</div>
+                <div className="ap-ev">{body}</div>
               )}
             </li>
           );
         })}
-      </ul>
+      </ol>
       {rows.length > RELATED_ROWS && (
-        <div className="ap-card-foot">
+        <div className="ap-acard-foot">
           <button type="button" className="link-quiet" onClick={() => setAll((v) => !v)}>
             {all ? t("收起") : tf("显示全部 {n} 条", { n: rows.length })}
           </button>
         </div>
       )}
     </section>
+  );
+}
+
+/* ======================= 工具行 · 按窗口筛选 ======================= */
+
+function WindowTabs({
+  windows,
+  total,
+  allFrames,
+  monthMs,
+  filter,
+  color,
+  now,
+  onFilter,
+}: {
+  windows: readonly WindowStat[];
+  total: number;
+  allFrames: number;
+  /** 近 30 天这个应用的总时长（定哪些窗口值得列成 tab） */
+  monthMs: number;
+  filter: string | null;
+  color: string;
+  now: number;
+  onFilter: (key: string | null) => void;
+}) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const suffix = useMemo(() => commonTitleSuffix(windows), [windows]);
+  const nameOf = (key: string) => (key ? displayTitle(key, suffix) : t("无窗口标题"));
+  // 直接列出时长占得多的几个；正在筛选的窗口不在里面时也列出来，选中的永远看得见
+  const { tabs: top, more } = windowTabs(windows, monthMs, WINDOW_TABS);
+  const tabs = filter != null && !top.some((w) => w.key === filter) ? [...top, { key: filter } as WindowStat] : top;
+  const max = windows.reduce((m, w) => Math.max(m, w.ms), 0);
+  const tab = (key: string | null, label: string, n?: string, title?: string) => (
+    <button
+      key={key ?? "\u0000all"}
+      type="button"
+      role="tab"
+      aria-selected={filter === key}
+      className={`tp-tab ap-tab ${key === null ? "all" : "win"}${filter === key ? " active" : ""}`}
+      title={title ?? label}
+      onClick={() => onFilter(key)}
+    >
+      <span className="ap-tab-l">{label}</span>
+      {n && <span className="n">{n}</span>}
+    </button>
+  );
+  return (
+    <>
+      <div className="tp-tabs ap-tabs" role="tablist" aria-label={t("按窗口筛选")}>
+        {tab(null, t("全部"), allFrames.toLocaleString("en-US"))}
+        {tabs.map((w) => tab(w.key, nameOf(w.key), undefined, w.key || t("无窗口标题")))}
+      </div>
+      {more && (
+        <Popover open={open} onOpenChange={setOpen} side="bottom" align="end" panelRadius={12}>
+          <PopoverTrigger>
+            <button type="button" className="ap-winmore" aria-expanded={open}>
+              {tf("{n} 个窗口", { n: total })}
+              <ChevronDown aria-hidden />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent className="ap-win-pop">
+            <div className="ap-win-pop-head">
+              <span>{t("常用窗口")}</span>
+              <span className="ap-win-pop-s">{t("近 30 天")}</span>
+            </div>
+            <ul className="ap-win-list" style={{ "--c": color } as CSSProperties}>
+              {windows.map((w) => {
+                const on = filter === w.key;
+                return (
+                  <li key={w.key}>
+                    <button
+                      type="button"
+                      className={`ap-win${on ? " on" : ""}${w.key ? "" : " untitled"}`}
+                      aria-pressed={on}
+                      title={tf("{title}\n{d} · {frames} · 最近 {time}", {
+                        title: w.key || t("无窗口标题"),
+                        d: fmtUsage(w.ms, fmt),
+                        frames: fmtFrames(w.frames, fmt),
+                        time: fmtLast(w.lastAt, now, fmt),
+                      })}
+                      onClick={() => {
+                        onFilter(on ? null : w.key);
+                        setOpen(false);
+                      }}
+                    >
+                      <span className="ap-win-name">{nameOf(w.key)}</span>
+                      <span className="ap-win-bar" aria-hidden>
+                        <i style={{ width: `${max > 0 ? Math.max(2, (w.ms / max) * 100) : 0}%` }} />
+                      </span>
+                      <span className="ap-win-v">{fmtUsage(w.ms, fmt)}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+            {total > windows.length && <div className="ap-win-pop-foot">{tf("只列出时长最多的 {n} 个", { n: windows.length })}</div>}
+          </PopoverContent>
+        </Popover>
+      )}
+    </>
   );
 }
 
@@ -708,7 +738,7 @@ function DaySection({
               onOpen={openCard}
             />
           );
-          if (!it.group || !it.lead) return <div key={it.frame.id} className={`ap-cell${it.group ? " in-open" : ""}`}>{card}</div>;
+          if (!it.group || !it.lead) return <div key={it.frame.id} className="ap-cell">{card}</div>;
           const g = it.group;
           const range = `${fmtClock(g[g.length - 1].capturedAt, true)}–${fmtClock(g[0].capturedAt, true)}`;
           return (
@@ -908,7 +938,7 @@ export function AppDetail({
   const [detail, setDetail] = useState<AppDetailData | null>(null);
   const [detailFailed, setDetailFailed] = useState(false);
   const [filter, setFilter] = useState<string | null>(null);
-  const [fold, setFold] = useState(readFold);
+  const [fold, setFold] = useState(() => readFlag(FOLD_KEY, true));
   const [days, setDays] = useState<DayStat[] | null>(null);
   const [visibleDays, setVisibleDays] = useState(5);
   const [reloadTick, setReloadTick] = useState(0);
@@ -953,31 +983,80 @@ export function AppDetail({
     };
   }, [appId, filter, reloadTick]);
 
+  const rootRef = useRef<HTMLDivElement>(null);
+  const headRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLDivElement>(null);
+
   const changeFilter = useCallback((key: string | null) => {
     setFilter(key);
     setVisibleDays(5);
-    const gallery = document.getElementById("ap-gallery");
-    if (gallery && gallery.getBoundingClientRect().top < 0) gallery.scrollIntoView({ block: "start" });
+    // 已经往下翻过：回到网格开头（工具行留在视野里）
+    const main = mainRef.current;
+    if (main && main.getBoundingClientRect().top < 0) main.scrollIntoView({ block: "start" });
   }, []);
   const changeFold = (next: boolean) => {
     setFold(next);
-    try {
-      localStorage.setItem(FOLD_KEY, next ? "1" : "0");
-    } catch {
-      /* 存不下就只在本次会话里生效 */
-    }
+    writeFlag(FOLD_KEY, next);
   };
 
-  // 点 30 天柱图的某一天：放开筛选（那天可能没有这个窗口）、加载到那一天、滚过去
+  // 右栏：宽的时候是一列（偏好记住），窄的时候是浮层（默认收起，Esc / 点外面收起）
+  const [asidePref, setAsidePref] = useState(() => readFlag(ASIDE_KEY, true));
+  const [narrow, setNarrow] = useState(false);
+  const [overlay, setOverlay] = useState(false);
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const read = () => setNarrow(root.clientWidth < NARROW_PX);
+    read();
+    const ro = new ResizeObserver(read);
+    ro.observe(root);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!narrow) setOverlay(false);
+  }, [narrow]);
+  const asideShown = narrow ? overlay : asidePref;
+  const asideRef = useRef<HTMLElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const toggleAside = () => {
+    if (narrow) setOverlay((v) => !v);
+    else
+      setAsidePref((v) => {
+        writeFlag(ASIDE_KEY, !v);
+        return !v;
+      });
+  };
+  useEffect(() => {
+    if (!narrow || !overlay) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (asideRef.current?.contains(target) || toggleRef.current?.contains(target)) return;
+      setOverlay(false);
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setOverlay(false);
+      toggleRef.current?.focus();
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [narrow, overlay]);
+
+  // 点右栏 30 天小柱的某一天：放开筛选（那天可能没有这个窗口）、加载到那一天、滚过去
   const pendingDay = useRef<string | null>(null);
   const [jumpTick, setJumpTick] = useState(0);
   const pickDay = useCallback(
     (day: string) => {
       pendingDay.current = day;
       if (filter != null) setFilter(null);
+      if (narrow) setOverlay(false);
       setJumpTick((x) => x + 1);
     },
-    [filter],
+    [filter, narrow],
   );
   useLayoutEffect(() => {
     const day = pendingDay.current;
@@ -995,9 +1074,7 @@ export function AppDetail({
     document.getElementById(`ap-day-${day}`)?.scrollIntoView({ block: "start" });
   }, [days, visibleDays, jumpTick]);
 
-  // 应用头吸顶：把它的实际高度写成 --ap-head-h，日期标题吸在它下面
-  const rootRef = useRef<HTMLDivElement>(null);
-  const headRef = useRef<HTMLElement>(null);
+  // 应用头吸顶：把它的实际高度写成 --ap-head-h，日期标题和右栏吸在它下面
   useLayoutEffect(() => {
     const head = headRef.current;
     const root = rootRef.current;
@@ -1017,12 +1094,14 @@ export function AppDetail({
 
   const now = detail?.now ?? Date.now();
   const name = displayName(appId);
-  const total = detail?.total ?? (stat ? { frames: stat.count, bytes: stat.totalSize, firstAt: stat.firstCapturedAt, lastAt: stat.lastCapturedAt } : null);
+  const total =
+    detail?.total ??
+    (stat ? { frames: stat.count, bytes: stat.totalSize, firstAt: stat.firstCapturedAt, lastAt: stat.lastCapturedAt } : null);
   const note = tf("使用时长按相邻截图的间隔估算，单次最多计 {m} 分钟；画面不变时不会截图，所以是近似值", {
     m: Math.round((detail?.capMs ?? 120_000) / 60_000),
   });
-  const filterTitle = filter == null ? null : filter || t("无窗口标题");
   const empty = days !== null && days.length === 0;
+  const hasAside = !!detail && detail.total.frames > 0;
 
   return (
     <div className="ap-page ap-detail" ref={rootRef}>
@@ -1030,7 +1109,7 @@ export function AppDetail({
         <Button size="icon" variant="ghost" className="hm-nav-btn ap-dh-back" onClick={onBack} aria-label={t("返回")} title={t("返回")}>
           <ChevronLeft aria-hidden />
         </Button>
-        <AppIcon icon={icons[appId]} name={name} size={40} className="ap-dh-icon" />
+        <AppIcon icon={icons[appId]} name={name} size={36} className="ap-dh-icon" />
         <div className="ap-dh-main">
           <div className="ap-dh-name">
             <h1 title={appId}>{name}</h1>
@@ -1043,6 +1122,11 @@ export function AppDetail({
             {settings.useCustom && <span className="tag ap-dh-tag">{t("已自定义")}</span>}
           </div>
           <div className="ap-dh-sub">
+            {detail && detail.today.ms > 0 && (
+              <span className="ap-dh-today" title={note}>
+                {tf("今天 {d}", { d: fmtUsage(detail.today.ms, fmt) })}
+              </span>
+            )}
             {total ? (
               <>
                 <span>{fmtFrames(total.frames, fmt)}</span>
@@ -1055,7 +1139,25 @@ export function AppDetail({
             )}
           </div>
         </div>
-        <button type="button" className={`hm-pill ap-dh-set${showPanel ? " open" : ""}`} aria-expanded={showPanel} onClick={() => setShowPanel((v) => !v)}>
+        {hasAside && (
+          <button
+            ref={toggleRef}
+            type="button"
+            className={`hm-pill ap-dh-btn${asideShown ? " open" : ""}`}
+            aria-pressed={asideShown}
+            title={t(asideShown ? "收起概况" : "展开概况")}
+            onClick={toggleAside}
+          >
+            {asideShown ? <PanelRightClose aria-hidden /> : <PanelRightOpen aria-hidden />}
+            <span>{t("概况")}</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className={`hm-pill ap-dh-btn${showPanel ? " open" : ""}`}
+          aria-expanded={showPanel}
+          onClick={() => setShowPanel((v) => !v)}
+        >
           <Settings2 aria-hidden />
           <span>{t("截图设置")}</span>
         </button>
@@ -1063,72 +1165,72 @@ export function AppDetail({
 
       {showPanel && <AppSettingsPanel appId={appId} value={settings} onChange={onSettingsChange} onDeleted={onDeleted} />}
 
-      {detailFailed && !detail && <p className="ap-detail-note">{t("使用统计暂不可用：重启 ScreenMemo 后显示。")}</p>}
-
-      {detail && detail.total.frames > 0 && (
-        <>
-          <StatTiles data={detail} totals={totals} note={note} />
-          <Rhythm data={detail} color={color} note={note} onPickDay={pickDay} />
-          <div className={`ap-pair${detail.related.length ? "" : " single"}`}>
-            <WindowList
-              windows={detail.windows}
-              total={detail.windowCount}
-              filter={filter}
-              color={color}
-              now={now}
-              onFilter={changeFilter}
-            />
-            <RelatedList items={detail.related} color={color} now={now} onOpen={onOpenDynamics} />
+      <div className={`ap-body${hasAside && asideShown ? " has-aside" : ""}${narrow ? " narrow" : ""}`}>
+        <div className="ap-main" ref={mainRef}>
+          <div className="ap-tools">
+            {detail && windowTabs(detail.windows, detail.month.ms, WINDOW_TABS).row && (
+              <WindowTabs
+                windows={detail.windows}
+                total={detail.windowCount}
+                allFrames={detail.total.frames}
+                monthMs={detail.month.ms}
+                filter={filter}
+                color={color}
+                now={now}
+                onFilter={changeFilter}
+              />
+            )}
+            {detailFailed && !detail && <span className="ap-tools-note">{t("使用统计暂不可用：重启 ScreenMemo 后显示。")}</span>}
+            <span className="ap-flex" />
+            <label className="ap-fold">
+              <span className="ap-fold-l">{t("合并相似画面")}</span>
+              <Switch
+                size="sm"
+                checked={fold}
+                onChange={changeFold}
+                ariaLabel={t("合并相似画面")}
+                title={t("同一窗口里内容几乎一样的连续截图折成一叠")}
+              />
+            </label>
           </div>
-        </>
-      )}
 
-      <section className="ap-gallery" id="ap-gallery" aria-labelledby="ap-gal-h">
-        <div className="ap-gal-head">
-          <h2 id="ap-gal-h">{t("截图")}</h2>
-          {filterTitle !== null && (
-            <span className="ap-chip" title={filterTitle}>
-              <span className="ap-chip-l">{t("只看")}</span>
-              <span className="ap-chip-v">{displayTitle(filterTitle, commonTitleSuffix(detail?.windows ?? []))}</span>
-              <button type="button" className="ap-chip-x" aria-label={t("清除窗口筛选")} title={t("清除窗口筛选")} onClick={() => changeFilter(null)}>
-                <X aria-hidden />
-              </button>
-            </span>
+          {empty && (
+            <div className="hm-empty">
+              <p style={{ fontWeight: 500 }}>{filter != null ? t("这个窗口没有截图") : t("这个应用还没有截图记录")}</p>
+            </div>
           )}
-          <span className="ap-flex" />
-          <label className="ap-fold">
-            <span>{t("合并相似画面")}</span>
-            <Switch size="sm" checked={fold} onChange={changeFold} ariaLabel={t("合并相似画面")} title={t("同一窗口里内容几乎一样的连续截图折成一叠")} />
-          </label>
+          {(days ?? []).slice(0, visibleDays).map((d) => (
+            <DaySection
+              key={`${filter ?? "\u0000"}:${d.day}`}
+              appId={appId}
+              day={d.day}
+              count={d.count}
+              filter={filter}
+              fold={fold}
+              now={now}
+              appName={appName}
+              icons={icons}
+              onOpenFrame={onOpenFrame}
+            />
+          ))}
+          {days && days.length > visibleDays && (
+            <div className="hm-more">
+              <button type="button" className="link-quiet" onClick={() => setVisibleDays((v) => v + 7)}>
+                {tf("加载更早的 {x} 天（共 {n} 天）", { x: Math.min(7, days.length - visibleDays), n: days.length })}
+              </button>
+            </div>
+          )}
         </div>
 
-        {empty && (
-          <div className="hm-empty">
-            <p style={{ fontWeight: 500 }}>{filter != null ? t("这个窗口没有截图") : t("这个应用还没有截图记录")}</p>
+        {hasAside && asideShown && (
+          <div className="ap-aside-wrap">
+            <aside className="ap-aside" ref={asideRef} aria-label={t("概况")}>
+              <OverviewCard data={detail} totals={totals} color={color} note={note} onPickDay={pickDay} />
+              <RelatedCard items={detail.related} color={color} now={now} onOpen={onOpenDynamics} />
+            </aside>
           </div>
         )}
-        {(days ?? []).slice(0, visibleDays).map((d) => (
-          <DaySection
-            key={`${filter ?? "\u0000"}:${d.day}`}
-            appId={appId}
-            day={d.day}
-            count={d.count}
-            filter={filter}
-            fold={fold}
-            now={now}
-            appName={appName}
-            icons={icons}
-            onOpenFrame={onOpenFrame}
-          />
-        ))}
-        {days && days.length > visibleDays && (
-          <div className="hm-more">
-            <button type="button" className="link-quiet" onClick={() => setVisibleDays((v) => v + 7)}>
-              {tf("加载更早的 {x} 天（共 {n} 天）", { x: Math.min(7, days.length - visibleDays), n: days.length })}
-            </button>
-          </div>
-        )}
-      </section>
+      </div>
     </div>
   );
 }
