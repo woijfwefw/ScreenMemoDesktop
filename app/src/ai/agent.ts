@@ -27,7 +27,26 @@ import {
   type AiSkillMetadata,
   type McpServerConfig,
 } from "./integrations";
-import { BROWSER_CHECK_FAILED, rescreenIds, screenFrames, withheldNote } from "./browserExclusion";
+import {
+  BROWSER_CHECK_FAILED,
+  BrowserCheckError,
+  CHECK_CONCURRENCY,
+  mapLimit,
+  rescreenIds,
+  screenFrames,
+  withheldNote,
+  type ScreenableFrame,
+  type Screened,
+} from "./browserExclusion";
+import {
+  SEGMENT_UNVERIFIED_NOTE,
+  SUMMARY_WITHHELD_NOTE,
+  framesOfChecks,
+  redactSegmentText,
+  segmentCheckOf,
+  segmentSampleIds,
+  type SegmentCheck,
+} from "./segmentExclusion";
 
 const fmtLocal = (ms: number) => {
   const d = new Date(ms);
@@ -121,6 +140,137 @@ async function imageMetaModelOutput({ output }: { output: any }) {
   };
 }
 
+/*
+ * 动态摘要（search_segments / get_segment_result）：摘要和逐图描述是看着截图写的，看过的截图里有现在属于排除网站的，
+ * 摘要不发（规则见 segmentExclusion.ts）。exclusion_check 是筛查用的截图 id，和 exclusion_key 一样只给重放用、不发给模型。
+ */
+
+const hasSummary = (s: any) => typeof s?.summary === "string" && s.summary.trim() !== "";
+
+/** 摘要不发的一段剩下的样子：时间、应用、样本数（类别也是看着截图写的，一起不发） */
+const withheldSegment = (s: { segment_id: unknown; start_local: unknown; end_local: unknown; merged: unknown; apps: unknown; sample_count: unknown }) => ({
+  segment_id: s.segment_id,
+  start_local: s.start_local,
+  end_local: s.end_local,
+  merged: s.merged,
+  apps: s.apps,
+  sample_count: s.sample_count,
+  summary_withheld: true,
+});
+
+/** 动态摘要列表的说明字段：跳过了几帧、几段摘要没发（含无法确认的）、几段无法确认 */
+const segmentListFields = (frames: number, withheld: number, unverified: number, unverifiedNote: string) => ({
+  ...(frames > 0 ? { skipped_excluded: frames, skipped_note: withheldNote(frames) } : {}),
+  ...(withheld > 0 ? { skipped_segments: withheld, summary_note: SUMMARY_WITHHELD_NOTE } : {}),
+  ...(unverified > 0 ? { unverified_segments: unverified, unverified_note: unverifiedNote } : {}),
+});
+
+/** search_segments 的历史结果重放：指纹变了，按记下的截图 id（老结果没有就读这一段现在的样本）重筛，涉及的段摘要不发 */
+async function segmentListModelOutput({ output }: { output: any }) {
+  if (!output || typeof output !== "object" || output.error) return { type: "json" as const, value: output ?? null };
+  const { exclusion_key, exclusion_check, ...rest } = output;
+  const segments: any[] = Array.isArray(rest.segments) ? rest.segments : [];
+  const live = segments.filter(hasSummary);
+  if (live.length === 0) return { type: "json" as const, value: rest };
+  const stored = exclusion_check && typeof exclusion_check === "object" ? (exclusion_check as Record<string, unknown>) : null;
+  /** 段 id → 要筛的截图 id；null = 这一段已经不在了（只有老结果会去读现在的样本） */
+  const idsOf = new Map<number, number[] | null>();
+  let ran = false;
+  const { withheld, unsure } = await rescreenIds(async () => {
+    ran = true;
+    await mapLimit(live, CHECK_CONCURRENCY, async (s) => {
+      const id = Number(s.segment_id);
+      const own = stored?.[String(id)];
+      if (Array.isArray(own)) idsOf.set(id, own.map(Number));
+      else {
+        const ids = await segmentSampleIds(id);
+        idsOf.set(id, ids.length > 0 ? ids : null);
+      }
+    });
+    return [...idsOf.values()].flatMap((ids) => ids ?? []);
+  }, exclusion_key);
+  if (!ran) return { type: "json" as const, value: rest };
+  const frames = new Set<number>();
+  let excluded = 0;
+  let unverified = 0;
+  const next = segments.map((s) => {
+    if (!hasSummary(s)) return s;
+    const ids = idsOf.get(Number(s.segment_id));
+    if (unsure || !ids) {
+      unverified += 1;
+      return withheldSegment(s);
+    }
+    const hit = ids.filter((id) => withheld.has(id));
+    if (hit.length === 0) return s;
+    hit.forEach((id) => frames.add(id));
+    excluded += 1;
+    return withheldSegment(s);
+  });
+  if (excluded + unverified === 0) return { type: "json" as const, value: rest };
+  return {
+    type: "json" as const,
+    value: {
+      ...rest,
+      ...segmentListFields(
+        (Number(rest.skipped_excluded) || 0) + frames.size,
+        (Number(rest.skipped_segments) || 0) + excluded + unverified,
+        (Number(rest.unverified_segments) || 0) + unverified,
+        unsure ? BROWSER_CHECK_FAILED : SEGMENT_UNVERIFIED_NOTE,
+      ),
+      segments: next,
+    },
+  };
+}
+
+/** get_segment_result 的历史结果重放：指纹变了，按记下的截图 id 重筛，涉及排除网站的就把文字收窄（redactSegmentText） */
+async function segmentResultModelOutput({ output }: { output: any }) {
+  if (!output || typeof output !== "object" || output.error) return { type: "json" as const, value: output ?? null };
+  const { exclusion_key, exclusion_check, ...rest } = output;
+  if (!rest.output_text && !rest.structured_json) return { type: "json" as const, value: rest };
+  let ran = false;
+  let gone = false;
+  const { withheld, unsure } = await rescreenIds(async () => {
+    ran = true;
+    if (Array.isArray(exclusion_check)) return exclusion_check.map(Number);
+    const ids = await segmentSampleIds(Number(rest.segment_id));
+    gone = ids.length === 0;
+    return ids;
+  }, exclusion_key);
+  if (!ran || (!unsure && !gone && withheld.size === 0)) return { type: "json" as const, value: rest };
+  if (unsure || gone) {
+    return {
+      type: "json" as const,
+      value: {
+        ...rest,
+        output_text: "",
+        structured_json: "",
+        truncated: false,
+        summary_withheld: true,
+        summary_note: SUMMARY_WITHHELD_NOTE,
+        unverified_note: unsure ? BROWSER_CHECK_FAILED : SEGMENT_UNVERIFIED_NOTE,
+      },
+    };
+  }
+  const r = redactSegmentText({ outputText: rest.output_text, structuredJson: rest.structured_json }, withheld);
+  const descriptions = (Number(rest.skipped_descriptions) || 0) + r.descriptions;
+  return {
+    type: "json" as const,
+    value: {
+      ...rest,
+      output_text: r.outputText,
+      structured_json: r.structuredJson,
+      // 截断过的 structured_json 读不出来，整条不发；能读出来的收窄后只会更短
+      truncated: false,
+      // 记下的截图 id 是这段看过的全部截图，withheld 就是现在不能发的全部（不和执行时的计数相加）
+      skipped_excluded: withheld.size,
+      ...(descriptions > 0 ? { skipped_descriptions: descriptions } : {}),
+      skipped_note: withheldNote(withheld.size, descriptions),
+      summary_withheld: true,
+      summary_note: SUMMARY_WITHHELD_NOTE,
+    },
+  };
+}
+
 /** 工具统一带耗时与错误字段：既方便界面展示，也避免单个检索错误打断整轮 Agent。 */
 async function timed<T extends Record<string, unknown>>(run: () => Promise<T>): Promise<T & { duration_ms: number; error?: string }> {
   const started = performance.now();
@@ -190,7 +340,7 @@ export function buildChatAgent(
     "- 优先 search_segments 看 AI 事件摘要；需要原文时用 get_segment_result，需要证据帧时用 get_segment_samples。",
     "- 关键词、界面文字用 search_screenshots_ocr；OCR 缺失或要按画面语义找图时用 search_ai_image_meta。",
     "- 只有文本信息不足时才调用 get_images 目视检查，禁止一次加载无关的大量图片。",
-    "- 工具结果里有 skipped_excluded / skipped_note 时，表示有帧来自用户在「设置 › 浏览器」里排除的网站，截图和文字都不会发给你：如实告诉用户这部分记录不可用，不要猜测内容，也不要换别的工具去取。",
+    "- 工具结果里有 skipped_excluded / skipped_note 时，表示有帧来自用户在「设置 › 浏览器」里排除的网站，截图和文字都不会发给你（summary_withheld=true 表示那段动态的摘要也因此没有发给你）：如实告诉用户这部分记录不可用，不要猜测内容，也不要换别的工具去取。",
     "- count=0 不等于绝对没有：换同义词/更短关键词、切换动态/OCR/图片描述，或调整时间范围后再试。",
     "- 工具支持 offset 分页；has_more=true 且当前结果不足以回答时继续翻页。多次没有新信息时停止循环并说明查过的线索。",
     "- 复杂的多步骤请求先调用 update_todos 列出简短计划，并在完成步骤后更新状态。",
@@ -256,6 +406,54 @@ export function buildChatAgent(
             limit: limit ?? 20,
             offset: offset ?? 0,
           });
+          // 摘要是看着截图写的：这一页每段看过的截图（seen_frames，老数据用全部样本）一起筛，
+          // 有现在属于排除网站的，这段的摘要不发（segmentExclusion.ts）；某一段读不到就当作无法确认，也不发
+          const checks = await mapLimit(result.items, CHECK_CONCURRENCY, async (row): Promise<SegmentCheck | "none" | "failed"> => {
+            if (!row.summary?.trim()) return "none";
+            try {
+              const detail = await invoke<{ structuredJson?: string | null }>("ai_segment_result", { segmentId: row.id });
+              return await segmentCheckOf(row.id, detail?.structuredJson);
+            } catch {
+              return "failed";
+            }
+          });
+          let frames: ScreenableFrame[];
+          try {
+            frames = await framesOfChecks(checks.filter((c): c is SegmentCheck => typeof c === "object"));
+          } catch {
+            throw new BrowserCheckError();
+          }
+          const screened = await screenFrames(frames);
+          const withheld = new Set(screened.withheld);
+          const hitFrames = new Set<number>();
+          let excludedSegments = 0;
+          let unverified = 0;
+          const exclusionCheck: Record<string, number[]> = {};
+          const segments = result.items.map((row, i) => {
+            const base = {
+              segment_id: row.id,
+              start_local: fmtLocal(row.startTime),
+              end_local: fmtLocal(row.endTime),
+              merged: row.merged,
+              apps: row.apps,
+              sample_count: row.sampleCount,
+            };
+            const check = checks[i];
+            if (check === "failed") {
+              unverified += 1;
+              return withheldSegment(base);
+            }
+            if (check !== "none") {
+              const hit = check.ids.filter((id) => withheld.has(id));
+              if (hit.length > 0) {
+                hit.forEach((id) => hitFrames.add(id));
+                excludedSegments += 1;
+                return withheldSegment(base);
+              }
+              exclusionCheck[String(row.id)] = check.ids;
+            }
+            return { ...base, categories: row.categories, summary: row.summary };
+          });
           return {
             tool: "search_segments",
             query: query?.trim() ?? "",
@@ -263,18 +461,13 @@ export function buildChatAgent(
             total_count: result.totalCount,
             has_more: result.hasMore,
             next_offset: result.hasMore ? (offset ?? 0) + result.items.length : null,
-            segments: result.items.map((row) => ({
-              segment_id: row.id,
-              start_local: fmtLocal(row.startTime),
-              end_local: fmtLocal(row.endTime),
-              merged: row.merged,
-              apps: row.apps,
-              categories: row.categories,
-              sample_count: row.sampleCount,
-              summary: row.summary,
-            })),
+            exclusion_key: screened.key,
+            ...segmentListFields(hitFrames.size, excludedSegments + unverified, unverified, BROWSER_CHECK_FAILED),
+            segments,
+            exclusion_check: exclusionCheck,
           };
         }),
+      toModelOutput: segmentListModelOutput,
     }),
 
     get_segment_result: tool({
@@ -288,6 +481,21 @@ export function buildChatAgent(
         timed(async () => {
           const row = await invoke<any>("ai_segment_result", { segmentId: segment_id });
           const max = max_chars ?? 12_000;
+          const text = { outputText: String(row.outputText ?? ""), structuredJson: String(row.structuredJson ?? "") };
+          // 这段文字看过的截图里有现在属于排除网站的：标题、正文等不发，经过和逐图描述只留不涉及它们的（segmentExclusion.ts）
+          let check: SegmentCheck | null = null;
+          let screened: Screened<ScreenableFrame> | null = null;
+          if (text.outputText || text.structuredJson) {
+            let frames: ScreenableFrame[];
+            try {
+              check = await segmentCheckOf(segment_id, text.structuredJson);
+              frames = await framesOfChecks([check]);
+            } catch {
+              throw new BrowserCheckError();
+            }
+            screened = await screenFrames(frames);
+          }
+          const r = redactSegmentText(text, new Set(screened?.withheld ?? []));
           return {
             tool: "get_segment_result",
             segment_id,
@@ -298,11 +506,15 @@ export function buildChatAgent(
             provider: row.aiProvider,
             model: row.aiModel,
             sample_count: row.sampleCount,
-            output_text: (row.outputText ?? "").slice(0, max),
-            structured_json: (row.structuredJson ?? "").slice(0, max),
-            truncated: (row.outputText?.length ?? 0) > max || (row.structuredJson?.length ?? 0) > max,
+            ...(screened ? exclusionFields(screened.key, screened.withheld.length, r.descriptions) : {}),
+            ...(r.withheld ? { summary_withheld: true, summary_note: SUMMARY_WITHHELD_NOTE } : {}),
+            output_text: r.outputText.slice(0, max),
+            structured_json: r.structuredJson.slice(0, max),
+            truncated: r.outputText.length > max || r.structuredJson.length > max,
+            ...(check ? { exclusion_check: check.ids } : {}),
           };
         }),
+      toModelOutput: segmentResultModelOutput,
     }),
 
     get_segment_samples: tool({

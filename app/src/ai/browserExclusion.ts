@@ -3,14 +3,19 @@
  *
  * 「设置 › AI › 浏览器信息」的说明承诺：「设置 › 浏览器」里排除的网站，截图不会发给服务商。动态归纳和合并判定
  * 已经按数据层的 excludedFrameIds 整张拿掉这些图（segments.ts readExcludedFrames）；对话里的工具（get_images、
- * get_frame_text、搜索 OCR、事件样本、逐图描述）和本地 CLI 的检索上下文走同一道判断：
+ * get_frame_text、搜索 OCR、事件样本、逐图描述、动态摘要）和本地 CLI 的检索上下文走同一道判断：
  * - 帧按拍摄时间切成簇（相邻两帧隔了超过 CLUSTER_GAP_MS 就另起一簇），每簇问一次数据层。检索结果可能横跨几个月，
  *   整批一起问的话数据层要把这几个月的浏览器事件全读出来对齐；分簇后每张帧照样有完整的回看窗口（数据层的 LOOKBACK_MS）。
- * - 关了「接收浏览器扩展的网页记录」：和归纳一样不按网站排除。
+ *   同时最多 CHECK_CONCURRENCY 簇在问：数据 worker 是串行的，一次全排进去的话时间线、动态页的命令都得排在它们后面。
+ * - 关了「接收浏览器扩展的网页记录」也照样排除：数据层这时仍按当前排除清单、删记录前留下的记号和无痕页面给出
+ *   excludedFrameIds（只是不再给站点、标题、搜索词），截图不发给服务商的承诺和接收开关无关。
  * - 判断读不到（命令失败）：抛 BrowserCheckError，调用方一律不发。归纳那边读不到时照常发（兼容旧版主进程）；
  *   对话取的是任意时间的帧、一次能发十几张图，宁可这一次不发。
  * - 工具结果里记下筛查时的策略指纹（exclusionKey）。之后每一轮重放历史时（AI SDK 每轮都会对历史工具结果再调一次
- *   toModelOutput），指纹没变就不用再问；用户中途加了排除规则，指纹变了，历史里的截图和文字按新规则重新筛（rescreenIds）。
+ *   toModelOutput），指纹没变就不用再问；用户中途改了排除规则，指纹变了，历史里的截图和文字按新规则重新筛（rescreenIds）。
+ * - 重新筛的结论按「现在的指纹 + 帧 id」记在本进程里（每次真正问过数据层都会记）：同一指纹下每帧最多问一次，
+ *   旧对话、改过规则的对话之后每一轮的重放都不再问数据层。记下的结论不会因为之后才到的浏览器事件而变——这和
+ *   指纹没变的历史结果本来就不再重筛是同一个取舍；新调用的工具总是现问。
  */
 import { invoke } from "../platform";
 import type { FrameRow } from "../types";
@@ -18,6 +23,9 @@ import { readExcludedFrames, type BrowserPolicySnapshot } from "./segments";
 
 /** 和数据层对齐浏览器事件的回看窗口（desktop/shared/browser-align.ts LOOKBACK_MS）同长 */
 export const CLUSTER_GAP_MS = 20 * 60_000;
+
+/** 同时向数据层发几条筛查命令 */
+export const CHECK_CONCURRENCY = 2;
 
 /** 判断读不到时的说明（工具报错 / 历史重放时的说明，模型看，工具卡片上也会显示） */
 export const BROWSER_CHECK_FAILED =
@@ -52,14 +60,19 @@ function fnv1a(text: string): string {
   return (h >>> 0).toString(16).padStart(8, "0");
 }
 
-/** 影响「哪些帧算排除」的那部分策略（接收开关 + 排除清单）的指纹；不把清单原文写进工具结果 */
+/**
+ * 影响「哪些帧算排除」的那部分策略（排除清单 + 跳过无痕，以及接收开关）的指纹；不把清单原文写进工具结果。
+ * 接收开关本身不改变排除哪些帧，算进来只是让切换之后历史结果重筛一次（便宜，而且不依赖数据层两种状态的细节）。
+ * 前缀 v2：这一版起关着接收也排除、无痕页面也算排除，之前记下的指纹都对不上，历史结果会按现在的规则重筛一次。
+ */
 export function exclusionKey(policy: BrowserPolicySnapshot | null): string {
   if (!policy) return "unknown";
-  if (policy.enabled === false) return "off";
   const domains = [...new Set((Array.isArray(policy.excludedDomains) ? policy.excludedDomains : []).map((d) => String(d).trim().toLowerCase()))]
     .filter(Boolean)
     .sort();
-  return `on:${domains.length}:${fnv1a(domains.join("\n"))}`;
+  const receiving = policy.enabled === false ? "off" : "on";
+  const incognito = policy.skipIncognito === false ? "0" : "1";
+  return `v2:${receiving}:${incognito}:${domains.length}:${fnv1a(domains.join("\n"))}`;
 }
 
 /** 按拍摄时间排序后切簇：相邻两帧隔了超过 gap 就另起一簇 */
@@ -74,6 +87,60 @@ export function timeClusters<T extends { capturedAt: number }>(frames: readonly 
   return out;
 }
 
+/** 按顺序对每项跑 fn，同时最多 limit 个在跑；任何一个失败整体失败 */
+export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next;
+      next += 1;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return out;
+}
+
+/* ---------------- 按指纹记下的结论 ---------------- */
+
+/** 最多记几个指纹的结论（改来改去时旧的先丢）、每个指纹最多记多少帧 */
+const VERDICT_KEYS = 4;
+const VERDICT_FRAMES = 50_000;
+/** 指纹 → 帧 id → 是否属于排除的网站 */
+const verdicts = new Map<string, Map<number, boolean>>();
+
+/** 读不到策略（"unknown"）时不记：那时数据层用的是它自己读到的策略，指纹看不出它变没变 */
+function verdictTable(key: string, create: boolean): Map<number, boolean> | null {
+  if (key === "unknown") return null;
+  let table = verdicts.get(key);
+  if (table) {
+    verdicts.delete(key);
+    verdicts.set(key, table);
+    return table;
+  }
+  if (!create) return null;
+  table = new Map();
+  verdicts.set(key, table);
+  while (verdicts.size > VERDICT_KEYS) verdicts.delete(verdicts.keys().next().value!);
+  return table;
+}
+
+function rememberVerdicts(key: string, ids: Iterable<number>, excluded: ReadonlySet<number>) {
+  const table = verdictTable(key, true);
+  if (!table) return;
+  for (const id of ids) {
+    table.delete(id);
+    table.set(id, excluded.has(id));
+  }
+  while (table.size > VERDICT_FRAMES) table.delete(table.keys().next().value!);
+}
+
+/** 清掉记下的结论（单测用） */
+export function clearScreeningCache() {
+  verdicts.clear();
+}
+
 export type Screened<T> = {
   /** 可以发的帧（保持传入顺序） */
   allowed: T[];
@@ -84,8 +151,8 @@ export type Screened<T> = {
 };
 
 /**
- * 筛掉属于当前被排除网站的帧。policy 不传就现读一次（传 null = 已经读过但没读到）。
- * 判断读不到时抛 BrowserCheckError。
+ * 筛掉属于当前被排除的网站的帧。policy 不传就现读一次（传 null = 已经读过但没读到）。
+ * 总是现问数据层（不用记下的结论），问到的结论记下来给历史重放用。判断读不到时抛 BrowserCheckError。
  */
 export async function screenFrames<T extends ScreenableFrame>(
   frames: readonly T[],
@@ -93,18 +160,17 @@ export async function screenFrames<T extends ScreenableFrame>(
 ): Promise<Screened<T>> {
   const snapshot = policy === undefined ? await readBrowserPolicy() : policy;
   const key = exclusionKey(snapshot);
-  if (frames.length === 0 || snapshot?.enabled === false) return { allowed: [...frames], withheld: [], key };
+  if (frames.length === 0) return { allowed: [], withheld: [], key };
   let sets: Set<number>[];
   try {
-    sets = await Promise.all(
-      timeClusters(frames).map((cluster) =>
-        readExcludedFrames(cluster, cluster[0].capturedAt, cluster[cluster.length - 1].capturedAt, snapshot),
-      ),
+    sets = await mapLimit(timeClusters(frames), CHECK_CONCURRENCY, (cluster) =>
+      readExcludedFrames(cluster, cluster[0].capturedAt, cluster[cluster.length - 1].capturedAt, snapshot),
     );
   } catch {
     throw new BrowserCheckError();
   }
   const excluded = new Set(sets.flatMap((set) => [...set]));
+  rememberVerdicts(key, frames.map((f) => f.id), excluded);
   return {
     allowed: frames.filter((f) => !excluded.has(f.id)),
     withheld: [...new Set(frames.filter((f) => excluded.has(f.id)).map((f) => f.id))],
@@ -112,22 +178,50 @@ export async function screenFrames<T extends ScreenableFrame>(
   };
 }
 
+const uniqueIds = (ids: readonly unknown[]) => [...new Set(ids.map(Number).filter((id) => Number.isSafeInteger(id)))];
+
 /**
- * 历史里的工具结果再发之前：筛查时的指纹和现在一样就什么都不用做；不一样（中途改了排除规则）就按现在的规则重新筛。
- * 重新筛读不到判断时 unsure = true，这些 id 全部当作不能发。
+ * 历史里的工具结果再发之前：筛查时的指纹和现在一样就什么都不用做；不一样（中途改了排除规则 / 老结果没有指纹）
+ * 就按现在的规则重新筛，现在的指纹下记过结论的帧直接用结论，只问没问过的。
+ * ids 可以是一个函数（指纹一样时根本不用算要查哪些帧，比如要先问数据层一段有哪些样本）。
+ * 判断读不到时 unsure = true：ids 是数组时这些 id 全部算作不能发；ids 是函数、而且它自己失败了时 withheld 是空的，
+ * 调用方要按 unsure 把整条结果当作不能发。
  */
 export async function rescreenIds(
-  ids: readonly number[],
+  ids: readonly number[] | (() => Promise<readonly number[]>),
   key: unknown,
 ): Promise<{ withheld: Set<number>; unsure: boolean }> {
-  const unique = [...new Set(ids.filter((id) => Number.isSafeInteger(id)))];
-  if (unique.length === 0) return { withheld: new Set(), unsure: false };
+  let unique = typeof ids === "function" ? null : uniqueIds(ids);
+  if (unique && unique.length === 0) return { withheld: new Set(), unsure: false };
   const policy = await readBrowserPolicy();
-  if (typeof key === "string" && key === exclusionKey(policy)) return { withheld: new Set(), unsure: false };
+  const now = exclusionKey(policy);
+  if (typeof key === "string" && key === now) return { withheld: new Set(), unsure: false };
+  if (!unique) {
+    try {
+      unique = uniqueIds(await (ids as () => Promise<readonly number[]>)());
+    } catch {
+      return { withheld: new Set(), unsure: true };
+    }
+    if (unique.length === 0) return { withheld: new Set(), unsure: false };
+  }
+  const table = verdictTable(now, false);
+  const withheld = new Set<number>();
+  const ask: number[] = [];
+  for (const id of unique) {
+    const verdict = table?.get(id);
+    if (verdict === undefined) ask.push(id);
+    else if (verdict) withheld.add(id);
+  }
+  if (ask.length === 0) return { withheld, unsure: false };
   try {
-    const frames = await invoke<FrameRow[]>("frames_by_ids", { ids: unique });
-    const screened = await screenFrames(Array.isArray(frames) ? frames : [], policy);
-    return { withheld: new Set(screened.withheld), unsure: false };
+    const rows = await invoke<FrameRow[]>("frames_by_ids", { ids: ask });
+    const frames = Array.isArray(rows) ? rows : [];
+    const screened = await screenFrames(frames, policy);
+    for (const id of screened.withheld) withheld.add(id);
+    // 数据层已经没有的帧（删掉了）：记成不用拦，下一轮不再为它们问一次
+    const found = new Set(frames.map((f) => f.id));
+    rememberVerdicts(now, ask.filter((id) => !found.has(id)), new Set());
+    return { withheld, unsure: false };
   } catch {
     return { withheld: new Set(unique), unsure: true };
   }

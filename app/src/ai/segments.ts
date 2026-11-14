@@ -424,8 +424,8 @@ async function loadPreviousEvent(seg: SegmentRow): Promise<PrevEvent | null> {
 /* ---------------- 浏览器扩展上下文（站点 + 标签标题、本时段搜索 / 下载） ---------------- */
 
 /**
- * 数据 worker 的 segment_browser_context 返回（desktop/data/segments.ts，已按当前策略过滤：关了接收四项都是空的；
- * 排除的网站、跳过的无痕页面不在 pages 里）。
+ * 数据 worker 的 segment_browser_context 返回（desktop/data/segments.ts，已按当前策略过滤：关了接收时 pages / searches /
+ * downloads 是空的，excludedFrameIds 照给；排除的网站、跳过的无痕页面不在 pages 里）。
  * - excludedFrameIds：对上了「现在被排除的网站」的样本帧（数据层用和抽屉、查看器同一道 excludedByPolicy 判断）。
  *   **这是哪张图不能发的唯一来源**：这些帧整张从请求里拿掉。
  * - pages[].excluded / incognito：旧约定里的可选标记，数据层现在不写；读到了照样认（excluded 也算排除，incognito 不加站点）。
@@ -487,9 +487,10 @@ export function domainExcluded(domain: string | null | undefined, rules: readonl
 
 /**
  * 构建提示词前重读策略后，决定每张图带什么浏览器信息（纯函数，单测在 segmentPrompt.test.ts）：
- * - 关了接收（policy.enabled=false）：什么都不加，也不按网站排除（和「设置 › 浏览器」的说明一致）；
  * - 当前被排除的网站：不加，并把那张图整个拿掉。以数据层的 excludedFrameIds 为准；另外两道只是兜底
  *   （旧约定里 pages[].excluded 标了的，以及站点命中现在的排除列表的），三者取并集，只会多拿掉、不会少拿掉；
+ * - 关了接收（policy.enabled=false）：什么都不加，但照样按上一条拿掉排除网站的图——截图不发给服务商的承诺和接收开关无关
+ *   （数据层这时仍给 excludedFrameIds）；
  * - 无痕页面：不加任何浏览器信息；
  * - 只认按标题对上的帧；按焦点对上的只在窗口标题为空、或者就是应用名时才用（这时窗口标题本来就没有信息）；
  * - 用户关了「在归纳中使用浏览器扩展信息」：只排除，不加；
@@ -506,7 +507,8 @@ export function planBrowserContext(input: {
 }): BrowserPlan {
   const plan = emptyPlan();
   const { policy, ai, ctx } = input;
-  if (!ctx || policy?.enabled === false) return plan;
+  if (!ctx) return plan;
+  const receiving = policy?.enabled !== false;
   const byFrame = new Map(input.samples.map((f) => [f.id, f]));
   for (const id of Array.isArray(ctx.excludedFrameIds) ? ctx.excludedFrameIds : []) {
     if (byFrame.has(id)) plan.excluded.add(id);
@@ -518,11 +520,11 @@ export function planBrowserContext(input: {
       plan.excluded.add(f.id);
       continue;
     }
-    if (!ai.use || p.incognito === true || !p.domain) continue;
+    if (!receiving || !ai.use || p.incognito === true || !p.domain) continue;
     if (p.how !== "title" && !(p.how === "focus" && !windowTitleForPrompt(f.windowTitle, input.appName(f.appId)))) continue;
     plan.pages.set(f.id, { site: p.domain, tabTitle: p.title });
   }
-  if (ai.use && ai.searchesAndDownloads && policy) {
+  if (receiving && ai.use && ai.searchesAndDownloads && policy) {
     if (policy.recordSearch !== false) {
       for (const s of Array.isArray(ctx.searches) ? ctx.searches : []) {
         if (typeof s?.query !== "string" || !Number.isFinite(s.ts)) continue;
@@ -542,7 +544,7 @@ export function planBrowserContext(input: {
 
 /**
  * 读当前策略和这一段的浏览器上下文。任何一步读不到（旧版主进程 / 数据 worker 没有这些命令）都退回「不加任何浏览器信息」，
- * 归纳照常进行。
+ * 归纳照常进行。关了接收也要问：排除网站的图照样拿掉（只是不要搜索词和下载）。
  */
 export async function loadBrowserPlan(
   settings: AiSettings,
@@ -553,9 +555,8 @@ export async function loadBrowserPlan(
 ): Promise<BrowserPlan> {
   if (samples.length === 0) return emptyPlan();
   const policy = await invoke<BrowserPolicySnapshot>("browser_settings").catch(() => null);
-  if (policy?.enabled === false) return emptyPlan();
   const ai = effectiveBrowserAi(settings);
-  const extras = ai.searchesAndDownloads && policy !== null;
+  const extras = ai.searchesAndDownloads && policy !== null && policy.enabled !== false;
   const ctx = await invoke<SegmentBrowserContext>("segment_browser_context", {
     frameIds: samples.map((f) => f.id),
     start: seg.startTime,
@@ -568,7 +569,7 @@ export async function loadBrowserPlan(
 
 /**
  * 策略已经读过（policy = null 表示没读到）之后，问数据层一批帧里哪些属于当前被排除的网站，和单段归纳同一道判断
- * （planBrowserContext 的 excluded）。关了接收时不问、返回空集合；**上下文读不到（命令失败 / 返回的不是对象）时抛错**，
+ * （planBrowserContext 的 excluded）。关了接收也照样问（排除和接收开关无关）；**上下文读不到（命令失败 / 返回的不是对象）时抛错**，
  * 读不到怎么办由调用方定：归纳 / 合并判定当作没有排除（excludedBrowserFrames），AI 对话一律不发（browserExclusion.ts）。
  * start / end 只用来取本时段的搜索词和下载，这里两样都不要，传这批帧的时间范围即可。
  */
@@ -579,7 +580,7 @@ export async function readExcludedFrames(
   policy: BrowserPolicySnapshot | null,
   appName: (id: string | null) => string = () => "",
 ): Promise<Set<number>> {
-  if (samples.length === 0 || policy?.enabled === false) return new Set();
+  if (samples.length === 0) return new Set();
   const ctx = await invoke<SegmentBrowserContext>("segment_browser_context", {
     frameIds: samples.map((f) => f.id),
     start,
@@ -1191,6 +1192,8 @@ export async function runSegment(
     if (browser.excluded.size && !finalized.structured.warnings.includes(BROWSER_EXCLUDED_WARNING)) {
       finalized.structured.warnings.push(BROWSER_EXCLUDED_WARNING);
     }
+    // 这段文字是看着哪些图写的：以后把某个网站加进排除，AI 对话据此判断这段摘要还能不能发（segmentExclusion.ts）
+    finalized.structured.seen_frames = samples.map((f) => String(f.id));
     const saved = ctx;
     const structuredJson = JSON.stringify(finalized.structured);
     await invoke("save_segment_result", {

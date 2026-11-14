@@ -192,14 +192,29 @@ describe("单段归纳 + 浏览器扩展", () => {
     expect(host.stream[0].prompt).not.toContain("本时段下载");
   });
 
-  it("关了接收：不读上下文、不排除，提示词和以前一样", async () => {
+  it("关了接收：不加站点、搜索词和下载，但排除网站的截图照样不发（数据层这时只给 excludedFrameIds）", async () => {
     host.policy = { ...POLICY, enabled: false };
+    host.ctx = { pages: [], searches: [], downloads: [], excludedFrameIds: [2, 3] };
     await runSegment(settings({ searchesAndDownloads: true }), seg(), appName, undefined, undefined, { merge: false });
-    expect(ctxCall()).toBeUndefined();
-    expect(images()).toEqual([1, 2, 3, 4]);
+    expect(ctxCall()).toMatchObject({ frameIds: [1, 2, 3, 4], includeSearches: false, includeDownloads: false });
+    expect(images()).toEqual([1, 4]);
     expect(host.stream[0].prompt).not.toContain("bilibili.com");
     expect(host.stream[0].prompt).not.toContain("浏览器扩展");
-    expect(JSON.parse(saved()!.structuredJson).warnings).not.toContain(BROWSER_EXCLUDED_WARNING);
+    expect(host.stream[0].prompt).not.toContain("Bank");
+    expect(JSON.parse(saved()!.structuredJson).warnings).toContain(BROWSER_EXCLUDED_WARNING);
+  });
+
+  it("关了接收、旧数据层还给了站点：站点照样不加，命中排除列表的图照样拿掉", async () => {
+    host.policy = { ...POLICY, enabled: false };
+    host.ctx = LEGACY_CTX;
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(images()).toEqual([1, 4]);
+    expect(host.stream[0].prompt).not.toContain("bilibili.com");
+  });
+
+  it("落库时记下这段文字看过哪些截图（排除网站的图不算）：AI 对话据此判断摘要还能不能发", async () => {
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(JSON.parse(saved()!.structuredJson).seen_frames).toEqual(["1", "4"]);
   });
 
   it("旧版主进程 / 数据 worker 没有这些命令：照常归纳，和以前一样", async () => {
