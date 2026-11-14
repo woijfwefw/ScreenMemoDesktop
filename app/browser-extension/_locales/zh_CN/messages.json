@@ -49,6 +49,7 @@
   "skipPendingDeletion": { "message": "正在关闭的页面" },
   "skipBackgroundTab": { "message": "后台标签" },
   "skipUnchanged": { "message": "没有变化" },
+  "skipMerged": { "message": "并入之后的更新" },
   "skipNoTab": { "message": "标签已关闭" },
   "skipPaused": { "message": "已暂停" },
   "skipDisabled": { "message": "已关闭" },
@@ -57,6 +58,7 @@
   "skipExpired": { "message": "等待太久" },
   "skipOff": { "message": "未开启" },
   "skipIncognito": { "message": "无痕窗口" },
+  "skipTooLarge": { "message": "太大，没有发送" },
   "popupRecords": { "message": "记录：当前标签的地址和标题、标签和窗口切换、下载（开启时）。" },
   "popupNever": { "message": "从不：页面内容、输入、表单。" }
 }

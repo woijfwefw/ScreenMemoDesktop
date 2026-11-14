@@ -23,7 +23,11 @@
 //     the counters live in chrome.storage.session (memory only, never on disk) so a service-worker
 //     restart while the app is unreachable does not lose them.
 //   - Every listener counts what it saw, sent and skipped (and why); the popup shows these counts so a
-//     missing kind of event can be checked live.
+//     missing kind of event can be checked live. Every event that is seen ends up in exactly one of
+//     those buckets: an address / title change that is folded into a later re-read counts as "merged".
+//   - Addresses, titles and file names are cut before they are sent (a data: address can be megabytes;
+//     ScreenMemo keeps at most 2048 characters of it anyway), checkpoints carry at most 100 windows, and
+//     queued events are sent in batches of at most 2 MiB, well below the 4 MiB the app accepts per message.
 
 const HOST = "com.screenmemo.browser";
 /** 2: hello / checkpoint carry incognitoAllowed; tab info and navigations carry active; policy carries reason */
@@ -41,6 +45,16 @@ const TIMESTAMP_SANE_MS = 10 * 60_000;
 /** Document lifecycles that are not the page the user sees */
 const HIDDEN_LIFECYCLES = new Set(["prerender", "cached", "pending_deletion"]);
 const PERSIST_DEBOUNCE_MS = 1000;
+/** Longest address / title / file name sent (ScreenMemo keeps at most 2048 / 500 characters and only the file's name) */
+const URL_MAX = 8192;
+const TITLE_MAX = 2048;
+const FILENAME_MAX = 1024;
+/** The app reads the first 100 windows of a checkpoint */
+const CHECKPOINT_WINDOWS_MAX = 100;
+/** One message to the app stays below this (the app skips messages over 4 MiB) */
+const MESSAGE_MAX_BYTES = 2 * 1024 * 1024;
+/** Room for the batch envelope around the events */
+const ENVELOPE_BYTES = 64;
 
 const state = {
   port: null,
@@ -91,6 +105,25 @@ function bump(bucket, key, n = 1) {
 }
 const seen = (kind) => bump(state.stats.seen, kind);
 const skip = (kind, reason) => bump(state.stats.skipped, `${kind}:${reason}`);
+
+// ---------------------------------------------------------------------------------------------------
+// Size limits
+
+/** Cut a string to its first max characters (non-strings pass through) */
+const clip = (value, max) => (typeof value === "string" && value.length > max ? value.slice(0, max) : value);
+/** Cut a path to its last max characters: the app only keeps the file name at the end */
+const clipTail = (value, max) => (typeof value === "string" && value.length > max ? value.slice(-max) : value);
+
+const encoder = new TextEncoder();
+/** Size of a value as the UTF-8 JSON Native Messaging sends */
+function byteSize(value) {
+  try {
+    return encoder.encode(JSON.stringify(value)).length;
+  } catch {
+    return Infinity;
+  }
+}
+const tooLarge = (event) => byteSize(event) > MESSAGE_MAX_BYTES - ENVELOPE_BYTES;
 
 function mergeCounts(a, b) {
   const out = { ...a };
@@ -310,9 +343,20 @@ function discardQueue() {
 function flushQueue() {
   const cutoff = Date.now() - QUEUE_MAX_AGE_MS;
   const fresh = [];
+  const sizes = [];
   for (const q of state.queue) {
-    if (q.at >= cutoff) fresh.push(q);
-    else skip(q.event.kind, "expired");
+    if (q.at < cutoff) {
+      skip(q.event.kind, "expired");
+      continue;
+    }
+    // Only events queued by an earlier, older worker can be this big; sending them would lose the whole batch
+    const size = byteSize(q.event);
+    if (size > MESSAGE_MAX_BYTES - ENVELOPE_BYTES) {
+      skip(q.event.kind, "too_large");
+      continue;
+    }
+    fresh.push(q);
+    sizes.push(size);
   }
   state.queue = [];
   if (!state.policy.enabled) {
@@ -320,12 +364,22 @@ function flushQueue() {
     discardQueue();
     return;
   }
-  if (fresh.length > 0) {
-    if (post({ type: "batch", events: fresh.map((q) => q.event) })) {
-      for (const q of fresh) bump(state.stats.sent, q.event.kind);
-    } else {
-      state.queue = fresh;
+  // In order, in batches below MESSAGE_MAX_BYTES; if one cannot be posted, it and the rest stay queued
+  let start = 0;
+  while (start < fresh.length) {
+    let end = start;
+    let bytes = ENVELOPE_BYTES;
+    while (end < fresh.length && (end === start || bytes + sizes[end] + 1 <= MESSAGE_MAX_BYTES)) {
+      bytes += sizes[end] + 1;
+      end += 1;
     }
+    const chunk = fresh.slice(start, end);
+    if (!post({ type: "batch", events: chunk.map((q) => q.event) })) {
+      state.queue = fresh.slice(start);
+      break;
+    }
+    for (const q of chunk) bump(state.stats.sent, q.event.kind);
+    start = end;
   }
   schedulePersist();
 }
@@ -342,6 +396,10 @@ function enqueue(event) {
 }
 
 function send(event) {
+  if (tooLarge(event)) {
+    skip(event.kind, "too_large");
+    return;
+  }
   if (state.connected && state.port) {
     if (!state.policy.enabled) {
       skip(event.kind, state.policy.reason ?? "paused");
@@ -380,8 +438,8 @@ function tabInfo(tab) {
     active: isActive(tab),
     incognito: tab.incognito === true,
     audible: tab.audible === true,
-    url: hide ? undefined : tab.url,
-    title: hide ? undefined : tab.title,
+    url: hide ? undefined : clip(tab.url, URL_MAX),
+    title: hide ? undefined : clip(tab.title, TITLE_MAX),
   };
 }
 
@@ -428,24 +486,37 @@ async function checkpoint() {
   }
   const [incognito, downloads] = await Promise.all([incognitoAllowed(), downloadsAllowed()]);
   seen("checkpoint");
+  const activeOf = (w) => w.tabs?.find((t) => t.active);
+  for (const w of windows) {
+    const active = activeOf(w);
+    if (active && typeof active.id === "number") state.activeTabs.set(w.id, active.id);
+  }
+  // The app reads the first 100 windows: with more than that, the focused one goes first
+  const listed = windows.length > CHECKPOINT_WINDOWS_MAX
+    ? [...windows.filter((w) => w.focused === true), ...windows.filter((w) => w.focused !== true)].slice(0, CHECKPOINT_WINDOWS_MAX)
+    : windows;
   send({
     kind: "checkpoint",
     ts,
     incognitoAllowed: incognito,
     downloadsAllowed: downloads,
-    windows: windows.map((w) => {
-      const active = w.tabs?.find((t) => t.active);
-      if (active && typeof active.id === "number") state.activeTabs.set(w.id, active.id);
-      const info = tabInfo(active);
+    windows: listed.map((w) => {
+      const info = tabInfo(activeOf(w));
       rememberSent(info);
       return { windowId: w.id, focused: w.focused === true, incognito: w.incognito === true, tab: info };
     }),
   });
 }
 
-function clearTabTimer(tabId) {
+/**
+ * Cancel a pending re-read of the tab. The onUpdated call that scheduled it was already counted as seen, so it is
+ * counted here too: "merged" when a later change or re-read covers it, "no_tab" when the tab is gone.
+ */
+function clearTabTimer(tabId, reason = "merged") {
+  if (!state.tabTimers.has(tabId)) return;
   clearTimeout(state.tabTimers.get(tabId));
   state.tabTimers.delete(tabId);
+  skip("tab_updated", reason);
 }
 
 /** Send the tab's current address and title unless exactly that was already sent for it */
@@ -544,7 +615,7 @@ chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
-  clearTabTimer(tabId);
+  clearTabTimer(tabId, "no_tab");
   state.lastSent.delete(tabId);
   if (removeInfo && state.activeTabs.get(removeInfo.windowId) === tabId) state.activeTabs.delete(removeInfo.windowId);
 });
@@ -609,7 +680,7 @@ async function navigation(details, via) {
     windowId: tab.windowId,
     active: isActive(tab),
     incognito: tab.incognito === true,
-    url: hide ? undefined : details.url,
+    url: hide ? undefined : clip(details.url, URL_MAX),
     transition: hide ? undefined : details.transitionType,
     qualifiers: hide ? [] : details.transitionQualifiers ?? [],
   });
@@ -636,11 +707,11 @@ function download(item) {
     ts: Date.now(),
     download: {
       id: item.id,
-      url: item.url,
-      finalUrl: item.finalUrl,
-      referrer: item.referrer,
-      filename: item.filename,
-      mime: item.mime,
+      url: clip(item.url, URL_MAX),
+      finalUrl: clip(item.finalUrl, URL_MAX),
+      referrer: clip(item.referrer, URL_MAX),
+      filename: clipTail(item.filename, FILENAME_MAX),
+      mime: clip(item.mime, 200),
       totalBytes: item.totalBytes,
       fileSize: item.fileSize,
       state: item.state,

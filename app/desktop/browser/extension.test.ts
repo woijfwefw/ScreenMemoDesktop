@@ -334,6 +334,116 @@ describe("扩展 background.js", () => {
     expect(port(world).sent.find((m) => m.type === "batch").events.map((e: any) => e.kind)).toEqual(["navigation"]);
   });
 
+  it("弹窗计数对得上（#20）：被后一次变化合并掉的 onUpdated 记「合并」，等重读时标签关了记「标签已关闭」；收到 = 发出 + 各类没发", async () => {
+    const world = standardWorld();
+    await boot(world);
+    await welcome(world);
+    const tab = world.tabs.get(11);
+    // 一次普通的加载：网址变化（立刻发）、标题变化（等 500 ms）、加载完成（取代前一个，等 300 ms）
+    Object.assign(tab, { url: "https://b.example/", title: "https://b.example/" });
+    world.chrome.tabs.onUpdated.fire(11, { status: "loading", url: tab.url }, { ...tab });
+    tab.title = "B";
+    world.chrome.tabs.onUpdated.fire(11, { title: "B" }, { ...tab });
+    world.chrome.tabs.onUpdated.fire(11, { status: "complete" }, { ...tab });
+    await settle(400);
+    // 标题一直在变的页面：50 次合成一次
+    for (let i = 0; i < 50; i += 1) {
+      tab.title = `(${i}) B`;
+      world.chrome.tabs.onUpdated.fire(11, { title: tab.title }, { ...tab });
+      await settle(100);
+    }
+    await settle(600);
+    // 还没重读标签就关了
+    tab.title = "Closing";
+    world.chrome.tabs.onUpdated.fire(11, { title: "Closing" }, { ...tab });
+    world.tabs.delete(11);
+    world.chrome.tabs.onRemoved.fire(11, { windowId: 1, isWindowClosing: false });
+    await settle(600);
+    const { stats } = await popupStatus(world);
+    expect(events(world).filter((e) => e.kind === "tab_updated").map((e) => e.tab.title)).toEqual(["https://b.example/", "B", "(49) B"]);
+    expect(stats.seen.tab_updated).toBe(54);
+    expect(stats.sent.tab_updated).toBe(3);
+    expect(stats.skipped).toMatchObject({ "tab_updated:merged": 50, "tab_updated:no_tab": 1 });
+    // 每一类：收到的都有去处
+    for (const kind of Object.keys(stats.seen)) {
+      const skipped = Object.entries(stats.skipped as Record<string, number>)
+        .filter(([key]) => key.startsWith(`${kind}:`))
+        .reduce((sum, [, n]) => sum + n, 0);
+      expect(stats.seen[kind], kind).toBe((stats.sent[kind] ?? 0) + skipped);
+    }
+  });
+
+  it("超长的网址、标题、下载文件名在扩展里先截短（data: 网址可达几 MB，宿主反正只留 2048 字）", async () => {
+    const world = standardWorld({ downloads: true });
+    const huge = `data:image/png;base64,${"A".repeat(300_000)}`;
+    Object.assign(world.tabs.get(11), { url: huge, title: "T".repeat(10_000) });
+    await boot(world);
+    await welcome(world, { enabled: true, skipIncognito: true, recordDownloads: true, reason: null });
+    world.chrome.webNavigation.onCommitted.fire(commit({ url: huge }));
+    world.chrome.downloads.onCreated.fire({
+      id: 1, url: huge, finalUrl: huge, referrer: huge, filename: `C:\\${"deep\\".repeat(400)}shot.png`, state: "complete", incognito: false,
+    });
+    await settle();
+    const byKind = (kind: string) => events(world).find((e) => e.kind === kind);
+    const [checkpoint, navigation, download] = [byKind("checkpoint"), byKind("navigation"), byKind("download")];
+    const tab = checkpoint.windows[0].tab;
+    expect(tab.url.length).toBeLessThanOrEqual(8192);
+    expect(tab.url.startsWith("data:image/png;base64,AAAA")).toBe(true);
+    expect(tab.title.length).toBeLessThanOrEqual(2048);
+    expect(navigation.url.length).toBeLessThanOrEqual(8192);
+    for (const field of ["url", "finalUrl", "referrer"]) expect(download.download[field].length).toBeLessThanOrEqual(8192);
+    // 文件名从后往前留：宿主只要最后的文件名
+    expect(download.download.filename.endsWith("\\shot.png")).toBe(true);
+    expect(download.download.filename.length).toBeLessThanOrEqual(1024);
+  });
+
+  it("排队的事件按大小分批补发，每批都远小于宿主 4 MiB 的上限，计数照样对得上（#21）", async () => {
+    const world = standardWorld();
+    await boot(world);
+    // 还没连上（没有 welcome）：一个截图扩展打开了很多 data: 页面
+    for (let i = 0; i < 300; i += 1) world.chrome.webNavigation.onCommitted.fire(commit({ url: `data:image/png;base64,${String(i).padStart(4, "0")}${"A".repeat(100_000)}` }));
+    await settle();
+    await welcome(world);
+    const batches = port(world).sent.filter((m) => m.type === "batch");
+    expect(batches.length).toBeGreaterThan(1);
+    for (const batch of batches) expect(Buffer.byteLength(JSON.stringify(batch))).toBeLessThanOrEqual(2 * 1024 * 1024);
+    const navs = batches.flatMap((b) => b.events);
+    expect(navs).toHaveLength(300);
+    // 顺序不变
+    expect(navs.map((e: any) => e.url.slice(22, 26))).toEqual(Array.from({ length: 300 }, (_, i) => String(i).padStart(4, "0")));
+    const status = await popupStatus(world);
+    expect(status).toMatchObject({ queued: 0, stats: { seen: { navigation: 300 }, sent: { navigation: 300 } } });
+  });
+
+  it("早先的 Service Worker（旧版）留下的超大事件不再整批发出去，记成「太大」", async () => {
+    const session = new Map<string, unknown>();
+    const at = Date.now();
+    session.set("queue", [
+      { event: { kind: "navigation", ts: at, tabId: 11, url: `data:text/plain,${"x".repeat(5 * 1024 * 1024)}` }, at },
+      { event: { kind: "window_focus", ts: at, windowId: -1 }, at },
+    ]);
+    session.set("stats", { since: at, seen: { navigation: 1, window_focus: 1 }, sent: {}, skipped: {} });
+    const world = standardWorld({ session });
+    await boot(world);
+    await welcome(world);
+    expect(kindsSent(world)).toEqual(["window_focus", "checkpoint"]);
+    const status = await popupStatus(world);
+    expect(status.stats.skipped["navigation:too_large"]).toBe(1);
+  });
+
+  it("checkpoint 最多带 100 个窗口（宿主只读前 100 个），有焦点的窗口一定在里面", async () => {
+    const world = fakeChrome();
+    for (let i = 1; i <= 120; i += 1) {
+      world.windows.set(i, { id: i, focused: i === 120, incognito: false });
+      world.tabs.set(1000 + i, { id: 1000 + i, windowId: i, active: true, incognito: false, audible: false, url: `https://w${i}.example/`, title: `W${i}` });
+    }
+    await boot(world);
+    await welcome(world);
+    const [checkpoint] = events(world);
+    expect(checkpoint.windows).toHaveLength(100);
+    expect(checkpoint.windows[0]).toMatchObject({ windowId: 120, focused: true });
+  });
+
   it("弹窗状态：已发送总数、各类事件计数、规则和权限", async () => {
     const world = standardWorld();
     await boot(world);
@@ -415,5 +525,27 @@ describe("扩展弹窗 popup.js", () => {
     const rows = view("counts").children;
     expect(rows[0].text).toBe("kindNavigation|4|9");
     expect(rows[1].text).toBe("popupSkipped:skipSubframe 5");
+  });
+
+  it("「合并」「太大」两种没发的原因有本地化文字（#20 / #21）", async () => {
+    const view = await popup({
+      ...base, connected: true, policyKnown: true,
+      stats: { since: 0, seen: { tab_updated: 5, navigation: 1 }, sent: { tab_updated: 2 }, skipped: { "tab_updated:merged": 3, "navigation:too_large": 1 } },
+    });
+    const texts = view("counts").children.map((row) => row.text);
+    expect(texts).toContain("popupSkipped:skipMerged 3");
+    expect(texts).toContain("popupSkipped:skipTooLarge 1");
+  });
+
+  it("两种语言的 messages.json 键一致，弹窗用到的没发原因都有文字", async () => {
+    const { readFileSync } = await import("node:fs");
+    const read = (locale: string) => JSON.parse(readFileSync(new URL(`../../browser-extension/_locales/${locale}/messages.json`, import.meta.url), "utf8"));
+    const en = read("en");
+    const zh = read("zh_CN");
+    expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort());
+    const source = readFileSync(new URL("../../browser-extension/popup.js", import.meta.url), "utf8");
+    for (const [, key] of source.matchAll(/:\s*"(skip[A-Za-z]+)"/g)) expect(en[key], key).toBeDefined();
+    expect(en.skipMerged).toBeDefined();
+    expect(en.skipTooLarge).toBeDefined();
   });
 });

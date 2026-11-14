@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "../shared/db.js";
-import { encodeMessage, MAX_OUTGOING, MessageReader } from "./protocol.js";
+import { encodeMessage, MAX_INCOMING, MAX_OUTGOING, MessageReader, skippedFrameError, type SkippedFrame } from "./protocol.js";
 import { blankRow, eventTime, insertRows, readPolicy, rowsFor } from "./record.js";
 
 const NOW = new Date(2026, 10, 14, 12, 0, 0).getTime();
@@ -24,13 +24,57 @@ describe("protocol", () => {
     expect(reader.pending).toBe(0);
   });
 
-  it("长度超限、JSON 坏了抛错；发出去的消息不超过 1 MB", () => {
+  it("长度头超过浏览器自己的上限（字节流错位）才抛错；发出去的消息不超过 1 MB", () => {
     const head = Buffer.alloc(4);
     head.writeUInt32LE(0x7fffffff, 0);
     expect(() => new MessageReader().push(head)).toThrow();
-    const bad = Buffer.concat([Buffer.from([3, 0, 0, 0]), Buffer.from("{x}")]);
-    expect(() => new MessageReader().push(bad)).toThrow();
     expect(() => encodeMessage("x".repeat(MAX_OUTGOING))).toThrow();
+  });
+
+  /** 按 Native Messaging 的分帧手工拼一条（长度头 + 正文），正文可以超过 encodeMessage 的上限 */
+  const frame = (body: Buffer) => {
+    const head = Buffer.alloc(4);
+    head.writeUInt32LE(body.length, 0);
+    return Buffer.concat([head, body]);
+  };
+
+  it("超过 MAX_INCOMING 的整条跳过：不缓存它的字节、报一次，前后的消息照常解析（#21：不能让宿主退出）", () => {
+    const skipped: SkippedFrame[] = [];
+    const reader = new MessageReader((f) => skipped.push(f));
+    const huge = Buffer.from(JSON.stringify({ type: "batch", events: [{ kind: "navigation", url: `data:text/plain,${"x".repeat(MAX_INCOMING)}` }] }));
+    const bytes = Buffer.concat([encodeMessage({ a: 1 }), frame(huge), encodeMessage({ b: 2 })]);
+    const out: unknown[] = [];
+    let most = 0;
+    // 按 64 KB 一块喂进去（stdin 的块大小），超长那条的字节不该攒在缓冲区里
+    for (let at = 0; at < bytes.length; at += 65536) {
+      out.push(...reader.push(bytes.subarray(at, at + 65536)));
+      most = Math.max(most, (reader as unknown as { buffer: Buffer }).buffer.length);
+    }
+    expect(out).toEqual([{ a: 1 }, { b: 2 }]);
+    expect(skipped).toEqual([{ reason: "too_large", size: huge.length }]);
+    expect(reader.pending).toBe(0);
+    expect(most).toBeLessThan(2 * 65536);
+    // 一整块里同时有超长消息和后面的消息
+    const whole = new MessageReader((f) => skipped.push(f));
+    expect(whole.push(bytes)).toEqual([{ a: 1 }, { b: 2 }]);
+    expect(skipped).toHaveLength(2);
+  });
+
+  it("JSON 坏了的那条跳过并报出来，后面的消息照常解析", () => {
+    const skipped: SkippedFrame[] = [];
+    const reader = new MessageReader((f) => skipped.push(f));
+    const bad = Buffer.concat([Buffer.from([3, 0, 0, 0]), Buffer.from("{x}")]);
+    expect(reader.push(Buffer.concat([bad, encodeMessage({ ok: true })]))).toEqual([{ ok: true }]);
+    expect(skipped).toEqual([{ reason: "bad_json", size: 3 }]);
+  });
+
+  it("跳过的消息回给扩展的是非致命 error（扩展据此不当成宿主启动失败）", () => {
+    const tooLarge = skippedFrameError({ reason: "too_large", size: MAX_INCOMING + 10 });
+    expect(tooLarge).toMatchObject({ type: "error", code: "message_too_large", fatal: false });
+    expect(tooLarge.message).toContain(String(MAX_INCOMING + 10));
+    expect(skippedFrameError({ reason: "bad_json", size: 3 })).toMatchObject({ type: "error", code: "message_invalid", fatal: false });
+    // 回复本身要能编码（不超过 1 MB）
+    expect(() => encodeMessage(tooLarge)).not.toThrow();
   });
 });
 
@@ -72,10 +116,32 @@ describe("rowsFor", () => {
       url: "https://www.google.com/search?q=sqlite+wal", transition: "typed", qualifiers: ["from_address_bar"],
     }, policy, NOW);
     expect(typed).toMatchObject({ transition: "typed+from_address_bar", searchEngine: "google", searchQuery: "sqlite wal", title: null, detail: { active: true } });
-    const [spa] = rowsFor({ kind: "navigation", ts: NOW, via: "history", tabId: 7, url: "https://app.example/b", transition: "link", qualifiers: ["forward_back"] }, policy, NOW);
-    expect(spa).toMatchObject({ transition: "spa+link+forward_back", detail: null });
-    const [background] = rowsFor({ kind: "navigation", ts: NOW, tabId: 9, active: false, url: "https://news.example/", transition: "link" }, policy, NOW);
-    expect(background.detail).toEqual({ active: false });
+    const [spa] = rowsFor({ kind: "navigation", ts: NOW, via: "history", tabId: 7, active: true, url: "https://app.example/b", transition: "link", qualifiers: ["forward_back"] }, policy, NOW);
+    expect(spa).toMatchObject({ url: "https://app.example/b", transition: "spa+link+forward_back", detail: { active: true } });
+  });
+
+  it("后台标签的导航（#16）：只留 tab / window id、域名和「后台」，不留网址、搜索词和导航来源；旧版扩展没说前台按后台处理", () => {
+    const search = "https://www.google.com/search?q=private+medical+question&oq=private";
+    const [background] = rowsFor({
+      kind: "navigation", ts: NOW, via: "commit", tabId: 9, windowId: 1, active: false, url: search, transition: "link", qualifiers: ["client_redirect"],
+    }, policy, NOW);
+    expect(background).toMatchObject({
+      kind: "navigation", tabId: 9, windowId: 1, domain: "google.com", url: null, title: null,
+      transition: null, searchEngine: null, searchQuery: null, excluded: false, detail: { active: false },
+    });
+    const [spa] = rowsFor({ kind: "navigation", ts: NOW, via: "history", tabId: 9, active: false, url: "https://www.youtube.com/watch?v=abc" }, policy, NOW);
+    expect(spa).toMatchObject({ url: null, domain: "youtube.com", transition: null });
+    // 只记域名时也一样：后台的连「协议://主机/」都不留，只有 domain 列
+    const domainOnly = readPolicy({ browser_url_detail: "domain" });
+    expect(rowsFor({ kind: "navigation", ts: NOW, tabId: 9, active: false, url: search }, domainOnly, NOW)[0]).toMatchObject({ url: null, searchQuery: null, domain: "google.com" });
+    // 旧版扩展（没有 active）
+    const [legacy] = rowsFor({ kind: "navigation", ts: NOW, tabId: 9, url: search, transition: "typed" }, policy, NOW);
+    expect(legacy).toMatchObject({ url: null, searchQuery: null, transition: null, domain: "google.com", detail: null });
+    // 后台的排除页面、无痕页面照旧连域名也不留
+    expect(rowsFor({ kind: "navigation", ts: NOW, tabId: 9, active: false, url: "https://bank.example/" }, policy, NOW)[0])
+      .toMatchObject({ url: null, domain: null, excluded: true });
+    expect(rowsFor({ kind: "navigation", ts: NOW, tabId: 9, active: false, incognito: true, url: search }, policy, NOW)[0])
+      .toMatchObject({ url: null, domain: null, incognito: true, searchQuery: null });
   });
 
   it("导航：排除页面和无痕页面由宿主自己清空导航来源和搜索词，不靠扩展", () => {
@@ -89,7 +155,7 @@ describe("rowsFor", () => {
   it("记录搜索词关闭：不解析搜索词，网址里也删掉搜索词参数（标签行和导航行都删）", () => {
     const off = readPolicy({ browser_record_search: false });
     const url = "https://www.google.com/search?q=sqlite+wal&oq=sqlite&hl=en";
-    const [nav] = rowsFor({ kind: "navigation", ts: NOW, tabId: 7, url, transition: "typed" }, off, NOW);
+    const [nav] = rowsFor({ kind: "navigation", ts: NOW, tabId: 7, active: true, url, transition: "typed" }, off, NOW);
     expect(nav).toMatchObject({ url: "https://www.google.com/search?hl=en", domain: "google.com", searchEngine: null, searchQuery: null });
     const [row] = rowsFor({ kind: "tab_updated", ts: NOW, tab: tab({ url }) }, off, NOW);
     expect(row.url).toBe("https://www.google.com/search?hl=en");
@@ -99,7 +165,7 @@ describe("rowsFor", () => {
     const domainOnly = readPolicy({ browser_url_detail: "domain", browser_record_downloads: true });
     const [row] = rowsFor({ kind: "tab_activated", ts: NOW, tab: tab({ url: "https://docs.example/a/b?c=1#d" }) }, domainOnly, NOW);
     expect(row).toMatchObject({ url: "https://docs.example/", domain: "docs.example", title: "Docs page" });
-    const [nav] = rowsFor({ kind: "navigation", ts: NOW, tabId: 7, url: "https://www.bing.com/search?q=rust", transition: "typed" }, domainOnly, NOW);
+    const [nav] = rowsFor({ kind: "navigation", ts: NOW, tabId: 7, active: true, url: "https://www.bing.com/search?q=rust", transition: "typed" }, domainOnly, NOW);
     expect(nav).toMatchObject({ url: "https://www.bing.com/", searchQuery: "rust" });
     const [dl] = rowsFor({ kind: "download", ts: NOW, download: { id: 1, url: "https://cdn.example/files/a.zip?x=1", filename: "a.zip", state: "complete" } }, domainOnly, NOW);
     expect(dl.url).toBe("https://cdn.example/");

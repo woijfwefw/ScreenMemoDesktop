@@ -8,6 +8,8 @@
  *   - 「只记域名」（browser_url_detail = 'domain'）：网址只留「协议://主机/」。
  *   - 「记录下载」默认关（browser_record_downloads）：关着时下载事件整条丢弃。
  *   - 后台标签的出声变化（tab_audible 且标签不在前台）：只留 tab / window id、是否出声和域名，不留网址和标题。
+ *   - 后台标签的导航（navigation 且 active 不是 true，旧版扩展没有这一位也算）：只留 tab / window id 和域名，
+ *     不留网址、搜索词和导航来源。用户切到这个标签时 tab_activated 会带上当时的网址和标题。
  *   - 扩展本来就不读页面内容、输入框和表单；这里也不接受这些字段。
  * 扩展只是把事实原样转过来，规则只有这一处，改设置几秒内生效（宿主每 5 秒、以及每条消息都按当前 config.json 判断）。
  */
@@ -147,22 +149,26 @@ export function rowsFor(event: unknown, policy: HostPolicy, now: number): EventR
       const tabId = int(e.tabId);
       if (tabId === null) return [];
       const { searchSource, ...p } = page(e.url, null, e.incognito === true, policy);
+      // 前台标签的导航还是后台加载（新版扩展才有）
+      const active = bool(e.active);
+      // 后台标签（或旧版扩展没说是不是前台）：用户可能从没看过这一页（后台打开的链接、后台自己换网址的页面），
+      // 和后台出声一样只留 tab / window id 和域名：不留网址、搜索词和导航来源
+      const background = active !== true;
       // 无痕（且跳过无痕）、排除的页面：导航来源也不留，不依赖扩展手里可能过期的规则
-      const hidden = p.excluded || (p.incognito && policy.skipIncognito);
+      const hidden = background || p.excluded || (p.incognito && policy.skipIncognito);
       const qualifiers = Array.isArray(e.qualifiers) ? e.qualifiers.map((q: unknown) => token(q)).filter(Boolean) : [];
       const transition = hidden ? null : [e.via === "history" ? "spa" : null, token(e.transition), ...qualifiers].filter(Boolean).join("+") || null;
-      const search = searchSource ? searchQueryOf(searchSource) : null;
-      const active = bool(e.active);
+      const search = searchSource && !background ? searchQueryOf(searchSource) : null;
       return [{
         ...blank(ts, "navigation"),
         windowId: int(e.windowId),
         tabId,
         ...p,
+        url: background ? null : p.url,
         title: null,
         transition,
         searchEngine: search?.engine ?? null,
         searchQuery: search?.query ?? null,
-        // 前台标签的导航还是后台加载（新版扩展才有）
         detail: active === null ? null : { active },
       }];
     }

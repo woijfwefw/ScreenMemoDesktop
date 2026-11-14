@@ -23,6 +23,7 @@ const REASONS = {
   pending_deletion: "skipPendingDeletion",
   background_tab: "skipBackgroundTab",
   unchanged: "skipUnchanged",
+  merged: "skipMerged",
   no_tab: "skipNoTab",
   paused: "skipPaused",
   disabled: "skipDisabled",
@@ -31,6 +32,7 @@ const REASONS = {
   expired: "skipExpired",
   off: "skipOff",
   incognito: "skipIncognito",
+  too_large: "skipTooLarge",
 };
 
 const PAUSE_HINTS = { disabled: "popupPausedDisabled", app_excluded: "popupPausedAppExcluded", paused: "popupPausedNotRecording" };
