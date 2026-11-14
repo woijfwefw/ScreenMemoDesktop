@@ -590,6 +590,274 @@
 /* AI 分类常驻挂载、不在 AI 时只隐藏（见 Settings.tsx）：.set-sections 的 display:flex 会压过浏览器的 [hidden] */
 .set-ai-host[hidden] { display: none; }
 
+/* ---------- 浏览器（settings/BrowserSection.tsx） ----------
+   只用文字色表达状态：警告是 --warn 文字 + 图标，不加色条、不铺底色。 */
+
+/* 导航项上的警示点：只在按网站排除的承诺失效时出现 */
+.set-nav-alert {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
+/* 分组页脚里的行内跳转（「只想排除某个网站？→ 浏览器 › 排除的网站」） */
+.set-foot-link {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 0 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+.set-foot-link:hover { color: var(--text-primary); text-decoration: underline; text-underline-offset: 2px; }
+
+.set-bw-line { display: block; }
+.set-bw-line + .set-bw-line { margin-top: var(--sp-h, 2px); }
+.set-bw-muted { color: var(--text-muted); font-weight: var(--fw-regular); }
+.set-bw-warn-text { color: var(--warn); }
+.set-bw-warn-text > svg { display: inline-block; margin-right: 4px; vertical-align: -1px; }
+.set-row-title .set-bw-warn-text { font-weight: var(--fw-medium); }
+/* 只给读屏的补充（步骤「已完成」） */
+.set-bw-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 记录组：总开关关掉后下面各项置灰（控件本身另有 disabled / inert） */
+.set-bw-sub { min-width: 0; }
+.set-bw-sub > * + * { border-top: 1px solid var(--border); }
+.set-bw-sub[data-off] .set-row-title { color: var(--text-muted); }
+.set-bw-sub[data-off] .set-bw-ctl { opacity: .6; }
+.set-bw-ctl { display: inline-flex; min-width: 0; max-width: 100%; }
+
+/* 组里的一块自由内容（展开按钮、说明列表） */
+.set-bw-block { padding: var(--sp-3, 12px) var(--sp-4, 16px); min-width: 0; }
+.set-bw-disclosure {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-1, 4px);
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  font-weight: var(--fw-medium);
+  line-height: 1.4;
+  cursor: pointer;
+}
+.set-bw-disclosure > svg { flex: none; color: var(--text-muted); transition: transform var(--dur-1, 100ms) var(--ease); }
+.set-bw-disclosure[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.set-bw-disclosure:hover > svg { color: var(--text-primary); }
+.set-bw-hint {
+  margin: var(--sp-1, 4px) 0 0 20px;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.set-bw-what {
+  margin: var(--sp-2, 8px) 0 0 20px;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.set-bw-what p { margin: 0; }
+.set-bw-what ul { margin: 2px 0 var(--sp-2, 8px); padding-left: 1.2em; }
+.set-bw-what li + li { margin-top: 2px; }
+.set-bw-what-head { color: var(--text-primary); font-weight: var(--fw-medium); }
+
+/* 行内确认 / 提示 */
+.set-bw-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2, 8px) var(--sp-3, 12px);
+  padding: var(--sp-3, 12px) var(--sp-4, 16px);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+.set-bw-confirm-text { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.set-bw-confirm-actions { display: flex; gap: var(--sp-2, 8px); margin-left: auto; }
+.set-bw-check { gap: var(--sp-2, 8px); }
+.set-bw-check [role="checkbox"] { width: 16px; height: 16px; border-width: 1.5px; }
+.set-page .set-bw-check > span { font-size: var(--text-xs, 12px); color: var(--text-secondary); }
+.set-bw-note,
+.set-bw-empty {
+  margin: 0;
+  padding: var(--sp-3, 12px) var(--sp-4, 16px);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+.set-bw-warns {
+  padding: var(--sp-3, 12px) var(--sp-4, 16px);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+}
+.set-bw-field-error {
+  margin: var(--sp-2, 8px) 0 0;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--danger);
+}
+
+/* 连接组：底部操作条、三步清单 */
+.set-bw-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1, 4px);
+  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+}
+.set-bw-actions .btn svg { margin-right: 2px; }
+.set-bw-steps { list-style: none; margin: 0; padding: 0; min-width: 0; }
+.set-bw-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  column-gap: var(--sp-3, 12px);
+  row-gap: var(--sp-2, 8px);
+  padding: var(--sp-3, 12px) var(--sp-4, 16px);
+  min-width: 0;
+}
+.set-bw-step + .set-bw-step { padding-top: 0; }
+.set-bw-step-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  font-size: var(--fs-2, 11px);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+.set-bw-step[data-done] .set-bw-step-mark { border-color: var(--success); color: var(--success); }
+.set-bw-step-body { flex: 1 1 240px; min-width: 0; }
+.set-bw-step-title {
+  font-size: var(--text-sm, 13px);
+  font-weight: var(--fw-medium);
+  line-height: 20px;
+  color: var(--text-primary);
+}
+.set-bw-step[data-done] .set-bw-step-title { color: var(--text-secondary); }
+.set-bw-step-desc {
+  margin-top: var(--sp-h, 2px);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.set-bw-step-ctl { flex: none; margin-left: auto; }
+.set-bw-links { display: flex; flex-wrap: wrap; gap: var(--sp-2, 8px); margin-bottom: var(--sp-1, 4px); }
+
+/* 地址 / 路径 + 复制 */
+.set-bw-copy { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; vertical-align: middle; }
+.set-bw-copy + .set-bw-copy { margin-left: 6px; }
+.set-bw-code {
+  min-width: 0;
+  padding: 0 5px;
+  border-radius: var(--r-1, 4px);
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2, 11px);
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+/* 排除的网站 */
+.set-bw-add { padding: var(--sp-3, 12px) var(--sp-4, 16px); min-width: 0; }
+.set-bw-add-bar { display: flex; flex-wrap: wrap; gap: var(--sp-2, 8px); }
+.set-bw-add-input { flex: 1 1 240px; }
+.set-bw-add-bar .btn svg { margin-right: 2px; }
+.set-bw-sites { list-style: none; margin: 0; padding: 0; min-width: 0; }
+.set-bw-site {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--row-md, 40px);
+  padding: 4px var(--sp-2, 8px) 4px var(--sp-4, 16px);
+  min-width: 0;
+}
+.set-bw-site + .set-bw-site { border-top: 1px solid var(--border); }
+.set-bw-site-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: var(--text-sm, 13px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.set-bw-site-tag { flex: 1 1 auto; min-width: 0; font-size: var(--text-xs, 12px); color: var(--text-muted); white-space: nowrap; }
+.set-bw-icon-btn {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl-md, 28px);
+  height: var(--ctl-md, 28px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-2, 6px);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.set-bw-icon-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.set-bw-icon-btn-sm { width: var(--ctl-sm, 24px); height: var(--ctl-sm, 24px); }
+.set-bw-undo {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+  padding: var(--sp-2, 8px) var(--sp-2, 8px) var(--sp-2, 8px) var(--sp-4, 16px);
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+}
+.set-bw-undo > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.set-bw-undo .btn svg { margin-right: 2px; }
+.set-bw-recent { margin: var(--sp-2, 8px) 0 0 20px; }
+.set-bw-recent .set-bw-hint { margin-left: 0; }
+.set-bw-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2, 8px); list-style: none; margin: 0; padding: 0; }
+.set-bw-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--ctl-sm, 24px);
+  margin: 0;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-full, 999px);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs, 12px);
+  cursor: pointer;
+}
+.set-bw-chip:hover { background: var(--bg-hover); color: var(--text-primary); }
+.set-bw-chip:disabled { cursor: default; color: var(--text-faint); }
+.set-bw-chip > svg { color: var(--text-muted); }
+
 /* 从搜索结果跳过来时焦点落在目标块 / 标题上（tabindex=-1，只为了让下一次 Tab 从这里继续）：
    目标块自己会闪一下，不再画焦点环 */
 [data-set-focus-target]:focus { outline: none; }

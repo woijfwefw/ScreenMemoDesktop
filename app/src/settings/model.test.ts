@@ -7,9 +7,12 @@ import {
   isCategory,
   matchesDoc,
   normalizeQuery,
+  openSettingsSection,
+  parseSectionDetail,
   readSection,
   setSettingsSearching,
   subscribeSection,
+  takePendingAnchor,
   writeSection,
 } from "./model";
 
@@ -82,6 +85,25 @@ describe("settings section persistence", () => {
     for (const c of CATEGORIES) expect(isCategory(c.id)).toBe(true);
     expect(isCategory("settings")).toBe(false);
     expect(isCategory(undefined)).toBe(false);
+  });
+
+  it("puts the browser category right after recording scope", () => {
+    const ids = CATEGORIES.map((c) => c.id);
+    expect(ids.indexOf("browser")).toBe(ids.indexOf("scope") + 1);
+    expect(isCategory("browser")).toBe(true);
+    expect(CATEGORIES.find((c) => c.id === "browser")?.label).toBe("浏览器");
+  });
+
+  it("opens the browser category with an anchor from other pages", () => {
+    const s = fakeStorage();
+    vi.stubGlobal("localStorage", s);
+    openSettingsSection("browser", "set-b-browser-sites");
+    expect(s.map.get(SECTION_KEY)).toBe("browser");
+    expect(readSection()).toBe("browser");
+    expect(takePendingAnchor()).toBe("set-b-browser-sites");
+    expect(takePendingAnchor()).toBeNull();
+    expect(parseSectionDetail({ id: "browser", anchor: "set-b-browser-data" })).toEqual({ id: "browser", anchor: "set-b-browser-data" });
+    expect(parseSectionDetail("browser")).toEqual({ id: "browser" });
   });
 });
 

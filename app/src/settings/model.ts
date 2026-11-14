@@ -3,7 +3,7 @@
  * 纯函数，不碰 React —— 方便单测（见 model.test.ts）。
  */
 
-export type SettingsCategory = "general" | "recording" | "scope" | "privacy" | "ocr" | "ai";
+export type SettingsCategory = "general" | "recording" | "scope" | "browser" | "privacy" | "ocr" | "ai";
 
 export type CategoryDef = { id: SettingsCategory; label: string; desc: string };
 
@@ -12,6 +12,7 @@ export const CATEGORIES: CategoryDef[] = [
   { id: "general", label: "通用", desc: "界面外观、显示语言与首次启动引导" },
   { id: "recording", label: "录制", desc: "录制引擎、屏幕权限、采集频率与截图质量" },
   { id: "scope", label: "记录范围", desc: "选择哪些应用在前台时会被记录" },
+  { id: "browser", label: "浏览器", desc: "连接浏览器扩展、按网站排除截图、无痕窗口；数据只在本机" },
   { id: "privacy", label: "隐私", desc: "截图在界面里的显示方式；全部在本机处理，不修改原图" },
   { id: "ocr", label: "文字识别", desc: "本地 OCR 引擎把截图里的文字变成可搜索的文本" },
   { id: "ai", label: "AI", desc: "各功能用的模型、模型服务、动态合并与 AI 助手扩展；密钥只保存在本机" },

@@ -1,0 +1,504 @@
+/**
+ * 设置 › 浏览器 的纯逻辑：主进程 / 数据层返回值的防御性解析、连接状态推导、按网站排除失效的判断、
+ * 清除范围、最近访问的网站、punycode → Unicode 显示。不碰 React，也不引用 desktop/shared（见 browserModel.test.ts）。
+ *
+ * 这些命令和界面是同时开发的：命令缺失（旧主进程）或字段缺失都要能退回到「需要更新 ScreenMemo」这类状态，不能抛。
+ */
+import type { SegmentRow } from "../ai/segments";
+
+/* ---------------- 设置 ---------------- */
+
+export type UrlDetail = "full" | "domain";
+
+/** browser_settings / save_browser_settings 的返回形状（config.json 里的 browser_* 与 excluded_domains） */
+export type BrowserSettings = {
+  enabled: boolean;
+  skipIncognito: boolean;
+  /** 规范化后的 ASCII / punycode 主机名 */
+  excludedDomains: string[];
+  recordSearch: boolean;
+  recordDownloads: boolean;
+  urlDetail: UrlDetail;
+};
+
+export const DEFAULT_BROWSER_SETTINGS: BrowserSettings = {
+  enabled: true,
+  skipIncognito: true,
+  excludedDomains: [],
+  recordSearch: true,
+  recordDownloads: false,
+  urlDetail: "full",
+};
+
+const bool = (value: unknown, fallback: boolean) => (typeof value === "boolean" ? value : fallback);
+
+/** 缺的字段用 fallback 补（保存后主进程只回了一部分时，用当前值而不是默认值补） */
+export function coerceBrowserSettings(raw: unknown, fallback: BrowserSettings = DEFAULT_BROWSER_SETTINGS): BrowserSettings {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const domains = Array.isArray(r.excludedDomains)
+    ? [...new Set(r.excludedDomains.filter((d): d is string => typeof d === "string" && d.trim() !== "").map((d) => d.trim()))]
+    : fallback.excludedDomains;
+  return {
+    enabled: bool(r.enabled, fallback.enabled),
+    skipIncognito: bool(r.skipIncognito, fallback.skipIncognito),
+    excludedDomains: domains,
+    recordSearch: bool(r.recordSearch, fallback.recordSearch),
+    recordDownloads: bool(r.recordDownloads, fallback.recordDownloads),
+    urlDetail: r.urlDetail === "domain" || r.urlDetail === "full" ? r.urlDetail : fallback.urlDetail,
+  };
+}
+
+/* ---------------- 连接状态 ---------------- */
+
+export type BrowserId = "chrome" | "edge" | "chromium" | "brave";
+export type ConnState = "connected" | "paused" | "disconnected" | "not_set_up";
+export type PauseReason = "paused" | "app_excluded" | "disabled";
+
+/** browser_sources 的一行 + 宿主按来源写的状态文件字段（都可能缺） */
+export type SourceInfo = {
+  source: string;
+  browser: string | null;
+  browserVersion: string | null;
+  extensionVersion: string | null;
+  /** 扩展能不能进无痕窗口；旧扩展不报这个字段 → null */
+  incognitoAllowed: boolean | null;
+  lastReceivedAt: number | null;
+  lastKind: string | null;
+  rows: number | null;
+  connected: boolean | null;
+  paused: boolean | null;
+  reason: PauseReason | null;
+  error: string | null;
+};
+
+export type BrowserStatus = {
+  id: BrowserId;
+  installed: boolean;
+  registered: boolean;
+  manifestOk: boolean;
+  sources: SourceInfo[];
+  state: ConnState;
+};
+
+export type GuardStatus = {
+  failed: boolean;
+  error: string | null;
+  lastEventAt: number | null;
+  live: boolean | null;
+  updatedAt: number | null;
+};
+
+export type IntegrationStatus = {
+  browsers: BrowserStatus[];
+  guard: GuardStatus | null;
+  extensionId: string | null;
+  devMode: boolean;
+  /** 可选：扩展文件夹（开发版「加载已解压的扩展」要选它）；主进程没给就不显示 */
+  extensionDir: string | null;
+};
+
+export const BROWSER_IDS: readonly BrowserId[] = ["chrome", "edge", "brave", "chromium"];
+const STATES: readonly ConnState[] = ["connected", "paused", "disconnected", "not_set_up"];
+const REASONS: readonly PauseReason[] = ["paused", "app_excluded", "disabled"];
+
+const str = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value.trim() : null);
+const num = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
+const optBool = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null);
+
+export function coerceSource(raw: unknown): SourceInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const source = str(r.source);
+  if (!source) return null;
+  return {
+    source,
+    browser: str(r.browser),
+    browserVersion: str(r.browserVersion),
+    extensionVersion: str(r.extensionVersion),
+    incognitoAllowed: optBool(r.incognitoAllowed),
+    lastReceivedAt: num(r.lastReceivedAt) ?? num(r.lastEventAt),
+    lastKind: str(r.lastKind),
+    rows: num(r.rows),
+    connected: optBool(r.connected),
+    paused: optBool(r.paused),
+    reason: REASONS.includes(r.reason as PauseReason) ? (r.reason as PauseReason) : null,
+    error: str(r.error),
+  };
+}
+
+export function coerceIntegrationStatus(raw: unknown): IntegrationStatus | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.browsers)) return null;
+  const browsers: BrowserStatus[] = [];
+  for (const item of r.browsers) {
+    if (!item || typeof item !== "object") continue;
+    const b = item as Record<string, unknown>;
+    if (!BROWSER_IDS.includes(b.id as BrowserId) || browsers.some((x) => x.id === b.id)) continue;
+    const sources = Array.isArray(b.sources) ? b.sources.map(coerceSource).filter((s): s is SourceInfo => s !== null) : [];
+    browsers.push({
+      id: b.id as BrowserId,
+      installed: b.installed === true,
+      registered: b.registered === true,
+      manifestOk: b.manifestOk === true,
+      sources,
+      state: STATES.includes(b.state as ConnState) ? (b.state as ConnState) : b.registered === true ? "disconnected" : "not_set_up",
+    });
+  }
+  browsers.sort((a, b) => BROWSER_IDS.indexOf(a.id) - BROWSER_IDS.indexOf(b.id));
+  const g = r.guard && typeof r.guard === "object" ? (r.guard as Record<string, unknown>) : null;
+  return {
+    browsers,
+    guard: g
+      ? {
+          failed: g.failed === true,
+          error: str(g.error),
+          lastEventAt: num(g.lastEventAt),
+          live: optBool(g.live),
+          updatedAt: num(g.updatedAt),
+        }
+      : null,
+    extensionId: str(r.extensionId),
+    devMode: r.devMode === true,
+    extensionDir: str(r.extensionDir),
+  };
+}
+
+/** 设置里显示的来源：anon- 来源（不合规的实例 id）和不知道品牌的来源只进诊断信息，不显示（#27） */
+export function visibleSources(sources: readonly SourceInfo[]): SourceInfo[] {
+  return sources.filter((s) => !s.source.startsWith("anon-") && !!s.browser);
+}
+
+/** 最近有动静的那个来源（状态行的「扩展 x · 浏览器 y · 最近活动 …」取它） */
+export function latestSource(sources: readonly SourceInfo[]): SourceInfo | null {
+  let best: SourceInfo | null = null;
+  for (const s of sources) if (!best || (s.lastReceivedAt ?? 0) > (best.lastReceivedAt ?? 0)) best = s;
+  return best;
+}
+
+/** 判活：最新一行不超过约 7 分钟（checkpoint 每 5 分钟一次）且不是 disconnect（#27）。用 received_at，不用 ts。 */
+export const LIVE_WINDOW_MS = 7 * 60_000;
+export function sourceLive(s: SourceInfo, now: number): boolean {
+  if (s.lastReceivedAt == null || s.lastKind === "disconnect") return false;
+  return now - s.lastReceivedAt <= LIVE_WINDOW_MS;
+}
+
+/** 扩展比宿主旧：在线的来源没报 incognitoAllowed（这是和本版宿主一起加的 hello 字段） */
+export function extensionOutdated(s: SourceInfo, now: number): boolean {
+  return sourceLive(s, now) && s.incognitoAllowed === null;
+}
+
+/** 设置向导第几步做完了：1 连接本机（注册且清单完好）；2 拿到扩展（见过至少一个来源）；3 连上（有在线 / 暂停的浏览器） */
+export function setupProgress(status: IntegrationStatus | null): { registered: boolean; broken: boolean; seen: boolean; connected: boolean } {
+  const list = status?.browsers ?? [];
+  const reg = list.filter((b) => b.registered);
+  return {
+    registered: reg.length > 0 && reg.every((b) => b.manifestOk),
+    broken: reg.some((b) => !b.manifestOk),
+    seen: list.some((b) => visibleSources(b.sources).length > 0),
+    connected: list.some((b) => b.state === "connected" || b.state === "paused"),
+  };
+}
+
+/** 状态组里列哪些浏览器：装了的、注册过的、或者来过数据的 */
+export function listedBrowsers(status: IntegrationStatus | null): BrowserStatus[] {
+  return (status?.browsers ?? []).filter((b) => b.installed || b.registered || visibleSources(b.sources).length > 0);
+}
+
+/* ---------------- 按网站排除失效（#22） ---------------- */
+
+/** 前台进程 → 浏览器种类（和 desktop/shared/browser-align.ts 的 BROWSER_APPS 同一张表；渲染端不引用 desktop/shared） */
+const BROWSER_APPS: Record<string, string> = {
+  "chrome": "chrome", "com.google.chrome": "chrome", "com.google.chrome.beta": "chrome", "com.google.chrome.canary": "chrome",
+  "msedge": "edge", "com.microsoft.edgemac": "edge", "com.microsoft.edgemac.beta": "edge", "com.microsoft.edgemac.dev": "edge",
+  "brave": "brave", "com.brave.browser": "brave",
+  "vivaldi": "vivaldi", "com.vivaldi.vivaldi": "vivaldi",
+  "opera": "opera", "com.operasoftware.opera": "opera", "com.operasoftware.operagx": "opera",
+  "chromium": "chromium", "org.chromium.chromium": "chromium", "thorium": "chromium",
+  "arc": "arc", "company.thebrowser.browser": "arc",
+  "360chrome": "360", "360se": "360", "qqbrowser": "qq", "sogouexplorer": "sogou",
+  "firefox": "firefox", "org.mozilla.firefox": "firefox", "org.mozilla.firefoxdeveloperedition": "firefox",
+  "waterfox": "firefox", "librewolf": "firefox", "floorp": "firefox", "zen": "firefox",
+};
+const CHROMIUM_FAMILIES = new Set(["chrome", "edge", "brave", "vivaldi", "opera", "chromium", "arc", "360", "qq", "sogou", "yandex"]);
+
+export function browserFamily(appId: string | null | undefined): string | null {
+  if (!appId) return null;
+  const base = appId.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, "");
+  return BROWSER_APPS[base] ?? null;
+}
+
+/** 浏览器显示名（产品名，不翻译） */
+export const BROWSER_NAMES: Record<string, string> = {
+  chrome: "Google Chrome",
+  edge: "Microsoft Edge",
+  brave: "Brave",
+  chromium: "Chromium",
+  vivaldi: "Vivaldi",
+  opera: "Opera",
+  arc: "Arc",
+  "360": "360",
+  qq: "QQ",
+  sogou: "Sogou",
+  firefox: "Firefox",
+};
+export const browserName = (family: string): string => BROWSER_NAMES[family] ?? family;
+
+export type AppUse = { appId: string; lastCapturedAt: number };
+
+/** 「近期」= 最近 7 天有过前台帧 */
+export const RECENT_USE_MS = 7 * 24 * 3600_000;
+
+export type Unprotected = { family: string; supported: boolean };
+
+/**
+ * 最近在前台出现过、却没有在线扩展会话的浏览器：排除列表对它们不生效（打开排除的网站照样截图）。
+ * 暂停（录制停止 / 浏览器被排除）的会话算受保护：那时本来就不截图。
+ * 认不出品牌的 Chromium 系扩展（browser = chromium）能配任何 Chromium 系进程，和 compatibleBrowser 一致。
+ */
+export function unprotectedBrowsers(status: IntegrationStatus | null, apps: readonly AppUse[], now: number): Unprotected[] {
+  const live = new Set<string>();
+  for (const b of status?.browsers ?? []) {
+    const rowLive = b.state === "connected" || b.state === "paused";
+    for (const s of b.sources) {
+      if (!s.browser) continue;
+      if (rowLive && (sourceLive(s, now) || s.paused === true)) live.add(s.browser);
+    }
+    if (rowLive && b.sources.length === 0) live.add(b.id);
+  }
+  const used = new Map<string, number>();
+  for (const a of apps) {
+    const family = browserFamily(a.appId);
+    if (!family || now - a.lastCapturedAt > RECENT_USE_MS) continue;
+    used.set(family, Math.max(used.get(family) ?? 0, a.lastCapturedAt));
+  }
+  const out: Unprotected[] = [];
+  for (const [family] of [...used.entries()].sort((a, b) => b[1] - a[1])) {
+    if (live.has(family) || (live.has("chromium") && CHROMIUM_FAMILIES.has(family))) continue;
+    out.push({ family, supported: BROWSER_IDS.includes(family as BrowserId) });
+  }
+  return out;
+}
+
+/** 「浏览器」导航项上的警示点：只在按网站排除的承诺失效时出现（守卫读库失败，或有浏览器没连上扩展） */
+export function browserAlert(settings: BrowserSettings | null, guard: GuardStatus | null, unprotected: readonly Unprotected[]): boolean {
+  if (!settings || !settings.enabled || settings.excludedDomains.length === 0) return false;
+  return guard?.failed === true || unprotected.length > 0;
+}
+
+/* ---------------- 警示点的会话内 store（设置页导航订阅，浏览器分类在轮询时更新） ---------------- */
+
+let alertOn = false;
+const alertListeners = new Set<() => void>();
+export function setBrowserAlert(next: boolean): void {
+  if (alertOn === next) return;
+  alertOn = next;
+  alertListeners.forEach((fn) => fn());
+}
+export function subscribeBrowserAlert(fn: () => void): () => void {
+  alertListeners.add(fn);
+  return () => {
+    alertListeners.delete(fn);
+  };
+}
+export const browserAlertSnapshot = (): boolean => alertOn;
+
+/* ---------------- 清除范围（#30） ---------------- */
+
+export type ClearRange = "hour" | "today" | "week" | "all";
+export const CLEAR_RANGES: readonly ClearRange[] = ["hour", "today", "week", "all"];
+
+export function startOfLocalDay(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** delete_browser_events 的参数。ts 可能比收到时间晚最多 60 秒（扩展时钟），终点多放 1 分钟 */
+export function clearArgs(range: ClearRange, now: number): { from: number; to: number } | { all: true } {
+  const to = now + 60_000;
+  if (range === "all") return { all: true };
+  if (range === "hour") return { from: now - 3600_000, to };
+  if (range === "today") return { from: startOfLocalDay(now), to };
+  return { from: now - 7 * 24 * 3600_000, to };
+}
+
+/** browser_events_stats 的返回 */
+export type EventStats = { count: number; earliest: number | null; latest: number | null };
+export function coerceStats(raw: unknown): EventStats | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const count = num(r.count);
+  if (count == null) return null;
+  return { count: Math.max(0, Math.round(count)), earliest: num(r.earliest), latest: num(r.latest) };
+}
+
+/** delete_browser_events 的返回 → 删了几条（字段缺失时 null） */
+export function deletedCount(raw: unknown): number | null {
+  if (!raw || typeof raw !== "object") return null;
+  return num((raw as Record<string, unknown>).deleted);
+}
+
+/* ---------------- 排除规则 ---------------- */
+
+export type NormalizeResult = { ok: true; domain: string; display: string } | { ok: false; error: string };
+
+export function coerceNormalize(raw: unknown): NormalizeResult | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (r.ok === true && typeof r.domain === "string" && r.domain) {
+    return { ok: true, domain: r.domain, display: typeof r.display === "string" && r.display ? r.display : toUnicodeDomain(r.domain) };
+  }
+  if (r.ok === false) return { ok: false, error: typeof r.error === "string" && r.error ? r.error : "" };
+  return null;
+}
+
+/** 新规则已被列表里的哪条覆盖（相同，或是它的子域名）；没有返回 null */
+export function coveredBy(domain: string, rules: readonly string[]): string | null {
+  const host = domain.toLowerCase();
+  for (const rule of rules) if (host === rule || host.endsWith(`.${rule}`)) return rule;
+  return null;
+}
+
+/** 撤销删除：放回原来的位置（已经不在列表里时） */
+export function restoreAt(list: readonly string[], domain: string, index: number): string[] {
+  if (list.includes(domain)) return [...list];
+  const next = [...list];
+  next.splice(Math.max(0, Math.min(index, next.length)), 0, domain);
+  return next;
+}
+
+/* ---------------- 最近访问的网站（「从最近访问的网站中选择」） ---------------- */
+
+/** 今天往前 n 天的本地日期键（YYYY-MM-DD），按日历减，跨夏令时不重不漏 */
+export function recentDayKeys(now: number, n: number): string[] {
+  const pad = (v: number) => String(v).padStart(2, "0");
+  const d = new Date(now);
+  const out: string[] = [];
+  for (let i = 0; i < n; i += 1) {
+    out.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+    d.setDate(d.getDate() - 1);
+  }
+  return out;
+}
+
+/**
+ * day_segments 里各段的网页条目（domain 已是 Unicode 显示名）→ 按帧数排序的网站；
+ * 已被排除的（含子域名，按显示名比较）去掉。
+ */
+export function recentDomains(
+  rows: readonly Pick<SegmentRow, "titles">[],
+  excludedDisplay: readonly string[],
+  limit = 12,
+): { domain: string; frames: number }[] {
+  const frames = new Map<string, number>();
+  for (const row of rows) {
+    for (const entry of row.titles ?? []) {
+      const domain = typeof entry.domain === "string" ? entry.domain.trim().toLowerCase() : "";
+      if (!domain || !entry.url) continue;
+      frames.set(domain, (frames.get(domain) ?? 0) + (entry.frames || 1));
+    }
+  }
+  const rules = excludedDisplay.map((d) => d.toLowerCase());
+  return [...frames.entries()]
+    .filter(([domain]) => coveredBy(domain, rules) === null)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([domain, n]) => ({ domain, frames: n }));
+}
+
+/* ---------------- punycode（RFC 3492）→ Unicode，只做显示 ---------------- */
+
+const BASE = 36;
+const TMIN = 1;
+const TMAX = 26;
+const SKEW = 38;
+const DAMP = 700;
+const MAX_INT = 0x7fffffff;
+
+function adapt(delta: number, points: number, first: boolean): number {
+  let k = 0;
+  delta = first ? Math.floor(delta / DAMP) : delta >> 1;
+  delta += Math.floor(delta / points);
+  for (; delta > ((BASE - TMIN) * TMAX) >> 1; k += BASE) delta = Math.floor(delta / (BASE - TMIN));
+  return Math.floor(k + ((BASE - TMIN + 1) * delta) / (delta + SKEW));
+}
+
+function digitOf(code: number): number {
+  if (code >= 0x30 && code < 0x3a) return code - 0x30 + 26;
+  if (code >= 0x41 && code < 0x5b) return code - 0x41;
+  if (code >= 0x61 && code < 0x7b) return code - 0x61;
+  return BASE;
+}
+
+/** 一个 punycode 标签（不含 xn--）解码；格式不对返回 null */
+export function decodePunycodeLabel(input: string): string | null {
+  const output: number[] = [];
+  let n = 128;
+  let i = 0;
+  let bias = 72;
+  const basic = Math.max(0, input.lastIndexOf("-"));
+  for (let j = 0; j < basic; j += 1) {
+    const code = input.charCodeAt(j);
+    if (code >= 0x80) return null;
+    output.push(code);
+  }
+  for (let index = basic > 0 ? basic + 1 : 0; index < input.length; ) {
+    const old = i;
+    for (let w = 1, k = BASE; ; k += BASE) {
+      if (index >= input.length) return null;
+      const digit = digitOf(input.charCodeAt(index++));
+      if (digit >= BASE || digit > Math.floor((MAX_INT - i) / w)) return null;
+      i += digit * w;
+      const t = k <= bias ? TMIN : k >= bias + TMAX ? TMAX : k - bias;
+      if (digit < t) break;
+      if (w > Math.floor(MAX_INT / (BASE - t))) return null;
+      w *= BASE - t;
+    }
+    const size = output.length + 1;
+    bias = adapt(i - old, size, old === 0);
+    if (Math.floor(i / size) > MAX_INT - n) return null;
+    n += Math.floor(i / size);
+    i %= size;
+    if (n > 0x10ffff) return null;
+    output.splice(i++, 0, n);
+  }
+  return String.fromCodePoint(...output);
+}
+
+/** 显示用：xn-- 标签转回 Unicode（例子.测试）；解不开的标签原样保留 */
+export function toUnicodeDomain(domain: string): string {
+  return domain
+    .split(".")
+    .map((label) => {
+      if (!/^xn--/i.test(label)) return label;
+      const decoded = decodePunycodeLabel(label.slice(4).toLowerCase());
+      return decoded ? decoded : label;
+    })
+    .join(".");
+}
+
+/* ---------------- 其他 ---------------- */
+
+/** 旧主进程 / 旧数据进程不认识这个命令（热更新后还没重启，或者是更早的版本） */
+export function isMissingCommand(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error ?? "");
+  return /未知桌面命令|No handler registered|unknown command/i.test(text);
+}
+
+/** 主进程的错误文本去掉 Electron 包的那层「Error invoking remote method …: Error: 」前缀 */
+export function errorText(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error ?? "");
+  return text.replace(/^Error invoking remote method '[^']*':\s*/, "").replace(/^(Error:\s*)+/, "").trim();
+}
+
+/** 轮询结果没变就沿用旧对象（React 跳过重渲染） */
+export function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
