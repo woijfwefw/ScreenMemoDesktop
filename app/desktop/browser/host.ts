@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { dataDir } from "../shared/paths.js";
-import { encodeMessage, MessageReader } from "./protocol.js";
+import { encodeMessage, MessageReader, skippedFrameError } from "./protocol.js";
 import { HostSession, POLICY_POLL_MS, type StartupError } from "./session.js";
 
 for (const level of ["log", "info", "debug"] as const) {
@@ -88,13 +88,28 @@ function shutdown(code: number): void {
   process.exitCode = code;
 }
 
-const reader = new MessageReader();
+function reply(message: unknown): void {
+  try {
+    process.stdout.write(encodeMessage(message));
+  } catch {
+    // stdout 已断开
+  }
+}
+
+// 超长（旧版扩展把几 MB 的 data: 网址整批发来）或坏掉的单条消息：跳过它、回一条非致命 error、记进状态文件，接着收后面的消息。
+// 以前这里会让宿主退出，扩展重连后又发同一批，就一直起不来。
+const reader = new MessageReader((frame) => {
+  const error = skippedFrameError(frame);
+  console.error("Native Messaging 消息无法处理，已跳过", error.message);
+  session.noteError(error.code, error.message);
+  reply(error);
+});
 process.stdin.on("data", (chunk: Buffer) => {
   let messages: unknown[];
   try {
     messages = reader.push(chunk);
   } catch (error) {
-    console.error("Native Messaging 消息无法解析，断开", error);
+    console.error("Native Messaging 字节流错位，断开", error);
     shutdown(1);
     process.stdin.destroy();
     return;
@@ -105,11 +120,7 @@ process.stdin.on("data", (chunk: Buffer) => {
       result = session.handle(message);
     } catch (error) {
       console.error("处理扩展消息失败", error);
-      try {
-        process.stdout.write(encodeMessage({ type: "error", message: error instanceof Error ? error.message : String(error) }));
-      } catch {
-        // stdout 已断开
-      }
+      reply({ type: "error", message: error instanceof Error ? error.message : String(error) });
     }
     if (result === "exit") {
       shutdown(1);

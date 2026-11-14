@@ -49,6 +49,7 @@
   "skipPendingDeletion": { "message": "closing pages" },
   "skipBackgroundTab": { "message": "background tabs" },
   "skipUnchanged": { "message": "unchanged" },
+  "skipMerged": { "message": "merged into later updates" },
   "skipNoTab": { "message": "tab already closed" },
   "skipPaused": { "message": "paused" },
   "skipDisabled": { "message": "turned off" },
@@ -57,6 +58,7 @@
   "skipExpired": { "message": "waited too long" },
   "skipOff": { "message": "not turned on" },
   "skipIncognito": { "message": "private window" },
+  "skipTooLarge": { "message": "too large to send" },
   "popupRecords": { "message": "Records: the address and title of the current tab, tab and window switches, and downloads (when turned on)." },
   "popupNever": { "message": "Never: page content, what you type, or forms." }
 }
