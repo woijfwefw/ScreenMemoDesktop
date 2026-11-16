@@ -57,6 +57,7 @@ import {
   hasFrameCount,
   isRiskyAction,
   keyActionLabel,
+  segmentGuardOnly,
   type SegState,
 } from "./model";
 import { eventVMOf, flagsIn, segWindows, stepFrames, type EventVM, type FlagVM, type WindowVM } from "./eventVM";
@@ -499,7 +500,9 @@ function DrawerContent({
     [seg],
   );
   const presence = useBrowserPresence(wantOff);
-  const showOff = wantOff && presence.ready && !!presence.browsers?.length && presence.enabled !== false;
+  // 这个浏览器的扩展连着，但宿主说不准它是不是「记录范围」里排除的那个、只写守卫要用的行：说这个原因，不说「未连接」
+  const guardOnly = wantOff && presence.ready && presence.enabled !== false && segmentGuardOnly(seg, presence.sources);
+  const showOff = wantOff && presence.ready && !!presence.browsers?.length && presence.enabled !== false && !guardOnly;
   const [showAll, setShowAll] = useState(false);
   const [orig, setOrig] = useState(0);
   const [confirm, setConfirm] = useState(false);
@@ -641,7 +644,11 @@ function DrawerContent({
       ))}
     </ul>
   );
-  const offLine = showOff && <p className="dy-web-off">{t("这段时间浏览器扩展未连接")}</p>;
+  const offLine = showOff ? (
+    <p className="dy-web-off">{t("这段时间浏览器扩展未连接")}</p>
+  ) : (
+    guardOnly && <p className="dy-web-off">{t("无法确定这个浏览器是不是「记录范围」里排除的浏览器，所以没有记录网页")}</p>
+  );
   const winSec = (winsFull.length > 0 || offLine) && (
     <Section
       title={t("窗口")}

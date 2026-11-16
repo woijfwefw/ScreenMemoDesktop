@@ -442,6 +442,23 @@ export function extensionBrowserShare(seg: SegmentRow): number {
   return appShares(seg).reduce((n, s) => n + (isExtensionBrowser(s.appId) ? s.pct : 0), 0);
 }
 
+/** 一个扩展来源：报的品牌，和最近一次会话是不是只写守卫要用的行（browser_sources 的 guardOnly） */
+export type ExtensionSource = { browser: string; guardOnly: boolean };
+
+/**
+ * 这一段的浏览器能对上的扩展来源全都只写守卫要用的行（宿主说不准这个浏览器是不是「记录范围」里排除的那个，
+ * 网址、标题都不记）：网页没记是这个原因，抽屉不能说「扩展未连接」。
+ * 能对上 = 报的品牌和这段的浏览器一样，或者扩展认不出品牌（chromium，可能在任何 Chromium 系浏览器里）。
+ * 一个都对不上（这个浏览器的扩展确实没连过）、或者有一个在正常记录时为 false。
+ */
+export function segmentGuardOnly(seg: SegmentRow, sources: readonly ExtensionSource[] | null): boolean {
+  if (!sources) return false;
+  const families = new Set(appShares(seg).map((s) => extensionBrowserOf(s.appId)).filter((b): b is ExtensionBrowser => b !== null));
+  if (families.size === 0) return false;
+  const relevant = sources.filter((s) => s.browser === "chromium" || families.has(s.browser as ExtensionBrowser));
+  return relevant.length > 0 && relevant.every((s) => s.guardOnly);
+}
+
 /* ---------------- 缩略图取样 ---------------- */
 
 /** 均匀取 n 个：idx = round(i·(len−1)/(n−1))，首尾必在 */

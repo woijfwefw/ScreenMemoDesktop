@@ -1150,6 +1150,9 @@ const EN: Record<string, string> = {
   // 浏览器扩展：动态抽屉与查看器的「网页」条目（pages/dynamics/WebEntry.tsx、Drawer.tsx、timeline/Viewer.tsx）
   "来自浏览器扩展": "from the browser extension",
   "这段时间浏览器扩展未连接": "The browser extension wasn't connected during this time",
+  // 扩展连着，但宿主只写守卫要用的行（说不准这个浏览器是不是「记录范围」里排除的那个）
+  "无法确定这个浏览器是不是「记录范围」里排除的浏览器，所以没有记录网页":
+    "Can't tell whether this browser is the one excluded in Capture scope, so pages weren't recorded",
   "显示原图后可见": "Reveal the original to see this",
   "这一段的截图都来自已排除的网站，没有发给 AI": "All screenshots in this segment are from excluded sites, so nothing was sent to the AI",
   // 浏览器扩展：设置 › 浏览器 的搜索条目（settings/browserSearchEntries.ts；组名「连接」已有词条，

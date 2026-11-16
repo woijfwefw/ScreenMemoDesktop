@@ -20,6 +20,7 @@ import {
   rangeOfFrame,
   segState,
   segTitles,
+  segmentGuardOnly,
   shareSegmentRows,
   splitKeywords,
   splitLeadingRange,
@@ -139,6 +140,23 @@ describe("appShares", () => {
     expect(fmtPct(0.834)).toBe("83%");
     expect(fmtPct(0.012)).toBe("1%");
     expect(fmtPct(0.004)).toBe("<1%");
+  });
+});
+
+describe("segmentGuardOnly：扩展连着、只写守卫要用的行时，抽屉不说「扩展未连接」", () => {
+  const chromium = seg({ apps: [{ appId: "C:\\Apps\\chromium.exe", frames: 20 }, { appId: "code.exe", frames: 2 }] });
+  const chrome = seg({ apps: [{ appId: "chrome.exe", frames: 20 }] });
+  it("这段的浏览器能对上的来源（同品牌、或认不出品牌的 chromium）全都只写守卫要用的行", () => {
+    // Windows：排除了 chrome.exe，用 Chromium 浏览（扩展报 chromium，说不准是不是被排除的 chrome.exe）
+    expect(segmentGuardOnly(chromium, [{ browser: "chromium", guardOnly: true }])).toBe(true);
+    expect(segmentGuardOnly(chrome, [{ browser: "chrome", guardOnly: true }, { browser: "edge", guardOnly: false }])).toBe(true);
+  });
+  it("有一个对得上的来源在正常记录、一个都对不上、或者读不到来源时为 false（照旧说「未连接」）", () => {
+    expect(segmentGuardOnly(chrome, [{ browser: "chrome", guardOnly: false }, { browser: "chromium", guardOnly: true }])).toBe(false);
+    expect(segmentGuardOnly(chromium, [{ browser: "edge", guardOnly: true }])).toBe(false);
+    expect(segmentGuardOnly(chromium, [])).toBe(false);
+    expect(segmentGuardOnly(chromium, null)).toBe(false);
+    expect(segmentGuardOnly(seg({ apps: [{ appId: "code.exe", frames: 3 }] }), [{ browser: "chromium", guardOnly: true }])).toBe(false);
   });
 });
 

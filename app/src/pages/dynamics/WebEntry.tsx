@@ -10,7 +10,7 @@
  * - 遮挡（useEntryMask）：条目背后只要有一帧在隐私模式 / NSFW 保护下会被模糊，就只留应用图标（和域名），
  *   标题和链接换成「显示原图后可见」，不能点，提示框和读屏文字里也不出现原标题。规则和大图查看器一样。
  * - WebLink：一个网址的链接 / 纯文本（查看器「信息」里的「网页」行也用它）。
- * - useBrowserPresence：浏览器扩展连没连过（browser_sources）、设置里开没开（browser_settings），缓存一分钟。
+ * - useBrowserPresence：浏览器扩展连没连过、哪些来源只写守卫要用的行（browser_sources）、设置里开没开（browser_settings），缓存一分钟。
  * - BrowserExtensionHint：浏览器应用详情页上可关闭的一行「想看到网站而不只是窗口标题？连接浏览器扩展 →」。
  *
  * 样式在 ../dynamics.css（dy- 前缀；它由 App 静态引入，查看器 / 应用页也能用）。
@@ -23,7 +23,9 @@ import { isNsfwFrame, isPrivateFrame, useMediaProtection } from "../../mediaPriv
 import { openSettingsSection } from "../../settings/model";
 import type { FrameRow } from "../../types";
 import { t, useT } from "../../i18n";
-import { entryFrameIds, extensionBrowserOf, webLinkTip, webLinkView, type ExtensionBrowser, type WebLinkView } from "./model";
+import {
+  entryFrameIds, extensionBrowserOf, webLinkTip, webLinkView, type ExtensionBrowser, type ExtensionSource, type WebLinkView,
+} from "./model";
 import type { WindowVM } from "./eventVM";
 
 /* ---------------- 链接 ---------------- */
@@ -171,6 +173,8 @@ export function useEntryMask(
 export type BrowserPresence = {
   /** 连接过的浏览器（扩展报的品牌；不含匿名来源）；null = 读不到（老的主进程） */
   browsers: string[] | null;
+  /** 每个来源的品牌和最近一次会话是不是只写守卫要用的行（segmentGuardOnly 用）；null = 读不到 */
+  sources: ExtensionSource[] | null;
   /** 设置里「接收浏览器扩展的网页记录」；null = 读不到 */
   enabled: boolean | null;
 };
@@ -182,18 +186,16 @@ let presenceLoading: Promise<BrowserPresence> | null = null;
 async function loadPresence(): Promise<BrowserPresence> {
   const [sources, settings] = await Promise.allSettled([invoke<unknown>("browser_sources"), invoke<unknown>("browser_settings")]);
   let browsers: string[] | null = null;
+  let list: ExtensionSource[] | null = null;
   if (sources.status === "fulfilled" && Array.isArray(sources.value)) {
     // 匿名来源（anon-…）和没报品牌的来源是手动冒烟测试之类，不算连过（设置里也不显示它们）
-    browsers = [
-      ...new Set(
-        (sources.value as { source?: unknown; browser?: unknown }[])
-          .filter((r) => r && typeof r.browser === "string" && r.browser && !(typeof r.source === "string" && r.source.startsWith("anon")))
-          .map((r) => String(r.browser).toLowerCase()),
-      ),
-    ];
+    list = (sources.value as { source?: unknown; browser?: unknown; guardOnly?: unknown }[])
+      .filter((r) => r && typeof r.browser === "string" && r.browser && !(typeof r.source === "string" && r.source.startsWith("anon")))
+      .map((r) => ({ browser: String(r.browser).toLowerCase(), guardOnly: r.guardOnly === true }));
+    browsers = [...new Set(list.map((r) => r.browser))];
   }
   const s = settings.status === "fulfilled" ? (settings.value as { enabled?: unknown } | null) : null;
-  return { browsers, enabled: s && typeof s.enabled === "boolean" ? s.enabled : null };
+  return { browsers, sources: list, enabled: s && typeof s.enabled === "boolean" ? s.enabled : null };
 }
 
 function fetchPresence(): Promise<BrowserPresence> {
@@ -221,7 +223,7 @@ export function useBrowserPresence(active = true): BrowserPresence & { ready: bo
       live = false;
     };
   }, [active]);
-  return value ? { ...value, ready: true } : { browsers: null, enabled: null, ready: false };
+  return value ? { ...value, ready: true } : { browsers: null, sources: null, enabled: null, ready: false };
 }
 
 /** 这个浏览器连过扩展没有（扩展认不出品牌时报 chromium，算任何 Chromium 系浏览器） */

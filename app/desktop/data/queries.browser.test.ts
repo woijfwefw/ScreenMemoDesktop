@@ -87,6 +87,7 @@ describe("browser_sources", () => {
       browserVersion: "157.0",
       extensionVersion: "0.1.0",
       incognitoAllowed: true,
+      guardOnly: false,
       lastReceivedAt: NOW - 2 * MIN + 400,
       lastKind: "checkpoint",
       rows: 6,
@@ -115,6 +116,24 @@ describe("browser_sources", () => {
     expect(rows[1]).toMatchObject({ rows: 6, kinds: { hello: 2, tab_activated: 1, checkpoint: 2, download: 1 } });
     const scans = statements.filter((sql) => /browser_events/.test(sql)).flatMap((sql) => fullScans(sql));
     expect(scans).toEqual([]);
+  });
+
+  it("guardOnly：最近一次 hello 带 guardOnly（宿主说不准这个浏览器是不是「记录范围」里排除的那个，只写守卫要用的行）；之后换回正常记录的会话就是 false", () => {
+    const db = openDatabase();
+    const hello = (at: number, session: string, detail: object) => db.prepare(`INSERT INTO browser_events
+      (ts, received_at, device_id, source, session_id, browser, kind, detail_json) VALUES (?, ?, 'd1', 'profile-g', ?, 'chromium', 'hello', ?)`)
+      .run(at, at, session, JSON.stringify(detail));
+    const row = () => queryCommands.browser_sources({}).find((r: { source: string }) => r.source === "profile-g");
+    try {
+      hello(NOW - 5 * MIN, "g-1", { protocol: 1, extensionVersion: "0.2.1", guardOnly: true });
+      expect(row()).toMatchObject({ browser: "chromium", guardOnly: true });
+      hello(NOW - 4 * MIN, "g-2", { protocol: 1, extensionVersion: "0.2.1" });
+      expect(row()).toMatchObject({ guardOnly: false });
+    } finally {
+      // 不影响下面按条数断言的 browser_events_stats（删过行，下一次 browser_sources 整表重算）
+      db.prepare("DELETE FROM browser_events WHERE source = 'profile-g'").run();
+      db.close();
+    }
   });
 });
 

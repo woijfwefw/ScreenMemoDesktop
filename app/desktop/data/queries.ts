@@ -409,6 +409,8 @@ function browserSources(db: DatabaseSync) {
       browserVersion: detailText(detail, "browserVersion"),
       extensionVersion: detailText(detail, "extensionVersion"),
       incognitoAllowed: typeof detail?.incognitoAllowed === "boolean" ? detail.incognitoAllowed : null,
+      // 最近这段会话只写守卫要用的行（宿主说不准这个浏览器是不是「记录范围」里排除的那个，session.ts guardRows）
+      guardOnly: detail?.guardOnly === true,
       lastReceivedAt: group.lastReceivedAt,
       lastKind: last ? String(last.kind) : null,
       rows: group.rows,
