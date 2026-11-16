@@ -20,6 +20,7 @@ import {
   launcherTargets,
   MIN_EXTENSION_VERSION,
   parseBrowserList,
+  parseHostStatus,
   parseRegExport,
   type BrowserIntegrationOptions,
   type FsLayer,
@@ -638,6 +639,34 @@ describe("连接状态", () => {
     const chrome = (await integration.status()).browsers[0];
     expect(chrome.state).toBe("paused");
     expect(chrome.sources[0]).toMatchObject({ live: true, paused: true, reason: "paused", pid: 10 });
+  });
+
+  it("宿主只写截图保护要用的行（guardOnly）：不算「已连接」，单独的 guard_only 状态，诊断里写明（复审 S1）", async () => {
+    const source = "11111111-2222-4333-8444-555555555555";
+    const file = { pid: 10, connected: true, browser: "chromium", paused: false, reason: null, guardOnly: true, updatedAt: NOW - 20_000 };
+    // 有新的行（guard 行照样落库）、状态文件比它旧：guardOnly 照样算数（宿主每次开关都立刻重写状态文件）
+    const { integration } = await registeredWith([row({ browser: "chromium", lastReceivedAt: NOW - 5_000 })], { [source]: file });
+    const status = await integration.status();
+    const chromium = status.browsers.find((b) => b.id === "chromium")!;
+    expect(chromium).toMatchObject({ state: "guard_only", diagnosis: null });
+    expect(chromium.sources[0]).toMatchObject({ live: true, paused: false, reason: null, guardOnly: true });
+    expect(await integration.diagnostics()).toContain("guardOnly=true");
+    // 状态文件没有这个字段（旧版宿主）→ false
+    expect(parseHostStatus({ pid: 1, connected: true })!.guardOnly).toBe(false);
+    expect(parseHostStatus({ pid: 1, connected: true, guardOnly: "yes" })!.guardOnly).toBe(false);
+  });
+
+  it("同一浏览器还有正常在记的来源 → 已连接；只写守卫行的来源暂停了 → 已暂停", async () => {
+    const guarded = "11111111-2222-4333-8444-555555555555";
+    const normal = "22222222-2222-4333-8444-555555555555";
+    const both = await registeredWith([row({}), row({ source: normal })], {
+      [guarded]: { pid: 10, connected: true, browser: "chrome", guardOnly: true, updatedAt: NOW - 1_000 },
+    });
+    expect((await both.integration.status()).browsers.find((b) => b.id === "chrome")!.state).toBe("connected");
+    const paused = await registeredWith([row({ lastReceivedAt: NOW - 30 * 60_000 })], {
+      [guarded]: { pid: 10, connected: true, browser: "chrome", paused: true, reason: "paused", guardOnly: false, updatedAt: NOW - 1_000 },
+    });
+    expect((await paused.integration.status()).browsers.find((b) => b.id === "chrome")!.state).toBe("paused");
   });
 
   it("状态文件比最近一行旧：它说的「已暂停」不算数", async () => {

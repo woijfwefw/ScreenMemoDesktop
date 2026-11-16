@@ -304,7 +304,11 @@ const HARD_PROBLEMS: ReadonlySet<ManifestProblem> = new Set([
 
 /* ---------------- 状态 ---------------- */
 
-export type BrowserState = "connected" | "paused" | "disconnected" | "not_set_up";
+/**
+ * guard_only：连着、在录制，但宿主说不准这个浏览器在不在「记录范围」排除的应用里，只写截图保护要用的行
+ * （状态文件 guardOnly，见 browser/session.ts）——网页不记，所以不算「已连接」。
+ */
+export type BrowserState = "connected" | "guard_only" | "paused" | "disconnected" | "not_set_up";
 /**
  * 按浏览器查找宿主的顺序，没连上的原因：
  *   not_registered 没注册；foreign_registration 注册指向别的数据目录或别的程序；broken 清单 / 启动器损坏；
@@ -338,6 +342,11 @@ export interface HostStatusFile {
   written: number | null;
   paused: boolean | null;
   reason: string | null;
+  /**
+   * 在录制，但只写截图保护要用的行（不存网址、标题、搜索词、下载）：宿主说不准这个浏览器在不在 excluded_apps 里。
+   * 宿主每次开关都立刻重写状态文件，所以不像 paused 那样要看状态文件是不是比最近一行新；旧版宿主没有这个字段 → false
+   */
+  guardOnly: boolean;
   error: string | null;
   errorCode: string | null;
   errorAt: number | null;
@@ -530,6 +539,7 @@ export function parseHostStatus(value: Record<string, unknown> | null): HostStat
     written: num(value.written),
     paused: flag(value.paused),
     reason: str(value.reason, 40),
+    guardOnly: value.guardOnly === true,
     error: legacySkip ? null : str(value.error, 1000),
     errorCode: legacySkip ? null : errorCode,
     errorAt: legacySkip ? null : errorAt,
@@ -866,6 +876,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
         // 状态文件比最近一行旧时，它说的「已暂停」可能已经过时（恢复后宿主每 10 秒才重写一次状态）
         paused: file?.paused === true ? fileNewer : file?.paused ?? null,
         reason: file?.reason ?? null,
+        guardOnly: file?.guardOnly ?? false,
         error: file?.error ?? null,
         errorCode: file?.errorCode ?? null,
         errorAt: file?.errorAt ?? null,
@@ -898,9 +909,12 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
 
   /* ----- 汇总 ----- */
 
+  /** 有在记网页的来源 → 已连接；在录制的来源都只写截图保护要用的行 → guard_only；在线的都暂停了 → 已暂停 */
   function browserState(registered: boolean, sources: SourceStatus[]): BrowserState {
     const visible = sources.filter((source) => !source.hidden);
-    if (visible.some((source) => source.live && source.paused !== true)) return "connected";
+    const recording = visible.filter((source) => source.live && source.paused !== true);
+    if (recording.some((source) => !source.guardOnly)) return "connected";
+    if (recording.length > 0) return "guard_only";
     if (visible.some((source) => source.live)) return "paused";
     if (registered && visible.length > 0) return "disconnected";
     return "not_set_up";
@@ -909,7 +923,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
   function diagnose(status: Omit<BrowserStatus, "diagnosis">): Diagnosis | null {
     const visible = status.sources.filter((source) => !source.hidden);
     const hostError = visible.some((source) => source.error);
-    if (status.state === "connected" || status.state === "paused") return hostError ? "host_error" : null;
+    if (status.state === "connected" || status.state === "guard_only" || status.state === "paused") return hostError ? "host_error" : null;
     if (!status.registration.value) return "not_registered";
     if (!status.registration.ours) return "foreign_registration";
     const hard = status.manifestProblems.filter((problem) => HARD_PROBLEMS.has(problem) && problem !== "origins_missing");
@@ -1129,7 +1143,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
         `lastReceived=${when(source.lastReceivedAt)} kind=${source.lastKind ?? "-"} rows=${source.rows}`,
       ];
       if (source.hasStatusFile) {
-        parts.push(`host: pid=${source.pid ?? "-"}${source.pid !== null ? (pidAlive(source.pid) ? " (running)" : " (exited)") : ""} connected=${source.connected ?? "-"} paused=${source.paused ?? "-"} reason=${source.reason ?? "-"} written=${source.written ?? "-"} updated=${when(source.updatedAt)}${source.revoked ? " [disconnected in settings]" : ""}${source.revocable ? "" : " [host predates revocation]"}`);
+        parts.push(`host: pid=${source.pid ?? "-"}${source.pid !== null ? (pidAlive(source.pid) ? " (running)" : " (exited)") : ""} connected=${source.connected ?? "-"} paused=${source.paused ?? "-"} reason=${source.reason ?? "-"}${source.guardOnly ? " guardOnly=true (no URLs / titles / searches stored)" : ""} written=${source.written ?? "-"} updated=${when(source.updatedAt)}${source.revoked ? " [disconnected in settings]" : ""}${source.revocable ? "" : " [host predates revocation]"}`);
         if (source.error) parts.push(`host error: ${source.errorCode ? `[${source.errorCode}] ` : ""}${source.error}`);
         if (source.skippedMessages > 0) parts.push(`skipped messages: ${source.skippedMessages} (last ${when(source.skippedAt)})`);
       }

@@ -19,7 +19,9 @@ import {
   extensionHelpPlan,
   extensionOutdated,
   frameExclusionCount,
+  guardOnlyKind,
   isMissingCommand,
+  isOn,
   latestSource,
   listedBrowsers,
   otherBrowsers,
@@ -64,6 +66,7 @@ const source = (patch: Partial<SourceInfo> = {}): SourceInfo => ({
   outdated: null,
   paused: false,
   reason: null,
+  guardOnly: false,
   error: null,
   skippedMessages: 0,
   skippedAt: null,
@@ -275,6 +278,52 @@ describe("disconnecting with Edge's registry fallback (#7 #10)", () => {
     ]);
     expect(actionErrors({ browsers: [] })).toEqual([]);
     expect(actionErrors(null)).toEqual([]);
+  });
+});
+
+describe("guard-only sources: recording only what screenshot protection needs (review S1)", () => {
+  it("parses the main process's guard_only state and the source's guardOnly flag instead of falling back", () => {
+    const st = coerceIntegrationStatus({
+      browsers: [
+        {
+          id: "chromium", installed: true, registered: true, manifestOk: true, state: "guard_only",
+          sources: [{ source: "s1", browser: "chromium", live: true, paused: false, guardOnly: true }],
+        },
+        { id: "chrome", installed: true, registered: true, manifestOk: true, state: "connected", sources: [{ source: "s2", browser: "chrome", guardOnly: "yes" }] },
+      ],
+    });
+    const chromium = st!.browsers.find((b) => b.id === "chromium")!;
+    expect(chromium.state).toBe("guard_only");
+    expect(chromium.sources[0].guardOnly).toBe(true);
+    expect(st!.browsers.find((b) => b.id === "chrome")!.sources[0].guardOnly).toBe(false);
+  });
+
+  it("an Opera whose recording sources are all guard-only is not shown as connected, but a normal one wins", () => {
+    const status = (sources: SourceInfo[]) => coerceIntegrationStatus({ browsers: [], otherSources: sources });
+    const guarded = source({ source: "op-1", browser: "opera", live: true, guardOnly: true });
+    expect(otherBrowsers(status([guarded]))[0].state).toBe("guard_only");
+    expect(otherBrowsers(status([guarded, source({ source: "op-2", browser: "opera", live: true })]))[0].state).toBe("connected");
+    // a paused source's guardOnly is false (the host isn't recording); still paused
+    expect(otherBrowsers(status([source({ source: "op-1", browser: "opera", live: true, paused: true })]))[0].state).toBe("paused");
+  });
+
+  it("counts as on: protected from excluded sites, step 3 done, and still recording after its registration is removed", () => {
+    expect(isOn("guard_only")).toBe(true);
+    expect(stillRecordingAfterRemoval(false, "guard_only")).toBe(true);
+    const st = coerceIntegrationStatus({
+      browsers: [{ id: "chromium", installed: true, registered: true, manifestOk: true, state: "guard_only", sources: [source({ browser: "chromium", live: true, guardOnly: true })] }],
+    });
+    expect(setupProgress(st).connected).toBe(true);
+    // the guard still blocks excluded sites in an unrecognised Chromium browser like Arc
+    expect(unprotectedBrowsers(st, [{ appId: "arc.exe", lastCapturedAt: NOW - MIN }], NOW)).toEqual([]);
+  });
+
+  it("explains it by brand: an unrecognised Chromium browser vs. another edition of a known brand (shown as excluded)", () => {
+    expect(guardOnlyKind("guard_only", "chromium")).toBe("unknown_brand");
+    expect(guardOnlyKind("guard_only", "chrome")).toBe("same_brand");
+    expect(guardOnlyKind("guard_only", "opera")).toBe("same_brand");
+    expect(guardOnlyKind("connected", "chromium")).toBeNull();
+    expect(guardOnlyKind("paused", "chrome")).toBeNull();
   });
 });
 

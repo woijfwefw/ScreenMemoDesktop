@@ -52,7 +52,11 @@ export function coerceBrowserSettings(raw: unknown, fallback: BrowserSettings = 
 /* ---------------- 连接状态 ---------------- */
 
 export type BrowserId = "chrome" | "edge" | "chromium" | "brave";
-export type ConnState = "connected" | "paused" | "disconnected" | "not_set_up";
+/**
+ * guard_only：连着、在录制，但宿主说不准这个浏览器在不在「记录范围」排除的应用里，只记截图保护要用的信息、不记网页
+ * （宿主状态文件 guardOnly）。不算「已连接」，界面给单独的状态和说明（guardOnlyKind）。
+ */
+export type ConnState = "connected" | "guard_only" | "paused" | "disconnected" | "not_set_up";
 export type PauseReason = "paused" | "app_excluded" | "disabled";
 
 /** browser_sources 的一行 + 宿主按来源写的状态文件字段（都可能缺） */
@@ -73,6 +77,8 @@ export type SourceInfo = {
   outdated: boolean | null;
   paused: boolean | null;
   reason: PauseReason | null;
+  /** 在录制，但只记截图保护要用的信息、不记网页（见 ConnState 的 guard_only）；旧主进程 / 旧宿主不给 → false */
+  guardOnly: boolean;
   error: string | null;
   /** 宿主跳过的超长 / 坏掉的消息条数和最近一次的时间（不算错误，见 skipNotice）；旧主进程不给 → 0 / null */
   skippedMessages: number;
@@ -122,7 +128,7 @@ export type IntegrationStatus = {
 };
 
 export const BROWSER_IDS: readonly BrowserId[] = ["chrome", "edge", "brave", "chromium"];
-const STATES: readonly ConnState[] = ["connected", "paused", "disconnected", "not_set_up"];
+const STATES: readonly ConnState[] = ["connected", "guard_only", "paused", "disconnected", "not_set_up"];
 const REASONS: readonly PauseReason[] = ["paused", "app_excluded", "disabled"];
 
 const str = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value.trim() : null);
@@ -148,6 +154,7 @@ export function coerceSource(raw: unknown): SourceInfo | null {
     outdated: optBool(r.outdated),
     paused: optBool(r.paused),
     reason: REASONS.includes(r.reason as PauseReason) ? (r.reason as PauseReason) : null,
+    guardOnly: r.guardOnly === true,
     error: str(r.error),
     skippedMessages: Math.max(0, Math.round(num(r.skippedMessages) ?? 0)),
     skippedAt: num(r.skippedAt),
@@ -238,25 +245,45 @@ export function extensionOutdated(s: SourceInfo, now: number): boolean {
 /** Opera、Vivaldi 等借用别的浏览器注册连上来的浏览器：按品牌归成一行，只读（没有自己的注册可断开） */
 export type OtherBrowser = { id: string; sources: SourceInfo[]; state: ConnState };
 
-/** 在线判断用主进程合并数据库和状态文件给的 live（和四个浏览器行的 state 同一套规则） */
+/**
+ * 在线判断用主进程合并数据库和状态文件给的 live（和四个浏览器行的 state、主进程 browserState 同一套规则）：
+ * 有在记网页的来源 → 已连接；在录制的都只写截图保护要用的行 → guard_only；在线的都暂停了 → 已暂停
+ */
 export function otherBrowsers(status: IntegrationStatus | null): OtherBrowser[] {
   const groups = new Map<string, SourceInfo[]>();
   for (const s of status?.otherSources ?? []) {
     if (!s.browser) continue;
     groups.set(s.browser, [...(groups.get(s.browser) ?? []), s]);
   }
-  return [...groups].map(([id, sources]) => ({
-    id,
-    sources,
-    state: sources.some((s) => s.live === true && s.paused !== true)
+  return [...groups].map(([id, sources]) => {
+    const recording = sources.filter((s) => s.live === true && s.paused !== true);
+    const state: ConnState = recording.some((s) => !s.guardOnly)
       ? "connected"
-      : sources.some((s) => s.live === true)
-        ? "paused"
-        : "disconnected",
-  }));
+      : recording.length > 0
+        ? "guard_only"
+        : sources.some((s) => s.live === true)
+          ? "paused"
+          : "disconnected";
+    return { id, sources, state };
+  });
 }
 
-export const isOn = (state: ConnState) => state === "connected" || state === "paused";
+/** 连着（在记网页、只记截图保护要用的信息，或暂停中）：守卫有它的标签状态，断开要说明，第 3 步算连上 */
+export const isOn = (state: ConnState) => state === "connected" || state === "guard_only" || state === "paused";
+
+/**
+ * guard_only 时怎么说（brand = 这一行的浏览器品牌）：
+ *   same_brand：品牌认得出，它或同品牌的另一个版本 / 分支在「记录范围」里被排除（macOS 上只排除了 Chrome 正式版，Beta / Canary 也报 chrome；
+ *     只排除了 LibreWolf，Firefox 和它的分支都报 firefox）——界面按「已排除」显示；
+ *   unknown_brand：扩展报的是 chromium（Arc、360、QQ、搜狗、Thorium 等认不出品牌的 Chromium 系浏览器），
+ *     「记录范围」里排除了某个 Chromium 系浏览器，说不准是不是它。
+ * 不是 guard_only 时为 null。
+ */
+export type GuardOnlyKind = "same_brand" | "unknown_brand";
+export function guardOnlyKind(state: ConnState, brand: string): GuardOnlyKind | null {
+  if (state !== "guard_only") return null;
+  return brand === "chromium" ? "unknown_brand" : "same_brand";
+}
 
 /** Opera、Vivaldi 等借用的那个浏览器的状态行（Windows 上是 Google Chrome 的；不知道时 null） */
 export function otherRegistration(status: IntegrationStatus | null): BrowserStatus | null {

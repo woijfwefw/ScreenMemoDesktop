@@ -92,7 +92,8 @@ export type BrowserPauseReason = "disabled" | "app_excluded" | "paused";
  * 扩展所在的浏览器进程和 excluded_apps：宿主只知道扩展报的品牌（browser），不知道它装在哪个 exe 里。
  *   none：它不可能在被排除的进程里（报这个品牌的扩展可能在的进程一个都没排除，见 browserAppsReporting）→ 照常记；
  *   all：一定在——报出了品牌，而且这个品牌在本平台上的进程全被排除了（Windows 上排除 chrome.exe 之于 chrome）→ 停记（app_excluded）；
- *   some：可能在、也可能不在 → 只写守卫要用的行（session.ts guardRows）。品牌认不出（chromium）或没报（null）时
+ *   some：可能在、也可能不在 → 只写守卫要用的行（session.ts guardRows；推给扩展的 policy.reason 是 guard_only，
+ *     弹窗和设置页据此说明「不记网页」，不显示成正常在记）。品牌认不出（chromium）或没报（null）时
  *     最多是 some：Arc、360 之类认不出品牌的扩展，宿主分不清它是在被排除的 chromium.exe 里，还是在没被排除、照常截图的
  *     arc.exe 里。停记的话守卫没有它的标签状态，排除的网站和无痕窗口拦不住；照常记的话被排除的浏览器的网址、搜索词
  *     会被记下（再进 AI 提示词）。同一品牌只排除了一部分（只排除 librewolf.exe，Firefox 和它的分支都报 firefox；
