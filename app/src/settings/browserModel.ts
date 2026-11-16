@@ -332,6 +332,14 @@ export function listedBrowsers(status: IntegrationStatus | null): BrowserStatus[
 export const canDisconnect = (b: BrowserStatus): boolean => b.registered && b.unregisterKeys.length > 0;
 
 /**
+ * 这一行能不能「立即连接」（只写回这个浏览器自己的注册）：现在找不到本应用的注册，而且这一行列出来了——装了，或者来过数据。
+ * 没装、但来过数据的也给：扩展认不出品牌的 Chromium 系浏览器报 chromium，显示在 Chromium 一行（Chromium 本身多半没装），
+ * 断开这一行后它们的宿主一启动就因为断开标记退出，只有写回 Chromium 的注册才能把标记里的 chromium 去掉；
+ * 以前只给装了的，只能「全部断开并移除」再重新连接（复审 verify:S3）。
+ */
+export const canConnect = (b: BrowserStatus): boolean => !b.registered && (b.installed || visibleSources(b.sources).length > 0);
+
+/**
  * 断开 target（连同它会退回去读的注册一起删，#7 #10）会一起断开的其他浏览器：
  * 它们要删的注册全在这次删除之内。只列界面上显示的浏览器（没装的 Chromium 不提）。
  */

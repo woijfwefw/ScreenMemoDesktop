@@ -42,6 +42,15 @@ describe("删记录时留下的「不发给 AI」记号只能全部一起解除�
   });
 });
 
+describe("没装、但来过数据的浏览器行也能「立即连接」（复审 verify:S3）", () => {
+  it("BrowserRow 的按钮和连带连接的说明都按 canConnect 判断，不再要求装了", () => {
+    const row = slice("function BrowserRow(", "\n}\n");
+    expect(row).not.toContain("!b.registered && b.installed");
+    expect(row).toContain(") : canConnect(b) ? (");
+    expect(row).toContain("if (canConnect(b) && alsoConnect.ids.length > 0)");
+  });
+});
+
 describe("英文界面", () => {
   afterAll(() => {
     vi.unstubAllGlobals();
