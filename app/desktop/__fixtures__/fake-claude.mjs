@@ -3,6 +3,8 @@
 //   FAKE_CLAUDE_FIXTURE  fixture JSON：{ version?, help?, initialize: {...} }
 //   FAKE_CLAUDE_MODE     ok（默认）| hang | error | badflag（不认识 --no-session-persistence，像旧版 CLI）
 //                        | crash（-p 运行读完提示词后在 stderr 说一句原因，不输出任何东西，以 7 退出）
+//                        | midcrash（像真 CLI 一样先输出 system/init 行，对话再流出半句回答，然后在 stderr 说一句原因、
+//                          不输出 result 行就以 7 退出）
 //   FAKE_CLAUDE_STDERR   warn：启动时在 stderr 打一段多行警告（里面有 unrecognized 字样），然后照常工作
 //   FAKE_PID_FILE / FAKE_LOG 同 fake-codex.mjs
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
@@ -52,6 +54,14 @@ if (!argv.includes("--input-format")) {
   process.stdin.on("data", () => {});
   process.stdin.on("end", () => {
     if (mode === "crash") return die(7, "Error: fake claude crashed\n");
+    if (mode === "midcrash") {
+      const lines = [{ type: "system", subtype: "init", session_id: "fake" }];
+      if (!argv.includes("--json-schema")) {
+        lines.push({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "half an ans" } } });
+      }
+      // 先把 stdout 写完再死（Windows 上管道是异步写）
+      return process.stdout.write(lines.map((line) => `${JSON.stringify(line)}\n`).join(""), () => die(7, "Error: fake claude crashed mid-answer\n"));
+    }
     if (argv.includes("--json-schema")) {
       send({ type: "result", subtype: "success", is_error: false, result: '{"ok":true}', structured_output: { ok: true } });
     } else {

@@ -4,6 +4,7 @@
 //   FAKE_CODEX_FIXTURE  fixture JSON：{ version?, pages: { "": {data, nextCursor}, "<cursor>": {...} } }
 //   FAKE_CODEX_MODE     ok（默认）| hang（model/list 不回）| error（model/list 回错误）| exit（initialize 后直接退出）
 //                       | crash（turn/start 时在 stderr 说一句原因再以 7 退出）| vanish（turn/start 时什么都不说就以 7 退出）
+//                       | midcrash（turn/start 后流出半句回答，然后在 stderr 说一句原因，不发 turn/completed 就以 7 退出）
 //   FAKE_CODEX_STDERR   warn：启动时像真 Codex 一样在 stderr 打一段「忽略了 N 个不认识的配置项」（ERROR 级日志），然后照常服务
 //   FAKE_PID_FILE       启动时把自己的 pid 写进去（测试检查子进程有没有被杀掉）
 //   FAKE_LOG            每个收到的请求追加一行 JSON（测试检查调用次数 / 参数）
@@ -61,6 +62,11 @@ rl.on("line", (line) => {
   if (msg.method === "turn/start") {
     if (mode === "crash") return die(7, "Error: fake codex crashed after turn/start\n");
     if (mode === "vanish") return die(7);
+    if (mode === "midcrash") {
+      const lines = [{ id: msg.id, result: {} }, { method: "item/agentMessage/delta", params: { delta: "half an ans" } }];
+      // 先把 stdout 写完再死（Windows 上管道是异步写）
+      return process.stdout.write(lines.map((line) => `${JSON.stringify(line)}\n`).join(""), () => die(7, "Error: fake codex crashed mid-answer\n"));
+    }
     if (process.env.FAKE_CODEX_REJECT && msg.params?.effort === process.env.FAKE_CODEX_REJECT) {
       return send({ id: msg.id, error: { code: -32000, message: `Unsupported value: '${msg.params.effort}' is not supported with this model for 'reasoning.effort'` } });
     }

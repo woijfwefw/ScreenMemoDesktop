@@ -448,4 +448,27 @@ describe("stderr 上的警告不算失败；进程真的提前退出时报出真
     expect(spawns()).toBe(1);
     expect(await errorOf(json("claude"))).toBe("Claude Code CLI 提前退出（退出码 7）：Error: fake claude crashed");
   });
+
+  it("Codex 对话：回答写到一半进程死了：已经流出的半句留着，但最后报提前退出和原因，不当成正常写完", async () => {
+    process.env.FAKE_CODEX_MODE = "midcrash";
+    const events = await chat("codex");
+    expect(events).toContainEqual({ type: "delta", text: "half an ans" });
+    expect(events).not.toContainEqual({ type: "done", ok: true });
+    expect(events.at(-1)).toEqual({ type: "error", message: "Codex app-server 提前退出（退出码 7）：Error: fake codex crashed mid-answer" });
+  });
+
+  it("Claude Code 对话：回答写到一半进程死了（没有 result 行）：同样报提前退出和原因，不重试", async () => {
+    process.env.FAKE_CLAUDE_MODE = "midcrash";
+    writeFileSync(logFile, "");
+    const events = await chat("claude");
+    expect(events).toContainEqual({ type: "delta", text: "half an ans" });
+    expect(events).not.toContainEqual({ type: "done", ok: true });
+    expect(events.at(-1)).toEqual({ type: "error", message: "Claude Code CLI 提前退出（退出码 7）：Error: fake claude crashed mid-answer" });
+    expect(spawns()).toBe(1);
+  });
+
+  it("Claude Code 结构化：输出过 system/init 行之后才死：报提前退出和原因，不把 init 行当成失败结果", async () => {
+    process.env.FAKE_CLAUDE_MODE = "midcrash";
+    expect(await errorOf(json("claude"))).toBe("Claude Code CLI 提前退出（退出码 7）：Error: fake claude crashed mid-answer");
+  });
 });

@@ -415,6 +415,8 @@ class LineParser {
   private sawDelta = false;
   private sawAny = false;
   error?: string;
+  /** 收到过 Claude Code 的 result 行（回答正常结束）；没收到就退出的是半路死掉的 */
+  sawResult = false;
 
   constructor(private readonly kind: string) {}
 
@@ -442,6 +444,7 @@ class LineParser {
         const text = parts.filter((part: any) => part.type === "text" && typeof part.text === "string").map((part: any) => part.text).join("");
         return text || undefined;
       } else if (value.type === "result") {
+        this.sawResult = true;
         const error = resultError(value);
         if (error) this.error = error;
         else if (!this.sawAny && typeof value.result === "string") return value.result;
@@ -524,7 +527,11 @@ async function runClaudeChat(args: CliRunArgs, request: CliRequest, context?: Co
       assertActive(request);
       if (result.error) throw result.error;
       if (parser.error) throw new Error(parser.error);
-      if (emitted) return;
+      if (emitted) {
+        // 回答写到一半进程就死了（崩溃、被杀）：没有 result 行、退出码不是 0。已经输出的留着，但要报错，不能当成正常写完
+        if (!parser.sawResult && (result.code !== 0 || result.signal)) throw new Error(exitMessage("Claude Code CLI", owned.stderr, result));
+        return;
+      }
       // stderr 里的警告（哪怕带 unrecognized 字样）不是「旧版 CLI 不认识参数」，只看去掉警告后的原因
       const reason = stderrReason(owned.stderr);
       if (!minimal && looksLikeBadFlag(reason)) continue;
@@ -626,7 +633,8 @@ async function runClaudeJson(args: CliJsonArgs, request: CliRequest, context?: C
       raw += `${line}\n`;
       const value = parseLine(line);
       if (!value) continue;
-      if (value.type === "result" || value.subtype !== undefined) result = value;
+      // 只认 result 行：--verbose 的第一行是 {type:"system",subtype:"init"}，别的 system 行也带 subtype
+      if (value.type === "result") result = value;
       if (value.type === "assistant" && Array.isArray(value.message?.content)) {
         for (const part of value.message.content) {
           if (part.type === "tool_use") emit(context, { type: "progress", text: "正在读取截图…" });
@@ -638,7 +646,8 @@ async function runClaudeJson(args: CliJsonArgs, request: CliRequest, context?: C
     assertActive(request);
     if (closed.error) throw closed.error;
     if (!result) {
-      if (!raw.trim() && (closed.code !== 0 || closed.signal)) throw new Error(exitMessage("Claude Code CLI", owned.stderr, closed));
+      // 没出 result 行就退出了：退出码不是 0 就是进程提前退出（哪怕已经输出过 init 等行），报退出码和 stderr 里的原因
+      if (closed.code !== 0 || closed.signal) throw new Error(exitMessage("Claude Code CLI", owned.stderr, closed));
       throw new Error(`CLI 输出不是 JSON：${firstChars(raw, stderrReason(owned.stderr))}`);
     }
     const error = resultError(result);
@@ -787,7 +796,9 @@ async function runCodexOnce(
       return { output, usage };
     }
     if (!sawDelta && answer) emit(context, { type: "delta", text: answer });
-    if (!sawDelta && !answer) throw new Error(completed ? "Codex 没有返回内容" : await earlyExit());
+    // 回答写到一半进程就退出了（崩溃、被杀）：已经输出的留着，但要报错，不能当成正常写完
+    if (!completed) throw new Error(await earlyExit());
+    if (!sawDelta && !answer) throw new Error("Codex 没有返回内容");
     return { output: answer || streamed, usage };
   } finally {
     lines.close();

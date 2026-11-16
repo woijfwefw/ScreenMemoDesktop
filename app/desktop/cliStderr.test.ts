@@ -49,6 +49,66 @@ describe("stderrReason：只挑真正的失败原因", () => {
   });
 });
 
+describe("stderrReason：Node 写的 CLI 崩溃（npm 装的 Claude Code、Codex 的 node 包装）", () => {
+  /** node 未捕获异常的真实格式：抛出位置 + 源码行 + ^、空行、Error 加调用栈和属性对象、空行、Node.js 版本 */
+  const NODE_CRASH = [
+    "file:///C:/Users/u/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/cli.js:12",
+    "    throw new Error(`Failed to load config: ${e.message}`);",
+    "          ^",
+    "",
+    "Error: Failed to load config: EPERM: operation not permitted, open 'C:\\Users\\u\\.claude.json'",
+    "    at loadConfig (file:///C:/Users/u/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/cli.js:12:11)",
+    "    at main (file:///C:/Users/u/AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/cli.js:40:3)",
+    "    at ModuleJob.run (node:internal/modules/esm/module_job:271:25)",
+    "    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:547:26)",
+    "    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:116:5) {",
+    "  errno: -4048,",
+    "  code: 'EPERM',",
+    "  syscall: 'open',",
+    "  path: 'C:\\\\Users\\\\u\\\\.claude.json'",
+    "}",
+    "",
+    "Node.js v22.12.0",
+    "",
+  ].join("\r\n");
+
+  it("取「Error: …」那一行，不取末尾的「}」和「Node.js v22.x」，也不带调用栈", () => {
+    expect(stderrReason(NODE_CRASH)).toBe("Error: Failed to load config: EPERM: operation not permitted, open 'C:\\Users\\u\\.claude.json'");
+    expect(exitMessage("Claude Code CLI", NODE_CRASH, { code: 1, signal: null })).toBe(
+      "Claude Code CLI 提前退出（退出码 1）：Error: Failed to load config: EPERM: operation not permitted, open 'C:\\Users\\u\\.claude.json'",
+    );
+  });
+
+  it("源码行不缩进的抛出位置、node: 内部模块的位置：整块都不算原因", () => {
+    const stderr = [
+      "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js:100",
+      "throw new Error(`Missing optional dependency ${pkg}`);",
+      "^",
+      "",
+      "Error: Missing optional dependency @openai/codex-win32-x64. Reinstall Codex: npm install -g @openai/codex@latest",
+      "    at file:///C:/Users/u/AppData/Roaming/npm/node_modules/@openai/codex/bin/codex.js:100:9",
+      "    at ModuleJob.run (node:internal/modules/esm/module_job:234:25)",
+      "",
+      "Node.js v22.12.0",
+    ].join("\n");
+    expect(stderrReason(stderr)).toBe("Error: Missing optional dependency @openai/codex-win32-x64. Reinstall Codex: npm install -g @openai/codex@latest");
+    const internal = ["node:fs:573", "  return binding.open(", "                 ^", "", "Error: ENOENT: no such file or directory, open 'C:\\nope.txt'", "    at Object.openSync (node:fs:573:18) {", "  errno: -4058,", "  code: 'ENOENT'", "}", "", "Node.js v24.14.0"].join("\n");
+    expect(stderrReason(internal)).toBe("Error: ENOENT: no such file or directory, open 'C:\\nope.txt'");
+  });
+
+  it("console.error(err) 打出的带属性的错误：以「}」结尾也取 Error 那一行；Bun 的版本行同样不算", () => {
+    const stderr = ["Error: spawn codex ENOENT", "    at ChildProcess._handle.onexit (node:internal/child_process:285:19) {", "  errno: -4058,", "  code: 'ENOENT',", "  spawnargs: []", "}", "", "Bun v1.1.30 (Windows x64)"].join("\n");
+    expect(stderrReason(stderr)).toBe("Error: spawn codex ENOENT");
+  });
+
+  it("报错那行之后还有一长段别的：最后几条凑不进报错行时，从报错行开始取", () => {
+    const stderr = ["Error: real cause", ...Array.from({ length: 8 }, (_, i) => `context line ${i} ${"x".repeat(40)}`)].join("\n");
+    const reason = stderrReason(stderr);
+    expect(reason.startsWith("Error: real cause")).toBe(true);
+    expect(Array.from(reason).length).toBeLessThanOrEqual(300);
+  });
+});
+
 describe("exitMessage", () => {
   it("有原因带上原因，没有原因只报退出码；被信号杀掉报信号", () => {
     expect(exitMessage("Codex app-server", `${CODEX_CONFIG_NOTICE}\nError: boom`, { code: 1, signal: null })).toBe("Codex app-server 提前退出（退出码 1）：Error: boom");
