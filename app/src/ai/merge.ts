@@ -857,7 +857,8 @@ async function mergeLoop(
 
     if (!forced) {
       if (unionSamples.length === 0) return stop(prev.id, "两段都没有采样帧，无法判定");
-      // 判定要看图：当前被排除的网站的截图先整张拿掉（和单段归纳同一道判断），名额留给能发的图再均匀抽。
+      // 判定要看图：当前被排除的网站的截图，以及问的时候已经删掉、无法确认的，先整张拿掉（和单段归纳同一道判断），
+      // 名额留给能发的图再均匀抽。
       const excluded = await excludedBrowserFrames(unionSamples, start, end, appName);
       const aiSamples = evenPick(excluded.size ? unionSamples.filter((f) => !excluded.has(f.id)) : unionSamples, IMAGE_HARD_LIMIT);
       if (aiSamples.length === 0) return stop(prev.id, MERGE_ALL_EXCLUDED);

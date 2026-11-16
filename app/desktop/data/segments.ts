@@ -1087,7 +1087,8 @@ type BrowserContext = {
   downloads: { ts: number; filename: string; domain: string | null; state: DownloadState | null }[];
   /**
    * 对上了现在排除的网站的帧、跳过无痕时的无痕页面（excludedByPolicy），以及删浏览器记录前记下的帧（browser_frame_exclusions）：
-   * AI 请求里要把这些图整张拿掉。哪张图不能发，以这一项为准；关了接收也照样给
+   * AI 请求里要把这些图整张拿掉。哪些帧属于排除网站，以这一项为准（已删、无法确认的另见 missingFrameIds，也整张不发）；
+   * 关了接收也照样给
    */
   excludedFrameIds: number[];
   /**
@@ -1181,7 +1182,7 @@ function framesByIds(db: DatabaseSync, ids: readonly number[]): AlignableFrame[]
  *             按时间排、去掉连续重复，最多 8 条、每条 100 字；engine 是显示名（Google、Bing、Baidu…）
  *   downloads includeDownloads 且开着「记录下载」时：[start, end] 里的下载（同一下载取最后的状态），最多 8 条；
  *             state 是 'complete' | 'interrupted' | 'in_progress'（认不出为 null）
- *   excludedFrameIds 对上了排除网站的样本帧（含删浏览器记录前记下的帧、跳过无痕时的无痕页面）：哪张图不能发给 AI
+ *   excludedFrameIds 对上了排除网站的样本帧（含删浏览器记录前记下的帧、跳过无痕时的无痕页面）：哪些帧属于排除网站
  *             以它为准（pages 里不会出现这些帧）
  *   missingFrameIds 请求了、问的时候已经删掉、删的时候又没确认干净的帧（见 BrowserContext）：和 excludedFrameIds
  *             一样不能发（帧和它的判断在同一条命令里读，中间不会再插进删除）

@@ -259,7 +259,7 @@ describe("单段归纳 + 浏览器扩展", () => {
     expect(saved()).toBeDefined();
   });
 
-  it("只有 excludedFrameIds（数据层的唯一来源）也能拿掉；读不到 browser_settings（旧版主进程）时同样拿掉", async () => {
+  it("只有 excludedFrameIds（数据层判定排除网站的依据）也能拿掉；读不到 browser_settings（旧版主进程）时同样拿掉", async () => {
     host.ctx = { pages: [], searches: [], downloads: [], excludedFrameIds: [3, 99] };
     await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
     expect(images()).toEqual([1, 2, 4]);

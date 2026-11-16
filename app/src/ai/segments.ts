@@ -442,7 +442,7 @@ async function loadPreviousEvent(seg: SegmentRow): Promise<PrevEvent | null> {
  * 数据 worker 的 segment_browser_context 返回（desktop/data/segments.ts，已按当前策略过滤：关了接收时 pages / searches /
  * downloads 是空的，excludedFrameIds 照给；排除的网站、跳过的无痕页面不在 pages 里）。
  * - excludedFrameIds：对上了「现在被排除的网站」的样本帧（数据层用和抽屉、查看器同一道 excludedByPolicy 判断）。
- *   **这是哪张图不能发的唯一来源**：这些帧整张从请求里拿掉。
+ *   **哪些帧属于排除网站，以这一项为准**：这些帧整张从请求里拿掉（另外 missingFrameIds 里的帧也不发，见下一条）。
  * - missingFrameIds：请求了、但问的时候已经删掉、删的时候又没确认干净（不在 deleted_clean_frames 里）的帧。
  *   调用方先读帧（OCR、样本、段看过的截图）再问这里，两条命令之间数据 worker 可能删掉了一批（长任务两批之间先跑排着的命令，
  *   desktop/data/dispatch.ts）；这些帧看不出是不是排除的网站，按「删了、无法确认」处理：文字、图片都不发。
