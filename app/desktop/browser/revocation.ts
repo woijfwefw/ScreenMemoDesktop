@@ -131,10 +131,14 @@ export class RevocationCheck {
   }
 }
 
-/** 被断开时宿主回给扩展的两条消息：policy 让扩展别再发、也别排队（重连上之前的事件都不留），error 说明原因（随后退出） */
+/**
+ * 被断开时宿主回给扩展的两条消息：policy 让扩展别再发、也别排队（重连上之前的事件都不留），error 说明原因（随后退出）。
+ * policy.reason 用单独的 revoked（复审 host-ext#3）：以前借用 disabled，弹窗把之后没发的事件记成「已关闭」，
+ * 像是用户关了「接收浏览器扩展的网页记录」。0.2.x 扩展只看 enabled 为 false，照样不发、不排队。
+ */
 export function revokedReplies(policy: { skipIncognito: boolean; recordDownloads: boolean }): unknown[] {
   return [
-    { type: "policy", policy: { enabled: false, skipIncognito: policy.skipIncognito, recordDownloads: policy.recordDownloads, reason: "disabled" } },
+    { type: "policy", policy: { enabled: false, skipIncognito: policy.skipIncognito, recordDownloads: policy.recordDownloads, reason: "revoked" } },
     { type: "error", code: "revoked", message: "disconnected in ScreenMemo settings", fatal: false },
   ];
 }

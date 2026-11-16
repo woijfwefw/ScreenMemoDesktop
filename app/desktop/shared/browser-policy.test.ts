@@ -66,8 +66,8 @@ describe("录制状态联动", () => {
   });
 
   it("excluded_apps：说不准扩展在不在被排除的进程里（some）——品牌认不出、没报品牌、同品牌只排除了一部分；认不出品牌的永远不停记", () => {
-    // 认不出品牌（Arc、360、Thorium、以 chrome.exe 运行的 Ungoogled Chromium 都报 chromium）：任何 Chromium 系进程被排除都说不准
-    for (const app of ["chromium.exe", "thorium.exe", "chrome.exe", "arc.exe", "360se.exe", "qqbrowser.exe", "sogouexplorer.exe", "msedge.exe"]) {
+    // 认不出品牌（Arc、360、Thorium、以 chrome.exe 运行的 Ungoogled Chromium 都报 chromium）：这些 Chromium 系进程被排除都说不准
+    for (const app of ["chromium.exe", "thorium.exe", "chrome.exe", "arc.exe", "360se.exe", "qqbrowser.exe", "sogouexplorer.exe", "vivaldi.exe"]) {
       expect(browserAppExclusion({ excluded_apps: [app] }, "chromium", "win32")).toBe("some");
       expect(browserAppExcluded({ excluded_apps: [app] }, "chromium", "win32")).toBe(false);
     }
@@ -78,11 +78,74 @@ describe("录制状态联动", () => {
     expect(browserAppExclusion({ excluded_apps: everyChromium }, "chromium", "win32")).toBe("some");
     // 没报品牌：可能是任何浏览器
     expect(browserAppExclusion({ excluded_apps: ["firefox.exe"] }, null, "win32")).toBe("some");
-    expect(browserAppExclusion({ excluded_apps: ["code.exe"] }, null, "win32")).toBe("none");
+    // 表外的程序也可能就是这个浏览器（见下面 host-ext#1 那条）；别的平台写法的项不算
+    expect(browserAppExclusion({ excluded_apps: ["code.exe"] }, null, "win32")).toBe("some");
+    expect(browserAppExclusion({ excluded_apps: ["com.google.Chrome"] }, null, "win32")).toBe("none");
     // Firefox 和它的分支都报 firefox：只排除其中一个说不准是哪个
     expect(browserAppExclusion({ excluded_apps: ["librewolf.exe"] }, "firefox", "win32")).toBe("some");
     expect(browserAppExclusion({ excluded_apps: ["firefox.exe"] }, "firefox", "win32")).toBe("some");
     expect(browserAppExclusion({ excluded_apps: ["firefox.exe", "waterfox.exe", "librewolf.exe", "floorp.exe", "zen.exe"] }, "firefox", "win32")).toBe("all");
+  });
+
+  it("报 chromium 的扩展不会在总会自报品牌的 Edge、Brave、Opera 里：只排除了它们照常记（复审 ui#8）", () => {
+    for (const app of ["msedge.exe", "brave.exe", "opera.exe"]) {
+      expect(browserAppExclusion({ excluded_apps: [app] }, "chromium", "win32"), app).toBe("none");
+    }
+    expect(browserAppExclusion({ excluded_apps: ["com.microsoft.edgemac", "com.brave.Browser"] }, "chromium", "darwin")).toBe("none");
+    // Edge 自己的扩展照旧：只排除 msedge.exe 就停记
+    expect(browserAppExclusion({ excluded_apps: ["msedge.exe"] }, "edge", "win32")).toBe("all");
+  });
+
+  it("品牌认不出 / 没报时，排除清单里有表外的程序（Whale、Yandex 这类表里没有的浏览器）：至少只写守卫要用的行（复审 host-ext#1）", () => {
+    for (const app of ["whale.exe", "browser.exe", "maxthon.exe", "360chromex.exe"]) {
+      expect(browserAppExclusion({ excluded_apps: [app] }, "chromium", "win32"), app).toBe("some");
+      expect(browserAppExclusion({ excluded_apps: [app] }, null, "win32"), app).toBe("some");
+    }
+    expect(browserAppExclusion({ excluded_apps: ["com.naver.Whale"] }, "chromium", "darwin")).toBe("some");
+    // 品牌认得出的不受表外项影响；别的平台写法的项不算
+    expect(browserAppExclusion({ excluded_apps: ["whale.exe"] }, "chrome", "win32")).toBe("none");
+    expect(browserAppExclusion({ excluded_apps: ["whale.exe"] }, "edge", "win32")).toBe("none");
+    expect(browserAppExclusion({ excluded_apps: ["com.naver.Whale"] }, "chromium", "win32")).toBe("none");
+    expect(browserAppExclusion({ excluded_apps: ["whale.exe"] }, "chromium", "darwin")).toBe("none");
+  });
+
+  it("Firefox 不因排除了表外的普通应用（KeePass、微信）就只写守卫要用的行：它的分支常见的都在表里（复审 host-ext#1 跟进）", () => {
+    const apps = { excluded_apps: ["KeePass.exe", "WeChat.exe"] };
+    expect(browserAppExclusion(apps, "firefox", "win32")).toBe("none");
+    expect(browserAppExclusion(apps, "firefox", "win32", null)).toBe("none");
+    expect(browserAppExclusion({ excluded_apps: ["mullvadbrowser.exe"] }, "firefox", "win32")).toBe("none");
+    // 同一品牌的分支被排除照旧说不准（some）；Chromium 分支认不出品牌时照旧兜底
+    expect(browserAppExclusion({ excluded_apps: ["KeePass.exe", "librewolf.exe"] }, "firefox", "win32")).toBe("some");
+    expect(browserAppExclusion(apps, "chromium", "win32", null)).toBe("some");
+    // 认出了进程就和认不出品牌无关：KeePass 不是它
+    expect(browserAppExclusion(apps, "chromium", "win32", "thorium.exe")).toBe("none");
+    expect(browserAppExclusion(apps, "firefox", "win32", "firefox.exe")).toBe("none");
+  });
+
+  it("宿主认出了自己的浏览器进程：直接和 excluded_apps 比，只有 all / none（复审 host-ext#1）", () => {
+    const whale = { excluded_apps: ["Whale.exe"] };
+    expect(browserAppExclusion(whale, "chromium", "win32", "whale.exe")).toBe("all");
+    expect(browserAppExcluded(whale, "chromium", "win32", "whale.exe")).toBe(true);
+    expect(browserAppExclusion(whale, "chromium", "win32", "arc.exe")).toBe("none");
+    // 品牌推断说不准（排除了 chrome.exe、扩展报 chromium），认出来是 Arc：照常记；是 chrome.exe（Ungoogled）：停记
+    expect(browserAppExclusion({ excluded_apps: ["chrome.exe"] }, "chromium", "win32", "arc.exe")).toBe("none");
+    expect(browserAppExclusion({ excluded_apps: ["chrome.exe"] }, "chromium", "win32", "chrome.exe")).toBe("all");
+    // Firefox 的分支、macOS 的 Chrome 版本：认出来是哪个就按哪个
+    expect(browserAppExclusion({ excluded_apps: ["librewolf.exe"] }, "firefox", "win32", "librewolf.exe")).toBe("all");
+    expect(browserAppExclusion({ excluded_apps: ["librewolf.exe"] }, "firefox", "win32", "firefox.exe")).toBe("none");
+    expect(browserAppExclusion({ excluded_apps: ["com.google.Chrome"] }, "chrome", "darwin", "com.google.Chrome.beta")).toBe("none");
+    expect(browserAppExclusion({ excluded_apps: ["com.google.Chrome"] }, "chrome", "darwin", "com.google.Chrome")).toBe("all");
+    // 认出的进程和品牌对不上（多半认错了）：取更严的
+    expect(browserAppExclusion({ excluded_apps: ["msedge.exe"] }, "edge", "win32", "chrome.exe")).toBe("all");
+    expect(browserAppExclusion({ excluded_apps: ["chrome.exe"] }, "edge", "win32", "chrome.exe")).toBe("all");
+    // 没排除任何应用时不用认
+    expect(browserAppExclusion({}, "chromium", "win32", "whale.exe")).toBe("none");
+    // 没认出来（null）按品牌推断
+    expect(browserAppExclusion(whale, "chromium", "win32", null)).toBe("some");
+    // 暂停原因也按认出的进程
+    const base = { policy: readBrowserPolicy({}), heartbeatAt: NOW, now: NOW, env: {}, platform: "win32" };
+    expect(browserPauseReason({ ...base, config: whale, browser: "chromium", app: "whale.exe" })).toBe("app_excluded");
+    expect(browserPauseReason({ ...base, config: whale, browser: "chromium" })).toBeNull();
   });
 
   it("名字和原型属性：「constructor.exe」不是浏览器", () => {

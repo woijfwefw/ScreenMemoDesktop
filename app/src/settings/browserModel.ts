@@ -282,7 +282,8 @@ export const isOn = (state: ConnState) => state === "connected" || state === "gu
  *   same_brand：品牌认得出，它或同品牌的另一个版本 / 分支在「记录范围」里被排除（macOS 上只排除了 Chrome 正式版，Beta / Canary 也报 chrome；
  *     只排除了 LibreWolf，Firefox 和它的分支都报 firefox）——界面按「已排除」显示；
  *   unknown_brand：扩展报的是 chromium（Arc、360、QQ、搜狗、Thorium 等认不出品牌的 Chromium 系浏览器），
- *     「记录范围」里排除了某个 Chromium 系浏览器，说不准是不是它。
+ *     「记录范围」里排除了某个 Chromium 系浏览器，或者宿主一时认不出拉起它的浏览器进程、排除清单里又有表外的应用
+ *     （可能是表外的浏览器，也可能是普通应用），说不准是不是它——界面说「可能是排除的某个应用」。
  * 不是 guard_only 时为 null。
  */
 export type GuardOnlyKind = "same_brand" | "unknown_brand";

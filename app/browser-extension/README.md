@@ -28,7 +28,7 @@
 
 - 要在普通终端里运行：从 MSIX 打包的程序（例如某些桌面版开发工具）里写 HKCU 会被虚拟化，浏览器看不到。
 - 开发版的扩展 id 由 `manifest.json` 里的 `key` 固定为 `lpikklijgkhnmdkbjkepaochifccofef`，和 `desktop/browser-integration.ts` 的 `DEV_EXTENSION_ID` 一致（测试会检查，改 `key` 要一起改）。上架商店时去掉 `key`，商店分配的 id 填进 `STORE_EXTENSION_IDS`（临时测试可用脚本的 `--extension-id`）。
-- 提高 `manifest.json` 的版本、且新协议字段或新行为是必需的时候，同步提高 `browser-integration.ts` 的 `MIN_EXTENSION_VERSION`，设置页才会提示「扩展需要更新」。现在是 0.2.1：0.2.0 不截短超长网址、断线重连后整批补发，宿主会跳过超过 4 MiB 的整批。0.2.2 只多了弹窗对 `guard_only` 的说明，不是必需的，所以最低版本仍是 0.2.1。
+- 提高 `manifest.json` 的版本、且新协议字段或新行为是必需的时候，同步提高 `browser-integration.ts` 的 `MIN_EXTENSION_VERSION`，设置页才会提示「扩展需要更新」。现在是 0.2.1：0.2.0 不截短超长网址、断线重连后整批补发，宿主会跳过超过 4 MiB 的整批。0.2.2 只多了弹窗对 `guard_only` 的说明，0.2.3 只多了弹窗对「在设置里断开」（`reason: "revoked"`）的说明，都不是必需的，所以最低版本仍是 0.2.1。
 - 改了 `background.js` 要在扩展管理页点「重新加载」，Service Worker 才会换成新代码。
 
 ## 什么时候不记录
@@ -37,11 +37,12 @@
 
 - 应用里关了「接收浏览器扩展的网页记录」（`reason: "disabled"`）；
 - ScreenMemo 没有在录制（引擎心跳文件不在、是 0，或超过 max(30 秒, 3 × 采集间隔) 没更新，`reason: "paused"`；停止录制时引擎会删掉心跳文件，宿主最多 5 秒就暂停）；
-- 这个浏览器在「设置 › 记录范围」里被排除（`reason: "app_excluded"`）。
+- 这个浏览器在「设置 › 记录范围」里被排除（`reason: "app_excluded"`）；
+- 这个浏览器在「设置 › 浏览器」里被断开（`reason: "revoked"`，宿主随后退出；弹窗 0.2.3 起说明怎么重新连接，没发的事件记成「已在 ScreenMemo 里断开」）。
 
 暂停期间扩展不发事件、也不排队；恢复录制时马上补发一次状态快照（checkpoint）。
 
-说不准这个浏览器是不是「记录范围」里被排除的那个时（扩展报 `chromium`、认不出品牌，或者同品牌的版本只排除了一部分），宿主不停记，而是只存截图保护要用的信息（哪个标签在前台、是不是排除的网站或无痕窗口），网址、标题、搜索词和下载都不存：`policy` 是 `enabled: true`、`reason: "guard_only"`、`recordDownloads: false`。弹窗（0.2.2 起）据此显示「已连接 · 不记网页」并说明原因；0.2.1 及更早的扩展在 `enabled` 为 true 时不看 `reason`，照常工作。
+宿主会认出拉起自己的浏览器进程（Windows 的 exe 名、macOS 的 bundle id），直接和「记录范围」的排除清单比，所以扩展报的品牌认不出时也知道它是不是被排除的那个。认不出进程时才按品牌推断；这时说不准这个浏览器是不是「记录范围」里被排除的那个（扩展报 `chromium`、认不出品牌，或者同品牌的版本只排除了一部分），宿主不停记，而是只存截图保护要用的信息（哪个标签在前台、是不是排除的网站或无痕窗口），网址、标题、搜索词和下载都不存：`policy` 是 `enabled: true`、`reason: "guard_only"`、`recordDownloads: false`。弹窗（0.2.2 起）据此显示「已连接 · 不记网页」并说明原因；0.2.1 及更早的扩展在 `enabled` 为 true 时不看 `reason`，照常工作。
 
 ## 文件
 
@@ -56,7 +57,7 @@
 
 - 扩展 → 宿主：`hello`（实例 id、浏览器、版本、`incognitoAllowed`、`downloadsAllowed`）、`event` / `batch`、`state`（权限变化）、`ping`。
 - 宿主 → 扩展：`welcome`（`sessionId`、`policy`）、`policy`（规则变了，几秒内推送）、`pong`、`error`（`fatal: true` 表示宿主启动失败、随后退出；`code: "revoked"`（`fatal: false`）表示这个浏览器在 ScreenMemo 的设置里被断开了：宿主先发一条 `enabled: false` 的 `policy`，再发这条，然后退出）。
-- `policy`：`{ enabled, skipIncognito, recordDownloads, reason }`，`reason` 为 `"disabled" | "app_excluded" | "paused" | "guard_only" | null`（`guard_only` 只和 `enabled: true` 一起出现）。排除的网站清单不发给扩展。
+- `policy`：`{ enabled, skipIncognito, recordDownloads, reason }`，`reason` 为 `"disabled" | "app_excluded" | "paused" | "guard_only" | "revoked" | null`（`guard_only` 只和 `enabled: true` 一起出现；`revoked` 紧跟着 `code: "revoked"` 的 `error`，宿主随后退出）。排除的网站清单不发给扩展。
 - 标签信息和导航事件带 `active`（是不是窗口里的前台标签）；checkpoint 带 `incognitoAllowed`、`downloadsAllowed`。后台标签的导航（`active` 不是 `true`）宿主只记域名，不记网址、搜索词和导航来源。
 - 大小：扩展发之前把网址截到 8192 字、标题 2048 字、下载文件名留最后 1024 字，checkpoint 最多带 100 个窗口（超过时有焦点的排第一），补发的队列按 2 MiB 一批拆开。宿主收到超过 4 MiB 的单条消息（或坏掉的 JSON）时整条跳过、回一条 `error`（`code: "message_too_large"` / `"message_invalid"`，`fatal: false`），在状态文件里计数（`skippedMessages`、`skippedAt`，不算错误，设置页提示一小时），接着收后面的消息，不退出。
 - 弹窗计数：每个收到的事件都落进「已发送」或某个「未发送」原因里；被之后的变化并掉的网址 / 标题变化记成 `merged`，太大没发的记成 `too_large`。

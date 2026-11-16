@@ -1218,8 +1218,9 @@ const EN: Record<string, string> = {
   "不记网页": "Pages not recorded",
   "这个浏览器或它的其他版本（Beta、Canary、分支版等）在「记录范围」里被排除，ScreenMemo 分不清是哪一个，所以不记网址、标题、搜索词和下载；只记哪个标签在前台，让排除的网站和无痕窗口照样不被截图":
     "This browser or another edition of it (Beta, Canary, a fork, etc.) is excluded in Capture scope, and ScreenMemo can't tell which one this is, so page addresses, titles, searches and downloads aren't recorded. Only which tab is in front is kept, so excluded sites and incognito windows still aren't captured",
-  "认不出这个浏览器的品牌，说不准它是不是「记录范围」里被排除的那个 Chromium 系浏览器，所以不记网址、标题、搜索词和下载；只记哪个标签在前台，让排除的网站和无痕窗口照样不被截图。要记它的网页，请在「记录范围」里取消排除 Chromium 系浏览器":
-    "ScreenMemo can't tell which browser this is, and it might be the Chromium-based browser excluded in Capture scope, so page addresses, titles, searches and downloads aren't recorded. Only which tab is in front is kept, so excluded sites and incognito windows still aren't captured. To record its pages, stop excluding Chromium-based browsers in Capture scope",
+  // 复审 ENGINE 组（host-ext#1 跟进）：认不出浏览器时可能是「记录范围」里排除的任何应用，和扩展弹窗的说法一致
+  "认不出这是哪个浏览器，它可能就是「记录范围」里排除的某个应用，所以不记网址、标题、搜索词和下载；只记哪个标签在前台，让排除的网站和无痕窗口照样不被截图":
+    "ScreenMemo can't tell which browser this is, and it might be one of the apps excluded in Capture scope, so page addresses, titles, searches and downloads aren't recorded. Only which tab is in front is kept, so excluded sites and incognito windows still aren't captured",
   "扩展 {v}": "Extension {v}",
   "浏览器 {v}": "Browser {v}",
   "最近活动 {time}": "Last activity {time}",

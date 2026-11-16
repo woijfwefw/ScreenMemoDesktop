@@ -28,6 +28,7 @@ const REASONS = {
   paused: "skipPaused",
   disabled: "skipDisabled",
   app_excluded: "skipAppExcluded",
+  revoked: "skipRevoked",
   queue_full: "skipQueueFull",
   expired: "skipExpired",
   off: "skipOff",
@@ -35,14 +36,22 @@ const REASONS = {
   too_large: "skipTooLarge",
 };
 
-const PAUSE_HINTS = { disabled: "popupPausedDisabled", app_excluded: "popupPausedAppExcluded", paused: "popupPausedNotRecording" };
+const PAUSE_HINTS = {
+  disabled: "popupPausedDisabled",
+  app_excluded: "popupPausedAppExcluded",
+  paused: "popupPausedNotRecording",
+  revoked: "popupPausedRevoked",
+};
 
 /** Chrome's native-messaging errors → what the user can do about it */
 function errorHint(status) {
+  const error = status.lastError ?? "";
+  // Disconnected in ScreenMemo's settings: the helper said so before exiting, so Chrome's own "host has exited" / "not found"
+  // that follows is not a failure to start or a missing install (the note stays until the next successful connection)
+  if (status.hostError?.code === "revoked" && !/forbidden/i.test(error)) return msg("popupHostRevoked");
   if (status.hostError?.fatal) {
     return status.hostError.code === "node_sqlite_missing" ? msg("popupHostRuntimeOld") : msg("popupHostFailed");
   }
-  const error = status.lastError ?? "";
   if (/not found|not registered/i.test(error)) return msg("popupHostMissing");
   if (/forbidden/i.test(error)) return msg("popupHostForbidden");
   if (/exited|failed to start|communicating/i.test(error)) return msg("popupHostFailed");

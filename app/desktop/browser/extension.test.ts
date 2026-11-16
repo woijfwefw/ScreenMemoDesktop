@@ -506,6 +506,23 @@ describe("扩展弹窗 popup.js", () => {
     expect(fatal("error").textContent).toBe("Native host has exited. — node:sqlite unavailable");
   });
 
+  it("在 ScreenMemo 设置里断开（复审 host-ext#3）：宿主退出后不说成「助手启动失败」，没发的事件不记成「已关闭」", async () => {
+    const revoked = { code: "revoked", message: "disconnected in ScreenMemo settings", fatal: false };
+    const policy = { ...base.policy, enabled: false, reason: "revoked" };
+    // 宿主回了 revoked 后退出，Chrome 报「Native host has exited.」；15 秒后重连时注册已删，报 not found
+    for (const lastError of ["Native host has exited.", "Specified native messaging host not found."]) {
+      const view = await popup({ ...base, lastError, hostError: revoked, policyKnown: true, policy, stats: { since: 0, seen: { navigation: 2 }, sent: {}, skipped: { "navigation:revoked": 2 } } });
+      expect(view("hint")).toMatchObject({ hidden: false, textContent: "popupHostRevoked" });
+      expect(view("error").textContent).toBe(`${lastError} — disconnected in ScreenMemo settings`);
+      expect(view("counts").children.map((row) => row.text)).toContain("popupSkipped:skipRevoked 2");
+    }
+    // 断开那一刻还连着：按暂停原因说明
+    const connected = await popup({ ...base, connected: true, policyKnown: true, policy });
+    expect(connected("hint").textContent).toBe("popupPausedRevoked");
+    // 之后重新连接被拒（forbidden）：按真正的错误说明
+    expect((await popup({ ...base, lastError: "Access to the specified native messaging host is forbidden.", hostError: revoked }))("hint").textContent).toBe("popupHostForbidden");
+  });
+
   it("暂停时说明原因；无痕窗口没授权时如实说扩展看不到", async () => {
     const paused = await popup({ ...base, connected: true, policyKnown: true, incognitoAllowed: false, policy: { ...base.policy, enabled: false, reason: "app_excluded" } });
     expect(paused("state").textContent).toBe("popupConnectedPaused");

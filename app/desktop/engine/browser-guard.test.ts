@@ -15,7 +15,9 @@ import { STALE_MS } from "../shared/browser-align.js";
 import { readBrowserPolicy } from "../shared/browser-policy.js";
 import { insertRows, readPolicy, rowsFor, blankRow, type SessionContext } from "../browser/record.js";
 import { HostSession } from "../browser/session.js";
-import { BrowserGuard, RESUME_GRACE_MS, privateWindowTitle } from "./browser-guard.js";
+import { REVOCATION_FILE, serializeRevocation } from "../browser/revocation.js";
+import { writeStartingMarker } from "../browser/starting.js";
+import { BrowserGuard, RESUME_GRACE_MS, REWAIT_MIN_GAP_MS, privateWindowTitle } from "./browser-guard.js";
 
 const NOW = new Date(2026, 10, 14, 15, 0, 0).getTime();
 const ctx = { deviceId: null, source: "profile-a", sessionId: "s1", browser: "chrome" };
@@ -599,9 +601,10 @@ describe("BrowserGuard · 开始 / 恢复录制时扩展的状态还没跟上", 
     insertRows(db, other, [blankRow(NOW - 30_000, "hello")], NOW - 30_000);
     write(other, { kind: "checkpoint", windows: [{ windowId: 1, focused: true, tab: tab(1, "https://docs.example/", "Docs") }] }, NOW - 29_000);
     const guard = new BrowserGuard(db, NOW);
-    // A 一直没接上：头 RESUME_GRACE_MS 照样先等
-    expect(guard.verdict(chrome("Docs - Google Chrome"), policy, NOW)).toBe("resuming");
-    expect(guard.verdict(chrome("Docs - Google Chrome"), policy, NOW + RESUME_GRACE_MS)).toBeNull();
+    // 前台是 B 认领的窗口（标题对上了 B 的焦点标签）：不为一直没接上的 A 等（复审 guard-engine#1）
+    expect(guard.verdict(chrome("Docs - Google Chrome"), policy, NOW)).toBeNull();
+    // 没人认领的窗口：A 暂停前的焦点标签只拦不放
+    expect(guard.verdict(chrome("Something else - Google Chrome"), policy, NOW)).toBe("excluded");
     expect(guard.verdict(chrome("Something else - Google Chrome"), policy, NOW + RESUME_GRACE_MS)).toBe("excluded");
   });
 });
@@ -982,6 +985,263 @@ describe("BrowserGuard · 睡眠、浏览器冷启动、认不出品牌的浏览
     guard = guardFor();
     guard.poll(clock);
     expect(guard.verdict(news, plain, clock)).toBe("resuming");
+  });
+
+  it("两个配置：B 关了以后 A 的普通页面照常截，也不把 B 的等待用掉；B 重新打开、会话恢复出排除的网站时 hello 进库之前先不截（复审 guard-engine#1）", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const B = "22222222-2222-3333-4444-555555555555";
+    const a = host();
+    a.handle(hello);
+    a.handle(checkpoint("https://news.example/", "News"));
+    const b1 = host();
+    b1.handle({ ...hello, source: B });
+    b1.handle(checkpoint("https://docs.example/", "Docs"));
+    const guard = guardFor();
+    clock += 1000;
+    b1.shutdown(); // 关掉 B 的窗口
+    guard.poll(clock);
+    // A 的普通页面在前台：前台是 A 的，不为关着的 B 等
+    expect(guard.verdict(news, policy, clock)).toBeNull();
+    run(10 * MIN, guard, a);
+    expect(guard.verdict(news, policy, clock)).toBeNull();
+    a.handle(checkpoint("https://news.example/", "News"));
+    // 重新打开 B：会话恢复出的银行页已经在前台，A 失去焦点；B 的宿主还在启动
+    a.handle({ type: "event", event: { kind: "window_focus", ts: clock, windowId: -1 } });
+    clock += 300;
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+    clock += 900;
+    const b2 = host();
+    b2.handle({ ...hello, source: B });
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("resuming");
+    b2.handle(checkpoint("https://bank.example/accounts", "Bank"));
+    clock += 200;
+    guard.poll(clock);
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
+  });
+
+  it("认不出品牌的浏览器（Thorium 报 chromium）关着、Chrome 开着：Chrome 的普通页面不等它；打开 Thorium（没见过的前台进程）时先等，等满了来回切也不再等；Thorium 重启、宿主再启动时从头等，10 分钟内最多一次（复审 guard-engine#1）", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const T = "33333333-2222-3333-4444-555555555555";
+    const thoriumHello = { ...hello, source: T, browser: "chromium" };
+    const thorium = (title: string, pid = 700) => ({ appId: "thorium.exe", windowTitle: `${title} - Thorium`, pid });
+    const chromeNews = { ...news, pid: 100 };
+    const code = { appId: "code.exe", windowTitle: "main.ts - Visual Studio Code", pid: 300 };
+    const t1 = host();
+    t1.handle(thoriumHello);
+    t1.handle(checkpoint("https://docs.example/", "Docs"));
+    clock += 1000;
+    t1.shutdown();
+    const a = host();
+    a.handle(hello);
+    a.handle(checkpoint("https://news.example/", "News"));
+    const guard = guardFor();
+    expect(guard.verdict(chromeNews, policy, clock)).toBeNull();
+    run(30_000, guard, a);
+    expect(guard.verdict(chromeNews, policy, clock)).toBeNull();
+    // 打开 Thorium：hello 进库之前先等
+    expect(guard.verdict(thorium("Bank"), policy, clock)).toBe("resuming");
+    // Thorium 一直没连上（扩展被停用）：等满了就照常截，标题一直在变也不再等
+    run(RESUME_GRACE_MS, guard, a);
+    expect(guard.verdict(thorium("Inbox (1)"), policy, clock)).toBeNull();
+    run(5000, guard, a);
+    expect(guard.verdict(thorium("Inbox (2)"), policy, clock)).toBeNull();
+    // 回到 Chrome 认领的页面、切到 VS Code、再回到同一个 Thorium 进程里别的窗口：没有它在启动的迹象，不再等
+    expect(guard.verdict(chromeNews, policy, clock)).toBeNull();
+    expect(guard.verdict(thorium("Login"), policy, clock)).toBeNull();
+    expect(guard.verdict(code, policy, clock)).toBeNull();
+    run(20_000, guard, a);
+    expect(guard.verdict(thorium("Statement"), policy, clock)).toBeNull();
+    // Thorium 重启（前台换成没见过的进程）：会话恢复出来的窗口可能是它的，从头再等
+    expect(guard.verdict(thorium("Bank", 701), policy, clock)).toBe("resuming");
+    run(RESUME_GRACE_MS, guard, a);
+    expect(guard.verdict(thorium("Bank", 701), policy, clock)).toBeNull();
+    // 10 分钟内又一个新进程、宿主又启动（写了启动标记，扩展反复重连）：不再从头等
+    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBeNull();
+    writeStartingMarker(dir, thoriumHello, process.pid, clock);
+    run(5000, guard, a);
+    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBeNull();
+    // 过了 10 分钟，宿主又启动：从头再等；间隔里见过的进程、标记不留到之后再拦
+    run(REWAIT_MIN_GAP_MS, guard, a);
+    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBeNull();
+    writeStartingMarker(dir, thoriumHello, process.pid, clock);
+    run(5000, guard, a);
+    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBe("resuming");
+    // 连上了：按它报的状态拦
+    const t2 = host();
+    t2.handle(thoriumHello);
+    t2.handle(checkpoint("https://bank.example/accounts", "Bank"));
+    clock += 200;
+    guard.poll(clock);
+    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBe("excluded");
+  });
+
+  it("没有任何在线的兼容会话（见过的来源关着、日常用的浏览器没装扩展）：在编辑器和浏览器之间来回切、中途翻页，只在第一次等，浏览器不会一直截不到（复审 guard-engine#1 跟进）", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const B = "44444444-2222-3333-4444-555555555555";
+    const b = host();
+    b.handle({ ...hello, source: B, browser: "chromium" });
+    b.handle(checkpoint("https://docs.example/", "Docs"));
+    b.shutdown();
+    clock += 3 * 24 * HOUR;
+    beat();
+    for (const pid of [4242, undefined]) {
+      const guard = new BrowserGuard(db, clock, { hostStatusDir: join(dir, "browser-host"), processAlive: () => false });
+      const blocked: number[] = [];
+      let frames = 0;
+      const frameAt = (app: { appId: string; windowTitle: string; pid?: number }) => {
+        guard.poll(clock, policy);
+        const verdict = guard.verdict(app, policy, clock);
+        clock += 5000;
+        beat();
+        return verdict;
+      };
+      for (let n = 1; n <= 20; n += 1) {
+        // 在 Chrome 里看上次那页、读 5 秒、翻到下一页、再读 5 秒，然后回编辑器 20 秒
+        for (const title of [`Doc ${n} - Google Chrome`, `Doc ${n} - Google Chrome`, `Doc ${n + 1} - Google Chrome`]) {
+          if (frameAt({ appId: "chrome.exe", windowTitle: title, pid }) !== null) blocked.push(frames);
+          frames += 1;
+        }
+        for (let i = 0; i < 4; i += 1) expect(frameAt({ appId: "code.exe", windowTitle: "main.ts - Visual Studio Code", pid: 300 })).toBeNull();
+      }
+      // 只有第一次到浏览器的 15 秒（3 帧）在等
+      expect(blocked).toEqual([0, 1, 2]);
+      expect(frames).toBe(60);
+    }
+  });
+
+  it("同一个浏览器进程里的两个配置（Edge「工作」装了扩展、关着，「个人」没装）：在「个人」里来回切不一直等；打开「工作」时宿主一写启动标记就从头等，hello 进库之前不截（复审 guard-engine#1 跟进）", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const W = "55555555-2222-3333-4444-555555555555";
+    const workHello = { ...hello, source: W, browser: "edge" };
+    const personal = (title: string) => ({ appId: "msedge.exe", windowTitle: `${title} - 个人 - Microsoft${ZWSP} Edge`, pid: 900 });
+    const work = (title: string) => ({ appId: "msedge.exe", windowTitle: `${title} - 工作 - Microsoft${ZWSP} Edge`, pid: 900 });
+    const code = { appId: "code.exe", windowTitle: "main.ts - Visual Studio Code", pid: 300 };
+    const w1 = host();
+    w1.handle(workHello);
+    w1.handle(checkpoint("https://docs.example/", "Docs"));
+    w1.shutdown();
+    clock += HOUR;
+    beat();
+    const guard = guardFor();
+    expect(guard.verdict(personal("Weather"), policy, clock)).toBe("resuming");
+    run(RESUME_GRACE_MS, guard);
+    expect(guard.verdict(personal("Weather"), policy, clock)).toBeNull();
+    for (let i = 1; i <= 5; i += 1) {
+      expect(guard.verdict(code, policy, clock)).toBeNull();
+      run(20_000, guard);
+      expect(guard.verdict(personal(`Page ${i}`), policy, clock)).toBeNull();
+    }
+    // 从配置菜单打开「工作」：会话恢复出银行页（还是同一个 msedge.exe 进程）；宿主读到 hello 先写标记，还在打开数据库
+    writeStartingMarker(dir, workHello, process.pid, clock);
+    clock += 1000;
+    guard.poll(clock);
+    expect(guard.verdict(work("Bank"), policy, clock)).toBe("resuming");
+    // hello 进库、扩展报了状态：按它拦
+    const w2 = host();
+    w2.handle(workHello);
+    w2.handle(checkpoint("https://bank.example/accounts", "Bank"));
+    clock += 200;
+    guard.poll(clock);
+    expect(guard.verdict(work("Bank"), policy, clock)).toBe("excluded");
+  });
+
+  it("只对上在线会话后台窗口的标签不算认领：A 的焦点是 -1，B 会话恢复出的排除页标题以 A 后台窗口的标题开头，hello 进库之前照样先不截（复审 guard-engine#1 跟进）", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const B = "66666666-2222-3333-4444-555555555555";
+    const b = host();
+    b.handle({ ...hello, source: B });
+    b.handle(checkpoint("https://docs.example/", "Docs"));
+    b.shutdown();
+    clock += MIN;
+    beat();
+    const a = host();
+    a.handle(hello);
+    a.handle({ type: "event", event: { kind: "checkpoint", ts: clock, windows: [
+      { windowId: 1, focused: true, tab: { id: 7, windowId: 1, active: true, url: "https://news.example/", title: "News", incognito: false } },
+      { windowId: 2, focused: false, tab: { id: 8, windowId: 2, active: true, url: "https://router.example/", title: "Login", incognito: false } },
+    ] } });
+    const guard = guardFor();
+    // B 重新打开、银行页在前台：A 收到焦点 -1，B 的 hello 还没进库
+    clock += 5000;
+    beat();
+    a.tick();
+    a.handle({ type: "event", event: { kind: "window_focus", ts: clock, windowId: -1 } });
+    guard.poll(clock);
+    expect(guard.verdict(chrome("Login - Example Bank - Google Chrome"), policy, clock)).toBe("resuming");
+    // 对上 A 焦点窗口的活动标签才算认领
+    a.handle({ type: "event", event: { kind: "window_focus", ts: clock, windowId: 2, tab: { id: 8, windowId: 2, active: true, url: "https://router.example/", title: "Login", incognito: false } } });
+    clock += 200;
+    guard.poll(clock);
+    expect(guard.verdict(chrome("Login - Google Chrome"), policy, clock)).toBeNull();
+  });
+
+  it("断开过（状态文件 revoked）、之后重新连接、宿主又启动了（启动标记比状态文件新）：不再当断开过，hello 进库之前照样先等", () => {
+    const plain = readBrowserPolicy({});
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://news.example/", "News"));
+    clock += 1000;
+    h.noteRevoked();
+    h.shutdown();
+    clock += HOUR;
+    beat();
+    const guard = guardFor();
+    expect(guard.verdict(news, plain, clock)).toBeNull();
+    // 重新连接后打开浏览器：宿主读到 hello 先写标记
+    writeStartingMarker(dir, hello, process.pid, clock);
+    clock += 1000;
+    guard.poll(clock);
+    expect(guard.verdict(news, plain, clock)).toBe("resuming");
+  });
+
+  it("浏览器关着时在设置里断开（没有宿主去写 revoked）：按断开标记认出来，不按冷启动等它；重新连接后照旧（复审 host-ext#2）", () => {
+    const plain = readBrowserPolicy({});
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://news.example/", "News"));
+    clock += 1000;
+    h.shutdown(); // 浏览器关了：状态文件 connected false、revoked false
+    expect(JSON.parse(readFileSync(join(dir, "browser-host", `${SOURCE}.status`), "utf8"))).toMatchObject({ connected: false, revoked: false });
+    clock += HOUR;
+    beat();
+    expect(guardFor().verdict(news, plain, clock)).toBe("resuming");
+    // 设置页断开 Chrome：只写了断开标记
+    const marker = join(dir, "browser-host", REVOCATION_FILE);
+    writeFileSync(marker, serializeRevocation({ all: false, brands: ["chrome"], others: true, at: clock }));
+    let guard = guardFor();
+    expect(guard.verdict(news, plain, clock)).toBeNull();
+    expect(guard.verdict(bank, policy, clock)).toBeNull();
+    // 断开的是别的品牌：照旧等
+    writeFileSync(marker, serializeRevocation({ all: false, brands: ["edge"], others: false, at: clock }));
+    expect(guardFor().verdict(news, plain, clock)).toBe("resuming");
+    // 全部断开
+    writeFileSync(marker, serializeRevocation({ all: true, brands: ["chrome", "edge", "chromium", "brave"], others: true, at: clock }));
+    expect(guardFor().verdict(news, plain, clock)).toBeNull();
+    // 重新连接：主进程把品牌从标记里去掉
+    rmSync(marker);
+    clock += 2000;
+    guard = guardFor();
+    expect(guard.verdict(news, plain, clock)).toBe("resuming");
+  });
+
+  it("断开标记写了、宿主还连着（几秒内自己退出）：在线的会话照常判断，不当成断开过", () => {
+    config({ excluded_domains: ["bank.example"] });
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://bank.example/accounts", "Bank"));
+    writeFileSync(join(dir, "browser-host", REVOCATION_FILE), serializeRevocation({ all: false, brands: ["chrome"], others: true, at: clock }));
+    const guard = guardFor();
+    expect(guard.verdict(bank, policy, clock)).toBe("excluded");
   });
 
   it("宿主还连着（状态文件新鲜、进程在）：不按冷启动等；重连时旧宿主后退出、把状态文件改成未连接，也不影响新会话", () => {
