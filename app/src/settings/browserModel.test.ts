@@ -7,6 +7,7 @@ import {
   browserAlert,
   browserAlertSnapshot,
   browserFamily,
+  canConnect,
   canDisconnect,
   clearArgs,
   coerceBrowserSettings,
@@ -573,6 +574,41 @@ describe("step 1 ignores registrations of hidden browsers (settings#6)", () => {
       ],
     });
     expect(setupProgress(damaged)).toMatchObject({ registered: true, broken: false });
+  });
+});
+
+describe("Connect on a listed row that isn't installed (verify:S3)", () => {
+  // Windows, one-click connect wrote all four keys; a Chromium-family browser the extension can't name reports "chromium"
+  // and shows up in the Chromium row, though Chromium itself isn't installed. The user disconnected that row:
+  // Chromium's key is gone, its host quit because of the marker, Chrome's key is still there
+  const forkSource = source({ source: "ch-1", browser: "chromium", live: false, connected: false, lastKind: "disconnect", revoked: true });
+  const st = coerceIntegrationStatus({
+    browsers: [
+      { id: "chrome", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["chrome"], manifestOk: true, sources: [], state: "not_set_up" },
+      { id: "chromium", installed: false, registered: false, ownRegistration: false, unregisterKeys: [], manifestOk: false, sources: [forkSource], state: "not_set_up" },
+      { id: "brave", installed: false, registered: false, ownRegistration: false, unregisterKeys: [], manifestOk: false, sources: [], state: "not_set_up" },
+    ],
+    otherVia: "chrome",
+  })!;
+  const row = (id: string) => st.browsers.find((b) => b.id === id)!;
+
+  it("offers Connect on the Chromium row, so it doesn't take Disconnect all to bring that browser back", () => {
+    expect(listedBrowsers(st).map((b) => b.id)).toEqual(["chrome", "chromium"]);
+    expect(canConnect(row("chromium"))).toBe(true);
+    // step 1 counts Chrome's registration as done, so "Connect browsers" isn't offered there either
+    expect(setupProgress(st).registered).toBe(true);
+    // the row says it was disconnected in settings, not that it never connected
+    expect(disconnectNoteKind(row("chromium").registered, row("chromium").sources, row("chromium").state)).toBe("disconnected");
+  });
+
+  it("still not on rows that are connected, or that the page doesn't list", () => {
+    expect(canConnect(row("chrome"))).toBe(false);
+    // not installed and never seen: not listed, nothing to connect
+    expect(canConnect(row("brave"))).toBe(false);
+    // installed but not registered: the usual Connect
+    expect(canConnect({ ...row("brave"), installed: true })).toBe(true);
+    // anon- and brandless sources aren't shown, so they don't make a row connectable
+    expect(canConnect({ ...row("brave"), sources: [source({ source: "anon-1", browser: "brave" }), source({ source: "x-1", browser: null })] })).toBe(false);
   });
 });
 

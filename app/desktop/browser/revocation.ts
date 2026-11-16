@@ -8,9 +8,15 @@
  * 自己的品牌被断开了，就回一条 policy（enabled: false，扩展不再排队）和一条非致命 error，在录制就写 disconnect 收尾，
  * 然后退出。扩展重连时浏览器找不到宿主，工具栏图标显示红色「!」。重新连接（browser_register）时把重新注册上的品牌去掉。
  *
- * 品牌：四个有自己注册的浏览器（chrome / edge / chromium / brave）按各自的查找顺序判断（Edge 会退回读 Chromium、Chrome 的）；
- * Opera、Vivaldi 等，以及认不出品牌的来源，记作 others：Windows 上它们读 Google Chrome 的注册表键，Chrome 的注册没了就一起停；
- * 别的平台不确定它们读哪个浏览器的目录，只在一个注册都不剩时停。一个注册都不剩时 all = true：不管什么品牌都停。
+ * 品牌：四个有自己注册的浏览器（chrome / edge / chromium / brave）按各自的查找顺序判断（Edge 会退回读 Chromium、Chrome 的）。
+ * 扩展认不出品牌的 Chromium 系浏览器（Arc、360、Thorium 等）在 hello 里也报 chromium（background.js detectBrowser 的最后一步），
+ * 宿主分不清它们和真正的 Chromium，也不知道它们读的是 Chromium 还是 Chrome 的键，所以一律按 Chromium 自己的注册判断：
+ *   - 断开 Chromium（设置页它们就显示在 Chromium 一行）：一起停，哪怕其实读的是 Chrome 的键——用户断开的就是这一行。
+ *     那一行没装也给「立即连接」，写回 Chromium 的注册就从标记里去掉（复审 verify:S3）；
+ *   - 断开 Chrome：不停。真正的 Chromium 读自己的键，停了它，它自己的注册还在、那一行也没有「立即连接」，就连不回来了；
+ *     其实读 Chrome 键的要等浏览器重启才连不上。
+ * Opera、Vivaldi 等（扩展认得出、但不是这四个的品牌），以及没报品牌的来源（旧扩展），记作 others：Windows 上它们读 Google Chrome 的注册表键，
+ * Chrome 的注册没了就一起停；别的平台不确定它们读哪个浏览器的目录，只在一个注册都不剩时停。一个注册都不剩时 all = true：不管什么品牌都停。
  *
  * 这里只有纯逻辑和一个读文件的小类，主进程和宿主共用；不引用 browser-integration.ts（宿主不用加载注册逻辑）。
  */
@@ -28,7 +34,7 @@ export type Revocation = {
   all: boolean;
   /** 被断开的、有自己注册的浏览器 */
   brands: RegisteredBrand[];
-  /** Opera、Vivaldi 等借用注册的浏览器（和认不出品牌的来源）也被断开 */
+  /** Opera、Vivaldi 等借用注册的浏览器（和没报品牌的来源）也被断开；报 chromium 的不算在这里，见文件头 */
   others: boolean;
   at: number | null;
 };
@@ -64,7 +70,7 @@ function isEmpty(revocation: Revocation): boolean {
   return !revocation.all && !revocation.others && revocation.brands.length === 0;
 }
 
-/** brand：宿主从扩展的 hello 里拿到的品牌（record.ts browserName），认不出时 null */
+/** brand：宿主从扩展的 hello 里拿到的品牌（record.ts browserName），没报或格式不对时 null；扩展认不出品牌时报的是 chromium */
 export function isRevoked(revocation: Revocation | null, brand: string | null): boolean {
   if (!revocation) return false;
   if (revocation.all) return true;

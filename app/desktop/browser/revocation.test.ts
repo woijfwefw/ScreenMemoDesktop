@@ -39,6 +39,18 @@ describe("断开标记", () => {
     expect(revocationFor(only("edge", "chromium", "brave"), null, 5)).toEqual({ all: false, brands: ["chrome"], others: false, at: 5 });
   });
 
+  it("扩展认不出品牌的 Chromium 系浏览器也报 chromium：按 Chromium 自己的注册判断（复审 verify:S3）", () => {
+    // 断开 Chrome：真正的 Chromium 读自己的键，它的注册还在，不能停（停了就连不回来）
+    const chromeGone = revocationFor(only("edge", "chromium", "brave"), "chrome", 5)!;
+    expect(isRevoked(chromeGone, "chromium")).toBe(false);
+    // 断开 Chromium 那一行：显示在这一行的都停，哪怕其实读的是还在的 Chrome 键
+    const chromiumGone = revocationFor(only("chrome", "edge", "brave"), "chrome", 6)!;
+    expect(chromiumGone).toEqual({ all: false, brands: ["chromium"], others: false, at: 6 });
+    expect(["chromium", "chrome", "opera", null].map((brand) => isRevoked(chromiumGone, brand))).toEqual([true, false, false, false]);
+    // 那一行的「立即连接」只写回 Chromium 的注册：标记删掉，它们连得回来
+    expect(narrowRevocation(chromiumGone, only(...REGISTERED_BRANDS), "chrome")).toBeNull();
+  });
+
   it("一个注册都不剩：所有宿主都停；什么都没断开时不写标记", () => {
     const all = revocationFor(only(), "chrome", 1)!;
     expect(all.all).toBe(true);

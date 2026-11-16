@@ -30,6 +30,7 @@ import {
   browserAlert,
   browserAlertSnapshot,
   browserName,
+  canConnect,
   canDisconnect,
   clearArgs,
   coerceBrowserSettings,
@@ -868,7 +869,7 @@ function BrowserRow({
   // Windows 上 Edge 找不到自己的注册时读 Chromium / Chrome 的：说清楚它连着的是谁的（#7 #10）
   if (b.registered && b.via && b.via !== b.id) lines.push(tf("使用 {name} 的连接信息", { name: browserName(b.via) }));
   // 「立即连接」会连带连上的浏览器先说出来：用户可能刚断开过其中的 Edge（复审 S3）
-  if (!b.registered && b.installed && alsoConnect.ids.length > 0) {
+  if (canConnect(b) && alsoConnect.ids.length > 0) {
     const text = joinSentences([
       tf("{names} 也会使用 {name} 的连接信息，点「立即连接」后会一起连接。", { names: joinNames(alsoConnect.ids), name }),
       t("只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。"),
@@ -905,7 +906,7 @@ function BrowserRow({
           <Button size="sm" onClick={onConnect} disabled={disabled}>
             {t("修复")}
           </Button>
-        ) : !b.registered && b.installed ? (
+        ) : canConnect(b) ? (
           <Button size="sm" onClick={onConnect} disabled={disabled}>
             {t("立即连接")}
           </Button>

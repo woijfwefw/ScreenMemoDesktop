@@ -671,15 +671,21 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
   /* ----- 注册表 / 清单目录 ----- */
 
   type OwnRegistration = { location: string; value: string | null; detail: string | null };
-  let registryCache: { at: number; own: Record<BrowserId, OwnRegistration> } | null = null;
+  /**
+   * 读一次注册表 / 清单目录的结果。markerBefore：开始读之前断开标记文件的原文（没有标记为 null），
+   * 收窄标记时拿它确认这份结果不比现在的标记旧（见 narrowRevocationTo）。
+   */
+  type RegistrySnapshot = { own: Record<BrowserId, OwnRegistration>; markerBefore: string | null };
+  let registryCache: { at: number; snapshot: RegistrySnapshot } | null = null;
 
   function posixManifestFor(browser: BrowserId): string {
     const base = platform === "darwin" ? MAC_DIRS[browser] : LINUX_DIRS[browser];
     return path.join(options.homeDir, base, "NativeMessagingHosts", `${HOST_NAME}.json`);
   }
 
-  async function readOwnRegistrations(force = false): Promise<Record<BrowserId, OwnRegistration>> {
-    if (!force && registryCache && now() - registryCache.at < REGISTRY_CACHE_MS) return registryCache.own;
+  async function readOwnRegistrations(force = false): Promise<RegistrySnapshot> {
+    if (!force && registryCache && now() - registryCache.at < REGISTRY_CACHE_MS) return registryCache.snapshot;
+    const markerBefore = fs.readText(revocationPath());
     const own = {} as Record<BrowserId, OwnRegistration>;
     if (platform === "win32") {
       await Promise.all(BROWSER_IDS.map(async (browser) => {
@@ -697,8 +703,9 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
         own[browser] = { location: file, value: fs.exists(file) ? file : null, detail: null };
       }
     }
-    registryCache = { at: now(), own };
-    return own;
+    const snapshot: RegistrySnapshot = { own, markerBefore };
+    registryCache = { at: now(), snapshot };
+    return snapshot;
   }
 
   /** 这条注册是不是指向本应用的清单 */
@@ -764,11 +771,19 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
     }
   }
 
-  /** 重新注册之后（以及每次读状态时自愈）：标记里重新找得到本应用注册的品牌去掉，只减不加 */
-  function narrowRevocationTo(own: Record<BrowserId, OwnRegistration>): void {
-    const current = readRevocation();
+  /**
+   * 重新注册之后（以及每次读状态时自愈）：标记里重新找得到本应用注册的品牌去掉，只减不加。
+   * 只用开始读注册表时标记就已经是现在这样的那份结果（比较标记原文，相当于 compare-and-set）：设置页在操作期间照样每 5 秒
+   * 读一次状态，断开时正好进来的那次轮询拿的是断开前的注册表（缓存的，或者删键途中读的），它读来源要经过串行的数据进程，
+   * 可能等断开写完标记才回来；按它收窄会以为每个品牌都还注册着，把刚写的标记删掉，还连着的宿主就不退出（复审 verify:X）。
+   * 标记变过就不动，等下一次读到新注册表的轮询；注册 / 注销自己收窄时用的是写完之后新读的，不受影响。
+   */
+  function narrowRevocationTo(snapshot: RegistrySnapshot): void {
+    const text = fs.readText(revocationPath());
+    if (text !== snapshot.markerBefore) return;
+    const current = parseRevocation(text);
     if (!current) return;
-    const next = narrowRevocation(current, registeredNow(own), otherVia);
+    const next = narrowRevocation(current, registeredNow(snapshot.own), otherVia);
     if (!sameRevocation(current, next)) writeRevocation(next);
   }
 
@@ -952,9 +967,10 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
   }
 
   async function collect(forceRegistry: boolean): Promise<{ result: IntegrationStatus; merged: SourceStatus[] }> {
-    const [own, sources] = await Promise.all([readOwnRegistrations(forceRegistry), readSources()]);
+    const [snapshot, sources] = await Promise.all([readOwnRegistrations(forceRegistry), readSources()]);
+    const own = snapshot.own;
     // 别的途径（开发脚本、旧版本）重新注册过的品牌不该再被断开标记拦着
-    narrowRevocationTo(own);
+    narrowRevocationTo(snapshot);
     const merged = mergeSources(sources.rows, readStatusFiles());
     const browsers: BrowserStatus[] = BROWSER_IDS.map((id) => {
       const registration = resolveRegistration(id, own);
@@ -1039,7 +1055,9 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
   }
 
   async function unregister(browsers?: readonly BrowserId[], unregisterOptions: { fallback?: boolean } = {}): Promise<IntegrationStatus> {
-    const own = await readOwnRegistrations(true);
+    const { own } = await readOwnRegistrations(true);
+    // 断开前的注册表不留在缓存里：断开期间进来的轮询自己重读（它能不能收窄标记另有 markerBefore 把关）
+    registryCache = null;
     const requested = browsers ?? BROWSER_IDS;
     // 设置页断开单个浏览器时带 fallback：按刚读的注册表把它会退回去读的键一起删（确认里已经列出会一起断开的浏览器），
     // 不然断开 Edge 后它照样读 Chromium / Chrome 的键连上，按钮等于没按（#7 #10）
@@ -1058,7 +1076,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
       }
     }
     registryCache = null;
-    const after = await readOwnRegistrations(true);
+    const { own: after } = await readOwnRegistrations(true);
     if (!BROWSER_IDS.some((browser) => isOurs(after[browser].value))) {
       // 一个都不剩了：删掉生成的清单和启动器。状态文件（<source>.status）留着，宿主进程可能还在写
       fs.remove(manifestPath());
@@ -1075,7 +1093,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
   }
 
   async function repair(): Promise<{ repaired: BrowserId[] }> {
-    const own = await readOwnRegistrations(true);
+    const { own } = await readOwnRegistrations(true);
     const mine = BROWSER_IDS.filter((browser) => isOurs(own[browser].value));
     if (mine.length === 0) return { repaired: [] };
     const current = plan();

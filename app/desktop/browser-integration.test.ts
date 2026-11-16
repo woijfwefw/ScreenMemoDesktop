@@ -500,6 +500,39 @@ describe("断开标记 browser-host/revoked.json", () => {
     expect(fs.exists(MARKER)).toBe(false);
   });
 
+  it("断开时正好有一次轮询在等数据进程：它拿的是断开前的注册表，不能把刚写的标记删掉（复审 verify:X）", async () => {
+    for (const cached of [true, false]) {
+      let release!: () => void;
+      const slowWorker = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let sourceQueries = 0;
+      const { integration, fs, registry, clock } = setup({
+        dataQuery: async (command) => {
+          if (command !== "browser_sources") return null;
+          sourceQueries += 1;
+          // 第 1 次是 register 里的读状态；第 2 次是断开前进来的那次轮询：数据进程正忙，等断开做完才回来
+          if (sourceQueries === 2) await slowWorker;
+          return [];
+        },
+      });
+      await integration.register();
+      // 缓存的注册表（30 秒内），或者过期后重读：都在断开之前读到，四个键都还在
+      if (!cached) clock.now += 31_000;
+      const poll = integration.status();
+      await integration.unregister(["chrome"], { fallback: true });
+      expect(marker(fs), `cached=${cached}`).toMatchObject({ brands: ["chrome"], others: true });
+      release();
+      await poll;
+      expect(marker(fs), `cached=${cached}`).toMatchObject({ brands: ["chrome"], others: true });
+      // 断开之后读到的注册表照常收窄：别的途径把 Chrome 重新注册上了
+      registry.values.set(KEY.chrome, MANIFEST);
+      clock.now += 31_000;
+      await integration.status();
+      expect(fs.exists(MARKER), `cached=${cached}`).toBe(false);
+    }
+  });
+
   it("断开后等还连着的宿主确认（它们几秒内退出），返回的状态里不再是已连接", async () => {
     let sleeps = 0;
     const { integration, fs } = await registeredWith([], { [CHROME_HOST]: liveHost() }, {
