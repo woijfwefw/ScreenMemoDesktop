@@ -5,6 +5,7 @@
  *   升级前删过截图的动态摘要不会因为「无法确认」在 AI 对话里扣下；有过网页记录的库不补。
  * - 找 id 空洞在升级的写事务里跑，只读覆盖索引、不读每行带 OCR 全文的 screenshots 表本身，区间和原来的写法一样
  *   （大库上的持锁时间见 db.migrate.perf.test.ts）。
+ * - 升级没做完时开库，等先开库的连接做完迁移（大库上可能远超 5 秒），不等满平时的 busy_timeout 5 秒就报 database is locked。
  * 临时目录里的库，不碰真实数据。
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -16,6 +17,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { addCleanFrameRanges, idRuns, openDatabase, screenshotIdGaps } from "./db.js";
 
 beforeAll(() => {
@@ -93,7 +95,68 @@ describe("升到 16", () => {
       DROP TABLE browser_source_hello; DROP TABLE browser_events_cleared; DROP INDEX idx_screenshots_time;`));
     expect(inspect(path)).toEqual({ version: 16, ranges: [[3, 4], [9, 10]], oldTable: false, sampleIndex: true });
   });
+
+  it("别的连接正占着写锁做这次升级、超过 5 秒：开库等它做完，不等满 busy_timeout 就报 database is locked；之后忙等回到 5 秒", async () => {
+    // 升级的那次启动，引擎、宿主、数据 worker 谁先开库谁做一次性迁移：f333589 之前写的 v15 库要在写锁里建 idx_screenshots_app_time
+    // （整表读一遍每行带 OCR 全文的 screenshots，50 万帧冷缓存 8–12 s），别的连接等满 5 秒就报错，引擎在 new Store() 退出、这次启动录不了屏
+    const path = oldDatabase("held-by-upgrade");
+    const begin = new SharedArrayBuffer(4);
+    const holder = new Worker(HOLDER, { eval: true, workerData: { path, begin, holdMs: 6000 } });
+    const finished = new Promise<void>((resolve, reject) => {
+      holder.on("error", reject);
+      holder.on("exit", () => resolve());
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.once("message", () => resolve());
+        holder.once("error", reject);
+      });
+      // 从这里起对方再占 6 秒才提交
+      Atomics.store(new Int32Array(begin), 0, 1);
+      Atomics.notify(new Int32Array(begin), 0);
+      const db = openDatabase(path);
+      try {
+        expect(db.prepare("SELECT id FROM devices WHERE id = 'holder'").get()).toEqual({ id: "holder" });
+        expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(16);
+        expect(db.prepare("SELECT first_id, last_id FROM deleted_clean_frames ORDER BY first_id").all()
+          .map((r) => [Number(r.first_id), Number(r.last_id)])).toEqual([[3, 4], [9, 10]]);
+        // 只有升级的那一下等得久，拿到写锁后平时的读写照旧最多等 5 秒
+        expect(Number(db.prepare("PRAGMA busy_timeout").get()!.timeout)).toBe(5000);
+      } finally {
+        db.close();
+      }
+    } finally {
+      Atomics.store(new Int32Array(begin), 0, 1);
+      Atomics.notify(new Int32Array(begin), 0);
+      await finished;
+    }
+  }, 30_000);
+
+  it("已经是新版本的库：忙等照旧 5 秒", () => {
+    const path = oldDatabase("current");
+    inspect(path);
+    const db = openDatabase(path);
+    try {
+      expect(Number(db.prepare("PRAGMA busy_timeout").get()!.timeout)).toBe(5000);
+    } finally {
+      db.close();
+    }
+  });
 });
+
+/** 另一个连接（像先开库、正在做一次性迁移的引擎或数据 worker）拿到写锁、写一行，等主线程开始开库后再占 holdMs 毫秒才提交 */
+const HOLDER = `
+const { workerData, parentPort } = require("node:worker_threads");
+const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(workerData.path);
+db.exec("BEGIN IMMEDIATE");
+db.exec("INSERT INTO devices (id, name, platform) VALUES ('holder', 'pc', 'windows')");
+parentPort.postMessage("locked");
+Atomics.wait(new Int32Array(workerData.begin), 0, 0);
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, workerData.holdMs);
+db.exec("COMMIT");
+db.close();
+`;
 
 /** 只有这些 id 的帧的库；usedUpTo 大于最大的 id 时，AUTOINCREMENT 用到过它（那帧后来删了） */
 function framesDatabase(name: string, ids: readonly number[], usedUpTo = 0): DatabaseSync {
