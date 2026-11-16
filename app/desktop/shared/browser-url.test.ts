@@ -209,6 +209,23 @@ describe("searchQueryOf / stripSearchQuery", () => {
     expect(stripSearchQuery(url)).toBe("https://search.naver.com/search.naver?where=nexearch&sm=top_sug.pre&fbm=0&acr=1&qdt=0&ie=utf8");
   });
 
+  it("Amazon 的 sprefix（选联想词之前敲到一半的输入，后面带着「,aps,耗时」）去掉，crid、ref 这类参数留着", () => {
+    const url = "https://www.amazon.com/s?k=hiv+test+kit&crid=2Q3RZ8W1ABCD&sprefix=hiv+te%2Caps%2C312&ref=nb_sb_ss_ts-doa-p_1_6";
+    expect(searchQueryOf(url)).toEqual({ engine: "amazon", query: "hiv test kit" });
+    expect(stripSearchQuery(url)).toBe("https://www.amazon.com/s?crid=2Q3RZ8W1ABCD&ref=nb_sb_ss_ts-doa-p_1_6");
+    const jp = `https://www.amazon.co.jp/s?k=${encodeURIComponent("妊娠検査薬")}&crid=1AB2&sprefix=${encodeURIComponent("妊娠,aps,200")}&ref=nb_sb_ss_ts-doa-p_1_2`;
+    expect(searchQueryOf(jp)).toEqual({ engine: "amazon", query: "妊娠検査薬" });
+    expect(stripSearchQuery(jp)).toBe("https://www.amazon.co.jp/s?crid=1AB2&ref=nb_sb_ss_ts-doa-p_1_2");
+  });
+
+  it("没列出来的参数，值是「敲到一半的输入,引擎自己加的后缀」也认得出、去掉", () => {
+    expect(stripSearchQuery("https://search.brave.com/search?q=hiv+test+kit&source=web&typed=hiv+te%2Cweb%2C120"))
+      .toBe("https://search.brave.com/search?source=web");
+    // 逗号前面那段和搜索词对不上的不动
+    expect(stripSearchQuery("https://www.ecosia.org/search?q=hiv+test&method=index&tts=st_asaf%2Cweb"))
+      .toBe("https://www.ecosia.org/search?method=index&tts=st_asaf%2Cweb");
+  });
+
   it("没列出来的参数，值是敲到一半的搜索词、或者把整个搜索词包在里面，也去掉；不相干的参数不动", () => {
     expect(stripSearchQuery("https://search.brave.com/search?q=hiv+test+clinic&source=web&typed=HIV+te"))
       .toBe("https://search.brave.com/search?source=web");

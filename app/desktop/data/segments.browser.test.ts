@@ -539,6 +539,11 @@ describe("共享过滤函数", () => {
       .toBe("https://www.baidu.com/s?ie=utf-8");
     expect(shown("https://search.naver.com/search.naver?where=nexearch&acr=1&acq=hiv+te&qdt=0&query=hiv+test+clinic"))
       .toBe("https://search.naver.com/search.naver?where=nexearch&acr=1&qdt=0");
+    // Amazon 的 sprefix：敲到一半的输入后面跟着「,aps,耗时」
+    expect(shown("https://www.amazon.com/s?k=hiv+test+kit&crid=2Q3RZ8W1ABCD&sprefix=hiv+te%2Caps%2C312&ref=nb_sb_ss_ts-doa-p_1_6"))
+      .toBe("https://www.amazon.com/s?crid=2Q3RZ8W1ABCD&ref=nb_sb_ss_ts-doa-p_1_6");
+    expect(shown(`https://www.amazon.co.jp/s?k=${encodeURIComponent("妊娠検査薬")}&sprefix=${encodeURIComponent("妊娠,aps,200")}&ref=nb_sb_ss_ts-doa-p_1_2`))
+      .toBe("https://www.amazon.co.jp/s?ref=nb_sb_ss_ts-doa-p_1_2");
     // 每个已知引擎都和宿主（stripSearchQuery）一致；不是搜索页的网址原样保留
     for (const url of [
       "https://www.youtube.com/results?search_query=a+b&oq=a&sp=x", "https://www.so.com/s?q=a&pq=b&src=c",
@@ -548,6 +553,7 @@ describe("共享过滤函数", () => {
       "https://www.google.com/search?q=a&gs_ssp=x&ved=y&udm=2#imgrc=z",
       "https://www.bing.com/videos/riverview/relatedvideo?q=a+b&qpvt=a+b&mid=x", "https://www.baidu.com/s?wd=ab&prefixsug=a&tn=baidu",
       "https://search.naver.com/search.naver?query=ab&acq=a&where=nexearch",
+      "https://www.amazon.com/s?k=ab+c&sprefix=ab%2Caps%2C90&crid=x", "https://www.amazon.co.jp/s?k=%E5%A6%8A%E5%A8%A0&sprefix=%E5%A6%8A%2Caps%2C200",
     ]) expect(shown(url)).toBe(stripSearchQuery(url));
     expect(shown("https://example.com/list?q=1&oq=2")).toBe("https://example.com/list?q=1&oq=2");
   });

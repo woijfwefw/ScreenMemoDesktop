@@ -227,7 +227,8 @@ const SEARCH_RULES: readonly SearchRule[] = [
   { engine: "bilibili", host: /^search\.bilibili\.com$/, path: /^\/(all|video)?$/, params: ["keyword"] },
   { engine: "github", host: /^github\.com$/, path: /^\/search$/, params: ["q"] },
   { engine: "wikipedia", host: /(^|\.)wikipedia\.org$/, path: /^\/w\/index\.php$/, params: ["search"] },
-  { engine: "amazon", host: /(^|\.)amazon\.[a-z.]+$/, path: /^\/s\/?$/, params: ["k"], strip: ["k", "field-keywords"] },
+  // sprefix：选联想词之前敲进去的内容，后面跟着「,aps,耗时」（sprefix=hiv+te%2Caps%2C312）
+  { engine: "amazon", host: /(^|\.)amazon\.[a-z.]+$/, path: /^\/s\/?$/, params: ["k"], strip: ["k", "field-keywords", "sprefix"] },
   { engine: "reddit", host: /(^|\.)reddit\.com$/, path: /^\/search\/?$/, params: ["q"] },
   { engine: "x", host: /^(x|twitter)\.com$/, path: /^\/search$/, params: ["q"] },
   { engine: "stackoverflow", host: /^stackoverflow\.com$/, path: /^\/search$/, params: ["q"] },
@@ -270,12 +271,16 @@ export function searchQueryOf(url: string | null | undefined): { engine: string;
 /**
  * 参数值是不是搜索词的一份或一截：和搜索词相同（Bing 图片的 qpvt）、是它的开头（敲到一半就选了联想词：百度的 prefixsug、
  * Naver 的 acq、Bing 的 pq），或者把整个搜索词包在里面（两个字以上才比，免得一个字母的搜索词把什么都删了）。
+ * 敲到一半的输入后面还可能跟着引擎自己加的后缀（Amazon 的 sprefix=hiv+te,aps,312）：逗号前面那段是搜索词的开头也算。
  * 值有时多编码了一层（prefixsug=hiv%2520te），解开一层再比一次。只在已知搜索页上用，误删的只是不要紧的参数。
  */
 function carriesTerm(value: string, term: string): boolean {
   for (const raw of new Set([value, decodeOnce(value)])) {
     const text = searchText(raw).toLowerCase();
-    if (text && (term.startsWith(text) || (term.length >= 2 && text.includes(term)))) return true;
+    if (!text) continue;
+    if (term.startsWith(text) || (term.length >= 2 && text.includes(term))) return true;
+    const head = searchText(text.split(",")[0]);
+    if (head && head !== text && term.startsWith(head)) return true;
   }
   return false;
 }
