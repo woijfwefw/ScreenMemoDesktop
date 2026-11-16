@@ -1,22 +1,15 @@
 import { parentPort } from "node:worker_threads";
+import { createDispatcher, setTurnYielder } from "./data/dispatch.js";
 import { queryCommands } from "./data/queries.js";
 import { segmentCommands } from "./data/segments.js";
-import { mediaCommands } from "./data/media.js";
+import { mediaCommands, mediaJobCommands } from "./data/media.js";
 import { aiFrameCommands } from "./data/aiFrames.js";
 
 const commands = { ...queryCommands, ...segmentCommands, ...mediaCommands, ...aiFrameCommands };
-let work = Promise.resolve();
+// 命令按顺序一条条跑；删应用、历史维护这类一跑几分钟的命令在两批之间让排着的命令先跑（data/dispatch.ts）
+const dispatcher = createDispatcher(commands, mediaJobCommands, (reply) => parentPort?.postMessage(reply));
+setTurnYielder(dispatcher.yieldTurn);
 
-parentPort?.on("message", (message: { id: string; command: string; args: Record<string, any> }) => {
-  work = work.then(async () => {
-    try {
-      if (!Object.hasOwn(commands, message.command)) throw new Error(`未知桌面命令：${message.command}`);
-      const result = await commands[message.command](message.args);
-      parentPort?.postMessage({ id: message.id, result });
-    } catch (error) {
-      parentPort?.postMessage({ id: message.id, error: error instanceof Error ? error.message : String(error) });
-    }
-  });
-});
+parentPort?.on("message", (message) => dispatcher.receive(message));
 
 parentPort?.postMessage({ type: "ready", commands: Object.keys(commands) });

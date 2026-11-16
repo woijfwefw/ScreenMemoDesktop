@@ -8,6 +8,7 @@ import {
 } from '../shared/browser-align.js';
 import { readBrowserPolicy, type BrowserPolicy } from '../shared/browser-policy.js';
 import { displayDomain, domainMatches, searchQueryOf, stripSearchQuery } from '../shared/browser-url.js';
+import { yieldTurn } from './dispatch.js';
 
 type DbRow = Record<string, any>;
 type FrameRow = ReturnType<typeof frameRow>;
@@ -783,13 +784,44 @@ export function deleteInBatches(count: number, run: (start: number, end: number)
     const took = performance.now() - began;
     i = j;
     if (i >= count) break;
-    size = Math.min(DELETE_BATCH_MAX, Math.max(DELETE_BATCH_MIN,
-      Math.round(size * Math.min(2, DELETE_BATCH_TARGET_MS / Math.max(1, took)))));
+    size = nextBatchSize(size, took);
     held += took;
     if (held >= DELETE_YIELD_EVERY_MS) {
       pause(DELETE_YIELD_MS);
       held = 0;
     }
+  }
+  return deleted;
+}
+
+function nextBatchSize(size: number, took: number): number {
+  return Math.min(DELETE_BATCH_MAX, Math.max(DELETE_BATCH_MIN,
+    Math.round(size * Math.min(2, DELETE_BATCH_TARGET_MS / Math.max(1, took)))));
+}
+
+/**
+ * 同 deleteInBatches，给一跑几分钟的删帧用（media.ts deleteFrames：带 OCR 全文的帧，FTS5 trigram 索引里逐个三字组删，
+ * 约 1 ms 多一帧，几十万帧要好几分钟）。每一批提交以后（安全点，没有做到一半的事）yieldTurn()：数据 worker 里排着的命令
+ * 先跑（dispatch.ts），时间线、动态页的命令最多等一批（约 100 ms），不用等整个删除跑完。让出写锁时也不阻塞线程。
+ */
+export async function deleteInBatchesAsync(count: number, run: (start: number, end: number) => number): Promise<number> {
+  let deleted = 0;
+  let size = DELETE_BATCH_FIRST;
+  let held = 0;
+  for (let i = 0; i < count;) {
+    const j = Math.min(count, i + size);
+    const began = performance.now();
+    deleted += run(i, j);
+    const took = performance.now() - began;
+    i = j;
+    if (i >= count) break;
+    size = nextBatchSize(size, took);
+    held += took;
+    if (held >= DELETE_YIELD_EVERY_MS) {
+      await new Promise((resolve) => setTimeout(resolve, DELETE_YIELD_MS));
+      held = 0;
+    }
+    await yieldTurn();
   }
   return deleted;
 }

@@ -107,22 +107,22 @@ afterAll(() => {
 });
 
 describe("删浏览器的截图：删的那一刻按当时的规则判断", () => {
-  it("排除了网银、关着跳过无痕：对上新闻的、对不上任何网页的确认干净；网银、无痕页面、有记号的、刚截的不算", () => {
+  it("排除了网银、关着跳过无痕：对上新闻的、对不上任何网页的确认干净；网银、无痕页面、有记号的、刚截的不算", async () => {
     config({ excluded_domains: ["bank.example"], browser_skip_incognito: false });
-    expect(mediaCommands.delete_app_frames({ appId: "chrome.exe" })).toBe(7);
+    expect(await mediaCommands.delete_app_frames({ appId: "chrome.exe" })).toBe(7);
     expect(clean([1, 2, 3, 4, 5, 6, 7, 8])).toEqual([1, 3, 8]);
     // 记号跟着截图删了
     expect(withDb((db) => db.prepare("SELECT count(*) AS n FROM browser_frame_exclusions").get()!.n)).toBe(0);
   });
 
-  it("不是浏览器的帧照常确认干净", () => {
-    expect(mediaCommands.delete_app_frames({ appId: "code.exe" })).toBe(1);
+  it("不是浏览器的帧照常确认干净", async () => {
+    expect(await mediaCommands.delete_app_frames({ appId: "code.exe" })).toBe(1);
     expect(clean([1, 2, 3, 4])).toEqual([1, 3, 4]);
   });
 
-  it("没有排除清单：对上网银的帧也确认干净（当时没有任何规则能排除它）", () => {
+  it("没有排除清单：对上网银的帧也确认干净（当时没有任何规则能排除它）", async () => {
     config({});
-    expect(mediaCommands.delete_app_frames({ appId: "msedge.exe" })).toBe(2);
+    expect(await mediaCommands.delete_app_frames({ appId: "msedge.exe" })).toBe(2);
     expect(clean([11, 12])).toEqual([11, 12]);
   });
 

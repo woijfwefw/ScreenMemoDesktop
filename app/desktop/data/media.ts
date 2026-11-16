@@ -7,9 +7,10 @@ import { nativeModule } from "../shared/runtime.js";
 import { getHistorySettings, persistHistorySettings } from "../settings.js";
 import { browserEventScope } from "./queries.js";
 import {
-  browserFrameExclusionCount, clearBrowserFrameExclusions, deleteBrowserEventsKeepingExclusions, deleteInBatches,
+  browserFrameExclusionCount, clearBrowserFrameExclusions, deleteBrowserEventsKeepingExclusions, deleteInBatchesAsync,
   framesPossiblyExcluded, type FrameScope,
 } from "./segments.js";
+import { yieldTurn } from "./dispatch.js";
 
 const sharp = nativeModule<typeof import("sharp").default>("sharp");
 
@@ -72,14 +73,22 @@ function writeAtomic(filePath: string, bytes: Buffer): void {
   }
 }
 
+/** 正在用的 ThumbIndex：删除、压缩在两批之间让排着的命令先跑（dispatch.ts），这期间新写的缩略图要记进去 */
+const openThumbIndexes = new Set<ThumbIndex>();
+
 /**
  * thumb-cache 里的缩略图（`<帧 id>_<边长>.jpg`）按帧 id 分组：一次删 / 压缩很多帧时目录只读一遍，第一次用到时读
  * （以前每帧 readdir 一遍整个目录，目录从不清理，几千个文件时每帧要好几毫秒）。
- * 数据 worker 是串行的，删除、压缩期间不会有新的缩略图写进来。
+ * 删除、压缩会在两批之间让别的命令先跑，这期间新生成的缩略图由 ensureFrameThumbnail 调 note() 记进来，
+ * 不然删掉的帧会留下读目录之后才生成的缩略图。用完 close()。
  */
 class ThumbIndex {
   private readonly directory = path.join(dataDir(), "thumb-cache");
   private byId: Map<number, string[]> | null = null;
+
+  constructor() {
+    openThumbIndexes.add(this);
+  }
 
   purge(id: number): void {
     if (!this.byId) this.byId = this.read();
@@ -87,6 +96,18 @@ class ThumbIndex {
     if (!names) return;
     this.byId.delete(id);
     for (const name of names) removeQuietly(path.join(this.directory, name));
+  }
+
+  /** 读过目录之后新写的缩略图；还没读过的话读的时候自然在里面 */
+  note(id: number, name: string): void {
+    if (!this.byId) return;
+    const list = this.byId.get(id);
+    if (!list) this.byId.set(id, [name]);
+    else if (!list.includes(name)) list.push(name);
+  }
+
+  close(): void {
+    openThumbIndexes.delete(this);
   }
 
   private read(): Map<number, string[]> {
@@ -139,6 +160,7 @@ async function ensureFrameThumbnail(id: number, requestedMaxDim?: number): Promi
     .jpeg({ quality: 72 })
     .toBuffer();
   writeAtomic(cached, bytes);
+  for (const index of openThumbIndexes) index.note(id, path.basename(cached));
   return cached;
 }
 
@@ -313,20 +335,26 @@ function rollbackQuietly(database: Database): void {
  * 删的那一刻能确认不是排除网站的帧记进 deleted_clean_frames（按 id 区间）：不是浏览器的帧，以及 framesPossiblyExcluded 之外的
  * 浏览器帧（对不上任何网页、对上的网页按当时的规则不算排除、没有记号、不是刚截的）。AI 对话筛动态摘要、历史重放时据此把这些帧
  * 当干净的，不因为删了截图就扣下留下来的摘要（desktop/data/aiFrames.ts）。和段无关：不是样本的帧也记。
- * scope 是这批帧的范围（只引用 screenshots 的列），删之前按它判断。
+ * scope 是这批帧的范围（只引用 screenshots 的列），删之前按它判断；每一批删之前也按它再筛一遍：两批之间别的命令跑过
+ * （dispatch.ts），比如用户刚收藏了一张要过期的帧，就不删它。
  * 每批只碰这批帧自己的行（segment_samples 按 screenshot_id 有索引，删截图行的外键检查也走它）和它们所在的段，
- * 一批一个短事务；批大小按耗时调、隔一会儿让出写锁（deleteInBatches），引擎、宿主照常写库。返回删掉的帧数。
+ * 一批一个短事务；批大小按耗时调、隔一会儿让出写锁和数据 worker（deleteInBatchesAsync），引擎、宿主照常写库，
+ * 时间线、动态页的命令不用等整个删除跑完。带 OCR 全文的帧主要花在 FTS5 trigram 索引上（screenshots_ad 触发器
+ * 逐个三字组删，每帧 1 ms 多），几十万帧要好几分钟。返回删掉的帧数。
  */
-function deleteFrames(
+async function deleteFrames(
   database: Database,
   frames: readonly FrameFile[],
   scope: FrameScope,
   removeFileOf: (frame: FrameFile) => boolean,
   thumbs: ThumbIndex,
-): number {
+): Promise<number> {
   if (frames.length === 0) return 0;
   const unsure = framesPossiblyExcluded(database, scope);
   const sorted = [...frames].sort((a, b) => a.id - b.id);
+  const stillInScope = database.prepare(
+    `SELECT id FROM screenshots WHERE id IN (SELECT value FROM json_each(?)) AND (${scope.sql})`,
+  );
   const removeSamples = database.prepare(
     "DELETE FROM segment_samples WHERE screenshot_id IN (SELECT value FROM json_each(?)) RETURNING segment_id",
   );
@@ -336,9 +364,12 @@ function deleteFrames(
     AND NOT EXISTS (SELECT 1 FROM segment_samples m WHERE m.segment_id = segment_results.segment_id)`);
   const removeSegments = database.prepare(`DELETE FROM segments WHERE id IN (SELECT value FROM json_each(?))
     AND NOT EXISTS (SELECT 1 FROM segment_samples m WHERE m.segment_id = segments.id)`);
-  const deleted = deleteInBatches(sorted.length, (start, end) => {
+  const deleted = await deleteInBatchesAsync(sorted.length, (start, end) => {
+    const batch = sorted.slice(start, end);
+    const current = new Set(stillInScope.all(JSON.stringify(batch.map((frame) => frame.id)), ...scope.params)
+      .map((row) => Number(row.id)));
     const ids: number[] = [];
-    for (let i = start; i < end; i++) if (removeFileOf(sorted[i])) ids.push(sorted[i].id);
+    for (const frame of batch) if (current.has(frame.id) && removeFileOf(frame)) ids.push(frame.id);
     if (ids.length === 0) return 0;
     const list = JSON.stringify(ids);
     let gone: number[];
@@ -434,7 +465,7 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
       const expired = database.prepare(
         `SELECT id, file_path, file_size FROM screenshots WHERE captured_at < ?${starFilter}`,
       ).all(cutoff) as unknown as FrameFile[];
-      result.deletedCount += deleteFrames(database, expired, { sql: `captured_at < ?${starFilter}`, params: [cutoff] }, (frame) => {
+      result.deletedCount += await deleteFrames(database, expired, { sql: `captured_at < ?${starFilter}`, params: [cutoff] }, (frame) => {
         const source = path.join(directory, frame.file_path);
         const actualSize = fileSize(source, frame.file_size);
         let removed: boolean;
@@ -461,6 +492,8 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
          WHERE captured_at < ?${expirationFilter} AND history_compressed = 0${starFilter} ORDER BY captured_at`,
       ).all(...parameters) as unknown as FrameFile[];
       for (const frame of candidates) {
+        // 压缩一帧要几十毫秒，几千帧就是几分钟：每压一帧之前让数据 worker 里排着的命令先跑（dispatch.ts）
+        await yieldTurn();
         const source = path.join(directory, frame.file_path);
         const oldSize = fileSize(source, frame.file_size);
         let encoded: Buffer;
@@ -486,14 +519,20 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
           console.error(`history compression write failed for ${frame.id}:`, error);
           continue;
         }
+        let updated: boolean;
         try {
-          database.prepare(
-            "UPDATE screenshots SET file_path = ?, file_size = ?, history_compressed = 1 WHERE id = ?",
-          ).run(targetRelative, encoded.length, frame.id);
+          // 带上收藏条件：两帧之间别的命令跑过，用户可能刚收藏了这一帧（或者帧已经不在了），这时不换成压缩版
+          updated = Number(database.prepare(
+            `UPDATE screenshots SET file_path = ?, file_size = ?, history_compressed = 1 WHERE id = ?${starFilter}`,
+          ).run(targetRelative, encoded.length, frame.id).changes) > 0;
         } catch (error) {
           result.failedCount++;
-          removeQuietly(target);
+          if (source !== target) removeQuietly(target);
           console.error(`history compression db update failed for ${frame.id}:`, error);
+          continue;
+        }
+        if (!updated) {
+          if (source !== target) removeQuietly(target);
           continue;
         }
         if (source !== target) removeQuietly(source);
@@ -507,6 +546,7 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
     persistHistorySettings({ ...settings, lastRunAt: result.finishedAt });
     return result;
   } finally {
+    thumbs.close();
     database.close();
   }
 }
@@ -533,26 +573,33 @@ function browserNamesFor(appId: string): string[] {
  * 先删帧再删记录：删帧时要按这些记录判断删掉的帧是不是排除的网站（deleteFrames）；别的应用的帧（同样记成 chromium 的
  * 其他浏览器）里对上排除网站的，删记录前先记下。
  */
-function deleteAppFrames(appId: string): number {
+async function deleteAppFrames(appId: string): Promise<number> {
   const directory = dataDir();
   const database = openDatabase();
+  const thumbs = new ThumbIndex();
   try {
     const files = database.prepare(
       "SELECT id, file_path, file_size FROM screenshots WHERE app_id = ?",
     ).all(appId) as unknown as FrameFile[];
-    const deleted = deleteFrames(database, files, { sql: "app_id = ?", params: [appId] }, (frame) => {
+    const deleted = await deleteFrames(database, files, { sql: "app_id = ?", params: [appId] }, (frame) => {
       removeFile(path.join(directory, frame.file_path));
       return true;
-    }, new ThumbIndex());
+    }, thumbs);
     const names = browserNamesFor(appId);
     if (names.length > 0) {
       deleteBrowserEventsKeepingExclusions(database, { sql: `browser IN (${names.map(() => "?").join(",")})`, params: names });
     }
     return deleted;
   } finally {
+    thumbs.close();
     database.close();
   }
 }
+
+/**
+ * 一跑可能好几分钟的命令：数据 worker 里它们在两批之间让排着的普通命令先跑，别的长命令仍排在它们后面（dispatch.ts）
+ */
+export const mediaJobCommands: ReadonlySet<string> = new Set(["delete_app_frames", "run_history_maintenance", "run_history_maintenance_if_due"]);
 
 export const mediaCommands: Record<string, (args: any) => any> = {
   frame_image_base64: async ({ id, maxDim }) => fs.readFileSync(await ensureFrameThumbnail(id, maxDim)).toString("base64"),

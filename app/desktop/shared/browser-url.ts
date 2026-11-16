@@ -11,31 +11,52 @@ const MAX_URL = 2048;
 const SENSITIVE_EXACT = new Set([
   "code", "state", "sid", "phpsessid", "key", "apikey", "pwd", "signature", "sig", "otp", "ticket", "nonce", "jwt",
   "csrf", "xsrf", "key-pair-id",
-  "mobile", "tel", "uid", "userid", "user_id", "username", "login_hint", "msisdn",
+  "uid", "userid", "user_id", "username", "login_hint", "msisdn",
 ]);
 /**
  * 名字里含这些（不分大小写）：access_token、resetPasswordToken、client_secret、JSESSIONID、oauth_verifier、Authorization…；
- * 个人标识也按片段认：email、emailAddress、user_email、mailbox、phone、phoneNumber（退订链接、注册 / 验证页常带）
+ * 个人标识也按片段认：email、emailAddress、user_email、mailbox、phone、phoneNumber、mobile、mobileNumber、mobileNo、userMobile，
+ * 别的语言的电话号码：telefono、telefone、telefonnummer、celular、shouji（手机）（退订链接、注册 / 验证码页常带）
  */
-const SENSITIVE_PART = /token|secret|passw|session|auth|mail|phone/;
+const SENSITIVE_PART = /token|secret|passw|session|auth|mail|phone|mobile|telefon|celular|shouji/;
 /** 以这些结尾：api_key、private_key、x_sig… */
 const SENSITIVE_SUFFIX = /(_key|_sig)$/;
 /** 云存储的签名参数整族：X-Amz-Signature、X-Goog-Credential… */
 const SENSITIVE_PREFIX = /^(x-amz-|x-goog-)/;
 /**
+ * 名字里有一个单词是这些（按下划线、连字符、点、驼峰断词）：tel、telNo、tel_no、tel-number、userTel、contactTel、TELNO、telnr、
+ * numeroMovil。tel、movil 太短，不能按片段认（hotel、telemetry、intel、satellite、automovil 里都有）
+ */
+const TEL_WORDS = new Set(["tel", "telno", "telnum", "telnumber", "telnr", "movil"]);
+/**
  * 值里有邮箱地址：参数名认不出（to、u、recipient、who…）也删。只认「本地部分@域名.字母顶级域」，
  * @alice、pkg@1.2.3 这类不是邮箱的不动；国际化域名也认
  */
 const EMAIL_VALUE = /[^\s@<>()"',;:/?#&=]+@(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+\p{L}{2,}(?![\p{L}\p{N}-])/u;
+/**
+ * 值里嵌着的网址 / 查询串的参数名（ReturnUrl=/connect/authorize?client_id=…&login_hint=…）。
+ * 名字最长 64 个字符：base64 这类长串末尾的 = 不当参数
+ */
+const NESTED_PARAM = /(?:^|[?&#;])([^=&?#;/\s]{1,64})=/g;
+/**
+ * 最多再解开几层编码：跳转参数里嵌着的登录地址常常整个再编码一次（login_hint=alice%40contoso.com 进了 ReturnUrl 就成了 %2540），
+ * 再跳一次又多一层
+ */
+const MAX_EXTRA_DECODES = 3;
+
+function hasTelWord(name: string): boolean {
+  return name.replace(/([a-z\d])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z]+/).some((word) => TEL_WORDS.has(word));
+}
 
 /** 这个查询参数名是不是令牌、口令、会话或个人标识（落库前要删掉） */
 export function isSensitiveParam(name: string): boolean {
   const n = name.trim().toLowerCase();
   if (!n) return false;
-  return SENSITIVE_EXACT.has(n) || SENSITIVE_PART.test(n) || SENSITIVE_SUFFIX.test(n) || SENSITIVE_PREFIX.test(n);
+  return SENSITIVE_EXACT.has(n) || SENSITIVE_PART.test(n) || SENSITIVE_SUFFIX.test(n) || SENSITIVE_PREFIX.test(n)
+    || hasTelWord(name.trim());
 }
 
-/** 参数值（已解码）里带着邮箱地址 */
+/** 文字（已解码）里带着邮箱地址 */
 function carriesEmail(value: string): boolean {
   return value.includes("@") && EMAIL_VALUE.test(value);
 }
@@ -44,20 +65,59 @@ const WEB_PROTOCOLS = new Set(["http:", "https:", "ftp:"]);
 /** 这些协议的网址本身就是内容（整页 HTML、二进制），只留协议名 */
 const OPAQUE_PROTOCOLS = new Set(["data:", "blob:", "javascript:"]);
 
+/**
+ * 解开一层 %XX 编码（+ 当空格）。坏掉的 % 序列（50%off、截断的多字节字符）原样留着，别处照样解开：
+ * 整串交给 decodeURIComponent 的话，一处坏了整串都不解，后面编码过的邮箱就认不出来
+ */
 function decodeOnce(value: string): string {
-  try {
-    return decodeURIComponent(value.replace(/\+/g, " "));
-  } catch {
-    return value;
-  }
+  return value.replace(/\+/g, " ").replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      // 这一串里有坏掉的多字节字符：只解开其中的 ASCII
+      return run.replace(/%[0-7][0-9a-f]/gi, (byte) => String.fromCharCode(parseInt(byte.slice(1), 16)));
+    }
+  });
 }
 
-/** 片段里像查询串一样带了敏感参数（#access_token=…、#/cb?code=…），或者带着邮箱地址：整个片段都不要 */
-function sensitiveFragment(hash: string): boolean {
-  for (const match of hash.matchAll(/(?:^|[#&?;/])([^=&?#;/]+)=/g)) {
-    if (isSensitiveParam(decodeOnce(match[1]))) return true;
+/** 原文和逐层解开的各层（只在还有 % 编码时往下解，最多再解 MAX_EXTRA_DECODES 层） */
+function decodedLayers(text: string): string[] {
+  const layers = [text];
+  let current = text;
+  for (let round = 0; round < MAX_EXTRA_DECODES && current.includes("%"); round += 1) {
+    const next = decodeOnce(current);
+    if (next === current) break;
+    layers.push(next);
+    current = next;
   }
-  return carriesEmail(decodeOnce(hash));
+  return layers;
+}
+
+/**
+ * 参数值（URLSearchParams 已解开一层）带着个人信息：哪一层解开后有邮箱地址，或者嵌着的网址 / 查询串里有敏感参数
+ * （ReturnUrl 里的 login_hint、state、id_token…）。整个参数都删
+ */
+function sensitiveValue(value: string): boolean {
+  return decodedLayers(value).some((layer) => {
+    if (carriesEmail(layer)) return true;
+    for (const match of layer.matchAll(NESTED_PARAM)) {
+      if (isSensitiveParam(match[1])) return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * 片段里像查询串一样带了敏感参数（#access_token=…、#/cb?code=…），或者带着邮箱地址：整个片段都不要。
+ * 片段原样带着编码，逐层解开都看一遍（#/verify?addr=alice%2540example.com）
+ */
+function sensitiveFragment(hash: string): boolean {
+  return decodedLayers(hash).some((layer) => {
+    for (const match of layer.matchAll(/(?:^|[#&?;/])([^=&?#;/]+)=/g)) {
+      if (isSensitiveParam(decodeOnce(match[1]))) return true;
+    }
+    return carriesEmail(layer);
+  });
 }
 
 /** 非网页协议：只留协议加主机（chrome://settings、chrome-extension://<id>）；本地文件只留文件名；没有主机的只留协议名（about: 留页面名） */
@@ -74,7 +134,8 @@ function reduceNonWeb(url: URL): string {
 
 /**
  * 落库前的网址：无法解析返回 null；data:/blob:/javascript: 只留协议名；其他非网页协议见 reduceNonWeb。
- * 网页地址去掉 user:password@、敏感参数（isSensitiveParam）、值里带邮箱地址的参数和带这些的片段，超长截断。
+ * 网页地址去掉 user:password@、敏感参数（isSensitiveParam）、值里带邮箱地址或嵌着敏感参数的参数（sensitiveValue，
+ * 多编码了几层也解开看）和带这些的片段，超长截断。
  */
 export function sanitizeUrl(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
@@ -89,7 +150,7 @@ export function sanitizeUrl(raw: unknown): string | null {
   url.username = "";
   url.password = "";
   for (const name of [...new Set(url.searchParams.keys())]) {
-    if (isSensitiveParam(name) || url.searchParams.getAll(name).some(carriesEmail)) url.searchParams.delete(name);
+    if (isSensitiveParam(name) || url.searchParams.getAll(name).some(sensitiveValue)) url.searchParams.delete(name);
   }
   if (url.hash && sensitiveFragment(url.hash)) url.hash = "";
   const text = url.href;

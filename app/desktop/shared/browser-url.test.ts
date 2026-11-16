@@ -301,4 +301,47 @@ describe("个人标识参数（data#6）", () => {
     expect(sanitizeUrl("https://example.com/p?ref=@alice&v=pkg@1.2.3")).toBe("https://example.com/p?ref=@alice&v=pkg@1.2.3");
     expect(sanitizeUrl("https://example.com/p#@alice")).toBe("https://example.com/p#@alice");
   });
+
+  it("跳转参数里嵌着的登录地址：整个再编码过一次的 login_hint 邮箱（%2540）也认得出，ReturnUrl 整个删掉", () => {
+    // IdentityServer / Duende 登录页：授权请求整个编码进 ReturnUrl，login_hint=alice%40contoso.com 变成 %2540
+    expect(sanitizeUrl("https://idp.example.com/Account/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback%3Fclient_id%3Dweb%26login_hint%3Dalice%2540contoso.com"))
+      .toBe("https://idp.example.com/Account/Login");
+    // 嵌着的地址里是个人标识的参数名（login_hint 是手机号、账号时值里没有 @）
+    expect(sanitizeUrl("https://idp.example.com/Account/Login?ReturnUrl=%2Fconnect%2Fauthorize%3Fclient_id%3Dweb%26login_hint%3D%252B14155550123&lang=en"))
+      .toBe("https://idp.example.com/Account/Login?lang=en");
+    // 参数名不敏感、值编码了两层、三层的邮箱
+    expect(sanitizeUrl("https://example.com/login?next=%2Finvite%3Fto%3Dbob%2540example.org&lang=en")).toBe("https://example.com/login?lang=en");
+    expect(sanitizeUrl("https://example.com/login?next=%252Finvite%253Fto%253Dbob%252540example.org&lang=en")).toBe("https://example.com/login?lang=en");
+    // 值里有坏掉的 % 序列（50%off），别处照样解开
+    expect(sanitizeUrl("https://example.com/r?msg=50%25off%20for%20bob%2540example.com&x=1")).toBe("https://example.com/r?x=1");
+    // 片段里编码了两层的邮箱、参数
+    expect(sanitizeUrl("https://app.example/#/verify?addr=alice%2540example.com")).toBe("https://app.example/");
+    expect(sanitizeUrl("https://app.example/#/cb%3Fid_token%3Dabc")).toBe("https://app.example/");
+  });
+
+  it("嵌着的地址里只有普通参数的不动：登录后回到哪一页、外链跳转", () => {
+    expect(sanitizeUrl("https://example.com/login?next=%2Fdashboard%3Ftab%3Dsettings")).toBe("https://example.com/login?next=%2Fdashboard%3Ftab%3Dsettings");
+    expect(sanitizeUrl("https://l.example/out?url=https%3A%2F%2Fshop.example%2Fsearch%3Fq%3Dshoes%26page%3D2"))
+      .toBe("https://l.example/out?url=https%3A%2F%2Fshop.example%2Fsearch%3Fq%3Dshoes%26page%3D2");
+    expect(sanitizeUrl("https://example.com/a?ref=%2540alice&v=pkg%25401.2.3")).toBe("https://example.com/a?ref=%2540alice&v=pkg%25401.2.3");
+    expect(sanitizeUrl("https://example.com/a#/p%3Fpage%3D2")).toBe("https://example.com/a#/p%3Fpage%3D2");
+  });
+
+  it("手机号参数按片段认：mobileNumber、mobileNo、mobile_number、userMobile、telNo、tel_no、contactTel 都删", () => {
+    expect(sanitizeUrl("https://example.cn/register?mobileNumber=13800138000&step=2")).toBe("https://example.cn/register?step=2");
+    expect(sanitizeUrl("https://example.in/otp?mobileNo=9876543210&resend=1")).toBe("https://example.in/otp?resend=1");
+    expect(sanitizeUrl("https://example.com/verify?mobile_number=%2B14155550123")).toBe("https://example.com/verify");
+    expect(sanitizeUrl("https://example.com/v?userMobile=13800138000&telNo=02112345678&tel_no=1&contactTel=2&TELNO=3&lang=zh"))
+      .toBe("https://example.com/v?lang=zh");
+    for (const name of ["mobileNumber", "mobileNo", "mobile_number", "userMobile", "telNo", "tel_no", "tel-number", "contactTel", "TELNO", "tel", "mobile"]) {
+      expect(isSensitiveParam(name)).toBe(true);
+    }
+    // 别的语言的写法：西班牙语、葡萄牙语、德语、汉语拼音
+    for (const name of ["telefono", "numeroTelefone", "Telefonnummer", "celular", "numeroMovil", "telnr", "shouji"]) expect(isSensitiveParam(name)).toBe(true);
+  });
+
+  it("名字里只是碰巧带着 tel 的不删：hotel、telemetry、intel、hotelId", () => {
+    expect(sanitizeUrl("https://example.com/book?hotel=grand&hotelId=5&telemetry=off&intel=1")).toBe("https://example.com/book?hotel=grand&hotelId=5&telemetry=off&intel=1");
+    for (const name of ["hotel", "hotelId", "hotel_name", "telemetry", "intel", "satellite", "teleport", "automovil"]) expect(isSensitiveParam(name)).toBe(false);
+  });
 });

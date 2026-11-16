@@ -6,6 +6,8 @@
  *   - 批与批之间让出写锁：同时写库的连接（引擎、宿主）不会等到 busy_timeout 报 database is locked。
  * 顺带核对删的时候记下的「删了也能确认不是排除网站」的帧（deleted_clean_frames，按 id 区间存）：
  * 排除网站附近的那几帧不算，别的都算；历史过期删掉的连续帧合成很少几个区间。
+ * 这里的合成帧没有 OCR 文字，只量每帧碰的那几行（约 0.1 ms 一帧）和表大了以后会不会整表扫描。真实的库每帧都有 OCR 全文，
+ * 从 FTS5 trigram 索引里删这些文字一帧要 1 ms 多，那才是主要开销（几十万帧要好几分钟），见 media.ocr.perf.test.ts。
  * 临时数据目录里的合成库（30 万帧、2 万段、7.5 万样本），不碰真实数据；不加载 sharp。
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -171,10 +173,10 @@ describe("大库上删帧：每帧只碰自己的几行", () => {
     expect(plan("SELECT 1 FROM segment_samples WHERE screenshot_id = 1")).toMatch(/USING (COVERING )?INDEX/);
   });
 
-  it("删除应用（10 万帧 Chrome）：几秒内删完，同时写库的连接一次都没有等到超时；排除网站附近的帧不记成干净的", async () => {
+  it("删除应用（10 万帧 Chrome，不带 OCR 文字）：每帧只碰自己的几行、几秒内删完，同时写库的连接一次都没有等到超时；排除网站附近的帧不记成干净的", async () => {
     const chrome = Array.from({ length: FRAMES / 3 }, (_, k) => 1 + 3 * k);
     const started = performance.now();
-    const result = await whileWriting(() => mediaCommands.delete_app_frames({ appId: "chrome.exe" }) as number);
+    const result = await whileWriting(() => mediaCommands.delete_app_frames({ appId: "chrome.exe" }) as Promise<number>);
     const took = performance.now() - started;
     expect(result.value).toBe(FRAMES / 3);
     // 以前每帧 5 ms 上下（样本、外键各整表扫一遍，cleanup 整表扫 segments，readdir 整个缩略图目录）：这里要好几分钟
@@ -197,7 +199,7 @@ describe("大库上删帧：每帧只碰自己的几行", () => {
     expect([...clean].some((id) => bank.has(id))).toBe(false);
   }, 240_000);
 
-  it("第一次开历史过期（删掉 45 天前的十来万帧）：几秒内删完；删掉的连续帧合成很少几个区间", async () => {
+  it("第一次开历史过期（删掉 45 天前的十来万帧，不带 OCR 文字）：几秒内删完；删掉的连续帧合成很少几个区间", async () => {
     const settings = { compressAfterDays: 0, compressTargetKb: 240, expireAfterDays: 45, keepStarred: true, autoMaintenance: false, lastRunAt: null };
     const cutoff = Date.now() - 45 * DAY;
     const expected = count(`SELECT count(*) AS n FROM screenshots WHERE captured_at < ${cutoff} AND starred = 0`);
