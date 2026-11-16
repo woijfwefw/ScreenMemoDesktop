@@ -1022,7 +1022,7 @@ describe("BrowserGuard · 睡眠、浏览器冷启动、认不出品牌的浏览
     expect(guard.verdict(bank, policy, clock)).toBe("excluded");
   });
 
-  it("认不出品牌的浏览器（Thorium 报 chromium）关着、Chrome 开着：Chrome 的普通页面不等它；打开 Thorium（没见过的前台进程）时先等，等满了来回切也不再等；Thorium 重启、宿主再启动时从头等，10 分钟内最多一次（复审 guard-engine#1）", () => {
+  it("认不出品牌的浏览器（Thorium 报 chromium）关着、Chrome 开着：Chrome 的普通页面不等它；打开 Thorium（没见过的前台进程）时先等，等满了来回切也不再等；Thorium 重启、宿主再启动时从头等，新进程、启动标记 10 分钟内各最多一次（复审 guard-engine#1、engine-refix#1）", () => {
     config({ excluded_domains: ["bank.example"] });
     beat();
     const T = "33333333-2222-3333-4444-555555555555";
@@ -1059,24 +1059,32 @@ describe("BrowserGuard · 睡眠、浏览器冷启动、认不出品牌的浏览
     expect(guard.verdict(thorium("Bank", 701), policy, clock)).toBe("resuming");
     run(RESUME_GRACE_MS, guard, a);
     expect(guard.verdict(thorium("Bank", 701), policy, clock)).toBeNull();
-    // 10 分钟内又一个新进程、宿主又启动（写了启动标记，扩展反复重连）：不再从头等
+    // 10 分钟内又一个新进程：进程迹象这一份名额用过了，不再从头等
     expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBeNull();
-    writeStartingMarker(dir, thoriumHello, process.pid, clock);
-    run(5000, guard, a);
-    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBeNull();
-    // 过了 10 分钟，宿主又启动：从头再等；间隔里见过的进程、标记不留到之后再拦
-    run(REWAIT_MIN_GAP_MS, guard, a);
-    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBeNull();
+    // 宿主启动了（写了启动标记）：启动标记有自己的名额，不因进程迹象用过而作废，从头等一次（复审 engine-refix#1）
     writeStartingMarker(dir, thoriumHello, process.pid, clock);
     run(5000, guard, a);
     expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBe("resuming");
+    run(RESUME_GRACE_MS, guard, a);
+    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBeNull();
+    // 宿主一启动就失败、扩展反复重连（标记又更新了），浏览器又重启（又一个新进程）：两份名额都用过了，10 分钟内不再从头等
+    writeStartingMarker(dir, thoriumHello, process.pid, clock);
+    run(5000, guard, a);
+    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBeNull();
+    expect(guard.verdict(thorium("Bank", 703), policy, clock)).toBeNull();
+    // 过了 10 分钟，宿主又启动：从头再等；间隔里见过的进程、标记不留到之后再拦
+    run(REWAIT_MIN_GAP_MS, guard, a);
+    expect(guard.verdict(thorium("Bank", 703), policy, clock)).toBeNull();
+    writeStartingMarker(dir, thoriumHello, process.pid, clock);
+    run(5000, guard, a);
+    expect(guard.verdict(thorium("Bank", 703), policy, clock)).toBe("resuming");
     // 连上了：按它报的状态拦
     const t2 = host();
     t2.handle(thoriumHello);
     t2.handle(checkpoint("https://bank.example/accounts", "Bank"));
     clock += 200;
     guard.poll(clock);
-    expect(guard.verdict(thorium("Bank", 702), policy, clock)).toBe("excluded");
+    expect(guard.verdict(thorium("Bank", 703), policy, clock)).toBe("excluded");
   });
 
   it("没有任何在线的兼容会话（见过的来源关着、日常用的浏览器没装扩展）：在编辑器和浏览器之间来回切、中途翻页，只在第一次等，浏览器不会一直截不到（复审 guard-engine#1 跟进）", () => {
@@ -1149,6 +1157,131 @@ describe("BrowserGuard · 睡眠、浏览器冷启动、认不出品牌的浏览
     clock += 200;
     guard.poll(clock);
     expect(guard.verdict(work("Bank"), policy, clock)).toBe("excluded");
+  });
+
+  describe("从头再等的名额：进程迹象和启动标记各算各的（复审 engine-refix#1）", () => {
+    const W = "55555555-2222-3333-4444-555555555555";
+    const workHello = { ...hello, source: W, browser: "edge" };
+    const personal = (title: string, pid: number) => ({ appId: "msedge.exe", windowTitle: `${title} - 个人 - Microsoft${ZWSP} Edge`, pid });
+    const work = (title: string, pid: number) => ({ appId: "msedge.exe", windowTitle: `${title} - 工作 - Microsoft${ZWSP} Edge`, pid });
+    /** Edge「工作」装了扩展、关着，「个人」没装：在「个人」里第一次等满，「工作」的等待用完了 */
+    const workClosed = () => {
+      config({ excluded_domains: ["bank.example"] });
+      beat();
+      const w1 = host();
+      w1.handle(workHello);
+      w1.handle(checkpoint("https://docs.example/", "Docs"));
+      w1.shutdown();
+      clock += HOUR;
+      beat();
+      const guard = guardFor();
+      expect(guard.verdict(personal("Weather", 900), policy, clock)).toBe("resuming");
+      run(RESUME_GRACE_MS, guard);
+      expect(guard.verdict(personal("Weather", 900), policy, clock)).toBeNull();
+      return guard;
+    };
+
+    it("Edge 重启过一次（只恢复了「个人」，按新进程白等了一次）：5 分钟后在同一个进程里打开「工作」，宿主一写启动标记照样从头等，hello 进库之前不截", () => {
+      const guard = workClosed();
+      // 关掉 Edge 再打开，只恢复了「个人」：新的 msedge.exe 进程让「工作」从头等了一次（它其实没打开）
+      expect(guard.verdict(personal("Weather", 901), policy, clock)).toBe("resuming");
+      run(RESUME_GRACE_MS, guard);
+      expect(guard.verdict(personal("Weather", 901), policy, clock)).toBeNull();
+      // 5 分钟后从配置菜单打开「工作」（还是 901 这个进程），会话恢复出银行页；宿主读到 hello 先写了标记，还在打开数据库
+      run(5 * MIN, guard);
+      expect(guard.verdict(personal("Weather", 901), policy, clock)).toBeNull();
+      writeStartingMarker(dir, workHello, process.pid, clock);
+      clock += 1000;
+      beat();
+      guard.poll(clock);
+      expect(guard.verdict(work("Example Bank", 901), policy, clock)).toBe("resuming");
+      // hello 进库、扩展报了状态：按它拦
+      const w2 = host();
+      w2.handle(workHello);
+      w2.handle(checkpoint("https://bank.example/accounts", "Example Bank"));
+      clock += 200;
+      guard.poll(clock);
+      expect(guard.verdict(work("Example Bank", 901), policy, clock)).toBe("excluded");
+    });
+
+    it("两个 Chrome 配置都装了扩展（A 开着、B 关着）：Chrome 重启、A 的宿主重连前那一两秒让 B 按新进程从头等过；3 分钟后打开 B，标记写了照样先不截", () => {
+      config({ excluded_domains: ["bank.example"] });
+      beat();
+      const B = "66666666-2222-3333-4444-555555555555";
+      const bHello = { ...hello, source: B };
+      const win = (title: string, pid: number) => ({ appId: "chrome.exe", windowTitle: `${title} - Google Chrome`, pid });
+      const b1 = host();
+      b1.handle(bHello);
+      b1.handle(checkpoint("https://docs.example/", "Docs"));
+      b1.shutdown();
+      clock += HOUR;
+      beat();
+      let a = host();
+      a.handle(hello);
+      a.handle(checkpoint("https://news.example/", "News"));
+      const guard = guardFor();
+      expect(guard.verdict(win("News", 100), policy, clock)).toBeNull();
+      // 切标签时扩展的事件晚到一点：前台一时没人认领，B 的等待开始、等满
+      expect(guard.verdict(win("Mail", 100), policy, clock)).toBe("resuming");
+      run(RESUME_GRACE_MS, guard);
+      a.handle(checkpoint("https://news.example/", "News"));
+      guard.poll(clock);
+      expect(guard.verdict(win("News", 100), policy, clock)).toBeNull();
+      // 「重新启动以更新」只恢复了 A：A 的宿主重连前，新的 chrome.exe 进程让 B 也从头等了一次（B 根本没打开）
+      a.shutdown();
+      clock += 2000;
+      beat();
+      guard.poll(clock);
+      expect(guard.verdict(win("News", 101), policy, clock)).toBe("resuming");
+      a = host();
+      a.handle(hello);
+      a.handle(checkpoint("https://news.example/", "News"));
+      clock += 1000;
+      beat();
+      guard.poll(clock);
+      expect(guard.verdict(win("News", 101), policy, clock)).toBeNull();
+      // 3 分钟后打开 B：会话恢复出银行页，A 的焦点变成 -1；B 的宿主写了启动标记，hello 还没进库
+      run(3 * MIN, guard);
+      a.tick();
+      a.handle({ type: "event", event: { kind: "window_focus", ts: clock, windowId: -1 } });
+      writeStartingMarker(dir, bHello, process.pid, clock);
+      clock += 1000;
+      beat();
+      guard.poll(clock);
+      expect(guard.verdict(win("Example Bank", 101), policy, clock)).toBe("resuming");
+    });
+
+    /** 每 5 秒一帧（先 poll 再判断），每 30 秒（第 0、6、12… 帧，在 poll 之前）调 sign(第几次) 一次；返回被拦的帧号 */
+    const frames = (guard: BrowserGuard, count: number, app: () => { appId: string; windowTitle: string; pid: number }, sign: (k: number) => void) => {
+      const blocked: number[] = [];
+      for (let n = 0; n < count; n += 1) {
+        clock += 5000;
+        beat();
+        if (n % 6 === 0) sign(n / 6);
+        guard.poll(clock, policy);
+        if (guard.verdict(app(), policy, clock) !== null) blocked.push(n);
+      }
+      return blocked;
+    };
+
+    it("启动标记反复出现（宿主一启动就失败、扩展反复重连）：10 分钟内只从头等一次，过了 10 分钟才再等一次", () => {
+      const guard = workClosed();
+      const blocked = frames(guard, 150, () => work("Example Bank", 900), () => writeStartingMarker(dir, workHello, process.pid, clock));
+      // 第 0 帧看到标记、等 15 秒（3 帧）；第 120 帧正好过了 REWAIT_MIN_GAP_MS
+      expect(REWAIT_MIN_GAP_MS).toBe(120 * 5000);
+      expect(blocked).toEqual([0, 1, 2, 120, 121, 122]);
+    });
+
+    it("进程迹象和启动标记轮流反复出现：两种迹象 10 分钟内各自最多从头等一次，浏览器不会一直截不到", () => {
+      const guard = workClosed();
+      let pid = 900;
+      const blocked = frames(guard, 150, () => work("Example Bank", pid), (k) => {
+        if (k % 2 === 0) pid = 1000 + k; // 浏览器又重启了：前台换成没见过的进程
+        else writeStartingMarker(dir, workHello, process.pid, clock); // 宿主又启动了
+      });
+      // 第 0 帧新进程、第 6 帧启动标记各等一次；之后 10 分钟内都不再等；第 120、126 帧两份名额各自到期，再各等一次
+      expect(blocked).toEqual([0, 1, 2, 6, 7, 8, 120, 121, 122, 126, 127, 128]);
+    });
   });
 
   it("只对上在线会话后台窗口的标签不算认领：A 的焦点是 -1，B 会话恢复出的排除页标题以 A 后台窗口的标题开头，hello 进库之前照样先不截（复审 guard-engine#1 跟进）", () => {
