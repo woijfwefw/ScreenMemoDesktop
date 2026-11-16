@@ -387,6 +387,12 @@ export interface BrowserStatus {
    * 设置页据此在确认里列出会一起断开的浏览器（#7 #10）。
    */
   unregisterKeys: BrowserId[];
+  /**
+   * 只写回这个浏览器自己的注册（设置页这一行、或借用它的 Opera 等那一行的「立即连接」）时，会跟着重新找到本应用注册的其他浏览器。
+   * Windows 上 Edge 自己的键和 Chromium 的键都没了就读 Chrome 的：断开 Edge（带 fallback）后写回 Chrome 的键，Edge 也连回来，
+   * 断开标记里的 Edge 随之去掉。设置页在按钮旁列出它们，免得用户刚断开的浏览器不声不响地连回来。macOS / Linux 各读各的，为 []。
+   */
+  registerAlso: BrowserId[];
   manifestOk: boolean;
   manifestProblems: ManifestProblem[];
   registration: BrowserRegistration;
@@ -722,6 +728,14 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
     return keys;
   }
 
+  /** 只写回 browser 自己的键之后，会跟着找到本应用注册的其他浏览器（现在找不到的）；见 BrowserStatus.registerAlso */
+  function registerAlsoFor(browser: BrowserId, own: Record<BrowserId, OwnRegistration>): BrowserId[] {
+    if (platform !== "win32") return [];
+    const after: Record<BrowserId, OwnRegistration> = { ...own, [browser]: { ...own[browser], value: manifestPath(), detail: null } };
+    return BROWSER_IDS.filter((other) => other !== browser
+      && !resolveRegistration(other, own).ours && resolveRegistration(other, after).ours);
+  }
+
   /* ----- 断开标记（browser-host/revoked.json，见 browser/revocation.ts）----- */
 
   const registeredNow = (own: Record<BrowserId, OwnRegistration>) => (brand: BrowserId) => resolveRegistration(brand, own).ours;
@@ -940,6 +954,7 @@ export function createBrowserIntegration(options: BrowserIntegrationOptions): Br
         registered,
         ownRegistration: isOurs(own[id].value),
         unregisterKeys: unregisterKeysFor(id, own),
+        registerAlso: registerAlsoFor(id, own),
         manifestOk: registered && !manifestProblems.some((problem) => HARD_PROBLEMS.has(problem)),
         manifestProblems,
         registration,

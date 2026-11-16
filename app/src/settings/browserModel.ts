@@ -92,6 +92,11 @@ export type BrowserStatus = {
   via: BrowserId | null;
   /** 要真的断开它得删哪些浏览器的注册（主进程按查找顺序算）；旧主进程不给时按 ownRegistration 推 */
   unregisterKeys: BrowserId[];
+  /**
+   * 只写回它自己的注册（这一行或 Opera 等那一行的「立即连接」）时会跟着连回来的其他浏览器（主进程按查找顺序算）：
+   * Windows 上 Edge 自己的键没了就读 Chrome 的，写回 Chrome 的键 Edge 也连回来。旧主进程不给时为 []
+   */
+  registerAlso: BrowserId[];
   manifestOk: boolean;
   sources: SourceInfo[];
   state: ConnState;
@@ -179,6 +184,7 @@ export function coerceIntegrationStatus(raw: unknown): IntegrationStatus | null 
       ownRegistration: own,
       via: registration && isBrowserId(registration.via) ? registration.via : null,
       unregisterKeys: Array.isArray(b.unregisterKeys) ? [...new Set(b.unregisterKeys.filter(isBrowserId))] : own ? [id] : [],
+      registerAlso: Array.isArray(b.registerAlso) ? [...new Set(b.registerAlso.filter(isBrowserId))].filter((x) => x !== id) : [],
       manifestOk: b.manifestOk === true,
       sources: coerceSources(b.sources),
       state: STATES.includes(b.state as ConnState) ? (b.state as ConnState) : registered ? "disconnected" : "not_set_up",
@@ -325,6 +331,44 @@ export function othersDisconnected(status: IntegrationStatus | null, target: Bro
 }
 
 /**
+ * 「立即连接」只写回 target 的注册时，会跟着连回来的其他浏览器（复审 S3：断开 Edge 后在 Opera 行点「立即连接」写回 Chrome 的键，
+ * Edge 读 Chrome 的键也连回来，断开标记里的 Edge 随之去掉）：界面上列出的浏览器里 registerAlso 的那些，
+ * 加上借用 target 注册的 Opera、Vivaldi 等（连过扩展的品牌）。exclude = 发起连接的那一行自己（Opera 行不再列 Opera）。
+ * target 已经连着时什么都不会变，返回 []。
+ */
+export function alsoConnected(status: IntegrationStatus | null, target: BrowserId, exclude: string = target): string[] {
+  const row = status?.browsers.find((b) => b.id === target);
+  if (!row || row.registered) return [];
+  const listed = new Set(listedBrowsers(status).map((b) => b.id));
+  const browsers = row.registerAlso.filter((id) => id !== exclude && listed.has(id));
+  const borrowing = status?.otherVia === target ? otherBrowsers(status).map((o) => o.id).filter((id) => id !== exclude) : [];
+  return [...browsers, ...borrowing];
+}
+
+/**
+ * ids 里有没有在设置里断开过、还没连回来的浏览器（四个浏览器的 id 或 Opera 等的品牌）：「立即连接」会把用户刚断开的浏览器
+ * 一起连回来时，那句说明用警示的样式；第一次连接时（谁都没断开过）只是普通说明。
+ */
+export function revokedAmong(status: IntegrationStatus | null, ids: readonly string[]): boolean {
+  const rows = (status?.browsers ?? [])
+    .filter((b) => ids.includes(b.id))
+    .map((b) => ({ sources: visibleSources(b.sources), state: b.state }));
+  const others = otherBrowsers(status).filter((o) => ids.includes(o.id));
+  return [...rows, ...others].some((row) => revokedInSettings(row.sources, row.state));
+}
+
+/**
+ * Opera、Vivaldi 等现在还找得到本应用的注册吗（它们那一行的断开说明据此说「已断开」还是「已重新连接」）：
+ * 知道借用谁的（Windows 上是 Google Chrome 的）就看那一份；不知道时（macOS / Linux）任意一份注册都算，
+ * 和 setupProgress 一样——一份都不剩（「全部断开并移除」之后）就是没有，不能再当成还注册着（复审 S3）。
+ */
+export function othersRegistered(status: IntegrationStatus | null): boolean {
+  const via = otherRegistration(status);
+  if (via) return via.registered;
+  return (status?.browsers ?? []).some((b) => b.registered);
+}
+
+/**
  * 「连接信息已移除，这个浏览器还在记录」：注册已经删了，来源却还在线。本版宿主几秒内就会因为断开标记退出；
  * 更新 ScreenMemo 之前就在运行的旧宿主要等浏览器重启（复审 settings#1）。
  */
@@ -338,6 +382,18 @@ export function stillRecordingAfterRemoval(registered: boolean, state: ConnState
  */
 export function revokedInSettings(sources: readonly SourceInfo[], state: ConnState): boolean {
   return !isOn(state) && latestSource(sources)?.revoked === true;
+}
+
+/**
+ * 断开之后那一行说哪句（四个浏览器行和 Opera 等只读行共用，文案在 BrowserSection 的 disconnectNote）：
+ *   still_recording 注册删了来源却还在线；reconnected 在设置里断开过、现在又找得到注册了（等扩展自己重连）；
+ *   disconnected 在设置里断开过、还没重新连接。registered：这一行现在找不找得到本应用的注册（Opera 等用 othersRegistered）。
+ */
+export type DisconnectNoteKind = "still_recording" | "reconnected" | "disconnected";
+export function disconnectNoteKind(registered: boolean, sources: readonly SourceInfo[], state: ConnState): DisconnectNoteKind | null {
+  if (stillRecordingAfterRemoval(registered, state)) return "still_recording";
+  if (!revokedInSettings(sources, state)) return null;
+  return registered ? "reconnected" : "disconnected";
 }
 
 /** 跳过的消息提示显示多久：只提醒最近发生的，连接和写库本身都正常（复审 host#2） */

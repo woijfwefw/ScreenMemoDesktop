@@ -1252,9 +1252,12 @@ const EN: Record<string, string> = {
   "{names} 使用 {via} 的连接信息，也会一起断开。": "This also disconnects {names} (connected through {via}'s connection info).",
   "只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。":
     "To stop recording in just one browser, turn off the ScreenMemo extension on that browser's extensions page.",
-  // Opera、Vivaldi 等借用别的浏览器注册连上来的只读行
-  "使用 {via} 的连接信息，它已被移除：点「立即连接」恢复（{via} 也会一起连接）":
-    "Uses {via}'s connection info, which has been removed: click Connect to restore it ({via} is connected too)",
+  // Opera、Vivaldi 等借用别的浏览器注册连上来的只读行；{names} = {via} 加上会跟着连回来的浏览器（如 Microsoft Edge）
+  "使用 {via} 的连接信息，它已被移除：点「立即连接」恢复（{names} 也会一起连接）":
+    "Uses {via}'s connection info, which has been removed: click Connect to restore it ({names} will connect too)",
+  // 「立即连接」只写回这一个浏览器的注册，Edge（自己的键没了会读 Chrome 的）、借用它的 Opera 等也会连回来；后面接「只想停止一个浏览器的记录…」
+  "{names} 也会使用 {name} 的连接信息，点「立即连接」后会一起连接。":
+    "{names} will also use {name}'s connection info and will connect too when you click Connect.",
   "在浏览器的扩展页打开 ScreenMemo 扩展的「详细信息」，允许它在无痕窗口中运行（它在那里什么都不会记录）":
     "On the browser's extensions page, open Details for the ScreenMemo extension and allow it in private windows (it records nothing there)",
   "要断开，请在这个浏览器的扩展页停用 ScreenMemo 扩展": "To disconnect, turn off the ScreenMemo extension on this browser's extensions page",
@@ -1373,8 +1376,8 @@ const EN: Record<string, string> = {
     "This version of ScreenMemo can't edit excluded sites yet; update or restart ScreenMemo and try again",
   "添加网站，如 bank.example 或粘贴网址": "Add a site, such as bank.example, or paste a URL",
   "要排除的网站": "Site to exclude",
-  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样（可以在下方「浏览器记录」里解除）。":
-    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected; they still won't be sent to the AI, even if you later remove the site from the list (you can lift this under Browser records below).",
+  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样。不能按网站解除，只能在下方「浏览器记录」里把所有这类截图一起解除。":
+    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected; they still won't be sent to the AI, even if you later remove the site from the list. This can't be lifted per site, only for all such screenshots at once under Browser records below.",
   "删除记录": "Delete records",
   "已移除 {d}": "Removed {d}",
   "撤销": "Undo",
@@ -1418,11 +1421,11 @@ const EN: Record<string, string> = {
   "清除浏览器记录": "Clear browsing records",
   // 删网页记录时记下的「当时属于排除网站」的截图（数据层 browser_frame_exclusions）；数量可能是 1，英文写成不分单复数的说法
   "不发给 AI 的截图": "Screenshots withheld from the AI",
-  "删除网页记录时，有 {n} 张截图当时来自排除的网站。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站），它们仍不会发给 AI，即使之后把网站移出排除清单。":
-    "Screenshots from excluded sites when browsing records were deleted: {n}. With those records gone, ScreenMemo kept only a note of the screenshots (not the sites), and they still aren't sent to the AI, even if you remove the site from the exclusion list.",
+  "删除网页记录时，有 {n} 张截图当时来自排除的网站。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站），它们仍不会发给 AI，即使之后把网站移出排除清单。只能全部一起解除，其中可能有仍在排除清单里的网站的截图。":
+    "Screenshots from excluded sites when browsing records were deleted: {n}. With those records gone, ScreenMemo kept only a note of the screenshots (not the sites), and they still aren't sent to the AI, even if you remove the site from the exclusion list. They can only be released all at once, and some may be from sites that are still excluded.",
   "允许发给 AI": "Allow sending to AI",
-  "允许把这 {n} 张截图发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站；之后会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。":
-    "Allow these screenshots ({n}) to be sent to the AI? Their browsing records are gone, so ScreenMemo no longer knows which site they came from; from now on they're sent to the chosen provider like any other screenshot, in Moment summaries and AI chats.",
+  "允许把这 {n} 张截图全部发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站，只能全部一起解除，不能只放开某个网站的。其中可能有仍在排除清单里的网站的截图，它们也会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。":
+    "Allow all of these screenshots ({n}) to be sent to the AI? Their browsing records are gone, so ScreenMemo no longer knows which site they came from and can only release them all at once, not one site's. Some may be from sites that are still excluded; they'll be sent to the chosen provider like any other screenshot too, in Moment summaries and AI chats.",
   "已解除": "Done",
   "已解除 {n} 张截图，它们之后可以发给 AI": "Screenshots released: {n}. They can be sent to the AI from now on",
   "需要更新 ScreenMemo 才能解除": "Update ScreenMemo to do this",

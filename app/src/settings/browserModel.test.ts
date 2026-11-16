@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BROWSER_SETTINGS,
   actionErrors,
+  alsoConnected,
   alsoDisconnected,
   browserAlert,
   browserAlertSnapshot,
@@ -15,6 +16,7 @@ import {
   coveredBy,
   decodePunycodeLabel,
   deletedCount,
+  disconnectNoteKind,
   errorText,
   extensionHelpPlan,
   extensionOutdated,
@@ -25,9 +27,11 @@ import {
   otherBrowsers,
   otherRegistration,
   othersDisconnected,
+  othersRegistered,
   recentDayKeys,
   recentDomains,
   restoreAt,
+  revokedAmong,
   revokedInSettings,
   sameJson,
   setBrowserAlert,
@@ -373,6 +377,130 @@ describe("Opera / Vivaldi borrow Google Chrome's registration on Windows (settin
     expect(setupProgress(st)).toMatchObject({ registered: true, broken: false });
     const removed = withOpera([{ ...chrome, installed: false, registered: false, ownRegistration: false, unregisterKeys: [] }]);
     expect(setupProgress(removed).registered).toBe(false);
+  });
+});
+
+describe("Connect only rewrites one browser's registration: name the browsers that come back with it (S3)", () => {
+  // Windows, after disconnecting Edge with its fallback: the Edge, Chromium and Chrome keys are gone, Brave's is left.
+  // Writing Chrome's key back (Chrome row, or the Opera row borrowing it) also brings Edge back: it falls back to Chrome's key
+  const afterEdge = (patch: { chrome?: object; edge?: object } = {}, otherVia: unknown = "chrome") =>
+    coerceIntegrationStatus({
+      browsers: [
+        { id: "chrome", installed: true, registered: false, ownRegistration: false, unregisterKeys: [], registerAlso: ["edge"], manifestOk: false, ...patch.chrome },
+        { id: "edge", installed: true, registered: false, ownRegistration: false, unregisterKeys: [], registerAlso: [], manifestOk: false, ...patch.edge },
+        { id: "chromium", installed: false, registered: false, ownRegistration: false, unregisterKeys: [], registerAlso: ["edge"], manifestOk: false },
+        { id: "brave", installed: true, registered: true, ownRegistration: true, unregisterKeys: ["brave"], registerAlso: [], manifestOk: true },
+      ],
+      otherVia,
+      otherSources: [
+        source({ source: "op-1", browser: "opera", live: false, lastKind: "disconnect", revoked: true }),
+        source({ source: "vi-1", browser: "vivaldi", live: false, lastKind: "disconnect" }),
+      ],
+    });
+
+  it("reads registerAlso defensively: known browsers only, no duplicates, never the row itself; missing → []", () => {
+    const st = coerceIntegrationStatus({
+      browsers: [
+        { id: "chrome", registerAlso: ["edge", "edge", "opera", "chrome"] },
+        { id: "edge", registerAlso: "edge" },
+        { id: "brave" },
+      ],
+    });
+    expect(st!.browsers.map((b) => [b.id, b.registerAlso])).toEqual([
+      ["chrome", ["edge"]],
+      ["edge", []],
+      ["brave", []],
+    ]);
+  });
+
+  it("the Opera row's Connect (writes Chrome's key) names Edge and the other borrowing browsers, not Opera itself", () => {
+    const st = afterEdge();
+    expect(alsoConnected(st, "chrome", "opera")).toEqual(["edge", "vivaldi"]);
+    expect(alsoConnected(st, "chrome", "vivaldi")).toEqual(["edge", "opera"]);
+  });
+
+  it("the Chrome row's Connect names Edge and the browsers borrowing Chrome's registration", () => {
+    expect(alsoConnected(afterEdge(), "chrome")).toEqual(["edge", "opera", "vivaldi"]);
+    // Edge's own Connect only writes Edge's key: nothing else comes back
+    expect(alsoConnected(afterEdge(), "edge")).toEqual([]);
+    expect(alsoConnected(afterEdge(), "brave")).toEqual([]);
+  });
+
+  it("names nothing when the target is already connected, and leaves out browsers the page doesn't list", () => {
+    expect(alsoConnected(afterEdge({ chrome: { registered: true, ownRegistration: true, unregisterKeys: ["chrome"] } }), "chrome", "opera")).toEqual([]);
+    // Edge not installed and never seen: not listed, not named
+    expect(alsoConnected(afterEdge({ edge: { installed: false } }), "chrome", "opera")).toEqual(["vivaldi"]);
+    // Chromium isn't listed either, but Edge (listed) comes back through Chromium's key
+    expect(alsoConnected(afterEdge(), "chromium")).toEqual(["edge"]);
+    // Opera etc. only follow the registration they borrow; unknown on macOS / Linux
+    expect(alsoConnected(afterEdge({}, null), "chrome")).toEqual(["edge"]);
+    expect(alsoConnected(null, "chrome")).toEqual([]);
+  });
+
+  it("warns when one of them was disconnected in settings; a first-time connect is just a note", () => {
+    const revokedEdge = afterEdge({ edge: { sources: [source({ source: "e-1", browser: "edge", lastKind: "disconnect", revoked: true })], state: "not_set_up" } });
+    expect(revokedAmong(revokedEdge, ["edge"])).toBe(true);
+    // Opera's host quit because of the marker too
+    expect(revokedAmong(afterEdge(), ["edge", "opera"])).toBe(true);
+    // Vivaldi closed normally, Edge never connected: nothing the user turned off comes back
+    expect(revokedAmong(afterEdge(), ["edge", "vivaldi"])).toBe(false);
+    expect(revokedAmong(revokedEdge, [])).toBe(false);
+    expect(revokedAmong(null, ["edge"])).toBe(false);
+  });
+});
+
+describe("Opera / Vivaldi rows after Disconnect all on macOS / Linux (S3)", () => {
+  // macOS / Linux: which registration Opera reads is unknown (otherVia null); Disconnect all removed every registration
+  // and Opera's host quit with revoked: true
+  const allRemoved = coerceIntegrationStatus({
+    browsers: [
+      { id: "chrome", installed: true, registered: false, sources: [], state: "not_set_up" },
+      { id: "edge", installed: true, registered: false, sources: [], state: "not_set_up" },
+    ],
+    otherVia: null,
+    otherSources: [source({ source: "op-1", browser: "opera", live: false, connected: false, lastKind: "disconnect", revoked: true })],
+  });
+
+  it("with no registration left the borrowing browsers aren't registered; any registration counts when the platform rule is unknown", () => {
+    expect(othersRegistered(allRemoved)).toBe(false);
+    const oneBack = coerceIntegrationStatus({
+      browsers: [{ id: "chrome", installed: true, registered: true, manifestOk: true }, { id: "edge", installed: true, registered: false }],
+      otherVia: null,
+    });
+    expect(othersRegistered(oneBack)).toBe(true);
+    expect(othersRegistered(null)).toBe(false);
+  });
+
+  it("on Windows they follow Google Chrome's registration", () => {
+    const st = (chromeRegistered: boolean) =>
+      coerceIntegrationStatus({
+        browsers: [{ id: "chrome", registered: chromeRegistered }, { id: "brave", registered: true }],
+        otherVia: "chrome",
+      });
+    expect(othersRegistered(st(false))).toBe(false);
+    expect(othersRegistered(st(true))).toBe(true);
+  });
+
+  it("the Opera row says it was disconnected, not that it reconnected", () => {
+    const opera = otherBrowsers(allRemoved)[0];
+    expect(opera.state).toBe("disconnected");
+    expect(disconnectNoteKind(othersRegistered(allRemoved), opera.sources, opera.state)).toBe("disconnected");
+    // an old host still recording after everything was removed is called out
+    const stillLive = coerceIntegrationStatus({
+      browsers: [{ id: "chrome", installed: true, registered: false }],
+      otherSources: [source({ source: "op-1", browser: "opera", live: true })],
+    });
+    const live = otherBrowsers(stillLive)[0];
+    expect(disconnectNoteKind(othersRegistered(stillLive), live.sources, live.state)).toBe("still_recording");
+  });
+
+  it("disconnectNoteKind covers the four rows' cases too", () => {
+    const revoked = [source({ revoked: true, lastKind: "disconnect" })];
+    expect(disconnectNoteKind(true, revoked, "not_set_up")).toBe("reconnected");
+    expect(disconnectNoteKind(false, revoked, "not_set_up")).toBe("disconnected");
+    expect(disconnectNoteKind(false, [source()], "connected")).toBe("still_recording");
+    expect(disconnectNoteKind(true, [source()], "connected")).toBeNull();
+    expect(disconnectNoteKind(false, [source({ lastKind: "disconnect" })], "disconnected")).toBeNull();
   });
 });
 

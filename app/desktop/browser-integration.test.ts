@@ -434,6 +434,50 @@ describe("断开标记 browser-host/revoked.json", () => {
     expect(fs.exists(MARKER)).toBe(false);
   });
 
+  it("registerAlso：只写回某个浏览器的键时会跟着连回来的浏览器，设置页在「立即连接」旁列出（Opera 行写回 Chrome 的键会连回 Edge）", async () => {
+    const { integration } = setup();
+    let status = await integration.register();
+    const alsoOf = (id: string) => status.browsers.find((b) => b.id === id)!.registerAlso;
+    // 都连着：写哪个键都不会多连上谁
+    expect(status.browsers.every((b) => b.registerAlso.length === 0)).toBe(true);
+    status = await integration.unregister(["edge"], { fallback: true });
+    // Edge、Chromium、Chrome 的键都删了：写回 Chrome 的或 Chromium 的，Edge 都会读到；写回 Edge 自己的只连 Edge
+    expect(alsoOf("chrome")).toEqual(["edge"]);
+    expect(alsoOf("chromium")).toEqual(["edge"]);
+    expect(alsoOf("edge")).toEqual([]);
+    expect(alsoOf("brave")).toEqual([]);
+    // 照着做一遍：只写回 Chrome 的键，Edge 确实跟着连回来（所以按钮前要说清楚）
+    status = await integration.register(["chrome"]);
+    expect(status.browsers.find((b) => b.id === "edge")!).toMatchObject({ registered: true, registration: { via: "chrome" } });
+    // Edge 现在靠 Chrome 的键连着，再写 Chromium 的不会多连上谁
+    expect(alsoOf("chromium")).toEqual([]);
+    // 全部断开后同理（Windows 上 Edge 一定装着）
+    status = await integration.unregister();
+    expect(alsoOf("chrome")).toEqual(["edge"]);
+    // Edge 自己的键是别人的：Edge 读到它就停，写回 Chrome 的键不会让 Edge 连上本应用
+    const foreign = setup();
+    foreign.registry.values.set(KEY.edge, "D:\\other\\com.screenmemo.browser.json");
+    const st = await foreign.integration.status();
+    expect(st.browsers.find((b) => b.id === "chrome")!.registerAlso).toEqual([]);
+  });
+
+  it("macOS / Linux 各浏览器读各自的目录：registerAlso 总是空的", async () => {
+    const fs = new MemoryFs(posix);
+    const integration = createBrowserIntegration({
+      platform: "linux",
+      dataDir: () => "/home/ana/.local/share/ScreenMemoDesktop",
+      homeDir: "/home/ana",
+      env: {},
+      customDataDir: () => false,
+      runtime: { kind: "dev", bundledLauncher: null, nodePath: null, hostScript: "/opt/host.js" },
+      devMode: true,
+      registry: new FakeRegistry(),
+      fs,
+      now: () => NOW,
+    });
+    expect((await integration.status()).browsers.every((b) => b.registerAlso.length === 0)).toBe(true);
+  });
+
   it("全部断开：不管什么品牌都停；重新连接后标记删掉", async () => {
     const { integration, fs } = setup();
     await integration.register();
