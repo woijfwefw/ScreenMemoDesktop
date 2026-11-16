@@ -931,6 +931,59 @@ describe("BrowserGuard · 睡眠、浏览器冷启动、认不出品牌的浏览
     expect(guard.verdict(bank, policy, clock)).toBe("resuming");
   });
 
+  it("在「设置 › 浏览器」里断开过（状态文件 revoked、未连接）：这个来源不会再来，之后的引擎进程不按冷启动等它；重新连接后照旧", () => {
+    // 排除清单为空，但默认跳过无痕：没断开的来源这时照样要等
+    const plain = readBrowserPolicy({});
+    beat();
+    const h = host();
+    h.handle(hello);
+    h.handle(checkpoint("https://news.example/", "News"));
+    clock += 1000;
+    h.noteRevoked();
+    h.shutdown();
+    expect(JSON.parse(readFileSync(join(dir, "browser-host", `${SOURCE}.status`), "utf8"))).toMatchObject({ connected: false, revoked: true });
+    // 刚断开就停止再开始录制（回看窗口里还有它的事件）
+    clock += 60_000;
+    beat();
+    let guard = guardFor();
+    guard.poll(clock);
+    expect(guard.verdict(news, plain, clock)).toBeNull();
+    expect(guard.verdict(bank, policy, clock)).toBeNull();
+    // 几天后（只有状态文件知道这个来源）
+    clock += 3 * 24 * HOUR;
+    beat();
+    guard = guardFor();
+    guard.poll(clock);
+    expect(guard.verdict(news, plain, clock)).toBeNull();
+    // 先停录、再断开（库里最后是暂停收尾的会话）：同样不等
+    clock += HOUR;
+    beat();
+    const h2 = host();
+    h2.handle(hello);
+    h2.handle(checkpoint("https://news.example/", "News"));
+    clock += 60_000; // 停止录制：心跳过期，宿主按暂停收尾
+    h2.tick();
+    h2.noteRevoked();
+    h2.shutdown();
+    expect(db.prepare("SELECT detail_json FROM browser_events WHERE kind = 'disconnect' ORDER BY id DESC LIMIT 1").get()).toEqual({ detail_json: JSON.stringify({ reason: "paused" }) });
+    clock += 1000;
+    beat();
+    guard = guardFor();
+    guard.poll(clock);
+    expect(guard.verdict(news, plain, clock)).toBeNull();
+    // 重新连接后宿主把 revoked 清掉：之后关了浏览器、再开始录制，又按冷启动等它
+    const h3 = host();
+    h3.handle(hello);
+    h3.handle(checkpoint("https://news.example/", "News"));
+    clock += 1000;
+    h3.shutdown();
+    clock += 60_000;
+    beat();
+    guard = guardFor();
+    guard.poll(clock);
+    expect(guard.verdict(news, plain, clock)).toBe("resuming");
+  });
+
   it("宿主还连着（状态文件新鲜、进程在）：不按冷启动等；重连时旧宿主后退出、把状态文件改成未连接，也不影响新会话", () => {
     config({ excluded_domains: ["bank.example"] });
     beat();

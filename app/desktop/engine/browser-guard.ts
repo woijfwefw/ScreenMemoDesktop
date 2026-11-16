@@ -24,6 +24,7 @@
  *     宿主看到的心跳是新的，它自己发现两次检查隔了太久，再按暂停收尾、换会话（session.ts cycleSession）；
  *   - 冷启动：见过的来源（这个进程里从库里读到过，或者状态文件 KNOWN_HOST_MS 内更新过）现在一个会话都没有
  *     （浏览器关着，或者刚启动、hello 还没写进库：宿主要经启动器拉起 Node、打开数据库，常常要一秒上下）。
+ *     状态文件说在「设置 › 浏览器」里断开过（revoked、没连着）的来源不算：注册已经删了，它不会再来。
  *     状态文件说宿主已经不在了（connected 为 false、超过 HOST_STATUS_FRESH_MS 没刷新、pid 对应的进程没了）的会话
  *     不算：断电、强制关机，或关浏览器时 disconnect 没写进库，库里的会话看起来还在线，重新打开浏览器时一样要等；
  *   - 刚 hello、还没报前台标签（浏览器刚启动，或者恢复后 checkpoint 还没到）。
@@ -192,6 +193,11 @@ export class BrowserGuard {
    * 库里却没有它的 disconnect（断电、强制关机、蓝屏，关浏览器时写库失败）时，冷启动不能把它当成还在（见 absent）
    */
   private goneSessions = new Set<string>();
+  /**
+   * 状态文件说在「设置 › 浏览器」里断开过的来源（revoked，而且没连着）：注册已经删了、宿主也退出了，这个来源不会再来，
+   * 冷启动不等它（不然断开后 7 天里每次开始录制、前台是这种浏览器时都要白等 RESUME_GRACE_MS）。重新连接后宿主把它清掉
+   */
+  private revokedSources = new Set<string>();
   private readonly processAlive: (pid: number) => boolean;
   private hostsReadAt = -Infinity;
   /** 这个进程里从库里见过的来源 → 浏览器种类、最后见到的时间（会话被 prune 掉也留着，冷启动用） */
@@ -296,7 +302,8 @@ export class BrowserGuard {
     const waiting = new Map<string, string | null>();
     for (const u of this.timeline.unsettled(app.appId, now, RESUME_GRACE_MS)) {
       if (u.kind === "fresh") fresh = true;
-      else waiting.set(u.source, u.browser);
+      // 在设置里断开过的来源：暂停收尾之后才断开的，它不会再来补发状态，不等（暂停前的焦点标签照样只拦不放）
+      else if (!this.revokedSources.has(u.source)) waiting.set(u.source, u.browser);
     }
     for (const host of this.pausedHosts) {
       if (compatibleBrowser(host.browser, family) && !this.timeline.syncedSince(host.source, host.at)) waiting.set(host.source, host.browser);
@@ -329,11 +336,15 @@ export class BrowserGuard {
     }
   }
 
-  /** 见过的来源 → 浏览器种类：这个进程里从库里读到过的，加上状态文件 KNOWN_HOST_MS 内更新过的（anon- 来源每次连接都换，不算） */
+  /**
+   * 见过的来源 → 浏览器种类：这个进程里从库里读到过的，加上状态文件 KNOWN_HOST_MS 内更新过的（anon- 来源每次连接都换，不算）。
+   * 在设置里断开过的来源（revokedSources）不算
+   */
   private knownSources(): Map<string, string | null> {
     const out = new Map<string, string | null>();
     for (const host of this.knownHosts) out.set(host.source, host.browser);
     for (const [source, s] of this.seen) if (!source.startsWith("anon-")) out.set(source, s.browser);
+    for (const source of this.revokedSources) out.delete(source);
     return out;
   }
 
@@ -356,6 +367,7 @@ export class BrowserGuard {
     const paused: PausedHost[] = [];
     const known: PausedHost[] = [];
     const gone = new Set<string>();
+    const revoked = new Set<string>();
     let names: string[] = [];
     try {
       names = readdirSync(this.hostStatusDir).filter((name) => name.endsWith(".status")).slice(0, HOST_STATUS_MAX_FILES);
@@ -375,6 +387,7 @@ export class BrowserGuard {
         const alive = raw.connected === true && now - host.at <= HOST_STATUS_FRESH_MS && (pid === null || this.processAlive(pid));
         if (alive && raw.paused === true) paused.push(host);
         if (!alive && typeof raw.sessionId === "string") gone.add(raw.sessionId);
+        if (raw.revoked === true && raw.connected !== true) revoked.add(source);
       } catch {
         // 读的时候正好坏了 / 被删了：这次跳过
       }
@@ -382,6 +395,7 @@ export class BrowserGuard {
     this.pausedHosts = paused;
     this.knownHosts = known;
     this.goneSessions = gone;
+    this.revokedSources = revoked;
   }
 
   private read(now: number): void {
@@ -478,6 +492,7 @@ export class BrowserGuard {
     this.pausedHosts = [];
     this.knownHosts = [];
     this.goneSessions = new Set();
+    this.revokedSources = new Set();
     this.hostsReadAt = -Infinity;
     this.holds.clear();
     this.seen.clear();
