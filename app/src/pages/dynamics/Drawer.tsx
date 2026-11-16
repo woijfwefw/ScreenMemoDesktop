@@ -494,9 +494,9 @@ function DrawerContent({
   const maskable = useMemo(() => [...winsFull, ...pages], [winsFull, pages]);
   const masked = useEntryMask(maskable, samples, appName);
   // 主要是浏览器帧却一条网址都没有、而扩展以前连过（设置里也没关）：说一句「这段时间浏览器扩展未连接」。
-  // 后端没给活动聚合（seg.titles 不在）时不知道有没有网址，不说
+  // 后端没给活动聚合（seg.titles 不在）时不知道有没有网址，不说；这段时间的网页记录清除过（browserCleared）也不说
   const wantOff = useMemo(
-    () => !!seg.titles && !seg.titles.some((x) => x.url) && extensionBrowserShare(seg) > 0.5,
+    () => !!seg.titles && !seg.browserCleared && !seg.titles.some((x) => x.url) && extensionBrowserShare(seg) > 0.5,
     [seg],
   );
   const presence = useBrowserPresence(wantOff);

@@ -7,24 +7,37 @@ import { domainToASCII, domainToUnicode } from "node:url";
 
 const MAX_URL = 2048;
 
-/** 参数名完全等于这些就去掉：OAuth 回调、会话 id、签名链接、一次性票据、个人标识 */
+/** 参数名完全等于这些就去掉：OAuth 回调、会话 id、签名链接、一次性票据、个人标识（login_hint 是 OAuth / OIDC 登录页带的邮箱或账号） */
 const SENSITIVE_EXACT = new Set([
   "code", "state", "sid", "phpsessid", "key", "apikey", "pwd", "signature", "sig", "otp", "ticket", "nonce", "jwt",
   "csrf", "xsrf", "key-pair-id",
-  "email", "e-mail", "mail", "phone", "mobile", "tel", "uid", "userid", "user_id", "username",
+  "mobile", "tel", "uid", "userid", "user_id", "username", "login_hint", "msisdn",
 ]);
-/** 名字里含这些（不分大小写）：access_token、resetPasswordToken、client_secret、JSESSIONID、oauth_verifier、Authorization… */
-const SENSITIVE_PART = /token|secret|passw|session|auth/;
+/**
+ * 名字里含这些（不分大小写）：access_token、resetPasswordToken、client_secret、JSESSIONID、oauth_verifier、Authorization…；
+ * 个人标识也按片段认：email、emailAddress、user_email、mailbox、phone、phoneNumber（退订链接、注册 / 验证页常带）
+ */
+const SENSITIVE_PART = /token|secret|passw|session|auth|mail|phone/;
 /** 以这些结尾：api_key、private_key、x_sig… */
 const SENSITIVE_SUFFIX = /(_key|_sig)$/;
 /** 云存储的签名参数整族：X-Amz-Signature、X-Goog-Credential… */
 const SENSITIVE_PREFIX = /^(x-amz-|x-goog-)/;
+/**
+ * 值里有邮箱地址：参数名认不出（to、u、recipient、who…）也删。只认「本地部分@域名.字母顶级域」，
+ * @alice、pkg@1.2.3 这类不是邮箱的不动；国际化域名也认
+ */
+const EMAIL_VALUE = /[^\s@<>()"',;:/?#&=]+@(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+\p{L}{2,}(?![\p{L}\p{N}-])/u;
 
 /** 这个查询参数名是不是令牌、口令、会话或个人标识（落库前要删掉） */
 export function isSensitiveParam(name: string): boolean {
   const n = name.trim().toLowerCase();
   if (!n) return false;
   return SENSITIVE_EXACT.has(n) || SENSITIVE_PART.test(n) || SENSITIVE_SUFFIX.test(n) || SENSITIVE_PREFIX.test(n);
+}
+
+/** 参数值（已解码）里带着邮箱地址 */
+function carriesEmail(value: string): boolean {
+  return value.includes("@") && EMAIL_VALUE.test(value);
 }
 
 const WEB_PROTOCOLS = new Set(["http:", "https:", "ftp:"]);
@@ -39,12 +52,12 @@ function decodeOnce(value: string): string {
   }
 }
 
-/** 片段里像查询串一样带了敏感参数（#access_token=…、#/cb?code=…）：整个片段都不要 */
+/** 片段里像查询串一样带了敏感参数（#access_token=…、#/cb?code=…），或者带着邮箱地址：整个片段都不要 */
 function sensitiveFragment(hash: string): boolean {
   for (const match of hash.matchAll(/(?:^|[#&?;/])([^=&?#;/]+)=/g)) {
     if (isSensitiveParam(decodeOnce(match[1]))) return true;
   }
-  return false;
+  return carriesEmail(decodeOnce(hash));
 }
 
 /** 非网页协议：只留协议加主机（chrome://settings、chrome-extension://<id>）；本地文件只留文件名；没有主机的只留协议名（about: 留页面名） */
@@ -61,7 +74,7 @@ function reduceNonWeb(url: URL): string {
 
 /**
  * 落库前的网址：无法解析返回 null；data:/blob:/javascript: 只留协议名；其他非网页协议见 reduceNonWeb。
- * 网页地址去掉 user:password@、敏感参数（isSensitiveParam）和带敏感参数的片段，超长截断。
+ * 网页地址去掉 user:password@、敏感参数（isSensitiveParam）、值里带邮箱地址的参数和带这些的片段，超长截断。
  */
 export function sanitizeUrl(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
@@ -76,7 +89,7 @@ export function sanitizeUrl(raw: unknown): string | null {
   url.username = "";
   url.password = "";
   for (const name of [...new Set(url.searchParams.keys())]) {
-    if (isSensitiveParam(name)) url.searchParams.delete(name);
+    if (isSensitiveParam(name) || url.searchParams.getAll(name).some(carriesEmail)) url.searchParams.delete(name);
   }
   if (url.hash && sensitiveFragment(url.hash)) url.hash = "";
   const text = url.href;
@@ -188,6 +201,12 @@ const GOOGLE_KEEP = ["hl", "gl", "lr", "cr", "tbm", "udm", "start", "num", "safe
  * 只留编码、来源、结果页类型、翻页、时间筛选这些不含输入内容的参数
  */
 const BAIDU_KEEP = ["ie", "f", "tn", "ch", "pn", "rn", "ct", "cl", "lm", "gpc", "rqlang"];
+/**
+ * 所有搜索页上都按名字删的「原始输入」「上一次搜索」参数：oq（Yahoo、Seznam、搜狗、YouTube…：输入法里转换前的读音、打错的字）、
+ * pq（Bing、360、DuckDuckGo 的上一次搜索）、oquery、acq（Naver）、prefixsug（百度）、sprefix（Amazon）。
+ * 这些值常常不是搜索词的开头（carriesTerm 认不出），只能按名字删；只在已知搜索页上删，误删的只是不要紧的参数
+ */
+const RAW_INPUT_PARAMS = ["oq", "pq", "oquery", "acq", "prefixsug", "sprefix"];
 
 /**
  * 常见搜索引擎与站内搜索的结果页。面向全球用户：不只 Google / Bing，
@@ -200,7 +219,8 @@ const SEARCH_RULES: readonly SearchRule[] = [
     engine: "bing", host: /(^|\.)bing\.com$/, path: /^\/(((images|videos|news)\/)?search|shop)$|^\/videos\/riverview\//,
     params: ["q"], strip: ["q", "pq", "qpvt"],
   },
-  { engine: "duckduckgo", host: /(^|\.)duckduckgo\.com$/, path: /^\/(html\/?)?$/, params: ["q"] },
+  // html.duckduckgo.com/html/、lite.duckduckgo.com/lite/（不跑脚本的版本）
+  { engine: "duckduckgo", host: /(^|\.)duckduckgo\.com$/, path: /^\/((html|lite)\/?)?$/, params: ["q"] },
   { engine: "baidu", host: /(^|\.)baidu\.com$/, path: /^\/s$/, params: ["wd", "word"], keep: BAIDU_KEEP },
   {
     engine: "baidu", host: /^image\.baidu\.com$/, path: /^\/search\/(index|flip|detail)$/, params: ["word", "queryWord"],
@@ -226,10 +246,17 @@ const SEARCH_RULES: readonly SearchRule[] = [
   { engine: "youtube", host: /(^|\.)youtube\.com$/, path: /^\/results$/, params: ["search_query"], strip: ["search_query", "oq"] },
   { engine: "bilibili", host: /^search\.bilibili\.com$/, path: /^\/(all|video)?$/, params: ["keyword"] },
   { engine: "github", host: /^github\.com$/, path: /^\/search$/, params: ["q"] },
-  { engine: "wikipedia", host: /(^|\.)wikipedia\.org$/, path: /^\/w\/index\.php$/, params: ["search"] },
-  // sprefix：选联想词之前敲进去的内容，后面跟着「,aps,耗时」（sprefix=hiv+te%2Caps%2C312）
-  { engine: "amazon", host: /(^|\.)amazon\.[a-z.]+$/, path: /^\/s\/?$/, params: ["k"], strip: ["k", "field-keywords", "sprefix"] },
-  { engine: "reddit", host: /(^|\.)reddit\.com$/, path: /^\/search\/?$/, params: ["q"] },
+  // /w/index.php?search=…，以及 /wiki/Special:Search?search=…（页名各语言不同：Spezial:Suche、特別:検索…，
+  // 所以 /wiki/ 下的页面都看 search 参数；普通条目没有这个参数，不受影响）
+  { engine: "wikipedia", host: /(^|\.)wikipedia\.org$/, path: /^\/(w\/index\.php|wiki\/[^/]+)$/, params: ["search"] },
+  // sprefix：选联想词之前敲进去的内容，后面跟着「,aps,耗时」（sprefix=hiv+te%2Caps%2C312）；
+  // 老式地址 /s/ref=nb_sb_noss?…&field-keywords=…
+  {
+    engine: "amazon", host: /(^|\.)amazon\.[a-z.]+$/, path: /^\/s(\/|$)/, params: ["k", "field-keywords"],
+    strip: ["k", "field-keywords", "sprefix"],
+  },
+  // 全站搜索和版块内搜索（/r/<版块>/search）
+  { engine: "reddit", host: /(^|\.)reddit\.com$/, path: /^\/(r\/[^/]+\/)?search\/?$/, params: ["q"] },
   { engine: "x", host: /^(x|twitter)\.com$/, path: /^\/search$/, params: ["q"] },
   { engine: "stackoverflow", host: /^stackoverflow\.com$/, path: /^\/search$/, params: ["q"] },
   { engine: "zhihu", host: /(^|\.)zhihu\.com$/, path: /^\/search$/, params: ["q"] },
@@ -287,15 +314,15 @@ function carriesTerm(value: string, term: string): boolean {
 
 /**
  * 「记录搜索词」关闭时：从已知搜索结果页的网址里删掉搜索词参数；别的网址原样返回。宿主落库和数据层读取都用这一个。
- * 有 keep 的规则只留 keep 里的参数、去掉片段；别的规则删 strip（没有就是 params）里的参数，
- * 再删值带着搜索词的参数（carriesTerm：引擎另带的一份、敲到一半的输入）。
+ * 有 keep 的规则只留 keep 里的参数、去掉片段；别的规则删 strip（没有就是 params）里的参数和「原始输入」类参数
+ * （RAW_INPUT_PARAMS），再删值带着搜索词的参数（carriesTerm：引擎另带的一份、敲到一半的输入）。
  */
 export function stripSearchQuery(url: string | null): string | null {
   const hit = searchPage(url);
   if (!hit) return url;
   const { parsed, rule } = hit;
   const term = searchTermOf(parsed, rule)?.toLowerCase() ?? null;
-  const named = new Set(rule.strip ?? rule.params);
+  const named = new Set([...(rule.strip ?? rule.params), ...RAW_INPUT_PARAMS]);
   const keep = rule.keep ? new Set(rule.keep) : null;
   let changed = false;
   for (const name of [...new Set(parsed.searchParams.keys())]) {

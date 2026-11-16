@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { dataDir } from "./paths.js";
 
-const SCHEMA_VERSION = 15;
+const SCHEMA_VERSION = 16;
 
 export function openDatabase(path = join(dataDir(), "screenmemo.db")): DatabaseSync {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -191,6 +191,9 @@ function migrate(db: DatabaseSync, path: string): void {
         position_index INTEGER NOT NULL,
         PRIMARY KEY (segment_id, screenshot_id)
       );
+      -- 按截图找样本：删帧时删样本、删截图行时的外键检查（segment_samples.screenshot_id 引用 screenshots）都靠它。
+      -- 没有它每删一帧要把 segment_samples 整表扫两遍，删一个浏览器应用的几十万帧要几个小时（desktop/data/media.ts）
+      CREATE INDEX IF NOT EXISTS idx_segment_samples_screenshot ON segment_samples(screenshot_id);
       CREATE TABLE IF NOT EXISTS segment_results (
         segment_id INTEGER PRIMARY KEY REFERENCES segments(id),
         ai_provider TEXT,
@@ -319,22 +322,118 @@ function migrate(db: DatabaseSync, path: string): void {
         screenshot_id INTEGER PRIMARY KEY,
         created_at INTEGER NOT NULL
       );
-      -- 删掉的截图里不是浏览器的（browserFamilyOf(app_id) 为空，不可能对上排除的网站）：删的时候它是哪些动态事件的样本，
-      -- 就各记一行，只存帧 id 和段 id（desktop/data/media.ts deleteFrameRecord）。AI 对话筛动态摘要时（desktop/data/aiFrames.ts），
-      -- 这段看过的截图删了而这里有记录的照常算干净；没有记录的（浏览器的帧、这张表出现之前删的）看不出是不是排除的网站，按无法确认。
-      -- 段不在了，记录跟着清掉（cleanupEmptySegments）；合并时跟着并进留下的那段（applyMerge）。
-      CREATE TABLE IF NOT EXISTS deleted_nonbrowser_frames (
-        screenshot_id INTEGER NOT NULL,
-        segment_id INTEGER NOT NULL,
-        PRIMARY KEY (screenshot_id, segment_id)
+      -- 删掉的截图里，删的那一刻能确认不是排除网站的（不是浏览器的帧；浏览器的帧按当时的规则不算排除、没有记号、
+      -- 也不是刚截的），按连续的 id 区间存 [first_id, last_id]，只存 id（desktop/data/media.ts 删帧时记）。
+      -- screenshots 的 id 是 AUTOINCREMENT、不会重用，区间里的 id 一定都是这样删掉的帧；和段无关，不是样本的帧也记。
+      -- AI 对话筛动态摘要、历史重放时（desktop/data/aiFrames.ts），看过的截图删了而落在这里的照常算干净；
+      -- 不在这里的（删的时候可能是排除的网站、这张表出现之前删的）看不出是不是排除的网站，按无法确认。
+      CREATE TABLE IF NOT EXISTS deleted_clean_frames (
+        first_id INTEGER PRIMARY KEY,
+        last_id INTEGER NOT NULL
+      );
+      -- 删网页记录时删掉的、每个来源最近一次 hello 的 detail_json（扩展 / 浏览器版本、incognitoAllowed、guardOnly，
+      -- 不带网址、标题）：清除「今天」「全部」、历史过期会把正在用的会话的 hello 也删掉，browser_sources 拿它兜底，
+      -- 不然只写守卫要用的行的浏览器之后新录的段也被抽屉说成「扩展未连接」（desktop/data/segments.ts、queries.ts）
+      CREATE TABLE IF NOT EXISTS browser_source_hello (
+        source TEXT PRIMARY KEY,
+        hello_id INTEGER NOT NULL,
+        browser TEXT,
+        detail_json TEXT
       ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS idx_deleted_nonbrowser_frames_segment ON deleted_nonbrowser_frames(segment_id);
+      -- 按时间清除过网页记录的时间段 [start_ts, end_ts]（只存时间，合并重叠的）：动态抽屉对这些时间的段不说
+      -- 「这段时间浏览器扩展未连接」（记录是用户删的，不是没连上；day_segments 的 browserCleared）
+      CREATE TABLE IF NOT EXISTS browser_events_cleared (
+        start_ts INTEGER PRIMARY KEY,
+        end_ts INTEGER NOT NULL
+      );
     `);
+    if (version < 16) migrateDeletedFrames(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
+  }
+}
+
+/**
+ * 库里有没有过网页记录（浏览器扩展写过 browser_events）：sqlite_sequence 记着 AUTOINCREMENT 用到过的最大 id，
+ * 行删光了也还在。从来没有过时，任何截图都不可能对上排除的网站（对齐只靠这些行，删记录前的记号也是从它们算的）。
+ */
+export function everHadBrowserEvents(db: DatabaseSync): boolean {
+  const seq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'browser_events'").get();
+  return (seq !== undefined && Number(seq.seq) > 0) || db.prepare("SELECT 1 AS x FROM browser_events LIMIT 1").get() !== undefined;
+}
+
+/** 一批 id（顺序、重复不限）→ 连续 id 合成的区间 [first, last]，升序 */
+export function idRuns(ids: Iterable<number>): [number, number][] {
+  const sorted = Float64Array.from(new Set(ids)).sort();
+  const out: [number, number][] = [];
+  for (const id of sorted) {
+    const last = out[out.length - 1];
+    if (last && id === last[1] + 1) last[1] = id;
+    else out.push([id, id]);
+  }
+  return out;
+}
+
+/**
+ * 把这些 id 区间（升序、互不重叠）记进 deleted_clean_frames，和已有的相邻 / 重叠区间合成一个。
+ * 调用方保证区间里的 id 都是刚删掉、删的时候确认不是排除网站的帧（或者从来没用过的 id），在调用方的事务里跑。
+ */
+export function addCleanFrameRanges(db: DatabaseSync, ranges: readonly (readonly [number, number])[]): void {
+  if (ranges.length === 0) return;
+  const before = db.prepare("SELECT first_id, last_id FROM deleted_clean_frames WHERE first_id <= ? ORDER BY first_id DESC LIMIT 1");
+  const after = db.prepare("SELECT first_id, last_id FROM deleted_clean_frames WHERE first_id > ? AND first_id <= ? ORDER BY first_id");
+  const remove = db.prepare("DELETE FROM deleted_clean_frames WHERE first_id = ?");
+  const insert = db.prepare("INSERT INTO deleted_clean_frames (first_id, last_id) VALUES (?, ?)");
+  for (const [lo, hi] of ranges) {
+    let first = Math.trunc(lo);
+    let last = Math.trunc(hi);
+    if (last < first) continue;
+    const prev = before.get(first);
+    if (prev && Number(prev.last_id) >= first - 1) {
+      first = Number(prev.first_id);
+      last = Math.max(last, Number(prev.last_id));
+      remove.run(first);
+    }
+    for (const next of after.all(first, last + 1)) {
+      last = Math.max(last, Number(next.last_id));
+      remove.run(Number(next.first_id));
+    }
+    insert.run(first, last);
+  }
+}
+
+/** screenshots 里的 id 空洞（删掉的帧、没用过的 id），含最大 id 之后、AUTOINCREMENT 已经用过的那一段 */
+function screenshotIdGaps(db: DatabaseSync): [number, number][] {
+  const out: [number, number][] = [];
+  for (const row of db.prepare(`SELECT prev + 1 AS lo, id - 1 AS hi
+    FROM (SELECT id, lag(id, 1, 0) OVER (ORDER BY id) AS prev FROM screenshots) WHERE id > prev + 1`).iterate()) {
+    out.push([Number(row.lo), Number(row.hi)]);
+  }
+  const max = Number(db.prepare("SELECT max(id) AS v FROM screenshots").get()?.v ?? 0);
+  const seq = Number(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'screenshots'").get()?.seq ?? 0);
+  if (seq > max) out.push([max + 1, seq]);
+  return out;
+}
+
+/**
+ * 升到 16：删掉的帧改记进 deleted_clean_frames（按 id 区间，和段无关）。
+ * - 老表 deleted_nonbrowser_frames（只记了还在的段的样本）里的帧并进来，老表删掉；
+ * - 库里从没有过网页记录和记号时，之前删掉的帧（不管是不是浏览器的）都不可能对上排除的网站：
+ *   把 screenshots 的 id 空洞全记成干净的，升级前删过截图的动态摘要不会因为「无法确认」被 AI 对话扣下。
+ *   有过网页记录的库不补：那时删掉的浏览器帧看不出是不是排除的网站，照旧按无法确认。
+ */
+function migrateDeletedFrames(db: DatabaseSync): void {
+  if (hasTable(db, "deleted_nonbrowser_frames")) {
+    const ids = db.prepare(`SELECT DISTINCT screenshot_id AS id FROM deleted_nonbrowser_frames d
+      WHERE NOT EXISTS (SELECT 1 FROM screenshots s WHERE s.id = d.screenshot_id) ORDER BY screenshot_id`).all().map((row) => Number(row.id));
+    addCleanFrameRanges(db, idRuns(ids));
+    db.exec("DROP TABLE deleted_nonbrowser_frames");
+  }
+  if (!everHadBrowserEvents(db) && db.prepare("SELECT 1 AS x FROM browser_frame_exclusions LIMIT 1").get() === undefined) {
+    addCleanFrameRanges(db, screenshotIdGaps(db));
   }
 }
 

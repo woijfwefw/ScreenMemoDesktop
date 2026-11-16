@@ -209,6 +209,8 @@ export type SegmentRow = {
   /** 帧数最多的前 6 个窗口标题（原始 window_title，已 trim、截到 200 字）。
    *  装了浏览器扩展、对得上网址的帧按网址聚合：title 是标签标题，带 url 和显示用的 domain。 */
   titles?: { appId: string | null; title: string; frames: number; url?: string; domain?: string; frameIds?: number[] }[];
+  /** 这段时间的网页记录用户清除过（按时间 / 全部清除、历史过期）：没有网址不是因为扩展没连上；没清除过时不带 */
+  browserCleared?: true;
 };
 
 export const imageDescriptionSchema = z.object({

@@ -1,12 +1,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { browserFamilyOf, LOOKBACK_MS } from "../shared/browser-align.js";
-import { openDatabase } from "../shared/db.js";
+import { addCleanFrameRanges, idRuns, openDatabase } from "../shared/db.js";
 import { dataDir } from "../shared/paths.js";
 import { nativeModule } from "../shared/runtime.js";
 import { getHistorySettings, persistHistorySettings } from "../settings.js";
 import { browserEventScope } from "./queries.js";
-import { browserFrameExclusionCount, clearBrowserFrameExclusions, deleteBrowserEventsKeepingExclusions } from "./segments.js";
+import {
+  browserFrameExclusionCount, clearBrowserFrameExclusions, deleteBrowserEventsKeepingExclusions, deleteInBatches,
+  framesPossiblyExcluded, type FrameScope,
+} from "./segments.js";
 
 const sharp = nativeModule<typeof import("sharp").default>("sharp");
 
@@ -69,16 +72,40 @@ function writeAtomic(filePath: string, bytes: Buffer): void {
   }
 }
 
-function purgeFrameThumbnails(id: number): void {
-  const directory = path.join(dataDir(), "thumb-cache");
-  let names: string[];
-  try {
-    names = fs.readdirSync(directory);
-  } catch {
-    return;
+/**
+ * thumb-cache 里的缩略图（`<帧 id>_<边长>.jpg`）按帧 id 分组：一次删 / 压缩很多帧时目录只读一遍，第一次用到时读
+ * （以前每帧 readdir 一遍整个目录，目录从不清理，几千个文件时每帧要好几毫秒）。
+ * 数据 worker 是串行的，删除、压缩期间不会有新的缩略图写进来。
+ */
+class ThumbIndex {
+  private readonly directory = path.join(dataDir(), "thumb-cache");
+  private byId: Map<number, string[]> | null = null;
+
+  purge(id: number): void {
+    if (!this.byId) this.byId = this.read();
+    const names = this.byId.get(id);
+    if (!names) return;
+    this.byId.delete(id);
+    for (const name of names) removeQuietly(path.join(this.directory, name));
   }
-  for (const name of names) {
-    if (name.startsWith(`${id}_`)) removeQuietly(path.join(directory, name));
+
+  private read(): Map<number, string[]> {
+    const out = new Map<number, string[]>();
+    let names: string[];
+    try {
+      names = fs.readdirSync(this.directory);
+    } catch {
+      return out;
+    }
+    for (const name of names) {
+      const match = /^(\d+)_/.exec(name);
+      if (!match) continue;
+      const id = Number(match[1]);
+      const list = out.get(id);
+      if (list) list.push(name);
+      else out.set(id, [name]);
+    }
+    return out;
   }
 }
 
@@ -263,39 +290,105 @@ async function encodeHistoryJpeg(source: string, requestedTargetBytes: number): 
   return fallback;
 }
 
+/** 没有样本的动态事件连同结果一起删（一次删除收尾时扫一遍；别的路径留下的空段也在这里清掉） */
 function cleanupEmptySegments(database: Database): void {
   database.exec(`DELETE FROM segment_results WHERE segment_id IN
     (SELECT id FROM segments s WHERE NOT EXISTS
       (SELECT 1 FROM segment_samples m WHERE m.segment_id = s.id))`);
   database.exec(`DELETE FROM segments WHERE NOT EXISTS
     (SELECT 1 FROM segment_samples m WHERE m.segment_id = segments.id)`);
-  // 段不在了，它的「删掉的非浏览器截图」记录也没用了（别的路径删掉的段，比如重新规划、删除，也在这里一起清）
-  database.exec(`DELETE FROM deleted_nonbrowser_frames WHERE NOT EXISTS
-    (SELECT 1 FROM segments s WHERE s.id = deleted_nonbrowser_frames.segment_id)`);
+}
+
+function rollbackQuietly(database: Database): void {
+  try {
+    database.exec("ROLLBACK");
+  } catch {
+    // 保留原始错误
+  }
+}
+
+/**
+ * 删一批帧：文件（removeFileOf，返回 false 的帧这次不删记录：历史过期时文件删不掉就跳过）、缩略图、记录
+ * （样本、删记录前留下的记号、截图行），删空了的动态事件连同结果一起删。
+ * 删的那一刻能确认不是排除网站的帧记进 deleted_clean_frames（按 id 区间）：不是浏览器的帧，以及 framesPossiblyExcluded 之外的
+ * 浏览器帧（对不上任何网页、对上的网页按当时的规则不算排除、没有记号、不是刚截的）。AI 对话筛动态摘要、历史重放时据此把这些帧
+ * 当干净的，不因为删了截图就扣下留下来的摘要（desktop/data/aiFrames.ts）。和段无关：不是样本的帧也记。
+ * scope 是这批帧的范围（只引用 screenshots 的列），删之前按它判断。
+ * 每批只碰这批帧自己的行（segment_samples 按 screenshot_id 有索引，删截图行的外键检查也走它）和它们所在的段，
+ * 一批一个短事务；批大小按耗时调、隔一会儿让出写锁（deleteInBatches），引擎、宿主照常写库。返回删掉的帧数。
+ */
+function deleteFrames(
+  database: Database,
+  frames: readonly FrameFile[],
+  scope: FrameScope,
+  removeFileOf: (frame: FrameFile) => boolean,
+  thumbs: ThumbIndex,
+): number {
+  if (frames.length === 0) return 0;
+  const unsure = framesPossiblyExcluded(database, scope);
+  const sorted = [...frames].sort((a, b) => a.id - b.id);
+  const removeSamples = database.prepare(
+    "DELETE FROM segment_samples WHERE screenshot_id IN (SELECT value FROM json_each(?)) RETURNING segment_id",
+  );
+  const removeMarks = database.prepare("DELETE FROM browser_frame_exclusions WHERE screenshot_id IN (SELECT value FROM json_each(?))");
+  const removeFrames = database.prepare("DELETE FROM screenshots WHERE id IN (SELECT value FROM json_each(?)) RETURNING id");
+  const removeResults = database.prepare(`DELETE FROM segment_results WHERE segment_id IN (SELECT value FROM json_each(?))
+    AND NOT EXISTS (SELECT 1 FROM segment_samples m WHERE m.segment_id = segment_results.segment_id)`);
+  const removeSegments = database.prepare(`DELETE FROM segments WHERE id IN (SELECT value FROM json_each(?))
+    AND NOT EXISTS (SELECT 1 FROM segment_samples m WHERE m.segment_id = segments.id)`);
+  const deleted = deleteInBatches(sorted.length, (start, end) => {
+    const ids: number[] = [];
+    for (let i = start; i < end; i++) if (removeFileOf(sorted[i])) ids.push(sorted[i].id);
+    if (ids.length === 0) return 0;
+    const list = JSON.stringify(ids);
+    let gone: number[];
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      const segments = [...new Set(removeSamples.all(list).map((row) => Number(row.segment_id)))];
+      removeMarks.run(list);
+      gone = removeFrames.all(list).map((row) => Number(row.id));
+      addCleanFrameRanges(database, idRuns(gone.filter((id) => !unsure.has(id))));
+      if (segments.length > 0) {
+        const touched = JSON.stringify(segments);
+        removeResults.run(touched);
+        removeSegments.run(touched);
+      }
+      database.exec("COMMIT");
+    } catch (error) {
+      rollbackQuietly(database);
+      throw error;
+    }
+    for (const id of gone) thumbs.purge(id);
+    return gone.length;
+  });
+  cleanupEmptySegments(database);
+  return deleted;
 }
 
 /**
  * 删掉 [from, to) 这段时间的帧时一起删的浏览器记录：ts ∈ [from − LOOKBACK_MS, to)。
  * 往前多删 LOOKBACK_MS，是因为这段帧的网页状态是从这么早的事件重放出来的（见 browser-align.ts）。
  * from 为 null = 从最早开始（历史过期）。先删帧再调它：留下来的帧（收藏的、范围外的）里对上排除网站的会先记下
- * （deleteBrowserEventsKeepingExclusions）。返回删掉的条数。
+ * （deleteBrowserEventsKeepingExclusions）；删掉的时间段记下来，动态抽屉不把留下的帧说成「扩展未连接」。返回删掉的条数。
  */
 export function deleteBrowserEventsForFrames(database: Database, from: number | null, to: number): number {
   return deleteBrowserEventsKeepingExclusions(database, from === null
     ? { sql: "ts < ?", params: [to] }
-    : { sql: "ts >= ? AND ts < ?", params: [from - LOOKBACK_MS, to] });
+    : { sql: "ts >= ? AND ts < ?", params: [from - LOOKBACK_MS, to] }, { recordCleared: true });
 }
 
 /**
  * 清除浏览器记录：{from, to}（按 ts，含两端）| {domain}（含子域名）| {all: true}。截图不受影响；
  * 截图里对上排除网站的，删了记录也照样不发给 AI（deleteBrowserEventsKeepingExclusions）。
+ * 按时间 / 全部清除时记下清除的时间段（动态抽屉对这段时间的段不说「扩展未连接」）；按网站删不记，那段时间别的网页记录还在。
  */
 function deleteBrowserEvents(args: any): { deleted: number } {
   const scope = browserEventScope(args);
   if (!scope) throw new Error("没有指定要删除的浏览器记录范围");
+  const byDomain = args?.all !== true && args?.domain !== undefined && args?.domain !== null;
   const database = openDatabase();
   try {
-    return { deleted: deleteBrowserEventsKeepingExclusions(database, scope) };
+    return { deleted: deleteBrowserEventsKeepingExclusions(database, scope, { recordCleared: !byDomain }) };
   } finally {
     database.close();
   }
@@ -326,32 +419,6 @@ function browserFrameExclusionsClear(): { cleared: number } {
   }
 }
 
-/**
- * 删一帧的记录（样本、删记录前留下的记号、截图行），删空了的动态事件一起删。
- * 这帧不是浏览器的（browserFamilyOf(app_id) 为空）时，它是哪些动态事件的样本就各记一行 deleted_nonbrowser_frames：
- * 只有浏览器的帧可能对上排除的网站（segments.ts alignWithPolicy），AI 对话筛动态摘要时据此把它当干净的，
- * 不因为历史过期、按应用删截图而扣下那段摘要（desktop/data/aiFrames.ts）。浏览器的帧不记：删了就看不出是不是排除的网站。
- */
-function deleteFrameRecord(database: Database, id: number): number {
-  database.exec("BEGIN IMMEDIATE");
-  try {
-    const frame = database.prepare("SELECT app_id FROM screenshots WHERE id = ?").get(id) as { app_id: string | null } | undefined;
-    const segments = database.prepare("DELETE FROM segment_samples WHERE screenshot_id = ? RETURNING segment_id").all(id);
-    if (frame && !browserFamilyOf(frame.app_id) && segments.length > 0) {
-      const mark = database.prepare("INSERT OR IGNORE INTO deleted_nonbrowser_frames (screenshot_id, segment_id) VALUES (?, ?)");
-      for (const row of segments) mark.run(id, Number(row.segment_id));
-    }
-    database.prepare("DELETE FROM browser_frame_exclusions WHERE screenshot_id = ?").run(id);
-    const deleted = database.prepare("DELETE FROM screenshots WHERE id = ?").run(id);
-    cleanupEmptySegments(database);
-    database.exec("COMMIT");
-    return Number(deleted.changes);
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
-  }
-}
-
 async function runHistoryMaintenance(settings: HistorySettings): Promise<HistoryResult> {
   const directory = dataDir();
   const database = openDatabase();
@@ -360,13 +427,14 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
     compressedCount: 0, deletedCount: 0, bytesFreed: 0, failedCount: 0, finishedAt: now, browserEventsDeleted: 0,
   };
   const starFilter = historyStarFilter(settings.keepStarred);
+  const thumbs = new ThumbIndex();
   try {
     if (settings.expireAfterDays > 0) {
       const cutoff = historyCutoff(settings.expireAfterDays, now);
       const expired = database.prepare(
         `SELECT id, file_path, file_size FROM screenshots WHERE captured_at < ?${starFilter}`,
       ).all(cutoff) as unknown as FrameFile[];
-      for (const frame of expired) {
+      result.deletedCount += deleteFrames(database, expired, { sql: `captured_at < ?${starFilter}`, params: [cutoff] }, (frame) => {
         const source = path.join(directory, frame.file_path);
         const actualSize = fileSize(source, frame.file_size);
         let removed: boolean;
@@ -374,12 +442,11 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
           removed = removeFile(source);
         } catch {
           result.failedCount++;
-          continue;
+          return false;
         }
-        result.deletedCount += deleteFrameRecord(database, frame.id);
         if (removed) result.bytesFreed += actualSize;
-        purgeFrameThumbnails(frame.id);
-      }
+        return true;
+      }, thumbs);
       // 浏览器记录的保留期限跟随历史过期：早于截止时间的一律删（收藏的帧不影响它）。
       // 放在删帧之后：只需要替留下来的帧（收藏的）记下排除网站
       result.browserEventsDeleted = deleteBrowserEventsForFrames(database, null, cutoff);
@@ -430,7 +497,7 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
           continue;
         }
         if (source !== target) removeQuietly(source);
-        purgeFrameThumbnails(frame.id);
+        thumbs.purge(frame.id);
         result.compressedCount++;
         result.bytesFreed += oldSize - encoded.length;
       }
@@ -463,7 +530,8 @@ function browserNamesFor(appId: string): string[] {
 /**
  * 删掉一个应用的全部帧，返回删掉的帧数。这个应用是浏览器时，同一种浏览器的浏览器记录随后一起删
  * （扩展认不出品牌、记成 chromium 的浏览器连 chromium 的记录一起删；Chrome / Edge 这类认得出的不动别人的记录）。
- * 先删帧再删记录：别的应用的帧（同样记成 chromium 的其他浏览器）里对上排除网站的，删记录前先记下。
+ * 先删帧再删记录：删帧时要按这些记录判断删掉的帧是不是排除的网站（deleteFrames）；别的应用的帧（同样记成 chromium 的
+ * 其他浏览器）里对上排除网站的，删记录前先记下。
  */
 function deleteAppFrames(appId: string): number {
   const directory = dataDir();
@@ -472,12 +540,10 @@ function deleteAppFrames(appId: string): number {
     const files = database.prepare(
       "SELECT id, file_path, file_size FROM screenshots WHERE app_id = ?",
     ).all(appId) as unknown as FrameFile[];
-    let deleted = 0;
-    for (const frame of files) {
+    const deleted = deleteFrames(database, files, { sql: "app_id = ?", params: [appId] }, (frame) => {
       removeFile(path.join(directory, frame.file_path));
-      deleted += deleteFrameRecord(database, frame.id);
-      purgeFrameThumbnails(frame.id);
-    }
+      return true;
+    }, new ThumbIndex());
     const names = browserNamesFor(appId);
     if (names.length > 0) {
       deleteBrowserEventsKeepingExclusions(database, { sql: `browser IN (${names.map(() => "?").join(",")})`, params: names });
