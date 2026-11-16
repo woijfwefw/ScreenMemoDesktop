@@ -5,13 +5,25 @@ import { dataDir } from "./paths.js";
 
 const SCHEMA_VERSION = 16;
 
+/** 平时等别的连接（引擎、宿主、数据 worker）放开写锁的上限 */
+const BUSY_TIMEOUT_MS = 5000;
+
+/**
+ * 库版本比 SCHEMA_VERSION 低时，开库等写锁的上限。升级的那次启动，引擎、宿主、数据 worker 谁先开库，谁就在写锁里做一次性迁移，
+ * 大库上远不止 5 秒：比如 f333589（11-14）之前写的 v15 库没有 idx_screenshots_app_time（那次加索引没升版本），
+ * 建它要把每行带 OCR 全文的 screenshots 整表读一遍，50 万帧冷缓存 8–12 s。别的连接这时开库要等它做完，
+ * 不能等满 5 秒就报 database is locked（引擎会在 new Store() 退出，这次启动录不了屏）。
+ * 只在升级没做完时用：拿到写锁就改回 BUSY_TIMEOUT_MS，库已是新版本时开库不受影响。
+ */
+const UPGRADE_BUSY_TIMEOUT_MS = 10 * 60_000;
+
 export function openDatabase(path = join(dataDir(), "screenmemo.db")): DatabaseSync {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   try {
     // busy_timeout 要最先设：journal_mode 这一句也要拿锁，别的连接（引擎、宿主、数据 worker）正写着时，
     // 没设忙等就会立刻报 database is locked
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`);
     migrate(db, path);
     return db;
   } catch (error) {
@@ -28,10 +40,28 @@ function hasTable(db: DatabaseSync, table: string): boolean {
   return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== undefined;
 }
 
+function hasIndex(db: DatabaseSync, index: string): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(index) !== undefined;
+}
+
+function userVersion(db: DatabaseSync): number {
+  return Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+}
+
 function migrate(db: DatabaseSync, path: string): void {
-  db.exec("BEGIN IMMEDIATE");
+  // 写锁外读到的版本（WAL 下别的连接正做着升级、还没提交时，读到的还是老版本）
+  const seen = userVersion(db);
+  prefetchIdGapIndex(db, seen);
+  // 还没升级：别的连接可能正占着写锁做这次升级，等它做完（拿到锁后看到已是新版本，下面的步骤都是空转）
+  const upgrading = seen < SCHEMA_VERSION;
+  if (upgrading) db.exec(`PRAGMA busy_timeout = ${UPGRADE_BUSY_TIMEOUT_MS}`);
   try {
-    const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+    db.exec("BEGIN IMMEDIATE");
+  } finally {
+    if (upgrading) db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  }
+  try {
+    const version = userVersion(db);
     if (version < 3) {
       db.exec(`
         DROP TRIGGER IF EXISTS screenshots_ai;
@@ -131,6 +161,8 @@ function migrate(db: DatabaseSync, path: string): void {
         ON screenshots(starred) WHERE starred = 1;
       -- 按应用的查询（应用页统计 / 近 30 天 / 最近一帧、app_days、frames_in_range(appId)）原来都是全表扫描。
       -- 带上 file_size 让应用统计变成覆盖索引扫描：30 万帧时 app_stats 从约 1.9 s 降到约 40 ms。
+      -- f333589 加它时没升版本：之前写的库第一次用新版本打开时在这里建，整表读一遍，大库冷缓存要 5–12 s，
+      -- 别的连接开库等它建完（UPGRADE_BUSY_TIMEOUT_MS）
       CREATE INDEX IF NOT EXISTS idx_screenshots_app_time
         ON screenshots(app_id, captured_at, file_size);
       CREATE VIRTUAL TABLE IF NOT EXISTS screenshots_fts USING fts5(
@@ -405,16 +437,32 @@ export function addCleanFrameRanges(db: DatabaseSync, ranges: readonly (readonly
   }
 }
 
-/** screenshots 里的 id 空洞（删掉的帧、没用过的 id），含最大 id 之后、AUTOINCREMENT 已经用过的那一段 */
-function screenshotIdGaps(db: DatabaseSync): [number, number][] {
+/**
+ * 全部截图的 id，只读覆盖索引 idx_screenshots_time（每帧几十字节，不回表），顺序不定，一次取回成一个 JSON 数组
+ * （逐行取几十万行、让 SQLite 按 id 排序都要多花几百毫秒）。
+ * 不按 id 顺序读 screenshots 表本身：它每行带 OCR 全文和区域坐标，30 万帧的表 1 GB 多，冷缓存整表读一遍要 5–10 秒。
+ */
+const SCREENSHOT_IDS_SQL = "SELECT json_group_array(id) AS ids FROM screenshots INDEXED BY idx_screenshots_time";
+
+/**
+ * screenshots 里的 id 空洞（删掉的帧、没用过的 id），升序，含最大 id 之后、AUTOINCREMENT 已经用过的那一段。
+ * 升到 16 时在 openDatabase 的写事务里跑，别的连接（引擎、宿主、数据 worker）这时开库都在等锁（升级没做完时等得比平时的
+ * 5 秒久，见 UPGRADE_BUSY_TIMEOUT_MS），这一步要尽量短：只读索引拿 id、在这里排序找空洞（SCREENSHOT_IDS_SQL），
+ * 写锁外面还先把这个索引读进系统缓存（prefetchIdGapIndex）。db.migrate.perf.test.ts 实测 30 万帧、冷缓存、库已带
+ * idx_screenshots_app_time 时：原来按 id 顺序整表扫描，迁移 4.7–10.8 s；现在整个迁移 0.7 s 左右，同时开库的连接最多等约 0.1 s。
+ * f333589 之前写的 v15 库迁移时还要建 idx_screenshots_app_time，整表读一遍，持锁时间主要花在那里。区间和原来一样。
+ */
+export function screenshotIdGaps(db: DatabaseSync): [number, number][] {
+  const json = db.prepare(SCREENSHOT_IDS_SQL).get()?.ids;
+  const ids = Float64Array.from(JSON.parse(String(json ?? "[]")) as number[]).sort();
   const out: [number, number][] = [];
-  for (const row of db.prepare(`SELECT prev + 1 AS lo, id - 1 AS hi
-    FROM (SELECT id, lag(id, 1, 0) OVER (ORDER BY id) AS prev FROM screenshots) WHERE id > prev + 1`).iterate()) {
-    out.push([Number(row.lo), Number(row.hi)]);
+  let prev = 0;
+  for (const id of ids) {
+    if (id > prev + 1) out.push([prev + 1, id - 1]);
+    prev = id;
   }
-  const max = Number(db.prepare("SELECT max(id) AS v FROM screenshots").get()?.v ?? 0);
   const seq = Number(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'screenshots'").get()?.seq ?? 0);
-  if (seq > max) out.push([max + 1, seq]);
+  if (seq > prev) out.push([prev + 1, seq]);
   return out;
 }
 
@@ -432,9 +480,25 @@ function migrateDeletedFrames(db: DatabaseSync): void {
     addCleanFrameRanges(db, idRuns(ids));
     db.exec("DROP TABLE deleted_nonbrowser_frames");
   }
-  if (!everHadBrowserEvents(db) && db.prepare("SELECT 1 AS x FROM browser_frame_exclusions LIMIT 1").get() === undefined) {
-    addCleanFrameRanges(db, screenshotIdGaps(db));
-  }
+  if (neverHadBrowserRecords(db)) addCleanFrameRanges(db, screenshotIdGaps(db));
+}
+
+/** 库里从没有过网页记录，也没有删记录时留下的记号（这两张表还没建时也算没有） */
+function neverHadBrowserRecords(db: DatabaseSync): boolean {
+  if (hasTable(db, "browser_events") && everHadBrowserEvents(db)) return false;
+  return !hasTable(db, "browser_frame_exclusions") || db.prepare("SELECT 1 AS x FROM browser_frame_exclusions LIMIT 1").get() === undefined;
+}
+
+/**
+ * 升到 16 要补 id 空洞时，先在写锁外面把 idx_screenshots_time 读一遍，只为让系统缓存住它的页：WAL 下读不挡别的连接开库、写库。
+ * 随后写事务里 screenshotIdGaps 再读同一个索引就不用等磁盘。索引页散在整个库文件里，冷缓存一页一页读，
+ * 30 万帧要 0.6–0.8 s、100 万帧约 2.8 s，不先读就都算在持锁时间里；先读一遍后持锁约 0.1 s、0.3 s。
+ * 空洞以写事务里读到的为准，这里的结果丢掉；这期间别的连接先升了级也没关系，写事务里会重新看版本。
+ * version 是写锁外读到的 user_version。
+ */
+function prefetchIdGapIndex(db: DatabaseSync, version: number): void {
+  if (version >= 16 || !hasIndex(db, "idx_screenshots_time") || !neverHadBrowserRecords(db)) return;
+  db.prepare(SCREENSHOT_IDS_SQL).get();
 }
 
 export function searchIds(db: DatabaseSync, query: string, limit: number, offset = 0): number[] {

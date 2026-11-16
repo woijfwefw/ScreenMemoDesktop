@@ -3,6 +3,9 @@
  * - 老表 deleted_nonbrowser_frames 里的帧并进来，老表删掉；
  * - 库里从没有过网页记录（也没有记号）时，升级前删掉的帧都不可能是排除的网站：id 空洞全记成干净的，
  *   升级前删过截图的动态摘要不会因为「无法确认」在 AI 对话里扣下；有过网页记录的库不补。
+ * - 找 id 空洞在升级的写事务里跑，只读覆盖索引、不读每行带 OCR 全文的 screenshots 表本身，区间和原来的写法一样
+ *   （大库上的持锁时间见 db.migrate.perf.test.ts）。
+ * - 升级没做完时开库，等先开库的连接做完迁移（大库上可能远超 5 秒），不等满平时的 busy_timeout 5 秒就报 database is locked。
  * 临时目录里的库，不碰真实数据。
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -14,7 +17,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { addCleanFrameRanges, idRuns, openDatabase } from "./db.js";
+import { Worker } from "node:worker_threads";
+import { addCleanFrameRanges, idRuns, openDatabase, screenshotIdGaps } from "./db.js";
 
 beforeAll(() => {
   tmp.dir = mkdtempSync(join(tmpdir(), "sm-db-migrate-"));
@@ -83,6 +87,166 @@ describe("升到 16", () => {
   it("有删记录时留下的记号：同样不补", () => {
     const path = oldDatabase("tombstones", (db) => db.exec("INSERT INTO browser_frame_exclusions (screenshot_id, created_at) VALUES (5, 1)"));
     expect(inspect(path).ranges).toEqual([[4, 4]]);
+  });
+
+  it("更老的库（还没有网页记录那几张表、也没有 idx_screenshots_time）：写锁外先读索引那一步跳过，迁移里建好索引后照样补空洞", () => {
+    const path = oldDatabase("older", (db) => db.exec(`
+      DROP TABLE browser_events; DROP TABLE browser_frame_exclusions; DROP TABLE deleted_clean_frames;
+      DROP TABLE browser_source_hello; DROP TABLE browser_events_cleared; DROP INDEX idx_screenshots_time;`));
+    expect(inspect(path)).toEqual({ version: 16, ranges: [[3, 4], [9, 10]], oldTable: false, sampleIndex: true });
+  });
+
+  it("别的连接正占着写锁做这次升级、超过 5 秒：开库等它做完，不等满 busy_timeout 就报 database is locked；之后忙等回到 5 秒", async () => {
+    // 升级的那次启动，引擎、宿主、数据 worker 谁先开库谁做一次性迁移：f333589 之前写的 v15 库要在写锁里建 idx_screenshots_app_time
+    // （整表读一遍每行带 OCR 全文的 screenshots，50 万帧冷缓存 8–12 s），别的连接等满 5 秒就报错，引擎在 new Store() 退出、这次启动录不了屏
+    const path = oldDatabase("held-by-upgrade");
+    const begin = new SharedArrayBuffer(4);
+    const holder = new Worker(HOLDER, { eval: true, workerData: { path, begin, holdMs: 6000 } });
+    const finished = new Promise<void>((resolve, reject) => {
+      holder.on("error", reject);
+      holder.on("exit", () => resolve());
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.once("message", () => resolve());
+        holder.once("error", reject);
+      });
+      // 从这里起对方再占 6 秒才提交
+      Atomics.store(new Int32Array(begin), 0, 1);
+      Atomics.notify(new Int32Array(begin), 0);
+      const db = openDatabase(path);
+      try {
+        expect(db.prepare("SELECT id FROM devices WHERE id = 'holder'").get()).toEqual({ id: "holder" });
+        expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(16);
+        expect(db.prepare("SELECT first_id, last_id FROM deleted_clean_frames ORDER BY first_id").all()
+          .map((r) => [Number(r.first_id), Number(r.last_id)])).toEqual([[3, 4], [9, 10]]);
+        // 只有升级的那一下等得久，拿到写锁后平时的读写照旧最多等 5 秒
+        expect(Number(db.prepare("PRAGMA busy_timeout").get()!.timeout)).toBe(5000);
+      } finally {
+        db.close();
+      }
+    } finally {
+      Atomics.store(new Int32Array(begin), 0, 1);
+      Atomics.notify(new Int32Array(begin), 0);
+      await finished;
+    }
+  }, 30_000);
+
+  it("已经是新版本的库：忙等照旧 5 秒", () => {
+    const path = oldDatabase("current");
+    inspect(path);
+    const db = openDatabase(path);
+    try {
+      expect(Number(db.prepare("PRAGMA busy_timeout").get()!.timeout)).toBe(5000);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+/** 另一个连接（像先开库、正在做一次性迁移的引擎或数据 worker）拿到写锁、写一行，等主线程开始开库后再占 holdMs 毫秒才提交 */
+const HOLDER = `
+const { workerData, parentPort } = require("node:worker_threads");
+const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(workerData.path);
+db.exec("BEGIN IMMEDIATE");
+db.exec("INSERT INTO devices (id, name, platform) VALUES ('holder', 'pc', 'windows')");
+parentPort.postMessage("locked");
+Atomics.wait(new Int32Array(workerData.begin), 0, 0);
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, workerData.holdMs);
+db.exec("COMMIT");
+db.close();
+`;
+
+/** 只有这些 id 的帧的库；usedUpTo 大于最大的 id 时，AUTOINCREMENT 用到过它（那帧后来删了） */
+function framesDatabase(name: string, ids: readonly number[], usedUpTo = 0): DatabaseSync {
+  const db = openDatabase(join(tmp.dir, `${name}.db`));
+  db.exec("INSERT INTO devices (id, name, platform) VALUES ('d1', 'pc', 'windows')");
+  const frame = db.prepare(`INSERT INTO screenshots (id, device_id, captured_at, file_path, content_hash, ocr_text)
+    VALUES (?, 'd1', ?, ?, ?, ?)`);
+  db.exec("BEGIN");
+  for (const id of [...ids, ...(usedUpTo > Math.max(0, ...ids) ? [usedUpTo] : [])]) {
+    frame.run(id, 1_700_000_000_000 + id * 5000, `f/${id}.webp`, `h${id}`, `ocr ${id} `.repeat(50));
+  }
+  if (usedUpTo > Math.max(0, ...ids)) db.prepare("DELETE FROM screenshots WHERE id = ?").run(usedUpTo);
+  db.exec("COMMIT");
+  return db;
+}
+
+/** 改之前的写法（lag 窗口函数整表扫描 screenshots），拿来对照结果 */
+function gapsBefore(db: DatabaseSync): [number, number][] {
+  const out = db.prepare(`SELECT prev + 1 AS lo, id - 1 AS hi
+    FROM (SELECT id, lag(id, 1, 0) OVER (ORDER BY id) AS prev FROM screenshots) WHERE id > prev + 1`).all()
+    .map((row): [number, number] => [Number(row.lo), Number(row.hi)]);
+  const max = Number(db.prepare("SELECT max(id) AS v FROM screenshots").get()?.v ?? 0);
+  const seq = Number(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'screenshots'").get()?.seq ?? 0);
+  if (seq > max) out.push([max + 1, seq]);
+  return out;
+}
+
+describe("找 screenshots 的 id 空洞（升到 16 时在写事务里跑）", () => {
+  it("不读 screenshots 表本身：每行带 OCR 全文，整表读一遍冷缓存 30 万帧要 5–10 秒，同时开库的引擎等满 busy_timeout 就报 database is locked", () => {
+    const db = framesDatabase("gaps-plan", [1, 2, 5, 6, 9]);
+    try {
+      const statements: string[] = [];
+      const recording = new Proxy(db, {
+        get(target, key) {
+          if (key === "prepare") return (sql: string) => (statements.push(sql), target.prepare(sql));
+          const value = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      expect(screenshotIdGaps(recording)).toEqual([[3, 4], [7, 8]]);
+      expect(statements.length).toBeGreaterThan(0);
+      const touches = statements.flatMap((sql) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((row) => String(row.detail)))
+        .filter((detail) => /\b(SCAN|SEARCH) screenshots\b/.test(detail));
+      expect(touches.length).toBeGreaterThan(0);
+      // 只扫覆盖索引（几十 MB）：不回表、不读 OCR 那些行
+      for (const detail of touches) expect(detail).toMatch(/^SCAN screenshots USING COVERING INDEX /);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("和原来的写法同样的区间：开头、中间、最后几帧、AUTOINCREMENT 用过的尾巴、空表", () => {
+    const cases: [string, number[], number, [number, number][]][] = [
+      ["gaps-none", [], 0, []],
+      ["gaps-all-deleted", [], 5, [[1, 5]]],
+      ["gaps-dense", [1, 2, 3, 4], 0, []],
+      ["gaps-shapes", [3, 4, 6, 10, 11, 12, 18], 20, [[1, 2], [5, 5], [7, 9], [13, 17], [19, 20]]],
+      ["gaps-single", [7], 7, [[1, 6]]],
+    ];
+    for (const [name, ids, usedUpTo, expected] of cases) {
+      const db = framesDatabase(name, ids, usedUpTo);
+      try {
+        expect(screenshotIdGaps(db), name).toEqual(expected);
+        expect(gapsBefore(db), name).toEqual(expected);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  it("随机删过的大一点的库：和原来的写法逐个区间一样", () => {
+    let state = 20261116;
+    const rnd = () => (state = (state * 1_103_515_245 + 12_345) & 0x7fffffff) / 0x7fffffff;
+    const ids: number[] = [];
+    for (let id = 1; id <= 6000;) {
+      // 有时连着删一段（历史过期、删某个应用），有时零星删一帧
+      if (rnd() < 0.02) id += 1 + Math.floor(rnd() * 300);
+      else {
+        if (rnd() > 0.15) ids.push(id);
+        id += 1;
+      }
+    }
+    const db = framesDatabase("gaps-random", ids, 6400);
+    try {
+      const gaps = screenshotIdGaps(db);
+      expect(gaps.length).toBeGreaterThan(100);
+      expect(gaps).toEqual(gapsBefore(db));
+    } finally {
+      db.close();
+    }
   });
 });
 
