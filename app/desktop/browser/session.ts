@@ -92,6 +92,13 @@ export type HostStatus = {
   error: string | null;
   errorCode: string | null;
   errorAt: number | null;
+  /** 跳过的超长 / 坏掉的消息（host.ts 记）：只计数、记最近一次的时间，不算错误；设置页按它显示一段时间的本地化提示 */
+  skippedMessages: number;
+  skippedAt: number | null;
+  /** 这个宿主会检查「设置 › 浏览器」的断开标记（browser-host/revoked.json），设置页断开时等它确认 */
+  revocable: boolean;
+  /** 因为在「设置 › 浏览器」里断开而退出（见 revocation.ts） */
+  revoked: boolean;
 };
 
 export type HostOptions = {
@@ -178,6 +185,9 @@ export class HostSession {
   private error: string | null = null;
   private errorCode: string | null = null;
   private errorAt: number | null = null;
+  private skippedMessages = 0;
+  private skippedAt: number | null = null;
+  private revoked = false;
   private pending: Pending[] = [];
   /** 上一次 tick / 收到消息的墙钟时间 */
   private activeAt: number | null = null;
@@ -258,6 +268,19 @@ export class HostSession {
     this.setError(code, text.slice(0, 500), this.now());
   }
 
+  /** host.ts：跳过了一条超长或坏掉的消息。连接和写库都正常，不当成「最近错误」，只计数（状态文件立刻更新） */
+  noteSkipped(): void {
+    const now = this.now();
+    this.skippedMessages += 1;
+    this.skippedAt = now;
+    this.writeStatus(now, true);
+  }
+
+  /** host.ts：这个浏览器在「设置 › 浏览器」里被断开了，随后的 shutdown 把它写进状态文件 */
+  noteRevoked(): void {
+    this.revoked = true;
+  }
+
   /** 发给扩展的规则（不含排除清单：扩展不需要知道，也就不会被别的页面读到） */
   extensionPolicy(): ExtensionPolicy {
     return { enabled: this.reason === null, skipIncognito: this.policy.skipIncognito, recordDownloads: this.policy.recordDownloads, reason: this.reason };
@@ -289,6 +312,10 @@ export class HostSession {
       error: this.error,
       errorCode: this.errorCode,
       errorAt: this.errorAt,
+      skippedMessages: this.skippedMessages,
+      skippedAt: this.skippedAt,
+      revocable: true,
+      revoked: this.revoked,
     };
   }
 

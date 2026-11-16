@@ -1151,7 +1151,8 @@ const EN: Record<string, string> = {
   "这段时间浏览器扩展未连接": "The browser extension wasn't connected during this time",
   "显示原图后可见": "Reveal the original to see this",
   "这一段的截图都来自已排除的网站，没有发给 AI": "All screenshots in this segment are from excluded sites, so nothing was sent to the AI",
-  // 浏览器扩展：设置 › 浏览器 的搜索条目（pages/Settings.tsx；组名「连接」已有词条）
+  // 浏览器扩展：设置 › 浏览器 的搜索条目（settings/browserSearchEntries.ts；组名「连接」已有词条，
+  // 「记录下载」的摘要和行内说明同一个词条，见下方 BrowserSection 一节）
   "记录": "Recording",
   "连接 Chrome、Edge、Brave 等浏览器的扩展，查看每个浏览器的连接状态":
     "Connect the extension in Chrome, Edge, Brave and other browsers, and see each browser's connection status",
@@ -1159,8 +1160,8 @@ const EN: Record<string, string> = {
     "When off, no new pages are recorded, and Moments, the viewer and AI stop using existing records",
   "不记网址和标题；扩展能看到的无痕窗口在前台时也不截图":
     "URLs and titles aren't recorded, and incognito windows the extension can see aren't captured while in the foreground",
-  "从搜索结果页的网址里取出搜索词，只存在这台电脑上": "Takes search terms from search results page URLs; stored only on this computer",
-  "记下文件名、来源网站和大小；不记本机文件夹": "Records the file name, source site and size, not the folder on this computer",
+  "从搜索结果页的网址里取出搜索词，保存在这台电脑上；只有在「设置 › AI」打开「包含搜索词和下载」时，才会和截图一起发给动态归纳所选的服务商":
+    "Takes search terms from search results page URLs and stores them on this computer; they're sent with screenshots to the provider chosen for Moment summaries only when Include search terms and downloads is on in Settings › AI",
   "记下完整网址，或者只记网站域名": "Record full URLs, or only the site's domain",
   "浏览器扩展记下什么、从不读取什么": "What the browser extension records, and what it never reads",
   "命中的网站不记网址和标题，在前台时也不截图":
@@ -1222,6 +1223,19 @@ const EN: Record<string, string> = {
     "At {page}, open Details for the ScreenMemo extension and allow it in incognito / InPrivate (it records nothing there)",
   "无痕窗口：已保护": "Incognito windows: protected",
   "最近错误：{e}": "Last error: {e}",
+  // 宿主跳过了超长 / 坏掉的消息（只提醒最近一小时的）；1 批时另起一条（英文单数）
+  "扩展发来的 1 批记录太大或无法读取，已跳过，这批网页记录没有保存。":
+    "A batch of records from the extension was too large or unreadable and was skipped, so those browsing records weren't saved.",
+  "扩展发来的 {n} 批记录太大或无法读取，已跳过，这些网页记录没有保存。":
+    "{n} batches of records from the extension were too large or unreadable and were skipped, so those browsing records weren't saved.",
+  // 接在上面两句后面（英文前面另加一个空格）
+  "如果扩展不是最新版，请在浏览器的扩展页更新它。": "If the extension isn't up to date, update it on the browser's extensions page.",
+  // 断开之后：注册删了、旧宿主还在记录 / 在设置里断开过
+  "连接信息已移除，但这个浏览器还在记录；最晚在浏览器重启后停止":
+    "The connection info has been removed, but this browser is still recording; it stops when the browser restarts at the latest",
+  "已重新连接这台电脑：扩展会自动连上（最长约 10 分钟）；也可以在浏览器工具栏点开 ScreenMemo 扩展，点「重新连接」":
+    "Reconnected to this computer: the extension connects on its own (within about 10 minutes), or open the ScreenMemo extension from the browser toolbar and click Reconnect",
+  "已断开，ScreenMemo 不再接收这个浏览器的网页记录": "Disconnected: ScreenMemo no longer receives browsing records from this browser",
   "{n} 个配置": "{n} profiles",
   // 「修复」「连接浏览器」和扩展弹窗英文版的说法一致（Settings › Browser › Connect browser / Fix）
   "修复": "Fix",
@@ -1232,9 +1246,15 @@ const EN: Record<string, string> = {
   "{name}：{e}": "{name}: {e}",
   // Windows 上 Edge 找不到自己的注册时读 Chromium / Chrome 的
   "使用 {name} 的连接信息": "Uses {name}'s connection info",
-  "会同时断开 {others}：Microsoft Edge 找不到自己的连接信息时，会改用 Chromium 或 Google Chrome 的。只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。":
-    "This also disconnects {others}: when Microsoft Edge can't find its own connection info, it uses Chromium's or Google Chrome's. To stop recording in just one browser, turn off the ScreenMemo extension on that browser's extensions page.",
+  // 断开确认里会一起断开的浏览器：几句直接拼起来（中文不加空格，英文用空格隔开）
+  "会同时断开 {others}：Microsoft Edge 找不到自己的连接信息时，会改用 Chromium 或 Google Chrome 的。":
+    "This also disconnects {others}: when Microsoft Edge can't find its own connection info, it uses Chromium's or Google Chrome's.",
+  "{names} 使用 {via} 的连接信息，也会一起断开。": "This also disconnects {names} (connected through {via}'s connection info).",
+  "只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。":
+    "To stop recording in just one browser, turn off the ScreenMemo extension on that browser's extensions page.",
   // Opera、Vivaldi 等借用别的浏览器注册连上来的只读行
+  "使用 {via} 的连接信息，它已被移除：点「立即连接」恢复（{via} 也会一起连接）":
+    "Uses {via}'s connection info, which has been removed: click Connect to restore it ({via} is connected too)",
   "在浏览器的扩展页打开 ScreenMemo 扩展的「详细信息」，允许它在无痕窗口中运行（它在那里什么都不会记录）":
     "On the browser's extensions page, open Details for the ScreenMemo extension and allow it in private windows (it records nothing there)",
   "要断开，请在这个浏览器的扩展页停用 ScreenMemo 扩展": "To disconnect, turn off the ScreenMemo extension on this browser's extensions page",
@@ -1276,8 +1296,8 @@ const EN: Record<string, string> = {
     "During install, the browser asks for two permissions: “Read your browsing history” (to record the current tab's URL and title) and “Communicate with cooperating native applications” (to hand the records to ScreenMemo on this computer).",
   "从不读取：页面内容、表单和输入、密码、cookie。": "Never read: page content, forms and typing, passwords, cookies.",
   // 浏览器扩展：设置 › 浏览器 › 记录
-  "修改几秒内生效。网页记录只保存在这台电脑上；开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商。":
-    "Changes take effect within seconds. Browsing records are stored only on this computer; when Settings › AI › Use browser extension info in summaries is on, site names and tab titles are sent with screenshots to the provider chosen for Moment summaries.",
+  "修改几秒内生效。网页记录只保存在这台电脑上；开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商，再打开那里的「包含搜索词和下载」时，搜索词和下载的文件名也会一起发送。":
+    "Changes take effect within seconds. Browsing records are stored only on this computer; when Settings › AI › Use browser extension info in summaries is on, site names and tab titles are sent with screenshots to the provider chosen for Moment summaries, and when Include search terms and downloads is also on there, search terms and download file names are sent too.",
   "当前运行的 ScreenMemo 还不能修改浏览器设置；更新或重启 ScreenMemo 后再试":
     "This version of ScreenMemo can't change browser settings yet; update or restart ScreenMemo and try again",
   "无法读取浏览器设置": "Couldn't read browser settings",
@@ -1296,10 +1316,11 @@ const EN: Record<string, string> = {
     "Incognito pages recorded while this was off are still stored on this computer; you can clear them by time range under Browser records below.",
   "知道了": "Got it",
   "记录搜索词": "Record search terms",
-  "从搜索结果页的网址里取出搜索词，只存在这台电脑上。支持 Google、Bing、DuckDuckGo、百度、Yandex、Naver、Yahoo! JAPAN、Seznam 等搜索引擎，以及 YouTube、GitHub、Wikipedia、Amazon 等网站的站内搜索；关闭后网址里的搜索词也会去掉。":
-    "Takes search terms from search results page URLs and stores them only on this computer. Works with Google, Bing, DuckDuckGo, Baidu, Yandex, Naver, Yahoo! JAPAN, Seznam and other search engines, plus site search on YouTube, GitHub, Wikipedia, Amazon and more. When off, search terms are also removed from URLs.",
+  "从搜索结果页的网址里取出搜索词，保存在这台电脑上；只有在「设置 › AI」打开「包含搜索词和下载」时，才会和截图一起发给动态归纳所选的服务商。支持 Google、Bing、DuckDuckGo、百度、Yandex、Naver、Yahoo! JAPAN、Seznam 等搜索引擎，以及 YouTube、GitHub、Wikipedia、Amazon 等网站的站内搜索；关闭后网址里的搜索词也会去掉。":
+    "Takes search terms from search results page URLs and stores them on this computer; they're sent with screenshots to the provider chosen for Moment summaries only when Include search terms and downloads is on in Settings › AI. Works with Google, Bing, DuckDuckGo, Baidu, Yandex, Naver, Yahoo! JAPAN, Seznam and other search engines, plus site search on YouTube, GitHub, Wikipedia, Amazon and more. When off, search terms are also removed from URLs.",
   "记录下载": "Record downloads",
-  "记下文件名、来源网站和大小；不记本机文件夹。": "Records the file name, source site and size, not the folder on this computer.",
+  "记下文件名、来源网站和大小；不记本机文件夹。只有在「设置 › AI」打开「包含搜索词和下载」时，文件名才会发给动态归纳所选的服务商。":
+    "Records the file name, source site and size, not the folder on this computer. File names are sent to the provider chosen for Moment summaries only when Include search terms and downloads is on in Settings › AI.",
   "还要在浏览器工具栏点开 ScreenMemo 扩展，点「允许记录下载」，扩展才拿得到下载权限。":
     "Also open the ScreenMemo extension from the browser toolbar and click Allow recording downloads, so the extension gets the downloads permission.",
   "网址精细度": "URL detail",
@@ -1319,8 +1340,8 @@ const EN: Record<string, string> = {
   "从不记录": "Never recorded",
   "页面内容、表单和输入、密码、cookie": "Page content, forms and typing, passwords, cookies",
   "以前的浏览历史：只记扩展连上之后发生的事": "Earlier browsing history: only what happens after the extension connects",
-  "网页记录只保存在这台电脑上。开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商。":
-    "Browsing records are stored only on this computer. When Settings › AI › Use browser extension info in summaries is on, site names and tab titles are sent with screenshots to the provider chosen for Moment summaries.",
+  "网页记录只保存在这台电脑上。开启「设置 › AI › 在归纳中使用浏览器扩展信息」时，站点名和标签标题会和截图一起发给动态归纳所选的服务商；再打开那里的「包含搜索词和下载」时，搜索词和下载的文件名也会一起发送。":
+    "Browsing records are stored only on this computer. When Settings › AI › Use browser extension info in summaries is on, site names and tab titles are sent with screenshots to the provider chosen for Moment summaries; when Include search terms and downloads is also on there, search terms and download file names are sent too.",
   // 浏览器扩展：设置 › 浏览器 › 排除的网站
   "无法识别这个网站": "Couldn't recognize this site",
   "这不是有效的网站地址，例如 bank.example": "That isn't a valid site address; try something like bank.example",
@@ -1352,8 +1373,8 @@ const EN: Record<string, string> = {
     "This version of ScreenMemo can't edit excluded sites yet; update or restart ScreenMemo and try again",
   "添加网站，如 bank.example 或粘贴网址": "Add a site, such as bank.example, or paste a URL",
   "要排除的网站": "Site to exclude",
-  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响，也仍不会发给 AI。":
-    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected and still won't be sent to the AI.",
+  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样（可以在下方「浏览器记录」里解除）。":
+    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected; they still won't be sent to the AI, even if you later remove the site from the list (you can lift this under Browser records below).",
   "删除记录": "Delete records",
   "已移除 {d}": "Removed {d}",
   "撤销": "Undo",
@@ -1395,6 +1416,17 @@ const EN: Record<string, string> = {
   "清除只删除网页记录，截图不受影响。保留期限跟随「存储 › 历史压缩与过期清理」：过期截图被清理时，同一时段的网页记录一起删除。":
     "Clearing deletes only browsing records; screenshots aren't affected. Retention follows Storage › History compression and cleanup: when expired screenshots are cleaned up, browsing records from the same time go with them.",
   "清除浏览器记录": "Clear browsing records",
+  // 删网页记录时记下的「当时属于排除网站」的截图（数据层 browser_frame_exclusions）；数量可能是 1，英文写成不分单复数的说法
+  "不发给 AI 的截图": "Screenshots withheld from the AI",
+  "删除网页记录时，有 {n} 张截图当时来自排除的网站。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站），它们仍不会发给 AI，即使之后把网站移出排除清单。":
+    "Screenshots from excluded sites when browsing records were deleted: {n}. With those records gone, ScreenMemo kept only a note of the screenshots (not the sites), and they still aren't sent to the AI, even if you remove the site from the exclusion list.",
+  "允许发给 AI": "Allow sending to AI",
+  "允许把这 {n} 张截图发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站；之后会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。":
+    "Allow these screenshots ({n}) to be sent to the AI? Their browsing records are gone, so ScreenMemo no longer knows which site they came from; from now on they're sent to the chosen provider like any other screenshot, in Moment summaries and AI chats.",
+  "已解除": "Done",
+  "已解除 {n} 张截图，它们之后可以发给 AI": "Screenshots released: {n}. They can be sent to the AI from now on",
+  "需要更新 ScreenMemo 才能解除": "Update ScreenMemo to do this",
+  "解除失败：{e}": "Couldn't release them: {e}",
   // 浏览器扩展：存储页与历史维护（pages/StorageViz.tsx、HistoryMaintenance.tsx）
   "浏览器扩展记下的网址和标题，只占很少空间；在 设置 › 浏览器 里可以清除":
     "URLs and titles recorded by the browser extension; they take very little space. You can clear them in Settings › Browser",
