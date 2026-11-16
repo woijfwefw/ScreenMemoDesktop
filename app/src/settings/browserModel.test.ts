@@ -9,6 +9,7 @@ import {
   browserFamily,
   canConnect,
   canDisconnect,
+  chromiumSourceMayRunIn,
   clearArgs,
   coerceBrowserSettings,
   coerceIntegrationStatus,
@@ -49,6 +50,7 @@ import {
   subscribeBrowserAlert,
   toUnicodeDomain,
   unprotectedBrowsers,
+  unregisterThenClear,
   visibilityRefresher,
   visibleSources,
   type SourceInfo,
@@ -612,6 +614,44 @@ describe("Connect on a listed row that isn't installed (verify:S3)", () => {
   });
 });
 
+describe("Disconnect all with clearing: a failed clear isn't a failed disconnect (ui#6)", () => {
+  const fake = (fail: Partial<Record<string, Error>>) => {
+    const calls: [string, Record<string, unknown> | undefined][] = [];
+    const call = async (command: string, args?: Record<string, unknown>) => {
+      calls.push([command, args]);
+      if (fail[command]) throw fail[command];
+      return command === "browser_unregister" ? { browsers: [], errors: [] } : { deleted: 3 };
+    };
+    return { calls, call };
+  };
+
+  it("returns the new status and the clear error when only clearing fails", async () => {
+    const error = new Error("database or disk is full");
+    const { calls, call } = fake({ delete_browser_events: error });
+    const out = await unregisterThenClear(call, {}, true);
+    expect(out.raw).toEqual({ browsers: [], errors: [] });
+    expect(out.clearFailure).toEqual({ error });
+    expect(calls.map(([c]) => c)).toEqual(["browser_unregister", "delete_browser_events"]);
+    expect(calls[1][1]).toEqual({ all: true });
+  });
+
+  it("clears after disconnecting, and doesn't clear when not asked", async () => {
+    const both = fake({});
+    expect(await unregisterThenClear(both.call, {}, true)).toEqual({ raw: { browsers: [], errors: [] }, clearFailure: null });
+    expect(both.calls.map(([c]) => c)).toEqual(["browser_unregister", "delete_browser_events"]);
+    const one = fake({});
+    const args = { browsers: ["edge"], fallback: true };
+    expect((await unregisterThenClear(one.call, args, false)).clearFailure).toBeNull();
+    expect(one.calls).toEqual([["browser_unregister", args]]);
+  });
+
+  it("still throws when disconnecting itself fails, without clearing", async () => {
+    const { calls, call } = fake({ browser_unregister: new Error("boom") });
+    await expect(unregisterThenClear(call, {}, true)).rejects.toThrow("boom");
+    expect(calls.map(([c]) => c)).toEqual(["browser_unregister"]);
+  });
+});
+
 describe("after disconnecting (settings#1)", () => {
   it("flags a browser still recording after its registration was removed", () => {
     expect(stillRecordingAfterRemoval(false, "connected")).toBe(true);
@@ -768,6 +808,67 @@ describe("site exclusion promise (#22)", () => {
       browsers: [{ id: "chromium", installed: true, registered: true, manifestOk: true, sources: [source({ browser: "chromium" })], state: "connected" }],
     });
     expect(unprotectedBrowsers(st, [{ appId: "vivaldi.exe", lastCapturedAt: NOW }], NOW)).toEqual([]);
+  });
+
+  it("an unbranded (chromium) source doesn't cover browsers whose extension always reports its own brand (ui#2)", () => {
+    // Windows: Arc / Thorium / 360 with the extension (reports chromium) is live; Edge, Brave, Opera were used without it
+    const st = coerceIntegrationStatus({
+      browsers: [
+        { id: "chromium", installed: false, registered: true, manifestOk: true, sources: [source({ source: "arc-1", browser: "chromium" })], state: "connected" },
+        { id: "edge", installed: true, registered: true, manifestOk: true, sources: [], state: "not_set_up" },
+        { id: "chrome", installed: false, registered: true, manifestOk: true, sources: [], state: "not_set_up" },
+      ],
+    });
+    const apps = [
+      { appId: "msedge.exe", lastCapturedAt: NOW - MIN },
+      { appId: "brave.exe", lastCapturedAt: NOW - 2 * MIN },
+      { appId: "opera.exe", lastCapturedAt: NOW - 3 * MIN },
+      { appId: "arc.exe", lastCapturedAt: NOW - 4 * MIN },
+      { appId: "360chrome.exe", lastCapturedAt: NOW - 5 * MIN },
+      { appId: "thorium.exe", lastCapturedAt: NOW - 6 * MIN },
+      // Google Chrome isn't installed: chrome.exe can only be a Chromium build (Ungoogled), which may be the live source
+      { appId: "chrome.exe", lastCapturedAt: NOW - 7 * MIN },
+    ];
+    expect(unprotectedBrowsers(st, apps, NOW)).toEqual([
+      { family: "edge", supported: true },
+      { family: "brave", supported: true },
+      { family: "opera", supported: false },
+    ]);
+    const on = { ...DEFAULT_BROWSER_SETTINGS, excludedDomains: ["bank.example"] };
+    expect(browserAlert(on, null, unprotectedBrowsers(st, apps.slice(0, 1), NOW))).toBe(true);
+  });
+
+  it("chrome.exe isn't covered by an unbranded source while Google Chrome is installed, nor Chrome's macOS bundle (ui#2)", () => {
+    const st = (chromeInstalled: boolean) =>
+      coerceIntegrationStatus({
+        browsers: [
+          { id: "chrome", installed: chromeInstalled, registered: true, manifestOk: true, sources: [], state: "not_set_up" },
+          { id: "chromium", installed: true, registered: true, manifestOk: true, sources: [source({ source: "ch-1", browser: "chromium" })], state: "connected" },
+        ],
+      });
+    const chromeExe = [{ appId: "chrome.exe", lastCapturedAt: NOW - MIN }];
+    expect(unprotectedBrowsers(st(true), chromeExe, NOW)).toEqual([{ family: "chrome", supported: true }]);
+    expect(unprotectedBrowsers(st(false), chromeExe, NOW)).toEqual([]);
+    expect(unprotectedBrowsers(st(false), [{ appId: "com.google.Chrome", lastCapturedAt: NOW - MIN }], NOW)).toEqual([
+      { family: "chrome", supported: true },
+    ]);
+    // one uncovered process is enough to list the browser
+    expect(unprotectedBrowsers(st(false), [...chromeExe, { appId: "com.google.Chrome.beta", lastCapturedAt: NOW - 2 * MIN }], NOW)).toEqual([
+      { family: "chrome", supported: true },
+    ]);
+  });
+
+  it("chromiumSourceMayRunIn: which processes an unbranded Chromium extension can live in", () => {
+    for (const app of ["msedge.exe", "brave.exe", "opera.exe", "com.microsoft.edgemac", "com.brave.Browser", "firefox.exe", "code.exe"]) {
+      expect(chromiumSourceMayRunIn(app, browserFamily(app)), app).toBe(false);
+    }
+    for (const app of ["chromium.exe", "thorium.exe", "arc.exe", "vivaldi.exe", "360se.exe", "qqbrowser.exe", "SogouExplorer.exe"]) {
+      expect(chromiumSourceMayRunIn(app, browserFamily(app)), app).toBe(true);
+    }
+    expect(chromiumSourceMayRunIn("chrome.exe", "chrome")).toBe(true);
+    expect(chromiumSourceMayRunIn("chrome.exe", "chrome", true)).toBe(false);
+    expect(chromiumSourceMayRunIn("com.google.Chrome.canary", "chrome")).toBe(false);
+    expect(chromiumSourceMayRunIn("google-chrome-stable", "chrome")).toBe(false);
   });
 
   it("counts a paused session as protected (nothing is captured then)", () => {

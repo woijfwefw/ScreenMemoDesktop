@@ -7,6 +7,7 @@ import type { FrameRow } from "../../types";
 import type { SegmentRow } from "../../ai/segments";
 import { categoryKeyOf, type CategoryKey, type EntityType } from "../../ai/segmentResult";
 import { LEADING_RANGE } from "../../timeline/segmentsView";
+import { chromiumSourceMayRunIn } from "../../settings/browserModel";
 
 /* ---------------- 状态 ---------------- */
 
@@ -446,16 +447,33 @@ export function extensionBrowserShare(seg: SegmentRow): number {
 export type ExtensionSource = { browser: string; guardOnly: boolean };
 
 /**
+ * 这个扩展来源可能装在这个浏览器进程里吗：报的品牌和它一样，或者扩展认不出品牌（chromium）而这个进程可能是这类浏览器
+ * （chromiumSourceMayRunIn：Edge、Brave 里的扩展总报自己的品牌，报 chromium 的不可能在它们里面，复审 ui#2 ui#3）。
+ * 应用详情页的连接提示（presenceCovers）和 segmentGuardOnly 共用。
+ */
+export function sourceFitsApp(sourceBrowser: string, appId: string | null | undefined): boolean {
+  const family = extensionBrowserOf(appId);
+  if (!family || !appId) return false;
+  return sourceBrowser === family || (sourceBrowser === "chromium" && chromiumSourceMayRunIn(appId, family));
+}
+
+/**
  * 这一段的浏览器能对上的扩展来源全都只写守卫要用的行（宿主说不准这个浏览器是不是「记录范围」里排除的那个，
  * 网址、标题都不记）：网页没记是这个原因，抽屉不能说「扩展未连接」。
- * 能对上 = 报的品牌和这段的浏览器一样，或者扩展认不出品牌（chromium，可能在任何 Chromium 系浏览器里）。
+ * 能对上见 sourceFitsApp：报 chromium 的来源不算 Edge、Brave 的段（复审 ui#3）。
  * 一个都对不上（这个浏览器的扩展确实没连过）、或者有一个在正常记录时为 false。
+ * eventsAround：这段前后（开始前 20 分钟到结束）有几条浏览器事件（useBrowserEventsAround）。guardOnly 是来源最近一次 hello 的标志，
+ * 和段的时间无关；一条都没有说明那时扩展根本没连着（装扩展之前的老段），照旧说「未连接」（复审 ui#3）。null = 不知道，只看标志。
  */
-export function segmentGuardOnly(seg: SegmentRow, sources: readonly ExtensionSource[] | null): boolean {
-  if (!sources) return false;
-  const families = new Set(appShares(seg).map((s) => extensionBrowserOf(s.appId)).filter((b): b is ExtensionBrowser => b !== null));
-  if (families.size === 0) return false;
-  const relevant = sources.filter((s) => s.browser === "chromium" || families.has(s.browser as ExtensionBrowser));
+export function segmentGuardOnly(
+  seg: SegmentRow,
+  sources: readonly ExtensionSource[] | null,
+  eventsAround: number | null = null,
+): boolean {
+  if (!sources || eventsAround === 0) return false;
+  const apps = appShares(seg).filter((s) => extensionBrowserOf(s.appId) !== null);
+  if (apps.length === 0) return false;
+  const relevant = sources.filter((s) => apps.some((a) => sourceFitsApp(s.browser, a.appId)));
   return relevant.length > 0 && relevant.every((s) => s.guardOnly);
 }
 

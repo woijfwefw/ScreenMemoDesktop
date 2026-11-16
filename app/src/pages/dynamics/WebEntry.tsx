@@ -11,6 +11,7 @@
  *   标题和链接换成「显示原图后可见」，不能点，提示框和读屏文字里也不出现原标题。规则和大图查看器一样。
  * - WebLink：一个网址的链接 / 纯文本（查看器「信息」里的「网页」行也用它）。
  * - useBrowserPresence：浏览器扩展连没连过、哪些来源只写守卫要用的行（browser_sources）、设置里开没开（browser_settings），缓存一分钟。
+ * - useBrowserEventsAround：一段前后有几条浏览器事件（browser_events_stats），分辨那时扩展连没连着。
  * - BrowserExtensionHint：浏览器应用详情页上可关闭的一行「想看到网站而不只是窗口标题？连接浏览器扩展 →」。
  *
  * 样式在 ../dynamics.css（dy- 前缀；它由 App 静态引入，查看器 / 应用页也能用）。
@@ -24,7 +25,7 @@ import { openSettingsSection } from "../../settings/model";
 import type { FrameRow } from "../../types";
 import { t, useT } from "../../i18n";
 import {
-  entryFrameIds, extensionBrowserOf, webLinkTip, webLinkView, type ExtensionBrowser, type ExtensionSource, type WebLinkView,
+  entryFrameIds, extensionBrowserOf, sourceFitsApp, webLinkTip, webLinkView, type ExtensionSource, type WebLinkView,
 } from "./model";
 import type { WindowVM } from "./eventVM";
 
@@ -226,9 +227,41 @@ export function useBrowserPresence(active = true): BrowserPresence & { ready: bo
   return value ? { ...value, ready: true } : { browsers: null, sources: null, enabled: null, ready: false };
 }
 
-/** 这个浏览器连过扩展没有（扩展认不出品牌时报 chromium，算任何 Chromium 系浏览器） */
-export const presenceCovers = (p: BrowserPresence, browser: ExtensionBrowser) =>
-  !!p.browsers && p.browsers.some((b) => b === browser || b === "chromium");
+/**
+ * 这个浏览器（前台应用 appId）连过扩展没有：同品牌的来源，或者可能装在它里面的认不出品牌的来源（chromium）。
+ * Edge、Brave 里的扩展总报自己的品牌，报 chromium 的来源不算它们连过（sourceFitsApp，复审 ui#2）。
+ */
+export const presenceCovers = (p: BrowserPresence, appId: string) =>
+  !!p.browsers && p.browsers.some((b) => sourceFitsApp(b, appId));
+
+/* ---------------- 这段时间前后有没有浏览器记录 ---------------- */
+
+/** 和数据层对齐浏览器事件的回看窗口同长（desktop/shared/browser-align.ts LOOKBACK_MS）：在线的会话每 5 分钟至少一条 checkpoint */
+export const EVENTS_LOOKBACK_MS = 20 * 60_000;
+
+/**
+ * 这一段前后（开始前 EVENTS_LOOKBACK_MS 到结束）有几条浏览器事件（browser_events_stats 按时间范围；只写守卫要用的行也算）：
+ * segmentGuardOnly 用它分辨「那时扩展连着、只是不记网页」和「那时扩展还没连上」（复审 ui#3）。
+ * active = false 时不去问；ready 之前 count 为 null，读不到（旧数据进程、出错）时 ready 且 count 为 null。
+ */
+export function useBrowserEventsAround(startTime: number, endTime: number, active: boolean): { ready: boolean; count: number | null } {
+  const key = `${startTime}-${endTime}`;
+  const [value, setValue] = useState<{ key: string; count: number | null } | null>(null);
+  useEffect(() => {
+    if (!active) return;
+    let live = true;
+    invoke<unknown>("browser_events_stats", { from: startTime - EVENTS_LOOKBACK_MS, to: endTime })
+      .then((raw) => {
+        const count = raw && typeof raw === "object" ? (raw as { count?: unknown }).count : null;
+        if (live) setValue({ key, count: typeof count === "number" && Number.isFinite(count) ? count : null });
+      })
+      .catch(() => live && setValue({ key, count: null }));
+    return () => {
+      live = false;
+    };
+  }, [active, key, startTime, endTime]);
+  return value && value.key === key ? { ready: true, count: value.count } : { ready: false, count: null };
+}
 
 /* ---------------- 应用详情页的情境入口 ---------------- */
 
@@ -251,7 +284,7 @@ export function BrowserExtensionHint({ appId, onOpen }: { appId: string; onOpen:
   const browser = extensionBrowserOf(appId);
   const [dismissed, setDismissed] = useState(readDismissed);
   const p = useBrowserPresence(!!browser && !dismissed);
-  if (!browser || dismissed || !p.ready || (presenceCovers(p, browser) && p.enabled !== false)) return null;
+  if (!browser || dismissed || !p.ready || (presenceCovers(p, appId) && p.enabled !== false)) return null;
   const dismiss = () => {
     setDismissed(true);
     try {

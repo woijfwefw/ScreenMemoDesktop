@@ -1388,8 +1388,6 @@ const EN: Record<string, string> = {
     "This version of ScreenMemo can't edit excluded sites yet; update or restart ScreenMemo and try again",
   "添加网站，如 bank.example 或粘贴网址": "Add a site, such as bank.example, or paste a URL",
   "要排除的网站": "Site to exclude",
-  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样。不能按网站解除，只能在下方「浏览器记录」里把所有这类截图一起解除。":
-    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected; they still won't be sent to the AI, even if you later remove the site from the list. This can't be lifted per site, only for all such screenshots at once under Browser records below.",
   "删除记录": "Delete records",
   "已移除 {d}": "Removed {d}",
   "撤销": "Undo",
@@ -1433,11 +1431,7 @@ const EN: Record<string, string> = {
   "清除浏览器记录": "Clear browsing records",
   // 删网页记录时记下的「当时属于排除网站」的截图（数据层 browser_frame_exclusions）；数量可能是 1，英文写成不分单复数的说法
   "不发给 AI 的截图": "Screenshots withheld from the AI",
-  "删除网页记录时，有 {n} 张截图当时来自排除的网站。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站），它们仍不会发给 AI，即使之后把网站移出排除清单。只能全部一起解除，其中可能有仍在排除清单里的网站的截图。":
-    "Screenshots from excluded sites when browsing records were deleted: {n}. With those records gone, ScreenMemo kept only a note of the screenshots (not the sites), and they still aren't sent to the AI, even if you remove the site from the exclusion list. They can only be released all at once, and some may be from sites that are still excluded.",
   "允许发给 AI": "Allow sending to AI",
-  "允许把这 {n} 张截图全部发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站，只能全部一起解除，不能只放开某个网站的。其中可能有仍在排除清单里的网站的截图，它们也会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。":
-    "Allow all of these screenshots ({n}) to be sent to the AI? Their browsing records are gone, so ScreenMemo no longer knows which site they came from and can only release them all at once, not one site's. Some may be from sites that are still excluded; they'll be sent to the chosen provider like any other screenshot too, in Moment summaries and AI chats.",
   "已解除": "Done",
   "已解除 {n} 张截图，它们之后可以发给 AI": "Screenshots released: {n}. They can be sent to the AI from now on",
   "需要更新 ScreenMemo 才能解除": "Update ScreenMemo to do this",
@@ -1532,6 +1526,15 @@ const EN: Record<string, string> = {
     "Some screenshots these moments were summarized from have been deleted (browser screenshots, or ones deleted earlier), so there's no way to confirm whether they came from sites excluded in Settings › Browser. Their summaries (and the steps and image descriptions involving those screenshots) weren't sent to the AI. To let the AI read them, re-summarize these moments on the Moments page; the new summary is written only from the remaining screenshots and replaces the original",
   "这些动态事件已经不在了（合并进了别的事件或被删除），无法确认它们的摘要是否涉及「设置 › 浏览器」里排除的网站，没有发给你；需要时重新检索":
     "These moments no longer exist (merged into other moments or deleted), so there's no way to confirm whether their summaries involve sites excluded in Settings › Browser. They weren't sent to the AI; search again if needed",
+  // 复审 UI 组（ui#1 ui#6）：「不发给 AI 的截图」也包括无痕窗口的截图；「全部断开并移除」时断开成功、清除失败分开报
+  "删除网页记录时，有 {n} 张截图当时来自排除的网站或无痕 / InPrivate 窗口。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站，也不记是不是无痕窗口），它们仍不会发给 AI，即使之后把网站移出排除清单。只能全部一起解除，其中可能有无痕窗口的截图，或仍在排除清单里的网站的截图。":
+    "Screenshots from excluded sites or private / InPrivate windows when browsing records were deleted: {n}. With those records gone, ScreenMemo kept only a note of the screenshots (not the sites, nor whether they were private windows), and they still aren't sent to the AI, even if you remove the site from the exclusion list. They can only be released all at once, and some may be from private windows or from sites that are still excluded.",
+  "允许把这 {n} 张截图全部发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站、是不是无痕窗口，只能全部一起解除，不能只放开某个网站的。其中可能有无痕 / InPrivate 窗口的截图，或仍在排除清单里的网站的截图，它们也会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。":
+    "Allow all of these screenshots ({n}) to be sent to the AI? Their browsing records are gone, so ScreenMemo no longer knows which site they came from or whether they were private windows, and can only release them all at once, not one site's. Some may be from private / InPrivate windows or from sites that are still excluded; they'll be sent to the chosen provider like any other screenshot too, in Moment summaries and AI chats.",
+  "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样。不能按网站解除，只能在下方「浏览器记录」里把所有这类截图（删除记录时留下的无痕 / InPrivate 窗口截图也在内）一起解除。":
+    "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected; they still won't be sent to the AI, even if you later remove the site from the list. This can't be lifted per site, only for all such screenshots at once (private / InPrivate window screenshots left by deleted records included) under Browser records below.",
+  "已断开，但清除网页记录失败：{e}": "Disconnected, but couldn't clear browsing records: {e}",
+  "清除网页记录失败：{e}": "Couldn't clear browsing records: {e}",
 };
 
 let pref: LangPref = (() => {

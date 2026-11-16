@@ -22,6 +22,7 @@ import {
   segTitles,
   segmentGuardOnly,
   shareSegmentRows,
+  sourceFitsApp,
   splitKeywords,
   splitLeadingRange,
   statusClass,
@@ -157,6 +158,39 @@ describe("segmentGuardOnly：扩展连着、只写守卫要用的行时，抽屉
     expect(segmentGuardOnly(chromium, [])).toBe(false);
     expect(segmentGuardOnly(chromium, null)).toBe(false);
     expect(segmentGuardOnly(seg({ apps: [{ appId: "code.exe", frames: 3 }] }), [{ browser: "chromium", guardOnly: true }])).toBe(false);
+  });
+  it("报 chromium 的来源对不上 Edge、Brave 的段：它们的扩展总报自己的品牌，没装扩展就照旧说「未连接」（复审 ui#3）", () => {
+    const guarded = [{ browser: "chromium", guardOnly: true }];
+    for (const appId of ["msedge.exe", "brave.exe", "com.microsoft.edgemac", "microsoft-edge"]) {
+      expect(segmentGuardOnly(seg({ apps: [{ appId, frames: 20 }] }), guarded), appId).toBe(false);
+    }
+    // macOS 的 Google Chrome 里的扩展总报 chrome；Windows 的 chrome.exe 可能是 Chromium，照旧算
+    expect(segmentGuardOnly(seg({ apps: [{ appId: "com.google.Chrome", frames: 20 }] }), guarded)).toBe(false);
+    expect(segmentGuardOnly(chrome, guarded)).toBe(true);
+    // 同品牌的来源照旧算
+    expect(segmentGuardOnly(seg({ apps: [{ appId: "msedge.exe", frames: 20 }] }), [{ browser: "edge", guardOnly: true }])).toBe(true);
+  });
+  it("这段前后一条浏览器事件都没有：那时扩展还没连上（装扩展之前的老段），不按现在的标志说（复审 ui#3）", () => {
+    const guarded = [{ browser: "chromium", guardOnly: true }];
+    expect(segmentGuardOnly(chromium, guarded, 0)).toBe(false);
+    expect(segmentGuardOnly(chromium, guarded, 12)).toBe(true);
+    // 读不到条数：只看标志
+    expect(segmentGuardOnly(chromium, guarded, null)).toBe(true);
+  });
+});
+
+describe("sourceFitsApp：扩展来源可能装在哪个浏览器里（应用详情页的连接提示也用，复审 ui#2）", () => {
+  it("同品牌，或认不出品牌的来源配可能是这类浏览器的进程", () => {
+    expect(sourceFitsApp("edge", "msedge.exe")).toBe(true);
+    expect(sourceFitsApp("chromium", "msedge.exe")).toBe(false);
+    expect(sourceFitsApp("chromium", "brave.exe")).toBe(false);
+    expect(sourceFitsApp("chromium", "C:\\Apps\\chromium.exe")).toBe(true);
+    expect(sourceFitsApp("chromium", "chrome.exe")).toBe(true);
+    expect(sourceFitsApp("chromium", "com.google.Chrome")).toBe(false);
+    expect(sourceFitsApp("chrome", "chrome.exe")).toBe(true);
+    expect(sourceFitsApp("chrome", "msedge.exe")).toBe(false);
+    expect(sourceFitsApp("chromium", "code.exe")).toBe(false);
+    expect(sourceFitsApp("chromium", null)).toBe(false);
   });
 });
 
