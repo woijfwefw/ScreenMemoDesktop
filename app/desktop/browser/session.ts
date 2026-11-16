@@ -8,7 +8,8 @@
  *   - 设置里关了接收（disabled）：hello / disconnect 都不写，照常回 welcome，状态只写进状态文件；
  *   - 引擎心跳过期（paused：停止录制、应用退出）或这个浏览器一定在 excluded_apps 里（app_excluded）：不写事件行；
  *   - 说不准这个浏览器在不在 excluded_apps 里（品牌认不出、同品牌的进程只排除了一部分，见 browserAppExclusion）：
- *     照常录制，但只写守卫要用的行（guardRows：没有网址、域名、标题、搜索词、下载），hello 的 detail 带 guardOnly。
+ *     照常录制，但只写守卫要用的行（guardRows：没有网址、域名、标题、搜索词、下载），hello 的 detail 和状态文件带 guardOnly，
+ *     推给扩展的 policy 是 enabled true、reason guard_only（弹窗、设置页据此说明「不记网页」，不显示成正常在记）。
  *   从「在录制」变成不录制时写一行 disconnect 收尾，detail_json 里带暂停原因 {reason}（真的断开——stdin 结束——不带）；
  *   恢复时换一个新的 session_id 再写 hello，这样数据库里每段会话都有头有尾，对齐时不会把停录之前的标签状态安到之后的帧上。
  *   引擎守卫靠这个原因把暂停前的标签状态留着（只用来拦），直到恢复后扩展补发了 checkpoint。
@@ -59,11 +60,18 @@ export function guardRows(rows: readonly EventRow[]): EventRow[] {
   }));
 }
 
+/**
+ * 发给扩展的 policy.reason：enabled 为 false 时是不记录的原因；enabled 为 true 时可能是 guard_only——在录制，
+ * 但说不准这个浏览器在不在 excluded_apps 里，只写守卫要用的行（弹窗据此说明「不记网页」）。0.2.x 扩展只在 enabled 为 false 时看 reason。
+ */
+export type ExtensionPolicyReason = BrowserPauseReason | "guard_only";
+
 export type ExtensionPolicy = {
   enabled: boolean;
   skipIncognito: boolean;
+  /** 只写守卫要用的行时为 false：下载反正不存，扩展也就不必发（弹窗按 guard_only 说明） */
   recordDownloads: boolean;
-  reason: BrowserPauseReason | null;
+  reason: ExtensionPolicyReason | null;
 };
 
 export type HostStatus = {
@@ -87,7 +95,10 @@ export type HostStatus = {
   droppedWhilePaused: number;
   paused: boolean;
   reason: BrowserPauseReason | null;
-  /** 在录制，但说不准这个浏览器在不在 excluded_apps 里：只写守卫要用的行（不存网址、标题、搜索词、下载，见 guardRows） */
+  /**
+   * 在录制，但说不准这个浏览器在不在 excluded_apps 里：只写守卫要用的行（不存网址、标题、搜索词、下载，见 guardRows）。
+   * paused 为 false、reason 为 null；设置页按它显示「不记网页 / 已排除」，不显示「已连接」（browser-integration.ts browserState）。
+   */
   guardOnly: boolean;
   error: string | null;
   errorCode: string | null;
@@ -281,9 +292,18 @@ export class HostSession {
     this.revoked = true;
   }
 
-  /** 发给扩展的规则（不含排除清单：扩展不需要知道，也就不会被别的页面读到） */
+  /**
+   * 发给扩展的规则（不含排除清单：扩展不需要知道，也就不会被别的页面读到）。
+   * 只写守卫要用的行时 enabled 仍为 true（扩展照常发标签和焦点，守卫靠它拦），reason 为 guard_only，弹窗据此说明不记网页。
+   */
   extensionPolicy(): ExtensionPolicy {
-    return { enabled: this.reason === null, skipIncognito: this.policy.skipIncognito, recordDownloads: this.policy.recordDownloads, reason: this.reason };
+    const guardOnly = this.reason === null && this.guardOnly;
+    return {
+      enabled: this.reason === null,
+      skipIncognito: this.policy.skipIncognito,
+      recordDownloads: this.policy.recordDownloads && !guardOnly,
+      reason: this.reason ?? (guardOnly ? "guard_only" : null),
+    };
   }
 
   status(now = this.now()): HostStatus {

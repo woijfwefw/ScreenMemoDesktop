@@ -515,6 +515,23 @@ describe("扩展弹窗 popup.js", () => {
     expect((await popup({ ...base, connected: true, policyKnown: true, policy: { ...base.policy, enabled: false, reason: "paused" } }))("hint").textContent).toBe("popupPausedNotRecording");
   });
 
+  it("只记截图保护要用的信息（policy.reason = guard_only，enabled 仍为 true）：不显示成正常在记，按品牌说明原因（复审 S1）", async () => {
+    const guardOnly = { ...base, connected: true, policyKnown: true, downloadsAllowed: false, policy: { ...base.policy, recordDownloads: true, reason: "guard_only" } };
+    const unknown = await popup({ ...guardOnly, browser: "chromium" });
+    expect(unknown("state").textContent).toBe("popupConnectedGuardOnly");
+    expect(unknown("dot").className).not.toContain("ok");
+    expect(unknown("hint")).toMatchObject({ hidden: false, textContent: "popupGuardOnlyUnknownBrand" });
+    expect(unknown("downloads").textContent).toBe("popupDownloadsGuardOnly");
+    expect(unknown("grantDownloads").hidden).toBe(true);
+    const sameBrand = await popup(guardOnly);
+    expect(sameBrand("hint").textContent).toBe("popupGuardOnlySameBrand");
+    // 正常在记时没有说明
+    const normal = await popup({ ...base, connected: true, policyKnown: true });
+    expect(normal("state").textContent).toBe("popupConnected");
+    expect(normal("dot").className).toContain("ok");
+    expect(normal("hint").hidden).toBe(true);
+  });
+
   it("应用开了「记录下载」但没授权：显示授权按钮；各类事件计数和没发的原因", async () => {
     const view = await popup({
       ...base, connected: true, policyKnown: true, policy: { ...base.policy, recordDownloads: true },
@@ -545,6 +562,8 @@ describe("扩展弹窗 popup.js", () => {
     expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort());
     const source = readFileSync(new URL("../../browser-extension/popup.js", import.meta.url), "utf8");
     for (const [, key] of source.matchAll(/:\s*"(skip[A-Za-z]+)"/g)) expect(en[key], key).toBeDefined();
+    // 弹窗里按名字取的提示（msg("popup…")）都要有文字
+    for (const [, key] of source.matchAll(/"(popup[A-Za-z]+)"/g)) expect(en[key], key).toBeDefined();
     expect(en.skipMerged).toBeDefined();
     expect(en.skipTooLarge).toBeDefined();
   });

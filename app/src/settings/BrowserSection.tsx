@@ -41,7 +41,9 @@ import {
   extensionHelpPlan,
   extensionOutdated,
   frameExclusionCount,
+  guardOnlyKind,
   isMissingCommand,
+  isOn,
   latestSource,
   listedBrowsers,
   otherBrowsers,
@@ -70,6 +72,7 @@ import {
   type ClearRange,
   type ConnState,
   type EventStats,
+  type GuardOnlyKind,
   type IntegrationStatus,
   type OtherBrowser,
   type SourceInfo,
@@ -403,9 +406,10 @@ export const BrowserSection = memo(function BrowserSection({ onEngine }: { onEng
 
 /* ---------------- 连接（#27 #28） ---------------- */
 
-const STATE_TONE: Record<ConnState, StatusTone> = { connected: "ok", paused: "off", disconnected: "off", not_set_up: "off" };
+const STATE_TONE: Record<ConnState, StatusTone> = { connected: "ok", guard_only: "off", paused: "off", disconnected: "off", not_set_up: "off" };
 const STATE_LABEL: Record<ConnState, string> = {
   connected: "已连接",
+  guard_only: "不记网页",
   paused: "已暂停",
   disconnected: "未连接",
   not_set_up: "未设置",
@@ -415,6 +419,18 @@ const PAUSE_TEXT = {
   app_excluded: "这个浏览器在「记录范围」里被排除，网页记录跟着暂停",
   disabled: "已关闭「接收浏览器扩展的网页记录」",
 } as const;
+/** 只记截图保护要用的信息时的说明（见 browserModel guardOnlyKind） */
+const GUARD_ONLY_TEXT: Record<GuardOnlyKind, string> = {
+  same_brand:
+    "这个浏览器或它的其他版本（Beta、Canary、分支版等）在「记录范围」里被排除，ScreenMemo 分不清是哪一个，所以不记网址、标题、搜索词和下载；只记哪个标签在前台，让排除的网站和无痕窗口照样不被截图",
+  unknown_brand:
+    "认不出这个浏览器的品牌，说不准它是不是「记录范围」里被排除的那个 Chromium 系浏览器，所以不记网址、标题、搜索词和下载；只记哪个标签在前台，让排除的网站和无痕窗口照样不被截图。要记它的网页，请在「记录范围」里取消排除 Chromium 系浏览器",
+};
+
+/** 状态标签：只记截图保护要用的信息、品牌认得出时按「已排除」显示（复审 S1：别显示成「已连接」） */
+function stateLabel(state: ConnState, brand: string): string {
+  return guardOnlyKind(state, brand) === "same_brand" ? "已排除" : STATE_LABEL[state];
+}
 
 type Busy = null | "register" | "unregister" | "diag";
 
@@ -680,14 +696,16 @@ function sourceMeta(latest: SourceInfo | null, now: number): string | null {
 }
 
 /**
- * 来源的说明行：暂停原因、扩展过旧、最近跳过的消息、无痕窗口、最近错误（四个浏览器行和 Opera 等只读行共用）。
- * page = 扩展管理页，不知道时 null
+ * 来源的说明行：暂停原因 / 只记截图保护要用的信息的原因、扩展过旧、最近跳过的消息、无痕窗口、最近错误（四个浏览器行和 Opera 等只读行共用）。
+ * brand = 这一行的浏览器品牌；page = 扩展管理页，不知道时 null
  */
-function sourceNotes(sources: SourceInfo[], state: ConnState, now: number, skipIncognito: boolean, page: string | null): ReactNode[] {
+function sourceNotes(sources: SourceInfo[], state: ConnState, brand: string, now: number, skipIncognito: boolean, page: string | null): ReactNode[] {
   const lines: ReactNode[] = [];
   const live = sources.filter((s) => sourceLive(s, now) || s.paused === true);
   const reason = sources.find((s) => s.paused && s.reason)?.reason ?? null;
   if (state === "paused" && reason) lines.push(t(PAUSE_TEXT[reason]));
+  const guardOnly = guardOnlyKind(state, brand);
+  if (guardOnly) lines.push(t(GUARD_ONLY_TEXT[guardOnly]));
   const outdated = sources.some((s) => extensionOutdated(s, now));
   if (outdated) {
     lines.push(<Warn key="old">{t("扩展需要更新：请在浏览器的扩展页更新 ScreenMemo 扩展")}</Warn>);
@@ -820,7 +838,7 @@ function BrowserRow({
   }
   // Windows 上 Edge 找不到自己的注册时读 Chromium / Chrome 的：说清楚它连着的是谁的（#7 #10）
   if (b.registered && b.via && b.via !== b.id) lines.push(tf("使用 {name} 的连接信息", { name: browserName(b.via) }));
-  lines.push(...sourceNotes(sources, b.state, now, skipIncognito, EXTENSION_PAGES[b.id]));
+  lines.push(...sourceNotes(sources, b.state, b.id, now, skipIncognito, EXTENSION_PAGES[b.id]));
 
   const confirmText = tf(
     "断开 {name}？ScreenMemo 扩展仍装在浏览器里，工具栏图标会显示红色「!」；要彻底移除，请在浏览器的扩展页删除它。已有的网页记录保留。",
@@ -846,7 +864,7 @@ function BrowserRow({
         id={`browser-${b.id}`}
         title={rowTitle(name, sources.length)}
         desc={rowDesc(lines)}
-        status={<Status tone={STATE_TONE[b.state]}>{t(STATE_LABEL[b.state])}</Status>}
+        status={<Status tone={STATE_TONE[b.state]}>{t(stateLabel(b.state, b.id))}</Status>}
       >
         {b.registered && !b.manifestOk ? (
           <Button size="sm" onClick={onConnect} disabled={disabled}>
@@ -926,14 +944,14 @@ function OtherBrowserRow({
     lines.push(t("浏览器没在运行，或者扩展被停用了"));
   }
   if (via && viaName && via.registered) lines.push(tf("使用 {name} 的连接信息", { name: viaName }));
-  lines.push(...sourceNotes(o.sources, o.state, now, skipIncognito, OTHER_EXTENSION_PAGES[o.id] ?? null));
+  lines.push(...sourceNotes(o.sources, o.state, o.id, now, skipIncognito, OTHER_EXTENSION_PAGES[o.id] ?? null));
   if (o.state !== "disconnected") lines.push(t("要断开，请在这个浏览器的扩展页停用 ScreenMemo 扩展"));
   return (
     <Row
       id={`browser-${o.id.replace(/[^a-z0-9-]/gi, "")}`}
       title={rowTitle(browserName(o.id), o.sources.length)}
       desc={rowDesc(lines)}
-      status={<Status tone={STATE_TONE[o.state]}>{t(STATE_LABEL[o.state])}</Status>}
+      status={<Status tone={STATE_TONE[o.state]}>{t(stateLabel(o.state, o.id))}</Status>}
     >
       {via && !via.registered && onConnect && (
         <Button size="sm" onClick={onConnect} disabled={disabled}>
@@ -963,8 +981,7 @@ function SetupSteps({
   const t = useT();
   const installed = status.browsers.filter((b) => b.installed).map((b) => b.id);
   const targets: BrowserId[] = installed.length ? installed : status.browsers.map((b) => b.id);
-  const on = (state: ConnState) => state === "connected" || state === "paused";
-  const connected = [...status.browsers.filter((b) => on(b.state)).map((b) => b.id), ...others.filter((o) => on(o.state)).map((o) => o.id)];
+  const connected = [...status.browsers.filter((b) => isOn(b.state)).map((b) => b.id), ...others.filter((o) => isOn(o.state)).map((o) => o.id)];
   return (
     <ol className="set-bw-steps" id="set-bw-steps" aria-label={t("连接浏览器的步骤")}>
       <Step

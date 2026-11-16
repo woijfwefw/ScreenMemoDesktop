@@ -259,7 +259,8 @@ describe("HostSession", () => {
       config({ excluded_apps: ["chromium.exe"], excluded_domains: ["bank.example"], browser_record_downloads: true });
       const s = session();
       s.handle(hello({ browser: "chromium" }));
-      expect(sent[0]).toMatchObject({ type: "welcome", policy: { enabled: true, reason: null } });
+      // enabled 仍为 true（扩展照常发标签和焦点）；reason 告诉弹窗不记网页，下载反正不存、也不让扩展发（复审 S1：不能看起来像正常在记）
+      expect(sent[0]).toMatchObject({ type: "welcome", policy: { enabled: true, reason: "guard_only", recordDownloads: false } });
       expect(status()).toMatchObject({ paused: false, reason: null, guardOnly: true });
       s.handle(event());
       s.handle({ type: "event", event: { kind: "tab_activated", ts: clock, focused: true, tab: { ...tab, id: 8, url: "https://bank.example/", title: "Bank" } } });
@@ -284,7 +285,7 @@ describe("HostSession", () => {
       config({ excluded_apps: ["arc.exe"] });
       const s = session();
       s.handle(hello({ browser: "chromium" }));
-      expect(sent[0].policy).toMatchObject({ enabled: true, reason: null });
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: "guard_only" });
       s.handle(search("private+question"));
       expect(db.prepare("SELECT count(*) AS n FROM browser_events WHERE search_query IS NOT NULL OR url IS NOT NULL OR domain IS NOT NULL").get()).toEqual({ n: 0 });
       expect(kinds()).toEqual(["hello", "navigation"]);
@@ -295,7 +296,7 @@ describe("HostSession", () => {
       config({ excluded_apps: ["com.google.Chrome"] });
       const s = session({ platform: "darwin" });
       s.handle(hello());
-      expect(sent[0].policy).toMatchObject({ enabled: true, reason: null });
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: "guard_only" });
       s.handle(event());
       expect(rows().map((r) => r.url)).toEqual([null, null]);
       expect(status().guardOnly).toBe(true);
@@ -306,6 +307,7 @@ describe("HostSession", () => {
       config({ excluded_apps: ["msedge.exe"] });
       const s = session();
       s.handle(hello());
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: null });
       s.handle(event());
       expect(rows().map((r) => r.url)).toEqual([null, "https://docs.example/"]);
       expect(status()).toMatchObject({ guardOnly: false, paused: false });
@@ -313,21 +315,24 @@ describe("HostSession", () => {
 
     it("改 excluded_apps 让它开 / 关：换会话（disconnect 带 paused），推 false → true 让扩展按新写法补发状态", () => {
       beat();
+      config({ browser_record_downloads: true });
       const s = session();
       s.handle(hello({ browser: "chromium" }));
       s.handle(event());
-      config({ excluded_apps: ["arc.exe"] });
+      config({ excluded_apps: ["arc.exe"], browser_record_downloads: true });
       clock += 5000;
       beat();
       s.tick();
       expect(policies().map((p) => p.enabled)).toEqual([false, true]);
+      expect(policies()[1]).toMatchObject({ reason: "guard_only", recordDownloads: false });
       expect(status().guardOnly).toBe(true);
       s.handle(event());
-      config({});
+      config({ browser_record_downloads: true });
       clock += 5000;
       beat();
       s.tick();
       expect(policies().map((p) => p.enabled)).toEqual([false, true, false, true]);
+      expect(policies()[3]).toMatchObject({ reason: null, recordDownloads: true });
       expect(status().guardOnly).toBe(false);
       s.handle(event());
       const all = full();

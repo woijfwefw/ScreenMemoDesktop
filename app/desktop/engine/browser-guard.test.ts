@@ -842,7 +842,8 @@ describe("BrowserGuard · 睡眠、浏览器冷启动、认不出品牌的浏览
       beat();
       const h = host();
       h.handle({ ...hello, browser: "chromium" });
-      expect(sent[0]).toMatchObject({ type: "welcome", policy: { enabled: true, reason: null } });
+      // enabled 仍为 true（扩展照常发标签和焦点，守卫靠它拦）；reason 让弹窗说明不记网页
+      expect(sent[0]).toMatchObject({ type: "welcome", policy: { enabled: true, reason: "guard_only" } });
       h.handle(checkpoint("https://bank.example/accounts", "Bank"));
       const guard = guardFor();
       const app = (title: string) => ({ appId, windowTitle: title });

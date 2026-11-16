@@ -3,7 +3,7 @@
   "name": "__MSG_extName__",
   "short_name": "ScreenMemo",
   "description": "__MSG_extDescription__",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "default_locale": "en",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwQQKjImo19T35S0cE1YehdLSS+aiF3WUPPrnyLsnwWlJ0+5LVejVainmHHK5kHTIo759ZV9QwYhzONbMcMk+QbxkXDipVYjEYKgYW6KRQywjZL50D3czU6GSuHJHXAVLhs24T5AVpzFxE0IRwF96UPrZgeWD+nr77d8TVRdAI4vPmVmXMmChTA8QdhhaGpfsOvcVi8iP1daXNljOeItCIRsWjTtv/lQFK2M3rPe74zlHGdtxdar/nohX7NbRorGn6gV7sa8KbiAqWug7y19VW5uprFAhIJIFvSw+mE+sAb7xhZPsuMebwchPOk4EOaldYTpviFnKs7PNRGy1ztUdtwIDAQAB",

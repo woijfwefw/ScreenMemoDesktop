@@ -54,7 +54,22 @@ function privateText(status) {
   return status.policy?.skipIncognito === false ? msg("popupPrivateRecorded") : msg("popupPrivateSkipped");
 }
 
+/**
+ * Connected and recording, but the app can't tell whether this browser is the one excluded in Capture scope:
+ * it keeps only what screenshot protection needs (which tab is in front), no addresses, titles, searches or downloads.
+ * Older apps never send this reason.
+ */
+function guardOnly(status) {
+  return Boolean(status.connected && status.policy?.enabled !== false && status.policy?.reason === "guard_only");
+}
+
+/** The extension reports "chromium" when it can't tell the brand (Arc, 360, Thorium, …); otherwise another edition of the same brand is excluded */
+function guardOnlyHint(status) {
+  return msg(!status.browser || status.browser === "chromium" ? "popupGuardOnlyUnknownBrand" : "popupGuardOnlySameBrand");
+}
+
 function downloadsText(status) {
+  if (guardOnly(status)) return msg("popupDownloadsGuardOnly");
   if (!status.policyKnown) return status.downloadsAllowed ? msg("popupDownloadsAllowed") : "—";
   if (!status.policy?.recordDownloads) return msg("popupDownloadsOff");
   return status.downloadsAllowed ? msg("popupDownloadsOn") : msg("popupDownloadsNeedsPermission");
@@ -94,11 +109,14 @@ function renderCounts(stats) {
 function render(status) {
   if (!status) return;
   const paused = status.connected && status.policy?.enabled === false;
-  $("dot").className = `dot ${status.connected ? (paused ? "" : "ok") : status.lastError ? "bad" : ""}`;
+  const limited = guardOnly(status);
+  $("dot").className = `dot ${status.connected ? (paused || limited ? "" : "ok") : status.lastError ? "bad" : ""}`;
   $("state").textContent = status.connected
-    ? paused ? msg("popupConnectedPaused") : msg("popupConnected")
+    ? paused ? msg("popupConnectedPaused") : limited ? msg("popupConnectedGuardOnly") : msg("popupConnected")
     : status.connecting ? msg("popupConnecting") : msg("popupDisconnected");
-  const hint = paused ? msg(PAUSE_HINTS[status.policy.reason] ?? "popupPaused") : !status.connected ? errorHint(status) : "";
+  const hint = paused
+    ? msg(PAUSE_HINTS[status.policy.reason] ?? "popupPaused")
+    : limited ? guardOnlyHint(status) : !status.connected ? errorHint(status) : "";
   $("hint").textContent = hint;
   $("hint").hidden = !hint;
   $("browser").textContent = status.browser ? [status.browser, status.browserVersion].filter(Boolean).join(" ") : "—";
@@ -106,7 +124,7 @@ function render(status) {
   $("queued").textContent = String(status.queued ?? 0);
   $("private").textContent = privateText(status);
   $("downloads").textContent = downloadsText(status);
-  $("grantDownloads").hidden = !(status.policyKnown && status.policy?.recordDownloads && status.downloadsAllowed === false);
+  $("grantDownloads").hidden = limited || !(status.policyKnown && status.policy?.recordDownloads && status.downloadsAllowed === false);
   // Chrome's own message stays as is; the helper's technical detail (if it reported one before exiting) follows it
   const errorText = [status.lastError, status.hostError?.message].filter(Boolean).join(" — ");
   const showError = !status.connected && Boolean(errorText);
