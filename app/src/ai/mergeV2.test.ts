@@ -11,6 +11,7 @@ import {
   resolveStepRef,
   sharesText,
   sourceEventCount,
+  TEXT_WITHHELD_WARNING,
   type MergeBuildInput,
 } from "./merge";
 import { buildDecisionPrompt, buildMergeSummaryPrompt } from "./segmentPrompt";
@@ -22,6 +23,8 @@ import type { FrameRow } from "../types";
 const T = (h: number, m: number, s = 0) => new Date(2026, 10, 12, h, m, s).getTime();
 const appName = (id: string | null) => (id === "steam" ? "Steam" : id === "discord" ? "Discord" : id === "excel" ? "Excel" : id ?? "?");
 const frame = (id: number, at: number, appId = "steam"): FrameRow => ({ id, capturedAt: at, absPath: `/f/${id}.webp`, appId }) as FrameRow;
+/** 这段文字看过的截图里没有要扣下的（segmentTextBlocks 的结果：可以原样发） */
+const CLEAN: ReadonlySet<number> = new Set();
 
 function row(p: Partial<SegmentRow> & { id: number; startTime: number; endTime: number; json?: unknown; text?: string }): SegmentRow {
   const { json, text, ...rest } = p;
@@ -155,8 +158,8 @@ describe("originalsOf：展平原始事件", () => {
 
 describe("判定提示词（C5）", () => {
   it("老格式 + v2 两边都给标题和经过，reason 用输出语言", () => {
-    const a = decisionSideOf(legacyRow, appName);
-    const b = decisionSideOf(gameV2(2, 10, 6, "开始一局", "201"), appName);
+    const a = decisionSideOf(legacyRow, appName, CLEAN);
+    const b = decisionSideOf(gameV2(2, 10, 6, "开始一局", "201"), appName, CLEAN);
     const zh = buildDecisionPrompt(a, b, outputLanguage("zh"));
     expect(zh).toContain("Excel");
     expect(zh).toContain("10:00 打开「10月报销汇总.xlsx」核对出租车票");
@@ -169,9 +172,78 @@ describe("判定提示词（C5）", () => {
   });
 
   it("只是用同一个应用不算同一件事（全球用户大多在一个浏览器里做很多不同的事）", () => {
-    const zh = buildDecisionPrompt(decisionSideOf(legacyRow, appName), decisionSideOf(legacyRow, appName), outputLanguage("zh"));
+    const zh = buildDecisionPrompt(decisionSideOf(legacyRow, appName, CLEAN), decisionSideOf(legacyRow, appName, CLEAN), outputLanguage("zh"));
     expect(zh).toContain("只是用了同一个应用不算同一件事");
     expect(zh).not.toContain("若两段主要应用相同");
+  });
+});
+
+describe("判定提示词：看过现在不能发的截图的一边（和 AI 对话同一条规则）", () => {
+  /** 网银那段：经过 1 看着 11..12 写的，经过 2 看着 13..14（现在属于排除的网站）写的 */
+  const bank = row({
+    id: 5,
+    startTime: T(14, 0),
+    endTime: T(14, 5),
+    samples: [frame(11, T(14, 0), "chrome"), frame(12, T(14, 1), "chrome"), frame(13, T(14, 2), "chrome"), frame(14, T(14, 3), "excel")],
+    json: {
+      v: 2,
+      lang: "zh-Hans",
+      title: "网银转账",
+      overall_summary: "查看余额 4,812.33，向张三转账 500 元。",
+      steps: [
+        { from_frame: "11", to_frame: "12", start_ms: T(14, 0), end_ms: T(14, 1), label: "在 Excel 整理本月账单", detail: "", highlight: false },
+        { from_frame: "13", to_frame: "14", start_ms: T(14, 2), end_ms: T(14, 3), label: "向张三转账 500 元", detail: "", highlight: true },
+        { start_ms: T(14, 4), end_ms: T(14, 5), label: "没有截图范围的一步", detail: "", highlight: false },
+      ],
+      entities: [{ type: "person", name: "张三" }],
+      notes: ["余额 4,812.33"],
+      key_actions: [{ type: "pay", app: "Google Chrome", detail: "转账 500 元" }],
+      categories: ["finance"],
+      frames: [{ frame: "13" }],
+      image_descriptions: [],
+      apps: ["Google Chrome"],
+      warnings: [],
+      seen_frames: ["11", "12", "13", "14"],
+    },
+  });
+  const appOf = (id: string | null) => (id === "chrome" ? "Google Chrome" : id === "excel" ? "Excel" : appName(id));
+
+  it("有要扣下的截图：标题、正文、类别不给，经过只留截图范围不涉及它们的；另给应用和截图数", () => {
+    const side = decisionSideOf(bank, appOf, new Set([13]));
+    expect(side).toMatchObject({ start: T(14, 0), end: T(14, 5), title: "", summary: "", categories: [] });
+    expect(side.steps).toEqual([{ start: T(14, 0), label: "在 Excel 整理本月账单" }]);
+    expect(side.withheld).toEqual({ apps: ["Google Chrome", "Excel"], samples: 4 });
+
+    const zh = buildDecisionPrompt(side, decisionSideOf(gameV2(2, 14, 6, "开始一局", "201"), appName, CLEAN), outputLanguage("zh"));
+    expect(zh).toContain("段A：14:00–14:05（摘要不提供）");
+    expect(zh).toContain("  应用：Google Chrome、Excel");
+    expect(zh).toContain("  截图：4 张");
+    expect(zh).toContain("  经过：14:00 在 Excel 整理本月账单");
+    // 另一边照常
+    expect(zh).toContain("段B：14:06–14:11「玩《艾尔登法环》」");
+    for (const secret of ["网银转账", "4,812.33", "张三", "finance", "没有截图范围的一步"]) expect(zh).not.toContain(secret);
+
+    const en = buildDecisionPrompt(side, side, outputLanguage("en"));
+    expect(en).toContain("Entry A: 14:00–14:05 (summary not provided)");
+    expect(en).toContain("  Apps: Google Chrome, Excel");
+    expect(en).toContain("  Screenshots: 4");
+    // \u8bf4\u660e\u7528\u82f1\u6587\u5199\uff08\u7ecf\u8fc7\u672c\u8eab\u662f\u7528\u6237\u7684\u6570\u636e\uff0c\u539f\u6837\uff09
+    expect(en).toContain("  Steps: 14:00 \u5728 Excel \u6574\u7406\u672c\u6708\u8d26\u5355");
+    expect(en).not.toMatch(/\u6458\u8981\u4e0d\u63d0\u4f9b|\u8bf4\u660e\uff1a|\u5e94\u7528\uff1a|\u622a\u56fe\uff1a/);
+  });
+
+  it("判断不了（null）：经过也一条不给；老格式没有截图范围，有要扣下的也一条不给", () => {
+    expect(decisionSideOf(bank, appOf, null)).toMatchObject({ title: "", summary: "", steps: [], categories: [], withheld: { samples: 4 } });
+    const legacy = decisionSideOf({ ...legacyRow, samples: [frame(301, T(10, 0), "excel")] }, appName, new Set([301]));
+    expect(legacy).toMatchObject({ title: "", summary: "", steps: [], categories: [], withheld: { apps: ["Excel"], samples: 1 } });
+    expect(buildDecisionPrompt(legacy, legacy, outputLanguage("zh"))).not.toContain("报销");
+  });
+
+  it("没有要扣下的截图（空集合）：和以前一样原样给", () => {
+    const side = decisionSideOf(bank, appOf, CLEAN);
+    expect(side.withheld).toBeUndefined();
+    expect(side.title).toBe("网银转账");
+    expect(side.steps).toHaveLength(3);
   });
 });
 
@@ -279,6 +351,14 @@ describe("buildMergedV2（C2 / C4）", () => {
     expect(r.structured.title).toBe("玩《艾尔登法环》");
     expect(r.structured.categories).toEqual(["gaming"]);
     expect(r.structured.frames.length).toBe(1);
+  });
+
+  it("有一边的文字不能发、没有调模型：同样走兜底，warnings 记一笔", () => {
+    const r = buildMergedV2(null, { ...base(), textWithheld: true });
+    expect(r.structured.merge).toEqual({ source: "fallback" });
+    expect(r.structured.warnings).toContain(TEXT_WITHHELD_WARNING);
+    expect(r.structured.overall_summary).toBe("在宁姆格福第一次挑战大树守卫。\n\n在宁姆格福第二次挑战。");
+    expect(buildMergedV2(null, base()).structured.warnings).not.toContain(TEXT_WITHHELD_WARNING);
   });
 
   it("模型返回的标题和正文都是空的：同样走兜底", () => {

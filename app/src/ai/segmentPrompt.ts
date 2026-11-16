@@ -635,6 +635,11 @@ export type DecisionSide = {
   summary: string;
   steps: readonly { start: number; label: string }[];
   categories: readonly string[];
+  /**
+   * 这一段的摘要看过现在不能发的截图（排除的网站、删了无法确认的，或者判断不了；segmentExclusion.ts）：
+   * 标题、正文、类别不给（调用方已经清空），经过只剩截图范围不涉及那些截图的；另给应用和截图数，它们不是看着截图写的
+   */
+  withheld?: { apps: readonly string[]; samples: number };
 };
 
 function sideLines(frame: Frame, name: string, s: DecisionSide): string[] {
@@ -644,6 +649,25 @@ function sideLines(frame: Frame, name: string, s: DecisionSide): string[] {
   const cats = s.categories.join(frame === "zh" ? "、" : ", ");
   const range = `${fmtHm(s.start)}–${fmtHm(s.end)}`;
   const summary = oneLine(s.summary);
+  if (s.withheld) {
+    const apps = s.withheld.apps.map(oneLine).filter(Boolean).join(frame === "zh" ? "、" : ", ");
+    if (frame === "zh") {
+      return [
+        `段${name}：${range}（摘要不提供）`,
+        "  说明：这一段原来的摘要涉及不能发给你的截图，标题、正文和类别都没有提供；根据时间、应用、下面剩下的经过和截图判断，不要猜测没提供的内容。",
+        `  应用：${apps || "无"}`,
+        `  截图：${s.withheld.samples} 张`,
+        `  经过：${steps.length ? steps.join("；") : "无"}`,
+      ];
+    }
+    return [
+      `Entry ${name}: ${range} (summary not provided)`,
+      "  Note: this entry's original summary involves screenshots that cannot be sent to you, so its title, summary and categories are not provided. Judge from the time, the apps, the remaining steps below and the screenshots; do not guess what was left out.",
+      `  Apps: ${apps || NONE_EN}`,
+      `  Screenshots: ${s.withheld.samples}`,
+      `  Steps: ${steps.length ? steps.join("; ") : "none"}`,
+    ];
+  }
   if (frame === "zh") {
     return [
       `段${name}：${range}${quoteTitle(frame, s.title || "（无标题）")}`,

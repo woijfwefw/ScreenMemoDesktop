@@ -6,15 +6,22 @@
  * - 浏览器的图在索引里写成「应用 | 站点 | 标签标题」；
  * - 「在归纳中使用浏览器扩展信息」关掉：照样不发排除网站的图，但不加站点；
  * - 「包含搜索词和下载」打开：数据层按「设置 › 浏览器」的记录开关取，提示词里出现「本时段搜索 / 下载」；
- * - 旧版主进程 / 数据 worker 没有这些命令：和以前一模一样。
+ * - 旧版主进程 / 数据 worker 没有这些命令：和以前一模一样；
+ * - 「上一条动态」的标题也是看着截图写的：它看过的截图里现在有属于排除网站的、删了无法确认的、或者判断不了，就不提
+ *   （和 AI 对话的动态摘要同一条规则，segmentExclusion.ts）。
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const host = vi.hoisted(() => ({
   policy: null as unknown,
+  /** segment_browser_context 的返回，或者按参数算的函数 */
   ctx: null as unknown,
   policyFails: false,
   ctxFails: false,
+  /** day_segments 的返回（找「上一条动态」用） */
+  daySegments: [] as unknown[],
+  /** ai_segment_frame_refs 的返回；null = 命令失败 */
+  frameRefs: null as unknown,
   invoke: [] as { cmd: string; args: Record<string, unknown> }[],
   stream: [] as { prompt: string; images: number }[],
 }));
@@ -28,11 +35,14 @@ vi.mock("../platform", () => ({
         return host.policy;
       case "segment_browser_context":
         if (host.ctxFails) throw new Error("unknown command segment_browser_context");
-        return host.ctx;
+        return typeof host.ctx === "function" ? host.ctx(args) : host.ctx;
       case "frame_image_base64":
         return "aGVsbG8=";
       case "day_segments":
-        return [];
+        return host.daySegments;
+      case "ai_segment_frame_refs":
+        if (host.frameRefs === null) throw new Error("data worker failed");
+        return host.frameRefs;
       default:
         return null;
     }
@@ -155,6 +165,8 @@ beforeEach(() => {
   host.ctx = CTX;
   host.policyFails = false;
   host.ctxFails = false;
+  host.daySegments = [];
+  host.frameRefs = null;
   host.invoke.length = 0;
   host.stream.length = 0;
 });
@@ -270,5 +282,109 @@ describe("单段归纳 + 浏览器扩展", () => {
     await expect(runSegment(settings(), seg(), appName, undefined, undefined, { merge: false })).rejects.toThrow(ALL_EXCLUDED_ERROR);
     expect(host.stream).toHaveLength(0);
     expect(images()).toEqual([]);
+  });
+});
+
+describe("上一条动态：标题看过现在不能发的截图时不提（和 AI 对话的动态摘要同一条规则）", () => {
+  /** 13:50–13:59 那一段：标题是看着 60、61 两张截图写的 */
+  const prevRow = (): SegmentRow => ({
+    id: 6,
+    startTime: T(13, 50),
+    endTime: T(13, 59),
+    status: "completed",
+    error: null,
+    result: {
+      aiProvider: "fake",
+      aiModel: "fake-model",
+      outputText: "网银转账给张三\n查看余额 4,812.33。",
+      structuredJson: JSON.stringify({
+        v: 2,
+        lang: "zh-Hans",
+        title: "网银转账给张三",
+        overall_summary: "查看余额 4,812.33。",
+        steps: [],
+        entities: [],
+        notes: [],
+        key_actions: [],
+        categories: ["finance"],
+        frames: [],
+        image_descriptions: [],
+        apps: ["Google Chrome"],
+        warnings: [],
+        seen_frames: ["60", "61"],
+      }),
+      categories: null,
+    },
+    samples: [],
+    samplesTotal: 2,
+    merged: false,
+    mergeAttempted: false,
+    mergePrevId: null,
+    mergeDecisionReason: null,
+    mergeForced: false,
+  });
+  /** 数据层 ai_segment_frame_refs 的真实形状（desktop/data/aiFrames.ts）；gone = 已经删掉的帧 */
+  const refs = (gone: number[] = [], nonBrowser: number[] = []) => ({
+    segments: [{ segmentId: 6, seenFrames: ["60", "61"], sampleIds: [60, 61], refIds: [] }],
+    frames: [
+      { id: 60, capturedAt: T(13, 50) },
+      { id: 61, capturedAt: T(13, 55) },
+    ].filter((f) => !gone.includes(f.id)),
+    deletedNonBrowser: nonBrowser,
+  });
+  /** 上一段的截图按 prevExcluded 筛，这一段的照旧用 CTX */
+  const ctxWith = (prevExcluded: number[]) => (args: { frameIds: number[] }) =>
+    args.frameIds.includes(60) || args.frameIds.includes(61) ? { pages: [], searches: [], downloads: [], excludedFrameIds: prevExcluded } : CTX;
+  const LINE = "上一条动态：13:50–13:59「网银转账给张三」";
+
+  beforeEach(() => {
+    host.daySegments = [prevRow()];
+    host.frameRefs = refs();
+    host.ctx = ctxWith([]);
+  });
+
+  it("看过的截图现在都能发：照常提上一条", async () => {
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(host.stream[0].prompt).toContain(LINE);
+  });
+
+  it("看过的截图里现在有属于排除网站的：不提上一条，这一段照常归纳", async () => {
+    host.ctx = ctxWith([61]);
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(host.stream).toHaveLength(1);
+    expect(host.stream[0].prompt).not.toContain("上一条动态");
+    expect(host.stream[0].prompt).not.toContain("网银转账给张三");
+    // 这一段自己的截图照旧筛
+    expect(images()).toEqual([1, 4]);
+    expect(saved()).toBeDefined();
+  });
+
+  it("看过的截图删了、无法确认是不是排除的网站：不提；删的时候记下了不是浏览器的照常提", async () => {
+    host.frameRefs = refs([61]);
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(host.stream[0].prompt).not.toContain("网银转账给张三");
+
+    host.stream.length = 0;
+    host.frameRefs = refs([61], [61]);
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(host.stream[0].prompt).toContain(LINE);
+  });
+
+  it("判断读不到（数据层命令失败、筛查读不到）：不提上一条，这一段照常归纳", async () => {
+    host.frameRefs = null;
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(host.stream[0].prompt).not.toContain("网银转账给张三");
+    expect(saved()).toBeDefined();
+
+    host.stream.length = 0;
+    host.invoke.length = 0;
+    host.frameRefs = refs();
+    host.ctx = (args: { frameIds: number[] }) => {
+      if (args.frameIds.includes(60)) throw new Error("data worker busy");
+      return CTX;
+    };
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(host.stream[0].prompt).not.toContain("网银转账给张三");
+    expect(saved()).toBeDefined();
   });
 });

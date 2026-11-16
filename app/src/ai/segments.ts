@@ -400,9 +400,12 @@ const localDay = (ms: number) => {
 
 /**
  * 这一段之前、结束得最晚的那条已完成动态；隔了 30 分钟以上就不算「接着做」，返回 null。
- * 标题按 toDaySegment 取（v2 是模型写的标题，老格式按开场白猜）。
+ * 标题按 toDaySegment 取（v2 是模型写的标题，老格式按开场白猜）。segmentId 只给本地筛查用，不进提示词。
  */
-export function previousEventFor(seg: Pick<SegmentRow, "id" | "startTime">, rows: readonly SegmentRow[]): PrevEvent | null {
+export function previousEventFor(
+  seg: Pick<SegmentRow, "id" | "startTime">,
+  rows: readonly SegmentRow[],
+): (PrevEvent & { segmentId: number }) | null {
   let best: SegmentRow | null = null;
   for (const r of rows) {
     if (r.id === seg.id || r.status !== "completed" || r.startTime >= seg.startTime) continue;
@@ -412,13 +415,23 @@ export function previousEventFor(seg: Pick<SegmentRow, "id" | "startTime">, rows
   }
   if (!best || seg.startTime - best.endTime > PREV_MAX_GAP_MS) return null;
   const title = toDaySegment(best)?.title;
-  return title ? { start: best.startTime, end: best.endTime, title } : null;
+  return title ? { segmentId: best.id, start: best.startTime, end: best.endTime, title } : null;
 }
 
-/** 现读一次当天的段落找上一条（批量跑的时候上一段多半刚在这一轮里归纳完，提前读的列表是旧的） */
+/**
+ * 现读一次当天的段落找上一条（批量跑的时候上一段多半刚在这一轮里归纳完，提前读的列表是旧的）。
+ * 上一条的标题是看着它的截图写的：它看过的截图里现在有属于「设置 › 浏览器」里排除的网站的、删了无法确认的，
+ * 或者判断不了，就不提上一条（规则同 AI 对话的动态摘要，segmentExclusion.ts；标题没法按截图拆开，
+ * 少一行衔接提示不影响这一段的归纳）。
+ */
 async function loadPreviousEvent(seg: SegmentRow): Promise<PrevEvent | null> {
   const rows = await invoke<SegmentRow[]>("day_segments", { day: localDay(seg.startTime) }).catch(() => [] as SegmentRow[]);
-  return previousEventFor(seg, Array.isArray(rows) ? rows : []);
+  const prev = previousEventFor(seg, Array.isArray(rows) ? rows : []);
+  if (!prev) return null;
+  // 动态导入：segmentExclusion → browserExclusion 又要从这里取 readExcludedFrames
+  const { segmentTextBlocks, textSendable } = await import("./segmentExclusion");
+  const blocks = await segmentTextBlocks([prev.segmentId]);
+  return textSendable(blocks.get(prev.segmentId)) ? { start: prev.start, end: prev.end, title: prev.title } : null;
 }
 
 /* ---------------- 浏览器扩展上下文（站点 + 标签标题、本时段搜索 / 下载） ---------------- */

@@ -708,6 +708,8 @@ const EN: Record<string, string> = {
   "立即连接": "Connect",
   "点击停止录制（屏幕截图和浏览器记录都会暂停）": "Click to stop recording (screenshots and browser records both pause)",
   "两段的截图都来自已排除的网站，没有发给 AI，无法判定": "Both segments' screenshots are from excluded sites, so none were sent to the AI and no decision was made",
+  "有一段的截图和摘要都不能发给 AI（涉及已排除的网站，或者无法确认），无法判定":
+    "One segment's screenshots and summary can't be sent to the AI (they involve excluded sites, or couldn't be checked), so no decision was made",
   "删除「{name}」的全部 {n} 张截图（{size}）和它的全部网页记录？不可恢复": "Delete all {n} screenshots of “{name}” ({size}) and all of its web records? This can't be undone",
   "删除 {n} 帧（{size}）和网页记录？": "Delete {n} frames ({size}) and web records?",
   "不可恢复；同时删除这个浏览器的全部网页记录；不会把应用从记录范围移除": "Can't be undone. Also deletes all of this browser's web records. The app stays in your capture scope",
