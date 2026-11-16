@@ -457,6 +457,34 @@ export function actionErrors(raw: unknown): ActionError[] {
   return out;
 }
 
+export type UnregisterOutcome = {
+  /** browser_unregister 回的新状态（含逐个浏览器的 errors） */
+  raw: unknown;
+  /** 要清除网页记录、而清除失败了：清除抛出的错误；没要清除或清除成功时为 null */
+  clearFailure: { error: unknown } | null;
+};
+
+/**
+ * 断开（browser_unregister），clear 时再清除所有网页记录（delete_browser_events {all}，「全部断开并移除」勾了清除）：
+ * 两步分开报（复审 ui#6）。断开失败才抛；断开成功后清除失败不抛——注册已经删了、宿主已经退出，
+ * 界面照样应用新状态、关掉确认，再单独说「已断开，但清除网页记录失败」，不能报成「断开失败」。
+ * call = invoke（测试里换成假的）。
+ */
+export async function unregisterThenClear(
+  call: (command: string, args?: Record<string, unknown>) => Promise<unknown>,
+  args: Record<string, unknown>,
+  clear: boolean,
+): Promise<UnregisterOutcome> {
+  const raw = await call("browser_unregister", args);
+  if (!clear) return { raw, clearFailure: null };
+  try {
+    await call("delete_browser_events", { all: true });
+    return { raw, clearFailure: null };
+  } catch (error) {
+    return { raw, clearFailure: { error } };
+  }
+}
+
 /* ---------------- 安装步骤 ---------------- */
 
 /**
@@ -539,6 +567,32 @@ export function browserFamily(appId: string | null | undefined): string | null {
   return BROWSER_APPS[base] ?? null;
 }
 
+/**
+ * 总会报出自己品牌的 Chromium 系浏览器：扩展的 detectBrowser 先按 userAgentData 的品牌认 Edge、Opera、Brave，
+ * 在它们里面的扩展一定报 edge / opera / brave，不会报 chromium（复审 ui#2 ui#3）。
+ */
+const SELF_BRANDED = new Set(["edge", "opera", "brave"]);
+
+/**
+ * 报 chromium 的扩展（认不出品牌：Arc、360、QQ、搜狗、Thorium、Yandex、不报品牌的 Vivaldi，以及以 chrome.exe 运行的
+ * Chromium / Ungoogled Chromium）可能装在这个前台进程里吗。设置页「X 未连接扩展」的警告和导航警示点（unprotectedBrowsers）、
+ * 动态抽屉「不记网页」的原因（segmentGuardOnly）、应用详情页的连接提示（presenceCovers）共用这一条：
+ * 以前报 chromium 的扩展一连着，没装扩展的 Edge、Brave 也被当成受保护，警告和提示都不出现（复审 ui#2 ui#3）。
+ *   - Edge、Opera、Brave 不会（SELF_BRANDED）；
+ *   - 进程名认得出是 Google Chrome 时不会（macOS 的 com.google.chrome…、Linux 的 google-chrome…）：它里面的扩展总报 chrome；
+ *   - 别的叫 chrome 的进程可能是 Chromium（Windows 上 Chromium 的进程也叫 chrome.exe）。googleChromeInstalled：
+ *     检测到装了 Google Chrome 时不算（只有设置页知道）——这些帧可能就是它的，宁可多提示一次；
+ *   - 其余 Chromium 系浏览器可能会。
+ * family：appId 对应的浏览器种类（browserFamily，动态页用 extensionBrowserOf）。
+ */
+export function chromiumSourceMayRunIn(appId: string, family: string | null, googleChromeInstalled = false): boolean {
+  if (!family || !CHROMIUM_FAMILIES.has(family) || SELF_BRANDED.has(family)) return false;
+  if (family !== "chrome") return true;
+  const base = appId.split(/[\\/]/).pop()!.toLowerCase();
+  if (base.startsWith("com.google.chrome") || base.startsWith("google-chrome")) return false;
+  return !googleChromeInstalled;
+}
+
 /** 浏览器显示名（产品名，不翻译） */
 export const BROWSER_NAMES: Record<string, string> = {
   chrome: "Google Chrome",
@@ -565,7 +619,9 @@ export type Unprotected = { family: string; supported: boolean };
 /**
  * 最近在前台出现过、却没有在线扩展会话的浏览器：排除列表对它们不生效（打开排除的网站照样截图）。
  * 暂停（录制停止 / 浏览器被排除）的会话算受保护：那时本来就不截图。
- * 认不出品牌的 Chromium 系扩展（browser = chromium）能配任何 Chromium 系进程，和 compatibleBrowser 一致。
+ * 认不出品牌的 Chromium 系扩展（browser = chromium）只算它可能装在里面的进程受保护（chromiumSourceMayRunIn）：
+ * Edge、Brave、Opera 里的扩展总报自己的品牌，它们没装扩展时照样警告（复审 ui#2）；
+ * 装着 Google Chrome 时 chrome.exe 也不算（可能就是没装扩展的 Google Chrome）。一种浏览器里有一个进程不受保护就列出。
  * Opera、Vivaldi 等在 otherSources 里：它们连着时引擎守卫同样按品牌保护（compatibleBrowser("opera", "opera")），不能报成没保护（#17 #22）；
  * 连过扩展、现在没连着的，和四个浏览器一样说「未连接扩展」，不说「暂不支持」（连接组里明明有它们一行，复审 settings#5）。
  */
@@ -581,15 +637,18 @@ export function unprotectedBrowsers(status: IntegrationStatus | null, apps: read
   }
   const others = otherBrowsers(status);
   for (const o of others) if (isOn(o.state)) live.add(o.id);
-  const used = new Map<string, number>();
+  const googleChrome = (status?.browsers ?? []).some((b) => b.id === "chrome" && b.installed);
+  const used = new Map<string, { last: number; unprotected: boolean }>();
   for (const a of apps) {
     const family = browserFamily(a.appId);
     if (!family || now - a.lastCapturedAt > RECENT_USE_MS) continue;
-    used.set(family, Math.max(used.get(family) ?? 0, a.lastCapturedAt));
+    const covered = live.has(family) || (live.has("chromium") && chromiumSourceMayRunIn(a.appId, family, googleChrome));
+    const prev = used.get(family);
+    used.set(family, { last: Math.max(prev?.last ?? 0, a.lastCapturedAt), unprotected: (prev?.unprotected ?? false) || !covered });
   }
   const out: Unprotected[] = [];
-  for (const [family] of [...used.entries()].sort((a, b) => b[1] - a[1])) {
-    if (live.has(family) || (live.has("chromium") && CHROMIUM_FAMILIES.has(family))) continue;
+  for (const [family, use] of [...used.entries()].sort((a, b) => b[1].last - a[1].last)) {
+    if (!use.unprotected) continue;
     out.push({ family, supported: BROWSER_IDS.includes(family as BrowserId) || others.some((o) => o.id === family) });
   }
   return out;

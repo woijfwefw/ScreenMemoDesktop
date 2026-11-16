@@ -68,6 +68,7 @@ import {
   subscribeBrowserAlert,
   toUnicodeDomain,
   unprotectedBrowsers,
+  unregisterThenClear,
   visibleSources,
   type AppUse,
   type BrowserId,
@@ -513,19 +514,32 @@ const ConnectionGroup = memo(function ConnectionGroup({
       async () => {
         // 单个浏览器带 fallback：连同它会退回去读的注册一起删（Windows 上 Edge 会读 Chromium / Chrome 的），
         // 会一起断开的浏览器（含借用 Chrome 注册的 Opera 等）确认里已经列出来了（#7 #10、复审 settings#3）。
-        // 主进程删完注册会写断开标记、等还连着的宿主退出再返回（复审 settings#1），所以之后再清除记录不会被宿主收尾的行补上
-        const raw = await invoke("browser_unregister", target === "all" ? {} : { browsers: [target], fallback: true });
-        if (target === "all" && alsoClear) {
-          await invoke("delete_browser_events", { all: true });
-          window.dispatchEvent(new Event(STORAGE_EVENT));
-        }
+        // 主进程删完注册会写断开标记、等还连着的宿主退出再返回（复审 settings#1），所以之后再清除记录不会被宿主收尾的行补上。
+        // 断开成功、清除失败时不算断开失败：照样应用新状态、关掉确认，清除的错误单独说（复审 ui#6）
+        const clear = target === "all" && alsoClear;
+        const { raw, clearFailure } = await unregisterThenClear(
+          invoke,
+          target === "all" ? {} : { browsers: [target], fallback: true },
+          clear,
+        );
+        // 清除失败时也可能已经删掉一部分（分批删），统计照样重读
+        if (clear) window.dispatchEvent(new Event(STORAGE_EVENT));
         setConfirm(null);
         setAlsoClear(false);
         onStatus(raw);
         // 删完重新检测一遍，状态以检测为准
         await onRefresh();
         const failed = failures(raw);
-        if (failed) setActionError(tf("断开失败：{e}", { e: failed }));
+        const clearError = clearFailure ? t(errorText(clearFailure.error)) : null;
+        const messages = [
+          failed ? tf("断开失败：{e}", { e: failed }) : null,
+          clearError
+            ? failed
+              ? tf("清除网页记录失败：{e}", { e: clearError })
+              : tf("已断开，但清除网页记录失败：{e}", { e: clearError })
+            : null,
+        ].filter((m): m is string => m !== null);
+        if (messages.length > 0) setActionError(messages.join(currentLang() === "en" ? "; " : "；"));
       },
       (e) => (isMissingCommand(e) ? t("需要更新 ScreenMemo 才能断开浏览器") : tf("断开失败：{e}", { e: t(errorText(e)) })),
     );
@@ -1590,7 +1604,7 @@ const SitesGroup = memo(function SitesGroup({
       {offer && (
         <Confirm
           text={tf(
-            "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样。不能按网站解除，只能在下方「浏览器记录」里把所有这类截图一起解除。",
+            "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样。不能按网站解除，只能在下方「浏览器记录」里把所有这类截图（删除记录时留下的无痕 / InPrivate 窗口截图也在内）一起解除。",
             { d: offer.display },
           )}
           confirmLabel={t("删除记录")}
@@ -1865,10 +1879,12 @@ const DataGroup = memo(function DataGroup() {
 });
 
 /**
- * 删网页记录时记下的「当时属于排除网站」的截图（复审 data#4，约定 C2）：网页记录删了，ScreenMemo 只记下这些截图（不记网站），
+ * 删网页记录时记下的「当时算排除」的截图（复审 data#4，约定 C2）：网页记录删了，ScreenMemo 只记下这些截图（不记网站），
  * 它们照旧不发给 AI，之后把网站移出排除清单也一样。这里说明有多少张，并在确认后解除，让它们像普通截图一样可以发给 AI。
  * 记号不记网站，只能全部一起解除：其中可能有仍在排除清单里的网站的截图（按时间清除、全部断开并清除、历史过期留下的收藏帧也会写记号），
  * 行说明和确认里都写明，加网站时的提示也不再暗示能按网站解除（复审 S3）。
+ * 记号也来自跳过无痕时的无痕 / InPrivate 窗口（数据层 excludedByPolicy），记号也不记是不是无痕：行说明、确认和加网站时的提示
+ * 都写明其中可能有无痕窗口的截图，排除清单是空的也一样（复审 ui#1）。只放开网站、留着无痕的要数据层给记号加原因，现在做不到。
  * 数据进程还没有这组命令（旧版本）或者一张都没有时不显示。
  */
 function WithheldFrames() {
@@ -1917,7 +1933,7 @@ function WithheldFrames() {
           id="browserWithheld"
           title={t("不发给 AI 的截图")}
           desc={tf(
-            "删除网页记录时，有 {n} 张截图当时来自排除的网站。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站），它们仍不会发给 AI，即使之后把网站移出排除清单。只能全部一起解除，其中可能有仍在排除清单里的网站的截图。",
+            "删除网页记录时，有 {n} 张截图当时来自排除的网站或无痕 / InPrivate 窗口。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站，也不记是不是无痕窗口），它们仍不会发给 AI，即使之后把网站移出排除清单。只能全部一起解除，其中可能有无痕窗口的截图，或仍在排除清单里的网站的截图。",
             { n: count },
           )}
         >
@@ -1935,7 +1951,7 @@ function WithheldFrames() {
       {confirming && !!count && (
         <Confirm
           text={tf(
-            "允许把这 {n} 张截图全部发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站，只能全部一起解除，不能只放开某个网站的。其中可能有仍在排除清单里的网站的截图，它们也会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。",
+            "允许把这 {n} 张截图全部发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站、是不是无痕窗口，只能全部一起解除，不能只放开某个网站的。其中可能有无痕 / InPrivate 窗口的截图，或仍在排除清单里的网站的截图，它们也会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。",
             { n: count },
           )}
           confirmLabel={t("允许发给 AI")}

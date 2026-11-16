@@ -42,6 +42,27 @@ describe("删记录时留下的「不发给 AI」记号只能全部一起解除�
   });
 });
 
+describe("「不发给 AI 的截图」也包括跳过无痕时的无痕窗口截图（复审 ui#1）", () => {
+  it("行说明、解除确认和加网站时的提示都写明其中可能有无痕 / InPrivate 窗口的截图", () => {
+    const withheld = literals(slice("function WithheldFrames()", "\n}\n"));
+    const desc = withheld.find((text) => text.startsWith("删除网页记录时，有 {n} 张截图"));
+    const confirm = withheld.find((text) => text.startsWith("允许把这 {n} 张截图"));
+    expect(desc).toContain("排除的网站或无痕 / InPrivate 窗口");
+    expect(confirm).toContain("无痕 / InPrivate 窗口的截图");
+    const offer = literals(slice("{offer && (", "confirmLabel"));
+    expect(offer.some((text) => text.includes("无痕 / InPrivate 窗口截图"))).toBe(true);
+  });
+});
+
+describe("「全部断开并移除」勾了清除时，清除失败不报成断开失败（复审 ui#6）", () => {
+  it("断开和清除分两步：先应用新状态、关掉确认，清除的错误单独说「已断开，但清除网页记录失败」", () => {
+    const unregister = slice("const unregister = (target", "const copyDiagnostics");
+    expect(unregister).toContain("unregisterThenClear(");
+    expect(unregister).not.toContain('await invoke("delete_browser_events"');
+    expect(literals(unregister)).toContain("已断开，但清除网页记录失败：{e}");
+  });
+});
+
 describe("没装、但来过数据的浏览器行也能「立即连接」（复审 verify:S3）", () => {
   it("BrowserRow 的按钮和连带连接的说明都按 canConnect 判断，不再要求装了", () => {
     const row = slice("function BrowserRow(", "\n}\n");

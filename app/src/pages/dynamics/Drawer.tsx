@@ -61,7 +61,7 @@ import {
   type SegState,
 } from "./model";
 import { eventVMOf, flagsIn, segWindows, stepFrames, type EventVM, type FlagVM, type WindowVM } from "./eventVM";
-import { WindowEntry, useBrowserPresence, useEntryMask } from "./WebEntry";
+import { WindowEntry, useBrowserEventsAround, useBrowserPresence, useEntryMask } from "./WebEntry";
 import { splitStream } from "./JournalCard";
 import {
   AppIcons,
@@ -500,9 +500,14 @@ function DrawerContent({
     [seg],
   );
   const presence = useBrowserPresence(wantOff);
-  // 这个浏览器的扩展连着，但宿主说不准它是不是「记录范围」里排除的那个、只写守卫要用的行：说这个原因，不说「未连接」
-  const guardOnly = wantOff && presence.ready && presence.enabled !== false && segmentGuardOnly(seg, presence.sources);
-  const showOff = wantOff && presence.ready && !!presence.browsers?.length && presence.enabled !== false && !guardOnly;
+  // 这个浏览器的扩展连着，但宿主说不准它是不是「记录范围」里排除的那个、只写守卫要用的行：说这个原因，不说「未连接」。
+  // 来源的标志是最近一次会话的，和这段的时间无关：再看这段前后有没有浏览器事件，一条都没有就是那时还没连上（复审 ui#3）。
+  // 读完之前两句都不说，免得先闪一下另一句
+  const flagged = wantOff && presence.ready && presence.enabled !== false && segmentGuardOnly(seg, presence.sources);
+  const around = useBrowserEventsAround(seg.startTime, seg.endTime, flagged);
+  const settled = !flagged || around.ready;
+  const guardOnly = flagged && around.ready && segmentGuardOnly(seg, presence.sources, around.count);
+  const showOff = wantOff && presence.ready && settled && !!presence.browsers?.length && presence.enabled !== false && !guardOnly;
   const [showAll, setShowAll] = useState(false);
   const [orig, setOrig] = useState(0);
   const [confirm, setConfirm] = useState(false);
