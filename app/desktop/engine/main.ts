@@ -12,6 +12,7 @@ import { Store } from "./store.js";
 import { acquireInstance, filePid } from "./instance.js";
 import { BrowserGuard, type GuardReason } from "./browser-guard.js";
 import { clearHeartbeat, writeHeartbeat } from "./heartbeat.js";
+import { keepCapturedFrame } from "./recheck.js";
 
 function envInteger(key: string, fallback: number): number {
   const value = process.env[key];
@@ -120,12 +121,9 @@ async function main(): Promise<void> {
       }
       return reason !== null;
     };
-    // 截图期间切到了排除的页面：再核对一次前台窗口，变了就丢掉这一帧
-    const stillAllowed = async (app: { appId: string | null; windowTitle: string | null }) => {
-      if (!guard.covers(app, rules.browserPolicy)) return true;
-      const after = await frontmost();
-      return !rules.isExcluded(after.appId) && !browserBlocked(after);
-    };
+    const allowed = (app: { appId: string | null; windowTitle: string | null }) => !rules.isExcluded(app.appId) && !browserBlocked(app);
+    // 截图期间可能切了应用、切到了排除的页面：不管截图前是什么都再读一次前台，换了应用、或者按截完时的前台不该截就丢掉这一帧
+    const stillAllowed = async (app: { appId: string | null; windowTitle: string | null }) => keepCapturedFrame(app, await frontmost(), allowed);
     let saved = 0;
     console.info("采集引擎已启动", { pid: process.pid, dataDir: directory });
     while (!stopping) {
@@ -141,7 +139,7 @@ async function main(): Promise<void> {
       if (loaded) {
         try {
           const app = await frontmost();
-          if (!stopping && !rules.isExcluded(app.appId) && !browserBlocked(app)) {
+          if (!stopping && allowed(app)) {
             const capturedAt = Date.now();
             const customInterval = rules.appIntervalMs(app.appId);
             const last = app.appId === null ? undefined : lastPerApp.get(app.appId);

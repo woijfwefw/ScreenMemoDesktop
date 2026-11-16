@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireInstance, engineProcess, LOCK_FRESH_MS } from "./instance.js";
+import { acquireInstance, engineFromQuery, engineProcess, LOCK_FRESH_MS } from "./instance.js";
 
 // 不会是活进程的 pid（Windows / Linux 的 pid 都远小于它）
 const DEAD = 2 ** 30 + 7;
@@ -89,6 +89,36 @@ describe("acquireInstance：引擎被强制结束后留下的锁", () => {
     expect(readFileSync(join(dir, "engine.lock", "pid"), "utf8")).toBe(String(process.pid));
   });
 
+  it("提升权限运行的引擎（没权限碰它、命令行读不到）：心跳新鲜就不抢锁，两个引擎不会同时截图（复审 guard-engine#3）", () => {
+    leftover(process.pid);
+    writeFileSync(join(dir, "engine.heartbeat"), String(Date.now()));
+    // 非提升的查询对提升权限的进程只拿得到名字：按查询输出认不出身份
+    const isEngine = () => engineFromQuery("node.exe\t\r\n", "C:/app/engine/main.js", "win32");
+    expect(isEngine()).toBeNull();
+    expect(acquireInstance(dir, ME, { isEngine, processState: () => "denied" })).toBeUndefined();
+    // 没权限、命令行读到了却不像引擎：也先看心跳（宁可等心跳过期，也不同时跑两个）
+    expect(acquireInstance(dir, ME, { isEngine: () => false, processState: () => "denied" })).toBeUndefined();
+    expect(readFileSync(join(dir, "engine.lock", "pid"), "utf8")).toBe(String(process.pid));
+    // 心跳停了很久（那个引擎其实早就没了、pid 被别的提升权限的进程复用）：照样拿到锁
+    age(join(dir, "engine.heartbeat"), LOCK_FRESH_MS + 60_000);
+    age(join(dir, "engine.pid"), LOCK_FRESH_MS + 60_000);
+    const release = acquireInstance(dir, ME, { isEngine, processState: () => "denied" });
+    expect(release).toBeTypeOf("function");
+    release!();
+  });
+
+  it("有权限、确认不是引擎（pid 被复用）：心跳新鲜也照样拿锁；进程已经没了直接拿", () => {
+    leftover(process.pid);
+    writeFileSync(join(dir, "engine.heartbeat"), String(Date.now()));
+    const release = acquireInstance(dir, ME, { isEngine: () => false, processState: () => "alive" });
+    expect(release).toBeTypeOf("function");
+    release!();
+    leftover(process.pid);
+    const again = acquireInstance(dir, ME, { isEngine: () => true, processState: () => "gone" });
+    expect(again).toBeTypeOf("function");
+    again!();
+  });
+
   it("锁目录里没有 pid 文件：刚建的先让着，放了很久的当作崩溃留下的", () => {
     mkdirSync(join(dir, "engine.lock"));
     expect(acquireInstance(dir, ME, { isEngine: () => false })).toBeUndefined();
@@ -104,4 +134,18 @@ describe("engineProcess：按命令行认引擎", () => {
     expect(engineProcess(process.pid, "Z:/no/such/entry-7f3a.js")).toBe(false);
     if (process.argv[1]) expect(engineProcess(process.pid, process.argv[1])).toBe(true);
   }, 30_000);
+
+  it("查询输出：没有进程 → false；有进程、读不到命令行（提升权限）→ 认不出（null）；命令行按入口 / engine/main.js / memo-engine 认", () => {
+    const entry = "C:\\Program Files\\ScreenMemo\\resources\\engine\\desktop\\engine\\main.js";
+    expect(engineFromQuery("", entry, "win32")).toBe(false);
+    expect(engineFromQuery("\r\n", entry, "win32")).toBe(false);
+    expect(engineFromQuery("node.exe\t\r\n", entry, "win32")).toBeNull();
+    expect(engineFromQuery("node.exe\r\n", entry, "win32")).toBeNull();
+    expect(engineFromQuery(`node.exe\t"C:\\Program Files\\ScreenMemo\\resources\\engine\\node.exe" "${entry}"\r\n`, entry, "win32")).toBe(true);
+    expect(engineFromQuery("node.exe\tnode D:\\dev\\app\\dist-desktop\\engine\\main.js\r\n", "", "win32")).toBe(true);
+    expect(engineFromQuery("memo-engine.exe\tmemo-engine.exe --run\r\n", "", "win32")).toBe(true);
+    expect(engineFromQuery("chrome.exe\t\"C:\\chrome.exe\" --type=renderer\r\n", entry, "win32")).toBe(false);
+    expect(engineFromQuery("/usr/local/bin/node /app/dist-desktop/engine/main.js\n", "", "darwin")).toBe(true);
+    expect(engineFromQuery("/usr/bin/vim notes.txt\n", "", "darwin")).toBe(false);
+  });
 });

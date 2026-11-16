@@ -4,6 +4,8 @@
  * 浏览器在扩展调用 runtime.connectNative("com.screenmemo.browser") 时按注册表（Windows：HKCU\Software\…\NativeMessagingHosts）
  * 找到宿主清单，用 `cmd /d /c <path>` 起这个进程；stdin / stdout 走 Native Messaging 分帧，端口断开（浏览器关闭、扩展停用）时
  * stdin 结束，在录制就写一行 disconnect 后退出。只写本机的 screenmemo.db 和数据目录里的状态文件，不开任何端口、不联网。
+ * 「记录范围」排除了应用时，还会读一次本机的进程表（只有进程 id、父进程 id 和名字），认出拉起自己的是哪个浏览器 exe
+ * （browser-process.ts），按它判断这个浏览器是不是被排除的那个。
  * 会话逻辑（什么时候写、规则、状态文件）见 session.ts。
  *
  * 「设置 › 浏览器」断开了这个浏览器（browser-host/revoked.json，见 revocation.ts）：收到每条消息、每 5 秒、目录有变化时检查，
@@ -14,7 +16,9 @@
 import { readFileSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { hasExcludedApps } from "../shared/browser-policy.js";
 import { dataDir } from "../shared/paths.js";
+import { browserProcessApp } from "./browser-process.js";
 import { encodeMessage, MessageReader, skippedFrameError } from "./protocol.js";
 import { browserName } from "./record.js";
 import { RevocationCheck, REVOCATION_FILE, revokedReplies } from "./revocation.js";
@@ -55,15 +59,58 @@ async function openDb(): Promise<{ db: DatabaseSync | null; startupError: Startu
   }
 }
 
-const { db, startupError } = await openDb();
-const session = new HostSession({
+/** config.json 里排除了应用没有（读不了当没有：会话读到排除清单时再去认浏览器进程） */
+function startsWithExcludedApps(): boolean {
+  try {
+    return hasExcludedApps(JSON.parse(readFileSync(join(directory, "config.json"), "utf8")));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 拉起宿主的浏览器进程（browser-process.ts，Windows 要起一次 PowerShell，约 0.5–1 秒）：只在排除了应用时才查，只查一次。
+ * 一开始就排除了应用：和打开数据库一起查，最多等 BROWSER_APP_WAIT_MS 再处理 hello，免得先按品牌推断、查到后又换一次会话；
+ * 等不到就先按品牌推断，查到后再告诉会话（setBrowserApp）。
+ */
+const BROWSER_APP_WAIT_MS = 4000;
+let browserAppLookup: Promise<string | null> | null = null;
+const lookupBrowserApp = () => (browserAppLookup ??= browserProcessApp());
+
+async function initialBrowserApp(): Promise<string | null | undefined> {
+  if (!startsWithExcludedApps()) return undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), BROWSER_APP_WAIT_MS);
+    timer.unref();
+  });
+  try {
+    return await Promise.race([lookupBrowserApp(), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const [{ db, startupError }, browserApp] = await Promise.all([openDb(), initialBrowserApp()]);
+const session: HostSession = new HostSession({
   dataDir: directory,
   db,
   startupError,
   origin,
   deviceId: deviceId(),
   send: (message) => process.stdout.write(encodeMessage(message)),
+  browserApp,
+  requestBrowserApp: () => {
+    lookupBrowserApp().then((app) => {
+      try {
+        session.setBrowserApp(app);
+      } catch (error) {
+        console.error("按浏览器进程重新判断排除的应用失败", error);
+      }
+    }, () => {});
+  },
 });
+if (browserApp !== undefined) console.error("拉起宿主的浏览器进程", browserApp ?? "unknown");
 
 const hostDir = join(directory, "browser-host");
 const revocation = new RevocationCheck(join(hostDir, REVOCATION_FILE));
@@ -170,6 +217,8 @@ process.stdin.on("data", (chunk: Buffer) => {
   }
   for (const message of messages) {
     if (revokedBefore(message)) {
+      // hello 时就被断开了：不开会话，只在这个来源的状态文件里记下断开过（引擎守卫冷启动不再等它）
+      if (!helloSeen()) session.noteRevokedHello(message);
       revoke();
       return;
     }

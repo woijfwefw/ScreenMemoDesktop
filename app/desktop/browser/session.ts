@@ -7,7 +7,9 @@
  * 什么时候写库：只在「在录制」时（browserPauseReason 为 null）。
  *   - 设置里关了接收（disabled）：hello / disconnect 都不写，照常回 welcome，状态只写进状态文件；
  *   - 引擎心跳过期（paused：停止录制、应用退出）或这个浏览器一定在 excluded_apps 里（app_excluded）：不写事件行；
- *   - 说不准这个浏览器在不在 excluded_apps 里（品牌认不出、同品牌的进程只排除了一部分，见 browserAppExclusion）：
+ *   - 排除了应用时先认出拉起宿主的浏览器进程（host.ts → browser-process.ts，结果从 HostOptions.browserApp / setBrowserApp 来），
+ *     认出来了就直接和 excluded_apps 比；认不出时按扩展报的品牌推断（browserAppExclusion）；
+ *   - 说不准这个浏览器在不在 excluded_apps 里（认不出进程，而品牌认不出、同品牌的进程只排除了一部分，见 browserAppExclusion）：
  *     照常录制，但只写守卫要用的行（guardRows：没有网址、域名、标题、搜索词、下载），hello 的 detail 和状态文件带 guardOnly，
  *     推给扩展的 policy 是 enabled true、reason guard_only（弹窗、设置页据此说明「不记网页」，不显示成正常在记）。
  *   从「在录制」变成不录制时写一行 disconnect 收尾，detail_json 里带暂停原因 {reason}（真的断开——stdin 结束——不带）；
@@ -27,7 +29,8 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
-  browserAppExclusion, browserPauseReason, captureIntervalOf, heartbeatStaleAfterMs, readBrowserPolicy, type BrowserPauseReason, type BrowserPolicy,
+  browserAppExclusion, browserPauseReason, captureIntervalOf, hasExcludedApps, heartbeatStaleAfterMs, readBrowserPolicy, type BrowserPauseReason,
+  type BrowserPolicy,
 } from "../shared/browser-policy.js";
 import { blankRow, browserName, insertRows, rowsFor, sourceId, type EventRow, type SessionContext } from "./record.js";
 
@@ -127,6 +130,13 @@ export type HostOptions = {
   log?: (...args: unknown[]) => void;
   /** 宿主所在的平台（excluded_apps 按 exe 名还是 bundle id 比），默认 process.platform */
   platform?: string;
+  /**
+   * 拉起宿主的浏览器进程（browser-process.ts：Windows 是 exe 名，macOS 是 bundle id）：认出来了就直接和 excluded_apps 比
+   * （browserAppExclusion）。undefined = 还没查；null = 查不到（按扩展报的品牌推断）。之后查到了用 setBrowserApp 告诉会话
+   */
+  browserApp?: string | null;
+  /** 还没查过浏览器进程、而 excluded_apps 不为空时调一次（host.ts 去查，查到后调 setBrowserApp）；不给就不查 */
+  requestBrowserApp?: () => void;
 };
 
 type Pending = { rows: EventRow[]; now: number; ctx: SessionContext };
@@ -162,6 +172,9 @@ export class HostSession {
   private readonly env: Record<string, string | undefined>;
   private readonly log: (...args: unknown[]) => void;
   private readonly platform: string;
+  private browserApp: string | null | undefined;
+  private readonly requestBrowserApp: (() => void) | null;
+  private browserAppRequested = false;
 
   private configStamp = "";
   private config: Record<string, unknown> = {};
@@ -216,6 +229,9 @@ export class HostSession {
     this.env = options.env ?? process.env;
     this.log = options.log ?? ((...args: unknown[]) => console.error(...args));
     this.platform = options.platform ?? process.platform;
+    this.browserApp = options.browserApp;
+    this.requestBrowserApp = options.requestBrowserApp ?? null;
+    this.browserAppRequested = options.browserApp !== undefined;
     this.ctx = { deviceId: options.deviceId ?? null, source: "", sessionId: randomUUID(), browser: null };
   }
 
@@ -290,6 +306,62 @@ export class HostSession {
   /** host.ts：这个浏览器在「设置 › 浏览器」里被断开了，随后的 shutdown 把它写进状态文件 */
   noteRevoked(): void {
     this.revoked = true;
+  }
+
+  /**
+   * host.ts：hello 来的时候这个浏览器已经在设置里断开了（复审 host-ext#2）。不开会话、不写库，只在这个来源的状态文件里
+   * 记下「断开过、没连着」（在原来的内容上改，扩展版本、最近活动这些留着），引擎守卫和设置页据此知道它不会再来。
+   * 之后的 shutdown 什么都不做。
+   */
+  noteRevokedHello(raw: unknown): void {
+    if (this.helloSeen || this.closed) return;
+    this.revoked = true;
+    this.closed = true;
+    this.connected = false;
+    const source = isObject(raw) ? sourceId(raw.source) : null;
+    if (!source || source.startsWith("anon-")) return;
+    const now = this.now();
+    const path = join(this.dir, "browser-host", `${source}.status`);
+    let previous: Record<string, unknown> = {};
+    try {
+      const value: unknown = JSON.parse(readFileSync(path, "utf8"));
+      if (isObject(value)) previous = value;
+    } catch {
+      // 没有旧的状态文件（从没连上过）或读不懂：只写这几项
+    }
+    const m = raw as Record<string, unknown>;
+    const status = {
+      ...previous,
+      pid: this.pid,
+      connected: false,
+      source,
+      browser: browserName(m.browser) ?? (typeof previous.browser === "string" ? previous.browser : null),
+      hostVersion: HOST_VERSION,
+      updatedAt: now,
+      paused: false,
+      reason: null,
+      revocable: true,
+      revoked: true,
+    };
+    try {
+      writeAtomic(path, JSON.stringify(status), this.pid);
+    } catch (error) {
+      this.log("写入宿主状态文件失败", path, error);
+    }
+  }
+
+  /**
+   * host.ts 查到了拉起宿主的浏览器进程（见 HostOptions.browserApp）：重新判断 excluded_apps，结果变了（该停记、该只写守卫的行、
+   * 或者可以照常记了）就和改了设置一样换会话、推规则。
+   */
+  setBrowserApp(app: string | null): void {
+    this.browserAppRequested = true;
+    if (this.browserApp === app || this.closed) {
+      this.browserApp = app;
+      return;
+    }
+    this.browserApp = app;
+    this.sync(this.now(), true);
   }
 
   /**
@@ -428,10 +500,16 @@ export class HostSession {
         this.log("读取 config.json 失败，沿用上一份规则", error);
       }
     }
+    // 排除了应用、还没查过拉起宿主的是哪个浏览器进程：查一次（host.ts 异步去查，查到后调 setBrowserApp）；在那之前按品牌推断
+    if (!this.browserAppRequested && this.requestBrowserApp && hasExcludedApps(this.config)) {
+      this.browserAppRequested = true;
+      this.requestBrowserApp();
+    }
+    const app = this.browserApp;
     this.reason = browserPauseReason({
-      config: this.config, policy: this.policy, browser: this.ctx.browser, heartbeatAt: this.heartbeatAt(), now, env: this.env, platform: this.platform,
+      config: this.config, policy: this.policy, browser: this.ctx.browser, heartbeatAt: this.heartbeatAt(), now, env: this.env, platform: this.platform, app,
     });
-    this.wantGuardOnly = browserAppExclusion(this.config, this.ctx.browser, this.platform) === "some";
+    this.wantGuardOnly = browserAppExclusion(this.config, this.ctx.browser, this.platform, app) === "some";
   }
 
   /** engine.heartbeat 里的时间；内容读不出数字（正好在写）就用文件修改时间；没有文件为 null */

@@ -61,18 +61,32 @@ describe("browserFamilyOf / compatibleBrowser", () => {
     expect(browserAppsReporting("chrome", "darwin")).toEqual(["com.google.chrome", "com.google.chrome.beta", "com.google.chrome.canary"]);
     expect(browserAppsReporting("firefox", "win32")).toEqual(["firefox", "waterfox", "librewolf", "floorp", "zen"]);
     const chromium = browserAppsReporting("chromium", "win32");
-    expect(chromium).toEqual(expect.arrayContaining(["chrome", "msedge", "thorium", "arc", "360se", "qqbrowser", "sogouexplorer"]));
+    expect(chromium).toEqual(expect.arrayContaining(["chrome", "vivaldi", "chromium", "thorium", "arc", "360se", "qqbrowser", "sogouexplorer"]));
     expect(chromium).not.toContain("firefox");
-    expect(browserAppsReporting(null, "win32")).toEqual(expect.arrayContaining([...chromium, "firefox"]));
+    expect(browserAppsReporting(null, "win32")).toEqual(expect.arrayContaining([...chromium, "msedge", "brave", "opera", "firefox"]));
     expect(browserAppsReporting("nope", "win32")).toEqual([]);
   });
 
-  it("扩展认不出品牌（chromium）时可以配任何 Chromium 系进程，但不配 Firefox", () => {
+  it("报 chromium 的扩展不可能装在总会自报品牌的 Edge、Brave、Opera 里（复审 ui#8）", () => {
+    for (const platform of ["win32", "darwin"]) {
+      const chromium = browserAppsReporting("chromium", platform);
+      for (const family of ["edge", "brave", "opera"]) expect(chromium.some((key) => browserFamilyOf(key) === family), `${platform} ${family}`).toBe(false);
+    }
+    expect(browserAppsReporting("chromium", "darwin")).toEqual(expect.arrayContaining(["com.google.chrome", "company.thebrowser.browser", "org.chromium.chromium"]));
+  });
+
+  it("扩展认不出品牌（chromium）时可以配 Edge、Brave、Opera 以外的 Chromium 系进程，但不配 Firefox", () => {
     expect(compatibleBrowser("chrome", "chrome")).toBe(true);
     expect(compatibleBrowser("chrome", "edge")).toBe(false);
     expect(compatibleBrowser("chromium", "vivaldi")).toBe(true);
+    expect(compatibleBrowser("chromium", "chrome")).toBe(true);
+    expect(compatibleBrowser("chromium", "arc")).toBe(true);
+    expect(compatibleBrowser("chromium", "edge")).toBe(false);
+    expect(compatibleBrowser("chromium", "brave")).toBe(false);
+    expect(compatibleBrowser("chromium", "opera")).toBe(false);
     expect(compatibleBrowser("chromium", "firefox")).toBe(false);
     expect(compatibleBrowser(null, "firefox")).toBe(true);
+    expect(compatibleBrowser(null, "edge")).toBe(true);
   });
 });
 

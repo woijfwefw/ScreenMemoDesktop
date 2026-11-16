@@ -313,6 +313,65 @@ describe("HostSession", () => {
       expect(status()).toMatchObject({ guardOnly: false, paused: false });
     });
 
+    it("表外的 Chromium 分支（Whale）被排除、扩展报 chromium：认出浏览器进程前只写守卫要用的行，认出是 whale.exe 就停记（复审 host-ext#1）", () => {
+      beat();
+      config({ excluded_apps: ["whale.exe"] });
+      let requested = 0;
+      const s = session({ requestBrowserApp: () => { requested += 1; } });
+      s.handle(hello({ browser: "chromium" }));
+      expect(requested).toBe(1);
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: "guard_only" });
+      s.handle(search("private+question"));
+      expect(db.prepare("SELECT count(*) AS n FROM browser_events WHERE url IS NOT NULL OR search_query IS NOT NULL").get()).toEqual({ n: 0 });
+      // host.ts 查到了：拉起宿主的是 whale.exe → 一定被排除，停记
+      s.setBrowserApp("whale.exe");
+      expect(policies().at(-1)).toMatchObject({ enabled: false, reason: "app_excluded" });
+      expect(status()).toMatchObject({ paused: true, reason: "app_excluded", guardOnly: false });
+      s.handle(search("another"));
+      expect(kinds()).toEqual(["hello", "navigation", "disconnect"]);
+      expect(full().at(-1)!.detail_json).toBe(JSON.stringify({ reason: "app_excluded" }));
+      // 只查一次
+      clock += 5000;
+      beat();
+      s.tick();
+      expect(requested).toBe(1);
+    });
+
+    it("一开始就认出了浏览器进程：排除了 chrome.exe、扩展报 chromium，其实装在 Arc 里 → 照常记完整的行；没排除应用时不去认", () => {
+      beat();
+      config({ excluded_apps: ["chrome.exe"] });
+      const s = session({ browserApp: "arc.exe", requestBrowserApp: () => { throw new Error("不该再查"); } });
+      s.handle(hello({ browser: "chromium" }));
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: null });
+      s.handle(event());
+      expect(rows().map((r) => r.url)).toEqual([null, "https://docs.example/"]);
+      expect(status().guardOnly).toBe(false);
+
+      let requested = 0;
+      config({});
+      const plain = session({ requestBrowserApp: () => { requested += 1; } });
+      plain.handle(hello({ source: "22222222-2222-3333-4444-555555555555", browser: "chromium" }));
+      plain.tick();
+      expect(requested).toBe(0);
+    });
+
+    it("认出浏览器进程晚于 hello：从「只写守卫要用的行」换回照常记（换会话、推 false → true）", () => {
+      beat();
+      config({ excluded_apps: ["chrome.exe"] });
+      const s = session({ requestBrowserApp: () => {} });
+      s.handle(hello({ browser: "chromium" }));
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: "guard_only" });
+      s.setBrowserApp("thorium.exe");
+      expect(policies().map((p) => p.enabled)).toEqual([false, true]);
+      expect(policies()[1]).toMatchObject({ reason: null });
+      s.handle(event());
+      expect(full().map((r) => r.kind)).toEqual(["hello", "disconnect", "hello", "tab_activated"]);
+      expect(full().at(-1)!.url).toBe("https://docs.example/");
+      // 查不到（null）：按品牌推断，回到只写守卫要用的行
+      s.setBrowserApp(null);
+      expect(policies().at(-1)).toMatchObject({ enabled: true, reason: "guard_only" });
+    });
+
     it("改 excluded_apps 让它开 / 关：换会话（disconnect 带 paused），推 false → true 让扩展按新写法补发状态", () => {
       beat();
       config({ browser_record_downloads: true });

@@ -2,7 +2,7 @@
  * 「设置 › 浏览器」断开后让运行中的宿主停下的断开标记（复审 settings#1），以及宿主状态文件里新加的提示字段
  * （跳过的消息不再记成一直挂着的「最近错误」，复审 host#2）。用临时数据目录和内存库，不碰真实数据目录。
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -100,9 +100,9 @@ describe("断开标记", () => {
     }
   });
 
-  it("被断开时回给扩展：先关掉记录（扩展不再排队），再说明原因；都不是致命错误", () => {
+  it("被断开时回给扩展：先关掉记录（扩展不再排队），再说明原因；都不是致命错误；原因不借用「关了接收」的 disabled（复审 host-ext#3）", () => {
     expect(revokedReplies({ skipIncognito: true, recordDownloads: false })).toEqual([
-      { type: "policy", policy: { enabled: false, skipIncognito: true, recordDownloads: false, reason: "disabled" } },
+      { type: "policy", policy: { enabled: false, skipIncognito: true, recordDownloads: false, reason: "revoked" } },
       { type: "error", code: "revoked", message: "disconnected in ScreenMemo settings", fatal: false },
     ]);
   });
@@ -155,5 +155,39 @@ describe("宿主状态文件的提示字段", () => {
     expect(status()).toMatchObject({ connected: false, revoked: true });
     const kinds = (db.prepare("SELECT kind FROM browser_events ORDER BY id").all() as { kind: string }[]).map((r) => r.kind);
     expect(kinds).toEqual(["hello", "disconnect"]);
+  });
+
+  it("hello 时就已经被断开（复审 host-ext#2）：不开会话、不写库，状态文件在原来的内容上记下断开过、没连着", () => {
+    // 上次连着时写下的状态文件（扩展版本、最近活动）
+    const first = session();
+    first.handle(hello);
+    first.handle({ type: "event", event: { kind: "tab_activated", ts: clock, focused: true, tab: { id: 1, windowId: 1, active: true, url: "https://a.example/", title: "A" } } });
+    first.shutdown();
+    const before = status();
+    expect(before).toMatchObject({ connected: false, revoked: false, extensionVersion: "0.2.0" });
+    const rows = () => (db.prepare("SELECT count(*) AS n FROM browser_events").get() as { n: number }).n;
+    const written = rows();
+
+    clock += 60_000;
+    const s = session();
+    s.noteRevokedHello(hello);
+    s.noteRevoked();
+    s.shutdown();
+    s.handle({ type: "event", event: { kind: "tab_activated", ts: clock, focused: true, tab: { id: 1, windowId: 1, active: true, url: "https://b.example/", title: "B" } } });
+    s.tick();
+    expect(rows()).toBe(written);
+    expect(status()).toMatchObject({
+      connected: false, revoked: true, revocable: true, updatedAt: clock, browser: "edge", extensionVersion: "0.2.0", lastEventAt: before.lastEventAt, source: SOURCE,
+    });
+
+    // 从没连上过、没给合规的实例 id：不建状态文件
+    const fresh = mkdtempSync(join(tmpdir(), "sm-host-notice-"));
+    try {
+      const other = new HostSession({ dataDir: fresh, db, send: () => {}, now: () => clock, pid: 4242, env: {}, log: () => {} });
+      other.noteRevokedHello({ ...hello, source: "x" });
+      expect(existsSync(join(fresh, "browser-host"))).toBe(false);
+    } finally {
+      rmSync(fresh, { recursive: true, force: true });
+    }
   });
 });

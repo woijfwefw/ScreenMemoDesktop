@@ -102,6 +102,19 @@ export type UnsettledSource = { source: string; browser: string | null; kind: "f
 
 const CHROMIUM = new Set(["chrome", "edge", "brave", "vivaldi", "opera", "chromium", "arc", "360", "qq", "sogou", "yandex"]);
 
+/**
+ * 扩展里总会报出自己品牌的 Chromium 系浏览器：Edge、Brave、Opera 的 navigator.userAgentData.brands 里一定有自己的名字
+ * （manifest 的 minimum_chrome_version 116 起都有），扩展的 detectBrowser 先认它们，所以报 chromium（认不出品牌）的扩展
+ * 不可能装在这些进程里。Chrome 不算（以 chrome.exe 运行的 Ungoogled Chromium 报 chromium）；拿不准 Vivaldi 报不报自己的
+ * 品牌，也不算。
+ */
+const SELF_BRANDED = new Set(["edge", "brave", "opera"]);
+
+/** 报 chromium（认不出品牌）的扩展可能装在这种浏览器里：Chromium 系、但不是总会自报品牌的 Edge / Brave / Opera */
+export function unbrandedChromium(family: string): boolean {
+  return CHROMIUM.has(family) && !SELF_BRANDED.has(family);
+}
+
 /** 前台进程 → 浏览器种类。Windows 是 exe 名，macOS 是 bundle id（键里带点的只用于 macOS）；不是已知浏览器返回 null。 */
 const BROWSER_APPS: Record<string, string> = {
   "chrome": "chrome", "com.google.chrome": "chrome", "com.google.chrome.beta": "chrome", "com.google.chrome.canary": "chrome",
@@ -130,20 +143,24 @@ export function browserFamilyOf(appId: string | null | undefined): string | null
 
 /**
  * 报这个品牌（扩展的 browser）的扩展可能装在哪些浏览器进程里：BROWSER_APPS 的键，只取这个平台的写法
- * （macOS 是 bundle id，别的平台是可执行文件名）。品牌认不出（chromium）可能是任何 Chromium 系浏览器
- * （以 chrome.exe 运行的 Ungoogled Chromium 也报 chromium）；没报品牌（null）可能是任何浏览器；
+ * （macOS 是 bundle id，别的平台是可执行文件名）。品牌认不出（chromium）可能是除 Edge、Brave、Opera（总会自报品牌，
+ * 见 SELF_BRANDED）以外的任何 Chromium 系浏览器（以 chrome.exe 运行的 Ungoogled Chromium 也报 chromium），表里没有的
+ * Chromium 分支也可能（browserAppExclusion 另外兜底）；没报品牌（null）可能是任何浏览器；
  * 别的品牌是同一种的所有进程（Firefox 和它的分支都报 firefox，macOS 上 Chrome 正式版 / Beta / Canary 都报 chrome）。
  */
 export function browserAppsReporting(browser: string | null, platform: string): string[] {
   const mac = platform === "darwin";
-  const fits = (family: string) => browser === null || (browser === "chromium" ? CHROMIUM.has(family) : family === browser);
+  const fits = (family: string) => browser === null || (browser === "chromium" ? unbrandedChromium(family) : family === browser);
   return Object.entries(BROWSER_APPS).filter(([key, family]) => key.includes(".") === mac && fits(family)).map(([key]) => key);
 }
 
-/** 扩展报的浏览器（来自 userAgentData）和前台进程是不是同一种。认不出品牌的 Chromium 系扩展可以配任何 Chromium 系进程。 */
+/**
+ * 扩展报的浏览器（来自 userAgentData）和前台进程是不是同一种。认不出品牌的 Chromium 系扩展可以配除 Edge、Brave、Opera
+ * 以外的任何 Chromium 系进程（那三个总会自报品牌，报 chromium 的扩展不在它们里面）。
+ */
 export function compatibleBrowser(sessionBrowser: string | null, family: string): boolean {
   if (!sessionBrowser || sessionBrowser === family) return true;
-  return sessionBrowser === "chromium" && CHROMIUM.has(family);
+  return sessionBrowser === "chromium" && unbrandedChromium(family);
 }
 
 const INVISIBLE = /[​-‏‪-‮⁠-⁤﻿]/g;
