@@ -4,9 +4,12 @@
  * 不读 OCR 全文和区域坐标——一页动态摘要的筛查不必把几千行帧数据搬进渲染进程：
  * - ai_frame_times：这批帧现在还在不在、什么时候拍的（不在的就是删掉了）；
  * - ai_segment_frame_refs：一批动态事件各自的文字看过哪些截图（structured_json 的 seen_frames，原样给，由 AI 一侧校验）、
- *   现在的样本、结果里引用到的帧（经过、敏感操作、代表截图、逐图描述、合并前原文里的帧 id），以及这些帧里现在还在的那些的拍摄时间。
- *   删帧会连 segment_samples 和 browser_frame_exclusions 一起删，删完以后数据层再也看不出它属于哪个网站；
- *   AI 一侧拿「记下的 / 引用到的帧现在不在了」当作无法确认，摘要不发。
+ *   现在的样本、结果里引用到的帧（经过、敏感操作、代表截图、逐图描述、合并前原文里的帧 id），以及这些帧里现在还在的那些的拍摄时间，
+ *   和已经删掉、但删的时候记下了不是浏览器的那些（deletedNonBrowser）。
+ * - ai_deleted_frames：一批帧里已经删掉、删的时候记下了不是浏览器的那些（历史重放用）。
+ * 删帧会连 segment_samples 和 browser_frame_exclusions 一起删，删完以后数据层再也看不出它属于哪个网站。只有浏览器的帧
+ * 可能对上排除的网站，所以删非浏览器的帧时记一行 deleted_nonbrowser_frames（media.ts deleteFrameRecord）：
+ * AI 一侧把这些当干净的；别的「记下的 / 引用到的帧现在不在了」（浏览器的帧、这张表出现之前删的）当作无法确认，摘要不发。
  * 只读；每条命令开一次库，用完关掉。
  */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
@@ -56,6 +59,15 @@ function frameTimes(db: DatabaseSync, ids: readonly number[]): FrameTime[] {
     .sort((a, b) => a.capturedAt - b.capturedAt || a.id - b.id);
 }
 
+/** 这批帧里已经删掉、删的时候记下了不是浏览器的帧（deleted_nonbrowser_frames；还在的帧不算），按 id 排 */
+function deletedNonBrowser(db: DatabaseSync, ids: readonly number[]): number[] {
+  const marked = inChunks(db, ids, (marks) => `SELECT DISTINCT screenshot_id FROM deleted_nonbrowser_frames
+    WHERE screenshot_id IN (${marks})`, (row) => Number(row.screenshot_id));
+  if (marked.length === 0) return [];
+  const present = new Set(frameTimes(db, marked).map((f) => f.id));
+  return [...new Set(marked)].filter((id) => !present.has(id)).sort((a, b) => a - b);
+}
+
 /** 结果里写的帧 id："123" / 123；别的写法（"#3"、范围读不出来的）不算 */
 function refId(value: unknown): number | null {
   const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
@@ -101,7 +113,15 @@ function parseResult(json: unknown): Record<string, unknown> | null {
   }
 }
 
-function segmentFrameRefs(db: DatabaseSync, segmentIds: readonly number[]): { segments: SegmentFrameRefs[]; frames: FrameTime[] } {
+type SegmentFrameRefsReply = {
+  segments: SegmentFrameRefs[];
+  /** 这些段记下 / 引用到的帧里现在还在的（只有 id 和拍摄时间） */
+  frames: FrameTime[];
+  /** 这些段记下 / 引用到的帧里已经删掉、删的时候记下了不是浏览器的（不可能是排除的网站） */
+  deletedNonBrowser: number[];
+};
+
+function segmentFrameRefs(db: DatabaseSync, segmentIds: readonly number[]): SegmentFrameRefsReply {
   const rows = inChunks(db, segmentIds, (marks) => `SELECT s.id, r.structured_json FROM segments s
     LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id IN (${marks})`, (row) => row);
   const samples = new Map<number, number[]>();
@@ -131,7 +151,9 @@ function segmentFrameRefs(db: DatabaseSync, segmentIds: readonly number[]): { se
       wanted.add(id);
     }
   }
-  return { segments, frames: frameTimes(db, [...wanted]) };
+  const frames = frameTimes(db, [...wanted]);
+  const present = new Set(frames.map((f) => f.id));
+  return { segments, frames, deletedNonBrowser: deletedNonBrowser(db, [...wanted].filter((id) => !present.has(id))) };
 }
 
 function withDatabase<T>(action: (db: DatabaseSync) => T): T {
@@ -149,9 +171,17 @@ export const aiFrameCommands: Record<string, (args: any) => any> = {
     const ids = idList(args.ids, MAX_FRAMES);
     return ids.length === 0 ? [] : withDatabase((db) => frameTimes(db, ids));
   },
-  /** { segmentIds } → { segments（不在的段不列）, frames（这些段记下 / 引用到的帧里现在还在的） } */
-  ai_segment_frame_refs: (args = {}) => {
+  /**
+   * { segmentIds } → { segments（不在的段不列）, frames（这些段记下 / 引用到的帧里现在还在的）,
+   *   deletedNonBrowser（其中已经删掉、删的时候记下了不是浏览器的） }
+   */
+  ai_segment_frame_refs: (args = {}): SegmentFrameRefsReply => {
     const ids = idList(args.segmentIds, MAX_SEGMENTS);
-    return ids.length === 0 ? { segments: [], frames: [] } : withDatabase((db) => segmentFrameRefs(db, ids));
+    return ids.length === 0 ? { segments: [], frames: [], deletedNonBrowser: [] } : withDatabase((db) => segmentFrameRefs(db, ids));
+  },
+  /** { ids } → { nonBrowser：其中已经删掉、删的时候记下了不是浏览器的帧 }；还在的、没记下的（浏览器的帧、早先删的）不列 */
+  ai_deleted_frames: (args = {}) => {
+    const ids = idList(args.ids, MAX_FRAMES);
+    return { nonBrowser: ids.length === 0 ? [] : withDatabase((db) => deletedNonBrowser(db, ids)) };
   },
 };

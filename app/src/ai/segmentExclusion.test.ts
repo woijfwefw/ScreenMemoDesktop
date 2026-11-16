@@ -3,7 +3,7 @@
  * 工具接线和历史重放在 agentBrowser.flow.test.ts。
  */
 import { describe, expect, it } from "vitest";
-import { rangeTouches, redactSegmentText } from "./segmentExclusion";
+import { idsInRange, rangeTouches, redactSegmentText } from "./segmentExclusion";
 import { readV2, seenFramesOf } from "./segmentResult";
 
 const V2 = {
@@ -42,6 +42,20 @@ describe("rangeTouches", () => {
     expect(rangeTouches(10, null, ex)).toBe(false);
     expect(rangeTouches("x", "12", ex)).toBe(true);
     expect(rangeTouches(undefined, undefined, ex)).toBe(true);
+  });
+
+  it("idsInRange：落在范围里的那些（规则同 rangeTouches）；读不出范围时是全部", () => {
+    const ids = [10, 14, 16];
+    expect(idsInRange("13", "15", ids)).toEqual([14]);
+    expect(idsInRange("15", "10", ids)).toEqual([10, 14]);
+    expect(idsInRange("16", undefined, ids)).toEqual([16]);
+    expect(idsInRange(12, null, ids)).toEqual([]);
+    expect(idsInRange("#13", "15", ids)).toEqual(ids);
+    expect(idsInRange("13", "y", ids)).toEqual(ids);
+    expect(idsInRange(undefined, undefined, [])).toEqual([]);
+    for (const [from, to] of [["13", "15"], ["10", "12"], ["x", "1"], [17, null]] as const) {
+      expect(idsInRange(from, to, ids).length > 0).toBe(rangeTouches(from, to, new Set(ids)));
+    }
   });
 });
 

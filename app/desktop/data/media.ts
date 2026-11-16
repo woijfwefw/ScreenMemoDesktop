@@ -269,6 +269,9 @@ function cleanupEmptySegments(database: Database): void {
       (SELECT 1 FROM segment_samples m WHERE m.segment_id = s.id))`);
   database.exec(`DELETE FROM segments WHERE NOT EXISTS
     (SELECT 1 FROM segment_samples m WHERE m.segment_id = segments.id)`);
+  // 段不在了，它的「删掉的非浏览器截图」记录也没用了（别的路径删掉的段，比如重新规划、删除，也在这里一起清）
+  database.exec(`DELETE FROM deleted_nonbrowser_frames WHERE NOT EXISTS
+    (SELECT 1 FROM segments s WHERE s.id = deleted_nonbrowser_frames.segment_id)`);
 }
 
 /**
@@ -323,10 +326,21 @@ function browserFrameExclusionsClear(): { cleared: number } {
   }
 }
 
+/**
+ * 删一帧的记录（样本、删记录前留下的记号、截图行），删空了的动态事件一起删。
+ * 这帧不是浏览器的（browserFamilyOf(app_id) 为空）时，它是哪些动态事件的样本就各记一行 deleted_nonbrowser_frames：
+ * 只有浏览器的帧可能对上排除的网站（segments.ts alignWithPolicy），AI 对话筛动态摘要时据此把它当干净的，
+ * 不因为历史过期、按应用删截图而扣下那段摘要（desktop/data/aiFrames.ts）。浏览器的帧不记：删了就看不出是不是排除的网站。
+ */
 function deleteFrameRecord(database: Database, id: number): number {
   database.exec("BEGIN IMMEDIATE");
   try {
-    database.prepare("DELETE FROM segment_samples WHERE screenshot_id = ?").run(id);
+    const frame = database.prepare("SELECT app_id FROM screenshots WHERE id = ?").get(id) as { app_id: string | null } | undefined;
+    const segments = database.prepare("DELETE FROM segment_samples WHERE screenshot_id = ? RETURNING segment_id").all(id);
+    if (frame && !browserFamilyOf(frame.app_id) && segments.length > 0) {
+      const mark = database.prepare("INSERT OR IGNORE INTO deleted_nonbrowser_frames (screenshot_id, segment_id) VALUES (?, ?)");
+      for (const row of segments) mark.run(id, Number(row.segment_id));
+    }
     database.prepare("DELETE FROM browser_frame_exclusions WHERE screenshot_id = ?").run(id);
     const deleted = database.prepare("DELETE FROM screenshots WHERE id = ?").run(id);
     cleanupEmptySegments(database);

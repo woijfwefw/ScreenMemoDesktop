@@ -319,6 +319,16 @@ function migrate(db: DatabaseSync, path: string): void {
         screenshot_id INTEGER PRIMARY KEY,
         created_at INTEGER NOT NULL
       );
+      -- 删掉的截图里不是浏览器的（browserFamilyOf(app_id) 为空，不可能对上排除的网站）：删的时候它是哪些动态事件的样本，
+      -- 就各记一行，只存帧 id 和段 id（desktop/data/media.ts deleteFrameRecord）。AI 对话筛动态摘要时（desktop/data/aiFrames.ts），
+      -- 这段看过的截图删了而这里有记录的照常算干净；没有记录的（浏览器的帧、这张表出现之前删的）看不出是不是排除的网站，按无法确认。
+      -- 段不在了，记录跟着清掉（cleanupEmptySegments）；合并时跟着并进留下的那段（applyMerge）。
+      CREATE TABLE IF NOT EXISTS deleted_nonbrowser_frames (
+        screenshot_id INTEGER NOT NULL,
+        segment_id INTEGER NOT NULL,
+        PRIMARY KEY (screenshot_id, segment_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_deleted_nonbrowser_frames_segment ON deleted_nonbrowser_frames(segment_id);
     `);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec("COMMIT");

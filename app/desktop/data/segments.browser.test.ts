@@ -429,6 +429,12 @@ describe("ai_search_image_meta：一条描述覆盖的全部样本帧都要筛",
     expect(find(search(), "只在").frameIds).toEqual(ids(401, 403));
   });
 
+  it("描述写的截图范围原样给（fromFile / toFile，同 structured_json）：渲染端按这段看过的截图和这个范围判断，和 get_segment_result 一致", () => {
+    const items = search() as unknown as { description: string; fromFile: unknown; toFile: unknown }[];
+    expect(items.find((item) => item.description.includes("网银"))).toMatchObject({ fromFile: "#401", toFile: "#412" });
+    expect(items.find((item) => item.description.includes("只在"))).toMatchObject({ fromFile: "401", toFile: "403" });
+  });
+
   it("先查到描述、后加排除、再重放：工具结果里存下的 frame_ids 带着范围后段的帧，重筛时认得出它们现在不能发", () => {
     // 第一轮：bank.example 还没排除，渲染端把 frameIds 原样存成 frame_ids
     const stored = find(search(), "网银").frameIds;
