@@ -1477,6 +1477,46 @@ const EN: Record<string, string> = {
   "找不到 Node.js 24+，无法生成浏览器助手的启动器": "Couldn't find Node.js 24+, so the browser helper's launcher can't be created",
   "安装包里缺少浏览器助手的启动器": "The browser helper's launcher is missing from the installation",
   "没有找到浏览器助手（browser/host.js）": "Couldn't find the browser helper (browser/host.js)",
+  // AI 对话：工具卡片（components/assistant-ui/elements/tool-fallback / tool-group、pages/Ai.tsx 的工具名）
+  "调用了": "Called",
+  "结果：": "Result:",
+  "出错：": "Error:",
+  "取消原因：": "Cancel reason:",
+  "{n} 个工具调用": "Tool calls: {n}",
+  "任务清单": "Task list",
+  "检索记忆": "Search memory",
+  "查看时间段": "View time range",
+  "搜索动态": "Search Moments",
+  "读取事件详情": "Read Moment details",
+  "获取事件样本": "Get Moment samples",
+  "搜索 OCR": "Search OCR",
+  "搜索图片描述": "Search image descriptions",
+  "查看图片": "View images",
+  "细读帧": "Read frame text",
+  "生成图片": "Generate image",
+  "更新计划": "Update plan",
+  "并行子代理": "Parallel subagents",
+  "读取 Skill": "Read skill",
+  "查看 MCP 服务": "List MCP servers",
+  "预览 MCP 配置": "Preview MCP config",
+  "配置 MCP 服务": "Configure MCP server",
+  "同步 MCP 工具": "Sync MCP tools",
+  "更新 MCP 工具": "Update MCP tool",
+  "看了下时间": "Checked the time",
+  // AI 对话：错误横幅和工具报错里的中文原句（ai/chatErrors.ts；主进程 desktop/cli.ts、ai/cliModel.ts 看门狗、ai/agent.ts 工具）
+  "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）":
+    "The CLI returned nothing (it may not be signed in; run it once in a terminal to sign in)",
+  "Codex 没有返回内容": "Codex returned nothing",
+  "模型 {n} 分钟没有任何输出，已中止。多为网络/代理链路僵死，请检查后重试。":
+    "The model produced no output for {n} min, so the request was stopped. This is usually a stuck network or proxy connection; check it and try again.",
+  "该 CLI 尚未登录：请在终端运行一次 `claude`，输入 /login 完成登录后重试":
+    "This CLI isn't signed in: run `claude` once in a terminal, enter /login to sign in, then try again",
+  "CLI 轮次用尽（图片较多时可调大轮次上限）": "The CLI ran out of turns (with many images, raise the turn limit)",
+  "CLI 返回失败：{e}": "The CLI reported a failure: {e}",
+  "CLI 返回失败（{e}）": "The CLI reported a failure ({e})",
+  "CLI 输出不是 JSON：{e}": "The CLI's output isn't JSON: {e}",
+  "动态事件 #{id} 不存在": "Moment #{id} doesn't exist",
+  "Skill 不存在或未启用：{name}": "Skill not found or not enabled: {name}",
 };
 
 let pref: LangPref = (() => {

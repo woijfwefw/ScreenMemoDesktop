@@ -6,7 +6,7 @@
  * UI 则从完整 tool part 中显示进行中/成功/失败、耗时、参数和摘要。
  */
 import { invoke } from "../platform";
-import { generateImage, jsonSchema, ToolLoopAgent, stepCountIs, tool } from "ai";
+import { DirectChatTransport, generateImage, jsonSchema, ToolLoopAgent, stepCountIs, tool } from "ai";
 import { z } from "zod";
 import type { FrameRow } from "../types";
 import {
@@ -18,6 +18,7 @@ import {
   type AiSettings,
 } from "./provider";
 import { buildCliModel } from "./cliModel";
+import { modelVision } from "./choices";
 import { languageLabel, outputLanguage } from "./outputLanguage";
 import { applyPricing, normalizeSdkUsage, recordAiUsage } from "./usage";
 import {
@@ -95,6 +96,61 @@ const imagesGoneNote = (n: number) =>
 
 /** get_images 读图前查不到截图还在不在：一张都不读（给模型看） */
 const IMAGES_UNCHECKED = "暂时无法确认这些截图是否还在，这次没有加载它们，请稍后重试";
+
+/** 当前对话模型明确不能看图时 get_images 的结果（给模型看）：不读图、不发 */
+export const IMAGES_NO_VISION =
+  "当前对话模型不能看图，截图没有发送。请依据动态摘要、OCR 文字和图片描述回答，并如实告诉用户这个模型看不了截图";
+
+/** 历史轮次里 get_images 的结果（给模型看）：图只在调用它的那一轮发，之后不再读、不再随历史重发 */
+export const imagesHistoryNote = (n: number) =>
+  n > 0
+    ? `这是之前的对话轮次里调用的 get_images：当时加载的 ${n} 张截图不再随历史重发。需要再看画面时，重新调用 get_images`
+    : "这是之前的对话轮次里调用的 get_images，当时没有加载截图";
+
+/**
+ * 发请求前给历史轮次的 get_images 结果加的标记（只加在发给模型的副本上，不落库）。
+ * 为什么只发这一轮的图：截图每张都要上千 token，随历史每轮重发的话，对话越长越贵，上下文估算（budget.ts）也看不到它们；
+ * 模型认不出图片时（服务商不支持看图）这一轮报错，下一轮历史里已经只剩说明，对话还能继续
+ */
+const IMAGES_HISTORY = "history_replay";
+
+/**
+ * 把最后一条用户消息之前的 get_images 结果标成历史（返回副本；没有要改的就原样返回）：toModelOutput 见到标记只给一句说明，
+ * 不读图。DirectChatTransport 每轮都会对整段历史调 toModelOutput，所以这一步要在转换之前做（Ai.tsx 的 transport）
+ */
+export function markImageHistory<M extends { role: string; parts?: readonly any[] }>(messages: M[]): M[] {
+  let lastUser = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") {
+      lastUser = i;
+      break;
+    }
+  }
+  if (lastUser <= 0) return messages;
+  let changed = false;
+  const out = messages.map((message, index) => {
+    if (index >= lastUser || !Array.isArray(message.parts)) return message;
+    let touched = false;
+    const parts = message.parts.map((part) => {
+      if (part?.type !== "tool-get_images" || part.state !== "output-available") return part;
+      const output = part.output;
+      if (!output || typeof output !== "object" || Array.isArray(output) || output.error || output[IMAGES_HISTORY] === true) return part;
+      touched = true;
+      return { ...part, output: { ...output, [IMAGES_HISTORY]: true } };
+    });
+    if (!touched) return message;
+    changed = true;
+    return { ...message, parts };
+  });
+  return changed ? out : messages;
+}
+
+/** 对话用的 DirectChatTransport：把消息转换成模型消息之前先标出历史轮次的 get_images（markImageHistory） */
+export class ScreenMemoChatTransport extends DirectChatTransport<any, any> {
+  override sendMessages(options: Parameters<DirectChatTransport<any, any>["sendMessages"]>[0]) {
+    return super.sendMessages({ ...options, messages: markImageHistory(options.messages) });
+  }
+}
 
 /** 工具结果里关于排除网站的字段：跳过了才写 skipped_*（descriptions = 一并跳过的图片描述条数） */
 const exclusionFields = (key: string, skipped: number, descriptions = 0) => ({
@@ -449,6 +505,10 @@ export function buildChatAgent(
   const { appName, onFrames } = opts;
   const enabledSkills = (opts.skills ?? []).filter((skill) => skill.enabled);
   const externalMcpTools = enabledMcpTools(opts.mcpServers ?? []);
+  const chatCtx = resolveContext(settings, "chat");
+  // 对话模型能不能看图（用户标记 > 上游声明 > models.dev 目录）：明确不能时不给 get_images，截图发过去只会让请求报错。
+  // 说不准的照常给：服务商不支持时那一轮报错，下一轮历史里的图已经换成说明（markImageHistory），对话还能继续
+  const canSee = chatCtx && !isCliProviderType(chatCtx.entry.provider) ? modelVision(chatCtx.entry, chatCtx.model) : undefined;
 
   const instructions = [
     "你是 ScreenMemo 的屏幕记忆助手。用户的电脑会定期截屏、OCR，并把连续画面归纳成动态事件。",
@@ -458,7 +518,9 @@ export function buildChatAgent(
     "- 涉及用户本地记录、活动或画面的问题必须先用工具核实，不得凭空猜测。",
     "- 优先 search_segments 看 AI 事件摘要；需要原文时用 get_segment_result，需要证据帧时用 get_segment_samples。",
     "- 关键词、界面文字用 search_screenshots_ocr；OCR 缺失或要按画面语义找图时用 search_ai_image_meta。",
-    "- 只有文本信息不足时才调用 get_images 目视检查，禁止一次加载无关的大量图片。",
+    canSee === false
+      ? "- 当前对话模型不能看图（没有 get_images）：只依据动态摘要、OCR 文字和图片描述回答；问题必须看画面才能回答时，如实告诉用户这个模型看不了截图。"
+      : "- 只有文本信息不足时才调用 get_images 目视检查，禁止一次加载无关的大量图片。get_images 的截图只在这一轮发给你，之后的轮次需要再看时重新调用。",
     "- 工具结果里有 skipped_excluded / skipped_note 时，表示有帧来自用户在「设置 › 浏览器」里排除的网站，截图和文字都不会发给你（summary_withheld=true 表示那段动态的摘要也因此没有发给你）：如实告诉用户这部分记录不可用，不要猜测内容，也不要换别的工具去取。",
     "- 有 skipped_deleted / unverified_note 时，表示相关截图已经删除或暂时无法确认是否来自排除的网站，同样没有发给你：按说明如实告诉用户，不要猜测内容。",
     "- count=0 不等于绝对没有：换同义词/更短关键词、切换动态/OCR/图片描述，或调整时间范围后再试。",
@@ -837,11 +899,17 @@ export function buildChatAgent(
             frames: screened.allowed.map((f) => ({ id: f.id, time_local: fmtLocal(f.capturedAt), app: appName(f.appId) })),
           };
         }),
-      // 图片在这里才真正读出来发给模型；每一轮重放历史也走这里，所以发之前按现在的排除规则再确认一次。
-      // 读图前每一轮都现查这几帧还在不在（只读 id）：记下的结论只管是不是排除的网站，截图之后才删的照样读不出来，也不该再发。
-      // 单张读失败（截图删了、文件没了）只跳过那一张；这里抛错的话整轮请求发不出去，之后每一轮重放都一样
+      // 图片在这里才真正读出来发给模型，只在调用它的这一轮：历史轮次的结果发请求前就标了记号（markImageHistory），
+      // 这里只给一句说明，不读图。同一轮的后续步骤也会用到这次的结果，所以发之前按现在的排除规则再确认一次。
+      // 读图前现查这几帧还在不在（只读 id）：记下的结论只管是不是排除的网站，截图之后才删的照样读不出来，也不该再发。
+      // 单张读失败（截图删了、文件没了）只跳过那一张；这里抛错的话整轮请求发不出去。
+      // Chat Completions 协议的服务 tool 消息只能是文字：provider.ts 给它们套了 toolImages 中间件，图改放进紧跟的 user 消息
       toModelOutput: async ({ output }) => {
         if (output.error) return { type: "error-text" as const, value: output.error };
+        if ((output as Record<string, unknown>)[IMAGES_HISTORY] === true) {
+          return { type: "text" as const, value: imagesHistoryNote(Number(output.count) || 0) };
+        }
+        if (canSee === false) return { type: "text" as const, value: IMAGES_NO_VISION };
         const ids: number[] = Array.isArray(output.frame_ids) ? output.frame_ids : [];
         const { withheld, unsure, missing, deleted } = await rescreenIds(ids, output.exclusion_key);
         const wanted = ids.filter((id) => !withheld.has(id) && !missing.has(id) && !deleted.has(id)).slice(0, 12);
@@ -1186,7 +1254,9 @@ export function buildChatAgent(
         if (!ctx) throw new Error("尚未配置子代理模型");
         if (isCliProviderType(ctx.entry.provider)) throw new Error("本地 CLI 模式由 CLI 自己完成代理循环");
         const childTools = Object.fromEntries(
-          Object.entries(allTools).filter(([name]) => name !== "delegate_subagents" && name !== "update_todos"),
+          Object.entries(allTools).filter(
+            ([name]) => name !== "delegate_subagents" && name !== "update_todos" && !(name === "get_images" && canSee === false),
+          ),
         );
         const tasks = requested.slice(0, 6).map((task: any, index: number) => ({
           id: (task.id || `subagent_${index + 1}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 60),
@@ -1261,15 +1331,16 @@ export function buildChatAgent(
       }),
   });
 
-  const ctx = resolveContext(settings, "chat");
+  const ctx = chatCtx;
   if (!ctx) throw new Error("尚未配置 AI 提供商");
   const isCli = isCliProviderType(ctx.entry.provider);
   return new ToolLoopAgent({
     model: isCli ? buildCliModel(ctx.entry, ctx.model, appName, onFrames) : buildModel(ctx.entry, ctx.model),
     instructions,
-    // CLI 自己完成检索与 Agent 循环；API 模型使用上面的完整工具集。
+    // CLI 自己完成检索与 Agent 循环；API 模型使用上面的完整工具集（模型明确不能看图时去掉 get_images）。
+    // get_images 仍留在 tools 里：历史里的调用重放时要靠它的 toModelOutput 换成说明
     tools: allTools,
-    activeTools: isCli ? [] : undefined,
+    activeTools: isCli ? [] : canSee === false ? Object.keys(allTools).filter((name) => name !== "get_images") : undefined,
     stopWhen: stepCountIs(isCli ? 1 : 20),
   });
 }

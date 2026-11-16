@@ -131,8 +131,9 @@ export async function compactMessages(
     .filter(Boolean)
     .join("\n");
 
+  // CLI 不当屏幕记忆助手用：压缩提示不是用户的问题，不拿它去检索屏幕记忆，也不加「只依据片段回答」这类前言
   const model = isCliProvider(ctx.entry.provider)
-    ? buildCliModel(ctx.entry, ctx.model, appName)
+    ? buildCliModel(ctx.entry, ctx.model, appName, undefined, { memory: false })
     : buildModel(ctx.entry, ctx.model);
 
   const { text } = await generateText({

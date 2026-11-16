@@ -14,6 +14,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { ImageModel, LanguageModel } from "ai";
 import { isCliProviderType, presetOf, protocolOf, type AiProtocol } from "./presets";
 import { apiBase, hostOf } from "./endpoint";
+import { withToolImages } from "./toolImages";
 
 export { isCliProviderType, presetOf, protocolOf };
 export type { AiProtocol };
@@ -155,7 +156,20 @@ export function isConfigured(s: AiSettings): boolean {
   return isContextConfigured(s, "chat");
 }
 
-/** 按服务配置构建一个 LanguageModel。 */
+/**
+ * 这个服务走不走 Chat Completions：OpenAI 官方域名以外的 OpenAI 协议、全部 OpenAI 兼容服务。
+ * 它们的 tool 消息只能是文字，工具结果里的截图要另放（toolImages.ts）
+ */
+export function usesChatCompletions(entry: ProviderEntry): boolean {
+  const protocol = protocolOf(entry);
+  if (protocol === "openai") return hostOf(apiBase(entry)) !== "api.openai.com";
+  return protocol === "openai-compatible";
+}
+
+/**
+ * 按服务配置构建一个 LanguageModel。
+ * Chat Completions 协议套上 toolImages 中间件：工具结果里的截图改放进紧跟的 user 消息，不再被序列化成 tool 消息里的 base64 文字
+ */
 export function buildModel(entry: ProviderEntry, modelId: string): LanguageModel {
   const baseURL = apiBase(entry);
   const apiKey = entry.apiKey.trim() || undefined;
@@ -165,7 +179,7 @@ export function buildModel(entry: ProviderEntry, modelId: string): LanguageModel
     case "openai": {
       const p = createOpenAI({ apiKey, baseURL: baseURL || undefined, fetch });
       // 只有 OpenAI 官方域名走 Responses API；网关 / 中转大多只实现了 Chat Completions
-      return hostOf(baseURL) === "api.openai.com" ? p(modelId) : p.chat(modelId);
+      return usesChatCompletions(entry) ? withToolImages(p.chat(modelId)) : p(modelId);
     }
     case "anthropic":
       return createAnthropic({ apiKey, baseURL: baseURL || undefined, fetch })(modelId);
@@ -174,14 +188,16 @@ export function buildModel(entry: ProviderEntry, modelId: string): LanguageModel
     case "cli":
       throw new Error("本机 CLI 不走 HTTP 模型接口");
     default:
-      return createOpenAICompatible({
-        // agent.ts 按 entry.provider 给 providerOptions 起键名，这里必须一致
-        name: entry.provider,
-        apiKey,
-        baseURL: baseURL || "http://127.0.0.1:11434/v1",
-        fetch,
-        includeUsage: true,
-      })(modelId);
+      return withToolImages(
+        createOpenAICompatible({
+          // agent.ts 按 entry.provider 给 providerOptions 起键名，这里必须一致
+          name: entry.provider,
+          apiKey,
+          baseURL: baseURL || "http://127.0.0.1:11434/v1",
+          fetch,
+          includeUsage: true,
+        })(modelId),
+      );
   }
 }
 
