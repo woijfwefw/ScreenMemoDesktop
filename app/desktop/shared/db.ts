@@ -28,7 +28,12 @@ function hasTable(db: DatabaseSync, table: string): boolean {
   return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== undefined;
 }
 
+function hasIndex(db: DatabaseSync, index: string): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(index) !== undefined;
+}
+
 function migrate(db: DatabaseSync, path: string): void {
+  prefetchIdGapIndex(db);
   db.exec("BEGIN IMMEDIATE");
   try {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
@@ -405,16 +410,31 @@ export function addCleanFrameRanges(db: DatabaseSync, ranges: readonly (readonly
   }
 }
 
-/** screenshots 里的 id 空洞（删掉的帧、没用过的 id），含最大 id 之后、AUTOINCREMENT 已经用过的那一段 */
-function screenshotIdGaps(db: DatabaseSync): [number, number][] {
+/**
+ * 全部截图的 id，只读覆盖索引 idx_screenshots_time（每帧几十字节，不回表），顺序不定，一次取回成一个 JSON 数组
+ * （逐行取几十万行、让 SQLite 按 id 排序都要多花几百毫秒）。
+ * 不按 id 顺序读 screenshots 表本身：它每行带 OCR 全文和区域坐标，30 万帧的表 1 GB 多，冷缓存整表读一遍要 5–10 秒。
+ */
+const SCREENSHOT_IDS_SQL = "SELECT json_group_array(id) AS ids FROM screenshots INDEXED BY idx_screenshots_time";
+
+/**
+ * screenshots 里的 id 空洞（删掉的帧、没用过的 id），升序，含最大 id 之后、AUTOINCREMENT 已经用过的那一段。
+ * 升到 16 时在 openDatabase 的写事务里跑，别的连接（引擎、宿主、数据 worker）这时开库都在等锁，最多等 busy_timeout 5 秒，
+ * 所以只读索引拿 id、在这里排序找空洞（SCREENSHOT_IDS_SQL），写锁外面还先把这个索引读进系统缓存（prefetchIdGapIndex）。
+ * db.migrate.perf.test.ts 实测 30 万帧、冷缓存：原来按 id 顺序整表扫描，迁移 4.7–10.8 s，同时开库的连接多数等满 5 秒报
+ * database is locked；现在同时开库的连接最多等约 0.1 s。区间和原来一样。
+ */
+export function screenshotIdGaps(db: DatabaseSync): [number, number][] {
+  const json = db.prepare(SCREENSHOT_IDS_SQL).get()?.ids;
+  const ids = Float64Array.from(JSON.parse(String(json ?? "[]")) as number[]).sort();
   const out: [number, number][] = [];
-  for (const row of db.prepare(`SELECT prev + 1 AS lo, id - 1 AS hi
-    FROM (SELECT id, lag(id, 1, 0) OVER (ORDER BY id) AS prev FROM screenshots) WHERE id > prev + 1`).iterate()) {
-    out.push([Number(row.lo), Number(row.hi)]);
+  let prev = 0;
+  for (const id of ids) {
+    if (id > prev + 1) out.push([prev + 1, id - 1]);
+    prev = id;
   }
-  const max = Number(db.prepare("SELECT max(id) AS v FROM screenshots").get()?.v ?? 0);
   const seq = Number(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'screenshots'").get()?.seq ?? 0);
-  if (seq > max) out.push([max + 1, seq]);
+  if (seq > prev) out.push([prev + 1, seq]);
   return out;
 }
 
@@ -432,9 +452,25 @@ function migrateDeletedFrames(db: DatabaseSync): void {
     addCleanFrameRanges(db, idRuns(ids));
     db.exec("DROP TABLE deleted_nonbrowser_frames");
   }
-  if (!everHadBrowserEvents(db) && db.prepare("SELECT 1 AS x FROM browser_frame_exclusions LIMIT 1").get() === undefined) {
-    addCleanFrameRanges(db, screenshotIdGaps(db));
-  }
+  if (neverHadBrowserRecords(db)) addCleanFrameRanges(db, screenshotIdGaps(db));
+}
+
+/** 库里从没有过网页记录，也没有删记录时留下的记号（这两张表还没建时也算没有） */
+function neverHadBrowserRecords(db: DatabaseSync): boolean {
+  if (hasTable(db, "browser_events") && everHadBrowserEvents(db)) return false;
+  return !hasTable(db, "browser_frame_exclusions") || db.prepare("SELECT 1 AS x FROM browser_frame_exclusions LIMIT 1").get() === undefined;
+}
+
+/**
+ * 升到 16 要补 id 空洞时，先在写锁外面把 idx_screenshots_time 读一遍，只为让系统缓存住它的页：WAL 下读不挡别的连接开库、写库。
+ * 随后写事务里 screenshotIdGaps 再读同一个索引就不用等磁盘。索引页散在整个库文件里，冷缓存一页一页读，
+ * 30 万帧要 0.6–0.8 s、100 万帧约 2.8 s，不先读就都算在持锁时间里；先读一遍后持锁约 0.1 s、0.3 s。
+ * 空洞以写事务里读到的为准，这里的结果丢掉；这期间别的连接先升了级也没关系，写事务里会重新看版本。
+ */
+function prefetchIdGapIndex(db: DatabaseSync): void {
+  const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+  if (version >= 16 || !hasIndex(db, "idx_screenshots_time") || !neverHadBrowserRecords(db)) return;
+  db.prepare(SCREENSHOT_IDS_SQL).get();
 }
 
 export function searchIds(db: DatabaseSync, query: string, limit: number, offset = 0): number[] {
