@@ -45,6 +45,7 @@ import {
   SUMMARY_WITHHELD_NOTE,
   idsInRange,
   legacySegmentIds,
+  missingOf,
   redactSegmentText,
   segmentChecks,
   type SegmentCheck,
@@ -165,8 +166,14 @@ const exclusionFields = (key: string, skipped: number, descriptions = 0) => ({
 });
 
 /**
+ * 筛查时已经删掉、删的时候又没确认干净的帧（screenFrames 的 missing：读帧和问排除之间删掉的）：跳过了才写 skipped_deleted。
+ * 看不出是不是排除的网站，和历史重放时「截图删了、无法确认」同一条规则，截图和文字都不发
+ */
+const deletedFields = (n: number) => (n > 0 ? { skipped_deleted: n, deleted_note: deletedNote(n) } : {});
+
+/**
  * 历史重放时重新筛出来的帧：确认属于排除网站的（excluded）计入 skipped_excluded；截图已经删了、无法确认的（deleted）
- * 计入 skipped_deleted；判断读不到的另记，说明换成「无法确认」
+ * 计入 skipped_deleted（加上执行时就跳过的）；判断读不到的另记，说明换成「无法确认」
  */
 const rescreenedFields = (
   rest: Record<string, any>,
@@ -174,10 +181,11 @@ const rescreenedFields = (
 ) => {
   const skipped = (Number(rest.skipped_excluded) || 0) + (r.unsure ? 0 : r.excluded);
   const totalDescriptions = (Number(rest.skipped_descriptions) || 0) + (r.unsure ? 0 : r.descriptions ?? 0);
+  const deleted = (Number(rest.skipped_deleted) || 0) + r.deleted;
   return {
     ...(skipped > 0 ? { skipped_excluded: skipped, skipped_note: withheldNote(skipped, totalDescriptions) } : {}),
     ...(totalDescriptions > 0 ? { skipped_descriptions: totalDescriptions } : {}),
-    ...(r.deleted > 0 ? { skipped_deleted: r.deleted, deleted_note: deletedNote(r.deleted) } : {}),
+    ...(r.deleted > 0 ? { skipped_deleted: deleted, deleted_note: deletedNote(deleted) } : {}),
     ...(r.unsure ? { skipped_unverified: r.excluded, unverified_note: BROWSER_CHECK_FAILED } : {}),
   };
 };
@@ -599,6 +607,8 @@ export function buildChatAgent(
           }
           const screened = await screenFrames(checks.frames);
           const withheld = new Set(screened.withheld);
+          // 读看过哪些截图之后、问排除之前删掉的（删应用、历史过期跑着时两条命令之间隔着一批删除）
+          const gone = new Set(screened.missing);
           const hitFrames = new Set<number>();
           let excludedSegments = 0;
           const notes: string[] = [];
@@ -625,7 +635,7 @@ export function buildChatAgent(
                 excludedSegments += 1;
                 return withheldSegment(base);
               }
-              if (check.missing.length > 0) {
+              if (missingOf(check, gone).length > 0) {
                 notes.push(SEGMENT_FRAMES_DELETED_NOTE);
                 return withheldSegment(base);
               }
@@ -677,7 +687,9 @@ export function buildChatAgent(
             if (!check) throw new Error(`动态事件 #${segment_id} 不存在`);
             screened = await screenFrames(checks.frames);
           }
-          const r = redactSegmentText(text, new Set([...(screened?.withheld ?? []), ...(check?.missing ?? [])]));
+          // 删了无法确认的：读看过哪些截图时就不在的，加上之后、问排除之前删掉的
+          const missing = check && screened ? missingOf(check, new Set(screened.missing)) : [];
+          const r = redactSegmentText(text, new Set([...(screened?.withheld ?? []), ...missing]));
           return {
             tool: "get_segment_result",
             segment_id,
@@ -689,7 +701,7 @@ export function buildChatAgent(
             model: row.aiModel,
             sample_count: row.sampleCount,
             ...(screened ? exclusionFields(screened.key, screened.withheld.length, r.descriptions) : {}),
-            ...(check?.missing.length ? { skipped_deleted: check.missing.length, unverified_note: SEGMENT_FRAMES_DELETED_NOTE } : {}),
+            ...(missing.length ? { skipped_deleted: missing.length, unverified_note: SEGMENT_FRAMES_DELETED_NOTE } : {}),
             ...(r.withheld ? { summary_withheld: true, summary_note: SUMMARY_WITHHELD_NOTE } : {}),
             output_text: r.outputText.slice(0, max),
             structured_json: r.structuredJson.slice(0, max),
@@ -716,6 +728,7 @@ export function buildChatAgent(
             segment_id,
             count: screened.allowed.length,
             ...exclusionFields(screened.key, screened.withheld.length),
+            ...deletedFields(screened.missing.length),
             frames: screened.allowed.map((f) => frameBrief(f, appName)),
           };
         }),
@@ -774,6 +787,7 @@ export function buildChatAgent(
             has_more: off + page.length < total,
             next_offset: off + page.length < total ? off + page.length : null,
             ...exclusionFields(screened.key, screened.withheld.length),
+            ...deletedFields(screened.missing.length),
             frames: screened.allowed.map((f) => frameBrief(f, appName)),
           };
         }),
@@ -815,6 +829,8 @@ export function buildChatAgent(
           for (const item of result.items) for (const id of item.frameIds ?? []) if (checks.existing.has(id)) screenIds.add(id);
           const screened = await screenFrames([...screenIds].map((id) => checks.existing.get(id)!));
           const withheld = new Set(screened.withheld);
+          // 读看过哪些截图之后、问排除之前删掉的（删应用、历史过期跑着时两条命令之间隔着一批删除）
+          const gone = new Set(screened.missing);
           const excludedFrames = new Set<number>();
           const deletedFrames = new Set<number>();
           let excludedDescriptions = 0;
@@ -828,7 +844,7 @@ export function buildChatAgent(
               continue;
             }
             const excluded = idsInRange(item.fromFile, item.toFile, check.ids.filter((id) => withheld.has(id)));
-            const deleted = idsInRange(item.fromFile, item.toFile, check.missing);
+            const deleted = idsInRange(item.fromFile, item.toFile, missingOf(check, gone));
             if (excluded.length > 0 || deleted.length > 0) {
               excluded.forEach((id) => excludedFrames.add(id));
               deleted.forEach((id) => deletedFrames.add(id));
@@ -837,7 +853,7 @@ export function buildChatAgent(
             }
             const frameIds = (item.frameIds ?? []).filter((id) => {
               if (withheld.has(id)) excludedFrames.add(id);
-              return checks.existing.has(id) && !withheld.has(id);
+              return checks.existing.has(id) && !withheld.has(id) && !gone.has(id);
             });
             kept.push({ item, frameIds, seen: check.ids });
           }
@@ -895,6 +911,7 @@ export function buildChatAgent(
             count: screened.allowed.length,
             frame_ids: screened.allowed.map((f) => f.id),
             ...exclusionFields(screened.key, screened.withheld.length),
+            ...deletedFields(screened.missing.length),
             reason: reason ?? "",
             frames: screened.allowed.map((f) => ({ id: f.id, time_local: fmtLocal(f.capturedAt), app: appName(f.appId) })),
           };
@@ -930,7 +947,9 @@ export function buildChatAgent(
           data: { type: "data" as const, data: image.data },
           mediaType: "image/jpeg",
         }));
-        const gone = ids.filter((id) => missing.has(id) || deleted.has(id)).length + (present ? wanted.length - sent.length : 0);
+        // 执行时筛查就已经删掉、无法确认的（skipped_deleted，不在 frame_ids 里）一起算
+        const gone = (Number(output.skipped_deleted) || 0) + ids.filter((id) => missing.has(id) || deleted.has(id)).length +
+          (present ? wanted.length - sent.length : 0);
         const lines = [
           sent.length > 0 ? `已按顺序加载 frame id：${sent.map((image) => image.id).join(", ")}。请只依据这些图片观察。` : "没有加载任何截图。",
           ...(skipped > 0 ? [withheldNote(skipped)] : []),
@@ -957,6 +976,7 @@ export function buildChatAgent(
             tool: "get_frame_text",
             count: screened.allowed.length,
             ...exclusionFields(screened.key, screened.withheld.length),
+            ...deletedFields(screened.missing.length),
             frames: screened.allowed.map((f) => frameBrief(f, appName, true)),
           };
         }),

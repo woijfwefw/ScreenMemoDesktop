@@ -363,6 +363,18 @@ describe("构建前重读策略（planBrowserContext）", () => {
     expect([...unknown.excluded]).toEqual([4]);
     expect([...unknown.pages.keys()].sort()).toEqual([1, 2, 5, 7, 8]);
   });
+
+  it("问的时候已经删掉、删的时候没确认干净的帧（missingFrameIds）：放进 missing，不加站点；不在这批里的、已经算排除的不算", () => {
+    const p = plan({ ctx: { ...ctx, excludedFrameIds: [3], missingFrameIds: [1, 3, 99] } });
+    expect([...p.missing]).toEqual([1]);
+    expect(p.pages.has(1)).toBe(false);
+    expect([...p.excluded].sort()).toEqual([3, 4, 5, 8]);
+    // 关了接收也照样给
+    expect([...plan({ policy: { ...policy, enabled: false }, ctx: { pages: [], searches: [], downloads: [], missingFrameIds: [2] } }).missing]).toEqual([2]);
+    // 旧版数据 worker 没有这一项：和以前一样
+    expect(plan().missing.size).toBe(0);
+    expect(plan({ ctx: null }).missing.size).toBe(0);
+  });
 });
 
 describe("合并的两个提示词：英文框架里没有中文", () => {
