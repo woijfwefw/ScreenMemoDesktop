@@ -388,24 +388,38 @@ function sourceAggregates(db: DatabaseSync): Map<string, SourceAgg> {
   return sources;
 }
 
+/** 每个来源现在表里最近一次 hello 的 id（没有 hello 的来源不列）；走 sourceAggregates 的缓存，不整表扫描 */
+export function latestHelloIds(db: DatabaseSync): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const [source, agg] of sourceAggregates(db)) if (agg.helloId !== null) out.set(source, agg.helloId);
+  return out;
+}
+
 /**
  * 每个扩展来源（一个浏览器配置一个 source）一行：浏览器、版本（取最近一次 hello）、最近一行的收到时间和类型、行数。
  * 是否在线由调用方按 lastReceivedAt / lastKind 判断（checkpoint 每 5 分钟一次，就是心跳）。
  * 额外带上 protocol（扩展协议版本）、deviceId 和按类型的行数 kinds（只给诊断用）。不带网址、标题。
+ * 最近一次 hello 被清除记录、历史过期删掉时，用删之前留下的那一份（browser_source_hello，segments.ts keepLatestHellos）；
+ * 表里还有更新的 hello 就用表里的。
  * 累计走 sourceAggregates 的缓存：轮询时只读新行，加上每个来源三次按主键的查找。
  */
 function browserSources(db: DatabaseSync) {
   const groups = [...sourceAggregates(db).entries()]
     .sort(([a, x], [b, y]) => y.lastReceivedAt - x.lastReceivedAt || (a < b ? -1 : a > b ? 1 : 0));
   const byId = db.prepare("SELECT kind, browser, device_id, detail_json FROM browser_events WHERE id = ?");
+  const kept = new Map(db.prepare("SELECT source, hello_id, browser, detail_json FROM browser_source_hello").all()
+    .map((row) => [String(row.source), row]));
   return groups.map(([source, group]) => {
     const last = byId.get(group.lastId);
-    const hello = group.helloId === null ? undefined : byId.get(group.helloId);
+    const saved = kept.get(source);
+    const hello = saved && (group.helloId === null || Number(saved.hello_id) > group.helloId)
+      ? saved
+      : group.helloId === null ? undefined : byId.get(group.helloId);
     const branded = group.browserId === null ? undefined : byId.get(group.browserId);
     const detail = parseDetail(hello?.detail_json);
     return {
       source,
-      browser: (branded?.browser as string | null | undefined) ?? null,
+      browser: (branded?.browser as string | null | undefined) ?? (saved?.browser as string | null | undefined) ?? null,
       browserVersion: detailText(detail, "browserVersion"),
       extensionVersion: detailText(detail, "extensionVersion"),
       incognitoAllowed: typeof detail?.incognitoAllowed === "boolean" ? detail.incognitoAllowed : null,

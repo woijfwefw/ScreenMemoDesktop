@@ -238,4 +238,110 @@ describe("searchQueryOf / stripSearchQuery", () => {
     expect(stripSearchQuery("https://www.bing.com/news/search?q=x&qft=interval&form=NWRFSH"))
       .toBe("https://www.bing.com/news/search?qft=interval&form=NWRFSH");
   });
+
+  it("「原始输入」「上一次搜索」这类参数（oq、pq、oquery、acq、prefixsug、sprefix）在所有搜索页上都按名字删：输入法里敲到一半的假名、打错的字不是搜索词的开头", () => {
+    // Yahoo! JAPAN：oq 是转换前的读音（痔のち），不是「痔の治療」的开头
+    const yahoo = `https://search.yahoo.co.jp/search?p=${encodeURIComponent("痔の治療")}&aq=-1&oq=${encodeURIComponent("痔のち")}&ei=UTF-8`;
+    expect(searchQueryOf(yahoo)).toEqual({ engine: "yahoo", query: "痔の治療" });
+    expect(stripSearchQuery(yahoo)).toBe("https://search.yahoo.co.jp/search?aq=-1&ei=UTF-8");
+    // 打错的字
+    expect(stripSearchQuery("https://search.yahoo.com/search?p=diabetes+diet&oq=diabtes&fr=yfp"))
+      .toBe("https://search.yahoo.com/search?fr=yfp");
+    expect(stripSearchQuery("https://www.ecosia.org/search?q=hiv+test&oq=hvi&method=index")).toBe("https://www.ecosia.org/search?method=index");
+    expect(stripSearchQuery("https://duckduckgo.com/?q=divorce+custody&pq=divroce&t=h_")).toBe("https://duckduckgo.com/?t=h_");
+    // 别的网站、同一网站的别的页面不动
+    expect(stripSearchQuery("https://example.com/search?q=x&oq=y")).toBe("https://example.com/search?q=x&oq=y");
+  });
+
+  it("站内搜索的别的写法：Amazon 老式 /s/ref=…?field-keywords=、Wikipedia 的 Special:Search（含各语言的页名）、Reddit 版块内搜索、DuckDuckGo lite", () => {
+    const cases: [string, string, string, string][] = [
+      ["https://www.amazon.com/s/ref=nb_sb_noss?url=search-alias%3Daps&field-keywords=hiv+test+kit", "amazon", "hiv test kit",
+        "https://www.amazon.com/s/ref=nb_sb_noss?url=search-alias%3Daps"],
+      ["https://www.amazon.de/s?field-keywords=schwangerschaftstest&ref=x", "amazon", "schwangerschaftstest", "https://www.amazon.de/s?ref=x"],
+      ["https://en.wikipedia.org/wiki/Special:Search?search=bipolar+disorder&go=Go&ns0=1", "wikipedia", "bipolar disorder",
+        "https://en.wikipedia.org/wiki/Special:Search?go=Go&ns0=1"],
+      [`https://de.wikipedia.org/wiki/Spezial:Suche?search=${encodeURIComponent("Depression Therapie")}&fulltext=1`, "wikipedia", "Depression Therapie",
+        "https://de.wikipedia.org/wiki/Spezial:Suche?fulltext=1"],
+      [`https://ja.m.wikipedia.org/wiki/${encodeURIComponent("特別:検索")}?search=${encodeURIComponent("うつ病")}`, "wikipedia", "うつ病",
+        `https://ja.m.wikipedia.org/wiki/${encodeURIComponent("特別:検索")}`],
+      ["https://www.reddit.com/r/legaladvice/search/?q=divorce+custody&restrict_sr=1", "reddit", "divorce custody",
+        "https://www.reddit.com/r/legaladvice/search/?restrict_sr=1"],
+      ["https://old.reddit.com/r/AskDocs/search?q=chest+pain&restrict_sr=on", "reddit", "chest pain", "https://old.reddit.com/r/AskDocs/search?restrict_sr=on"],
+      ["https://lite.duckduckgo.com/lite/?q=divorce+lawyer&kl=us-en", "duckduckgo", "divorce lawyer", "https://lite.duckduckgo.com/lite/?kl=us-en"],
+      ["https://html.duckduckgo.com/html/?q=divorce+lawyer", "duckduckgo", "divorce lawyer", "https://html.duckduckgo.com/html/"],
+    ];
+    for (const [url, engine, query, stripped] of cases) {
+      expect(searchQueryOf(url)).toEqual({ engine, query });
+      expect(stripSearchQuery(url)).toBe(stripped);
+      expect(searchQueryOf(stripSearchQuery(url))).toBeNull();
+    }
+    // 普通条目、版块首页、帖子不是搜索页，原样
+    expect(searchQueryOf("https://en.wikipedia.org/wiki/Bipolar_disorder")).toBeNull();
+    expect(stripSearchQuery("https://en.wikipedia.org/wiki/Bipolar_disorder?oldid=1")).toBe("https://en.wikipedia.org/wiki/Bipolar_disorder?oldid=1");
+    expect(stripSearchQuery("https://www.reddit.com/r/legaladvice/comments/abc/x/?q=1")).toBe("https://www.reddit.com/r/legaladvice/comments/abc/x/?q=1");
+    expect(stripSearchQuery("https://www.amazon.com/dp/B000?k=1")).toBe("https://www.amazon.com/dp/B000?k=1");
+  });
+});
+
+describe("个人标识参数（data#6）", () => {
+  it("参数名里带 mail / phone 的、OAuth 的 login_hint 都删：SSO 登录页、退订链接里的邮箱不进库", () => {
+    expect(sanitizeUrl("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc&login_hint=alice%40contoso.com"))
+      .toBe("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc");
+    expect(sanitizeUrl("https://example.com/unsubscribe?emailAddress=alice%40example.com&list=7")).toBe("https://example.com/unsubscribe?list=7");
+    expect(sanitizeUrl("https://example.com/welcome?user_email=alice%40example.com")).toBe("https://example.com/welcome");
+    expect(sanitizeUrl("https://example.com/verify?phoneNumber=%2B15551234567&step=2")).toBe("https://example.com/verify?step=2");
+    for (const name of ["login_hint", "emailAddress", "user_email", "EMAIL_ADDR", "phone_number", "mailbox"]) expect(isSensitiveParam(name)).toBe(true);
+  });
+
+  it("参数名认不出、但值是邮箱地址的也删（编码过的也认得出）；片段里带邮箱的整个片段不要", () => {
+    expect(sanitizeUrl("https://example.com/invite?to=bob%40example.org&role=viewer")).toBe("https://example.com/invite?role=viewer");
+    expect(sanitizeUrl("https://example.com/r?u=carol@example.co.uk&x=1")).toBe("https://example.com/r?x=1");
+    expect(sanitizeUrl("https://app.example/#/signup?who=dave%40example.com")).toBe("https://app.example/");
+    // 不是邮箱的 @ 不动：社交账号、版本号
+    expect(sanitizeUrl("https://example.com/p?ref=@alice&v=pkg@1.2.3")).toBe("https://example.com/p?ref=@alice&v=pkg@1.2.3");
+    expect(sanitizeUrl("https://example.com/p#@alice")).toBe("https://example.com/p#@alice");
+  });
+
+  it("跳转参数里嵌着的登录地址：整个再编码过一次的 login_hint 邮箱（%2540）也认得出，ReturnUrl 整个删掉", () => {
+    // IdentityServer / Duende 登录页：授权请求整个编码进 ReturnUrl，login_hint=alice%40contoso.com 变成 %2540
+    expect(sanitizeUrl("https://idp.example.com/Account/Login?ReturnUrl=%2Fconnect%2Fauthorize%2Fcallback%3Fclient_id%3Dweb%26login_hint%3Dalice%2540contoso.com"))
+      .toBe("https://idp.example.com/Account/Login");
+    // 嵌着的地址里是个人标识的参数名（login_hint 是手机号、账号时值里没有 @）
+    expect(sanitizeUrl("https://idp.example.com/Account/Login?ReturnUrl=%2Fconnect%2Fauthorize%3Fclient_id%3Dweb%26login_hint%3D%252B14155550123&lang=en"))
+      .toBe("https://idp.example.com/Account/Login?lang=en");
+    // 参数名不敏感、值编码了两层、三层的邮箱
+    expect(sanitizeUrl("https://example.com/login?next=%2Finvite%3Fto%3Dbob%2540example.org&lang=en")).toBe("https://example.com/login?lang=en");
+    expect(sanitizeUrl("https://example.com/login?next=%252Finvite%253Fto%253Dbob%252540example.org&lang=en")).toBe("https://example.com/login?lang=en");
+    // 值里有坏掉的 % 序列（50%off），别处照样解开
+    expect(sanitizeUrl("https://example.com/r?msg=50%25off%20for%20bob%2540example.com&x=1")).toBe("https://example.com/r?x=1");
+    // 片段里编码了两层的邮箱、参数
+    expect(sanitizeUrl("https://app.example/#/verify?addr=alice%2540example.com")).toBe("https://app.example/");
+    expect(sanitizeUrl("https://app.example/#/cb%3Fid_token%3Dabc")).toBe("https://app.example/");
+  });
+
+  it("嵌着的地址里只有普通参数的不动：登录后回到哪一页、外链跳转", () => {
+    expect(sanitizeUrl("https://example.com/login?next=%2Fdashboard%3Ftab%3Dsettings")).toBe("https://example.com/login?next=%2Fdashboard%3Ftab%3Dsettings");
+    expect(sanitizeUrl("https://l.example/out?url=https%3A%2F%2Fshop.example%2Fsearch%3Fq%3Dshoes%26page%3D2"))
+      .toBe("https://l.example/out?url=https%3A%2F%2Fshop.example%2Fsearch%3Fq%3Dshoes%26page%3D2");
+    expect(sanitizeUrl("https://example.com/a?ref=%2540alice&v=pkg%25401.2.3")).toBe("https://example.com/a?ref=%2540alice&v=pkg%25401.2.3");
+    expect(sanitizeUrl("https://example.com/a#/p%3Fpage%3D2")).toBe("https://example.com/a#/p%3Fpage%3D2");
+  });
+
+  it("手机号参数按片段认：mobileNumber、mobileNo、mobile_number、userMobile、telNo、tel_no、contactTel 都删", () => {
+    expect(sanitizeUrl("https://example.cn/register?mobileNumber=13800138000&step=2")).toBe("https://example.cn/register?step=2");
+    expect(sanitizeUrl("https://example.in/otp?mobileNo=9876543210&resend=1")).toBe("https://example.in/otp?resend=1");
+    expect(sanitizeUrl("https://example.com/verify?mobile_number=%2B14155550123")).toBe("https://example.com/verify");
+    expect(sanitizeUrl("https://example.com/v?userMobile=13800138000&telNo=02112345678&tel_no=1&contactTel=2&TELNO=3&lang=zh"))
+      .toBe("https://example.com/v?lang=zh");
+    for (const name of ["mobileNumber", "mobileNo", "mobile_number", "userMobile", "telNo", "tel_no", "tel-number", "contactTel", "TELNO", "tel", "mobile"]) {
+      expect(isSensitiveParam(name)).toBe(true);
+    }
+    // 别的语言的写法：西班牙语、葡萄牙语、德语、汉语拼音
+    for (const name of ["telefono", "numeroTelefone", "Telefonnummer", "celular", "numeroMovil", "telnr", "shouji"]) expect(isSensitiveParam(name)).toBe(true);
+  });
+
+  it("名字里只是碰巧带着 tel 的不删：hotel、telemetry、intel、hotelId", () => {
+    expect(sanitizeUrl("https://example.com/book?hotel=grand&hotelId=5&telemetry=off&intel=1")).toBe("https://example.com/book?hotel=grand&hotelId=5&telemetry=off&intel=1");
+    for (const name of ["hotel", "hotelId", "hotel_name", "telemetry", "intel", "satellite", "teleport", "automovil"]) expect(isSensitiveParam(name)).toBe(false);
+  });
 });

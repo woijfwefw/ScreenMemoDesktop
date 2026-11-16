@@ -5,11 +5,17 @@
  * - ai_frame_times：这批帧现在还在不在、什么时候拍的（不在的就是删掉了）；
  * - ai_segment_frame_refs：一批动态事件各自的文字看过哪些截图（structured_json 的 seen_frames，原样给，由 AI 一侧校验）、
  *   现在的样本、结果里引用到的帧（经过、敏感操作、代表截图、逐图描述、合并前原文里的帧 id），以及这些帧里现在还在的那些的拍摄时间，
- *   和已经删掉、但删的时候记下了不是浏览器的那些（deletedNonBrowser）。
- * - ai_deleted_frames：一批帧里已经删掉、删的时候记下了不是浏览器的那些（历史重放用）。
- * 删帧会连 segment_samples 和 browser_frame_exclusions 一起删，删完以后数据层再也看不出它属于哪个网站。只有浏览器的帧
- * 可能对上排除的网站，所以删非浏览器的帧时记一行 deleted_nonbrowser_frames（media.ts deleteFrameRecord）：
- * AI 一侧把这些当干净的；别的「记下的 / 引用到的帧现在不在了」（浏览器的帧、这张表出现之前删的）当作无法确认，摘要不发。
+ *   和已经删掉、但删的时候确认了不是排除网站的那些（deletedNonBrowser）。
+ * - ai_deleted_frames：一批帧里已经删掉、删的时候确认了不是排除网站的那些（nonBrowser，历史重放用）。
+ * 删帧会连 segment_samples 和 browser_frame_exclusions 一起删，删完以后数据层再也看不出它属于哪个网站。所以删的那一刻判断一次
+ * （media.ts deleteFrames，按当时的规则，同 segment_browser_context 的 excludedFrameIds），能确认不是排除网站的记进
+ * deleted_clean_frames（按 id 区间存）：不是浏览器的帧；浏览器的帧对不上任何网页、或者对上的网页当时不算排除，
+ * 没有删记录时留下的记号，也不是刚截的（扩展断开时排队的事件可能晚到）。无痕页面不管跳不跳过无痕都不算。
+ * 从没有过网页记录的库，升级前删的帧也都算（shared/db.ts 迁移时补）。
+ * AI 一侧把这些当干净的；别的「记下的 / 引用到的帧现在不在了」（删的时候可能是排除网站的、有过网页记录的库里升级前删的）
+ * 当作无法确认，摘要不发。
+ * 和 AI 一侧的约定（字段名照旧，免得老的渲染端读不懂）：deletedNonBrowser / nonBrowser 现在是「删的时候确认干净的帧」，
+ * 不只是非浏览器的帧；还在的帧不列。
  * 只读；每条命令开一次库，用完关掉。
  */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
@@ -59,13 +65,23 @@ function frameTimes(db: DatabaseSync, ids: readonly number[]): FrameTime[] {
     .sort((a, b) => a.capturedAt - b.capturedAt || a.id - b.id);
 }
 
-/** 这批帧里已经删掉、删的时候记下了不是浏览器的帧（deleted_nonbrowser_frames；还在的帧不算），按 id 排 */
+/**
+ * 这批帧里已经删掉、删的时候确认了不是排除网站的帧（落在 deleted_clean_frames 的某个区间里；还在的帧不算），按 id 排。
+ * 每个 id 按主键找一次「起点不大于它的最后一个区间」
+ */
 function deletedNonBrowser(db: DatabaseSync, ids: readonly number[]): number[] {
-  const marked = inChunks(db, ids, (marks) => `SELECT DISTINCT screenshot_id FROM deleted_nonbrowser_frames
-    WHERE screenshot_id IN (${marks})`, (row) => Number(row.screenshot_id));
+  if (ids.length === 0 || !db.prepare('SELECT 1 AS x FROM deleted_clean_frames LIMIT 1').get()) return [];
+  const unique = [...new Set(ids)];
+  const marked: number[] = [];
+  for (let start = 0; start < unique.length; start += CHUNK) {
+    const rows = db.prepare(`SELECT j.value AS id FROM json_each(?) j
+      WHERE (SELECT r.last_id FROM deleted_clean_frames r WHERE r.first_id <= j.value ORDER BY r.first_id DESC LIMIT 1) >= j.value`)
+      .all(JSON.stringify(unique.slice(start, start + CHUNK)));
+    for (const row of rows) marked.push(Number(row.id));
+  }
   if (marked.length === 0) return [];
   const present = new Set(frameTimes(db, marked).map((f) => f.id));
-  return [...new Set(marked)].filter((id) => !present.has(id)).sort((a, b) => a - b);
+  return marked.filter((id) => !present.has(id)).sort((a, b) => a - b);
 }
 
 /** 结果里写的帧 id："123" / 123；别的写法（"#3"、范围读不出来的）不算 */
@@ -117,7 +133,10 @@ type SegmentFrameRefsReply = {
   segments: SegmentFrameRefs[];
   /** 这些段记下 / 引用到的帧里现在还在的（只有 id 和拍摄时间） */
   frames: FrameTime[];
-  /** 这些段记下 / 引用到的帧里已经删掉、删的时候记下了不是浏览器的（不可能是排除的网站） */
+  /**
+   * 这些段记下 / 引用到的帧里已经删掉、删的时候确认了不是排除网站的（不是浏览器的帧，或者删的时候按当时的规则不算排除的
+   * 浏览器帧；字段名沿用以前只记非浏览器帧时的名字）
+   */
   deletedNonBrowser: number[];
 };
 
@@ -173,13 +192,16 @@ export const aiFrameCommands: Record<string, (args: any) => any> = {
   },
   /**
    * { segmentIds } → { segments（不在的段不列）, frames（这些段记下 / 引用到的帧里现在还在的）,
-   *   deletedNonBrowser（其中已经删掉、删的时候记下了不是浏览器的） }
+   *   deletedNonBrowser（其中已经删掉、删的时候确认了不是排除网站的） }
    */
   ai_segment_frame_refs: (args = {}): SegmentFrameRefsReply => {
     const ids = idList(args.segmentIds, MAX_SEGMENTS);
     return ids.length === 0 ? { segments: [], frames: [], deletedNonBrowser: [] } : withDatabase((db) => segmentFrameRefs(db, ids));
   },
-  /** { ids } → { nonBrowser：其中已经删掉、删的时候记下了不是浏览器的帧 }；还在的、没记下的（浏览器的帧、早先删的）不列 */
+  /**
+   * { ids } → { nonBrowser：其中已经删掉、删的时候确认了不是排除网站的帧 }；还在的、没确认的（删的时候可能是排除网站的、
+   * 有过网页记录的库里升级前删的）不列
+   */
   ai_deleted_frames: (args = {}) => {
     const ids = idList(args.ids, MAX_FRAMES);
     return { nonBrowser: ids.length === 0 ? [] : withDatabase((db) => deletedNonBrowser(db, ids)) };

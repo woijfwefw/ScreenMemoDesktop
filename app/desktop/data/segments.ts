@@ -1,13 +1,14 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import { openDatabase } from '../shared/db.js';
+import { everHadBrowserEvents, openDatabase } from '../shared/db.js';
 import { readConfig } from '../shared/config.js';
-import { frameRow, invalidateBrowserSourcesCache } from './queries.js';
+import { frameRow, invalidateBrowserSourcesCache, latestHelloIds } from './queries.js';
 import {
   alignFrames, BROWSER_EVENT_COLS, browserEventFromRow, browserFamilyOf, LOOKAHEAD_MS, LOOKBACK_MS, normalizeTitle,
   type BrowserEvent, type BrowserMatch,
 } from '../shared/browser-align.js';
 import { readBrowserPolicy, type BrowserPolicy } from '../shared/browser-policy.js';
 import { displayDomain, domainMatches, searchQueryOf, stripSearchQuery } from '../shared/browser-url.js';
+import { yieldTurn } from './dispatch.js';
 
 type DbRow = Record<string, any>;
 type FrameRow = ReturnType<typeof frameRow>;
@@ -51,6 +52,8 @@ type SegmentRow = {
   apps?: { appId: string | null; frames: number }[];
   /** 窗口标题按帧数降序；浏览器扩展对得上网址的帧按网址聚合，带 url / domain（显示用 Unicode 域名） */
   titles?: { appId: string | null; title: string; frames: number; url?: string; domain?: string; frameIds?: number[] }[];
+  /** 这段时间的网页记录用户清除过（按时间 / 全部清除、历史过期）：没有网址不是因为扩展没连上；没清除过时不带 */
+  browserCleared?: true;
 };
 
 const FRAME_COLS = 'id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size, window_title';
@@ -699,6 +702,51 @@ function framesLosingExclusion(db: DatabaseSync, scope: BrowserEventScope, ceili
   return [...out];
 }
 
+/**
+ * 扩展连不上宿主时会把事件排队，连上后补发（排队超过 10 分钟的丢掉，见 browser-extension/background.js QUEUE_MAX_AGE_MS），
+ * 时间是事件发生的时间：这么近截的浏览器帧，删的时候对不上，之后可能又对得上（可能就是排除的网站）
+ */
+const LATE_EVENTS_MS = 20 * 60_000;
+
+/** 要删的帧的范围（WHERE 子句，不带 WHERE；参数用 ?），只引用 screenshots 自己的列 */
+export type FrameScope = { sql: string; params: SQLInputValue[] };
+
+/**
+ * 要删的帧（scope）里，删了以后看不出是不是排除网站的浏览器帧，删之前调（删帧时记「确认干净」用，见 media.ts deleteFrames）：
+ *   - 删浏览器记录时留下了记号的（browser_frame_exclusions）；
+ *   - 按当时的规则算排除的（excludedByPolicy，同 segment_browser_context 的 excludedFrameIds，不看接收开关）；
+ *     无痕页面不管现在跳不跳过无痕都算（跳过无痕默认开，关掉期间截的无痕页面之后又打开跳过时要扣下）；
+ *   - 有过网页记录、而且是刚截的（LATE_EVENTS_MS 内）：排队的事件可能还没到。
+ * 不是浏览器的帧、对不上任何网页的、对上的网页不算排除的都不在里面：删的时候就确认干净了。
+ * 和 framesLosingExclusion 一样只对齐敏感事件附近的帧（sensitiveEventTimes / candidateWindows），删几十万帧也只读这几块。
+ * 之后再改排除规则不影响已经删掉的帧（和删网页记录同一个取舍：删的时候认不出来的，之后也认不出来）。
+ */
+export function framesPossiblyExcluded(db: DatabaseSync, scope: FrameScope, now = Date.now()): Set<number> {
+  const out = new Set<number>();
+  const addBrowser = (rows: Iterable<DbRow>) => {
+    for (const row of rows) if (browserFamilyOf(row.app_id as string | null)) out.add(Number(row.id));
+  };
+  addBrowser(db.prepare(`SELECT id, app_id FROM screenshots
+    WHERE id IN (SELECT screenshot_id FROM browser_frame_exclusions) AND (${scope.sql})`).iterate(...scope.params));
+  if (!everHadBrowserEvents(db)) return out;
+  addBrowser(db.prepare(`SELECT id, app_id FROM screenshots
+    WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ? AND (${scope.sql})`).iterate(now - LATE_EVENTS_MS, ...scope.params));
+  const policy: BrowserReadPolicy = { ...browserReadPolicy(), enabled: true, skipIncognito: true };
+  const times = sensitiveEventTimes(db, policy, Number.MAX_SAFE_INTEGER);
+  if (times.length === 0) return out;
+  const frameRows = db.prepare(`SELECT id, captured_at, app_id, window_title, device_id FROM screenshots
+    WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ? AND captured_at < ? AND (${scope.sql}) ORDER BY captured_at`);
+  for (const [start, end] of candidateWindows(times)) {
+    const frames = frameRows.all(start, end, ...scope.params).map(alignableFrame).filter((frame) => browserFamilyOf(frame.appId));
+    if (frames.length === 0) continue;
+    const matches = alignBrowserFrames(frames, loadAlignEvents(db, start - LOOKBACK_MS, end + LOOKAHEAD_MS));
+    frames.forEach((frame, i) => {
+      if (excludedByPolicy(matches[i], policy)) out.add(frame.id);
+    });
+  }
+  return out;
+}
+
 /** 每批删多少行按上一批的耗时调，让一批持写锁大约这么久 */
 const DELETE_BATCH_TARGET_MS = 100;
 /** 连着删（批与批之间只有极短的空档）累计这么久，就停 DELETE_YIELD_MS */
@@ -723,8 +771,9 @@ function pause(ms: number): void {
  * 把 count 行分批删：run(start, end) 删第 [start, end) 行（一条语句、自动提交，一批一个短事务），返回删掉的行数。
  * 每批的成本要和这一批的行数成正比、和表多大无关（按明确的 id 删，不按范围加条件扫），持锁时间才按耗时调得住。
  * 写锁一次只持有一批的时间，累计到 DELETE_YIELD_EVERY_MS 就停 DELETE_YIELD_MS 让别的连接写进去。返回删掉的总行数。
+ * 删帧（media.ts deleteFrames）也用它：一批帧一个事务。
  */
-function deleteInBatches(count: number, run: (start: number, end: number) => number): number {
+export function deleteInBatches(count: number, run: (start: number, end: number) => number): number {
   let deleted = 0;
   let size = DELETE_BATCH_FIRST;
   let held = 0;
@@ -735,13 +784,44 @@ function deleteInBatches(count: number, run: (start: number, end: number) => num
     const took = performance.now() - began;
     i = j;
     if (i >= count) break;
-    size = Math.min(DELETE_BATCH_MAX, Math.max(DELETE_BATCH_MIN,
-      Math.round(size * Math.min(2, DELETE_BATCH_TARGET_MS / Math.max(1, took)))));
+    size = nextBatchSize(size, took);
     held += took;
     if (held >= DELETE_YIELD_EVERY_MS) {
       pause(DELETE_YIELD_MS);
       held = 0;
     }
+  }
+  return deleted;
+}
+
+function nextBatchSize(size: number, took: number): number {
+  return Math.min(DELETE_BATCH_MAX, Math.max(DELETE_BATCH_MIN,
+    Math.round(size * Math.min(2, DELETE_BATCH_TARGET_MS / Math.max(1, took)))));
+}
+
+/**
+ * 同 deleteInBatches，给一跑几分钟的删帧用（media.ts deleteFrames：带 OCR 全文的帧，FTS5 trigram 索引里逐个三字组删，
+ * 约 1 ms 多一帧，几十万帧要好几分钟）。每一批提交以后（安全点，没有做到一半的事）yieldTurn()：数据 worker 里排着的命令
+ * 先跑（dispatch.ts），时间线、动态页的命令最多等一批（约 100 ms），不用等整个删除跑完。让出写锁时也不阻塞线程。
+ */
+export async function deleteInBatchesAsync(count: number, run: (start: number, end: number) => number): Promise<number> {
+  let deleted = 0;
+  let size = DELETE_BATCH_FIRST;
+  let held = 0;
+  for (let i = 0; i < count;) {
+    const j = Math.min(count, i + size);
+    const began = performance.now();
+    deleted += run(i, j);
+    const took = performance.now() - began;
+    i = j;
+    if (i >= count) break;
+    size = nextBatchSize(size, took);
+    held += took;
+    if (held >= DELETE_YIELD_EVERY_MS) {
+      await new Promise((resolve) => setTimeout(resolve, DELETE_YIELD_MS));
+      held = 0;
+    }
+    await yieldTurn();
   }
   return deleted;
 }
@@ -778,23 +858,80 @@ function markFramesExcluded(db: DatabaseSync, ids: readonly number[]): void {
  * 要删的行稀疏地散在几百万行里（按网站删一个很少去的网站）时也不会一条语句持锁扫大半张表；写锁不会一次持有好几秒，
  * 引擎、宿主照常写库。中途出错时记号已经在了，已删的那部分照样认得出排除。
  * 只删开始时已经在表里的行（id ≤ 当时最大的 id）：计算和删除对的是同一批行，期间宿主新写的行不动（行写进去以后不会再改）。
+ * 另外两件事（都不存网址、标题）：
+ *   - 某个来源最近一次 hello 要删时，把它的 detail_json 留进 browser_source_hello（keepLatestHellos）：
+ *     正在用的会话的 hello 删了，browser_sources 仍知道它只写守卫要用的行、扩展版本、能不能进无痕窗口；
+ *   - recordCleared（按时间 / 全部清除、历史过期）：记下删掉的这些行覆盖的时间段（browser_events_cleared），
+ *     动态抽屉对这段时间的段不说「扩展未连接」。按网站删、删应用不记（别的网页记录还在）。
  * 返回删掉的条数。
  */
-export function deleteBrowserEventsKeepingExclusions(db: DatabaseSync, scope: BrowserEventScope): number {
+export function deleteBrowserEventsKeepingExclusions(
+  db: DatabaseSync,
+  scope: BrowserEventScope,
+  options: { recordCleared?: boolean } = {},
+): number {
   const ceiling = Number(db.prepare('SELECT max(id) AS v FROM browser_events').get()?.v ?? 0);
   if (ceiling <= 0) return 0;
   try {
     markFramesExcluded(db, framesLosingExclusion(db, scope, ceiling));
+    keepLatestHellos(db, scope, ceiling);
     const doomed: number[] = [];
-    for (const row of db.prepare(`SELECT id FROM browser_events WHERE (${scope.sql}) AND id <= ?`).iterate(...scope.params, ceiling)) {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const row of db.prepare(`SELECT id, ts FROM browser_events WHERE (${scope.sql}) AND id <= ?`).iterate(...scope.params, ceiling)) {
       doomed.push(Number(row.id));
+      const ts = Number(row.ts);
+      if (ts < lo) lo = ts;
+      if (ts > hi) hi = ts;
     }
+    // 帧对的是截图那一刻之前 LOOKBACK_MS 里的事件：删掉的最后一行之后这么久的帧也认不出网页了
+    if (options.recordCleared && doomed.length > 0) recordClearedRange(db, lo - LOOKAHEAD_MS, hi + LOOKBACK_MS);
     // 升序删：相邻的行多半在同一页上
     const ids = Float64Array.from(doomed).sort();
     const remove = db.prepare('DELETE FROM browser_events WHERE id IN (SELECT value FROM json_each(?))');
     return deleteInBatches(ids.length, (start, end) => Number(remove.run(JSON.stringify(Array.from(ids.subarray(start, end)))).changes));
   } finally {
     invalidateBrowserSourcesCache();
+  }
+}
+
+/**
+ * 每个来源最近一次 hello 在这次要删的行里时，留下它的浏览器名和 detail_json（版本、incognitoAllowed、guardOnly、protocol）。
+ * 最近一次 hello 取 browser_sources 的累计（有缓存时不整表扫描），每个来源再按主键看一行。
+ */
+function keepLatestHellos(db: DatabaseSync, scope: BrowserEventScope, ceiling: number): void {
+  const doomed = db.prepare(`SELECT id, source, browser, detail_json FROM browser_events WHERE id = ? AND id <= ? AND (${scope.sql})`);
+  const keep = db.prepare(`INSERT INTO browser_source_hello (source, hello_id, browser, detail_json) VALUES (?, ?, ?, ?)
+    ON CONFLICT(source) DO UPDATE SET hello_id = excluded.hello_id, browser = excluded.browser, detail_json = excluded.detail_json
+    WHERE excluded.hello_id > browser_source_hello.hello_id`);
+  for (const helloId of latestHelloIds(db).values()) {
+    const row = doomed.get(helloId, ceiling, ...scope.params);
+    if (row) keep.run(String(row.source), Number(row.id), (row.browser as string | null) ?? null, (row.detail_json as string | null) ?? null);
+  }
+}
+
+/** 记下清除过网页记录的时间段 [lo, hi]，和重叠的合成一段 */
+function recordClearedRange(db: DatabaseSync, from: number, to: number): void {
+  let lo = Math.floor(from);
+  let hi = Math.ceil(to);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const overlapping = db.prepare('SELECT start_ts, end_ts FROM browser_events_cleared WHERE end_ts >= ? AND start_ts <= ?').all(lo, hi);
+    const remove = db.prepare('DELETE FROM browser_events_cleared WHERE start_ts = ?');
+    for (const row of overlapping) {
+      lo = Math.min(lo, Number(row.start_ts));
+      hi = Math.max(hi, Number(row.end_ts));
+      remove.run(Number(row.start_ts));
+    }
+    db.prepare('INSERT INTO browser_events_cleared (start_ts, end_ts) VALUES (?, ?)').run(lo, hi);
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // 保留原始错误
+    }
+    throw error;
   }
 }
 
@@ -833,6 +970,7 @@ const ACTIVITY_TITLE_MAX = 200;
  * 浏览器事件多取前 LOOKBACK_MS（截图那一刻的标签状态要从更早的事件重放出来）和后 LOOKAHEAD_MS，
  * 对上的网页过一遍 visiblePage（当前策略）。每条带上它覆盖的帧 id（渲染端按帧判断隐私遮挡）。
  * 最多 ACTIVITY_TITLES 条，按帧数降序；帧数相同时网页条目排在纯窗口标题前面。
+ * 和清除过网页记录的时间段（browser_events_cleared）有重叠的段带 browserCleared。
  */
 function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
   if (rows.length === 0) return;
@@ -841,6 +979,12 @@ function fillSegmentActivity(db: DatabaseSync, rows: SegmentRow[]) {
   for (const row of rows) {
     lo = Math.min(lo, row.startTime);
     hi = Math.max(hi, row.endTime);
+  }
+  const cleared = all(db, 'SELECT start_ts, end_ts FROM browser_events_cleared WHERE end_ts >= ?1 AND start_ts < ?2', [lo, hi]);
+  if (cleared.length > 0) {
+    for (const row of rows) {
+      if (cleared.some((range) => Number(range.end_ts) >= row.startTime && Number(range.start_ts) < row.endTime)) row.browserCleared = true;
+    }
   }
   const frames = all(db, `SELECT id, captured_at, app_id, window_title, device_id FROM screenshots
     WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ?1 AND captured_at < ?2
@@ -1517,9 +1661,7 @@ function applyMerge(args: any): SegmentRow {
     }
     ids.sort((left, right) => left.captured_at - right.captured_at || left.id - right.id);
     run(db, 'UPDATE ai_usage_events SET segment_id = ?1 WHERE segment_id = ?2', [segmentId, prevSegmentId]);
-    // 上一段删掉的非浏览器截图的记录并进留下的这段：合并后的文字看过两边的截图（seen_frames 取并集，见 desktop/data/aiFrames.ts）
-    run(db, 'UPDATE OR IGNORE deleted_nonbrowser_frames SET segment_id = ?1 WHERE segment_id = ?2', [segmentId, prevSegmentId]);
-    run(db, 'DELETE FROM deleted_nonbrowser_frames WHERE segment_id = ?1', [prevSegmentId]);
+    // 删掉的截图确认干净的记录（deleted_clean_frames）按截图 id 存、和段无关，合并不用管
     run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [prevSegmentId]);
     run(db, 'DELETE FROM segment_results WHERE segment_id = ?1', [prevSegmentId]);
     run(db, 'DELETE FROM segments WHERE id = ?1', [prevSegmentId]);

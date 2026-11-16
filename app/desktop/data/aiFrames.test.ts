@@ -102,35 +102,27 @@ describe("ai_segment_frame_refs", () => {
     expect(aiFrameCommands.ai_segment_frame_refs({ segmentIds: [] })).toEqual({ segments: [], frames: [], deletedNonBrowser: [] });
   });
 
-  it("删掉 Chrome 的截图以后：这段还在（VS Code 的样本还在），seen_frames 照旧记着 1–3，但 frames 里已经没有它们；浏览器的帧不记成非浏览器", () => {
-    expect(mediaCommands.delete_app_frames({ appId: "chrome.exe" })).toBe(3);
+  it("删掉 Chrome 的截图以后：这段还在（VS Code 的样本还在），seen_frames 照旧记着 1–3，但 frames 里已经没有它们；从没装过扩展（没有网页记录），删掉的 Chrome 截图也确认不是排除的网站", async () => {
+    expect(await mediaCommands.delete_app_frames({ appId: "chrome.exe" })).toBe(3);
     const out = aiFrameCommands.ai_segment_frame_refs({ segmentIds: [1] });
     expect(out.segments).toEqual([
       { segmentId: 1, seenFrames: ["1", "2", "3", "4", "5", "6"], sampleIds: [4, 5, 6], refIds: [1, 3, 4, 6] },
     ]);
     expect(out.frames.map((f: { id: number }) => f.id)).toEqual([4, 5, 6]);
-    expect(out.deletedNonBrowser).toEqual([]);
+    // 以前浏览器的帧一律不记，这段摘要在 AI 对话里永远扣下（「截图已删除，无法确认」），可这时根本不可能有排除的网站
+    expect(out.deletedNonBrowser).toEqual([1, 2, 3]);
     expect(aiFrameCommands.ai_frame_times({ ids: [1, 2, 4] }).map((f: { id: number }) => f.id)).toEqual([4]);
-    expect(aiFrameCommands.ai_deleted_frames({ ids: [1, 2, 3] })).toEqual({ nonBrowser: [] });
+    expect(aiFrameCommands.ai_deleted_frames({ ids: [1, 2, 3, 4] })).toEqual({ nonBrowser: [1, 2, 3] });
   });
 });
 
 /*
- * 历史过期（保留收藏）、按应用删截图以后：删掉的非浏览器截图记一行（deleted_nonbrowser_frames），AI 一侧据此把它们当干净的，
- * 不因此扣下留下来的那段摘要；浏览器的帧不记（删了就看不出是不是排除的网站）。
+ * 历史过期（保留收藏）、按应用删截图以后：删掉的、删的时候确认不是排除网站的截图按 id 记下（deleted_clean_frames），
+ * AI 一侧据此把它们当干净的，不因此扣下留下来的那段摘要。和段无关：不是样本的帧也记，段删了也还在（历史重放要用）。
  */
-describe("删掉的非浏览器截图（deletedNonBrowser / ai_deleted_frames）", () => {
+describe("删掉的截图确认干净（deletedNonBrowser / ai_deleted_frames）", () => {
   const OLD = Date.now() - 40 * 86_400_000;
   const old = (id: number) => OLD + id * 60_000;
-  const marks = (segmentId: number) => {
-    const db = openDatabase();
-    try {
-      return db.prepare("SELECT screenshot_id FROM deleted_nonbrowser_frames WHERE segment_id = ? ORDER BY screenshot_id").all(segmentId)
-        .map((r) => Number(r.screenshot_id));
-    } finally {
-      db.close();
-    }
-  };
 
   beforeAll(() => {
     const db = openDatabase();
@@ -162,34 +154,55 @@ describe("删掉的非浏览器截图（deletedNonBrowser / ai_deleted_frames）
     }
   });
 
-  it("历史过期（保留收藏）：段 4 还在；删掉的编辑器截图记成非浏览器，删掉的 Chrome 截图没有记录（看不出是不是排除的网站）", async () => {
+  it("历史过期（保留收藏）：段 4 还在；删掉的编辑器截图和（没有网页记录时的）Chrome 截图都确认干净", async () => {
     const settings = { compressAfterDays: 0, compressTargetKb: 240, expireAfterDays: 30, keepStarred: true, autoMaintenance: false, lastRunAt: null };
     const result = await mediaCommands.run_history_maintenance({ settings });
     expect(result.deletedCount).toBe(16);
     const out = aiFrameCommands.ai_segment_frame_refs({ segmentIds: [4] });
     expect(out.segments[0].sampleIds).toEqual([46]);
     expect(out.frames.map((f: { id: number }) => f.id)).toEqual([46]);
-    expect(out.deletedNonBrowser).toEqual(Array.from({ length: 15 }, (_, k) => 31 + k));
-    expect(aiFrameCommands.ai_deleted_frames({ ids: [31, 46, 47, 999] })).toEqual({ nonBrowser: [31] });
+    expect(out.deletedNonBrowser).toEqual([...Array.from({ length: 15 }, (_, k) => 31 + k), 47]);
+    expect(aiFrameCommands.ai_deleted_frames({ ids: [31, 46, 47, 999] })).toEqual({ nonBrowser: [31, 47] });
     expect(aiFrameCommands.ai_deleted_frames({ ids: [] })).toEqual({ nonBrowser: [] });
   });
 
-  it("合并：上一段的记录并进留下的那段（合并后的文字看过两边的截图）", () => {
-    expect(mediaCommands.delete_app_frames({ appId: "mail.exe" })).toBe(1);
-    expect(marks(5)).toEqual([51]);
+  it("连续删掉的帧按 id 区间存：几十帧只占几行", () => {
+    const db = openDatabase();
+    try {
+      const rows = db.prepare("SELECT first_id, last_id FROM deleted_clean_frames ORDER BY first_id").all()
+        .map((r) => [Number(r.first_id), Number(r.last_id)]);
+      expect(rows).toEqual([[1, 3], [31, 45], [47, 47]]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("合并以后，合并后的段照样认得出删掉的那张是干净的（记录按截图 id 存，和段无关）", async () => {
+    expect(await mediaCommands.delete_app_frames({ appId: "mail.exe" })).toBe(1);
+    expect(aiFrameCommands.ai_segment_frame_refs({ segmentIds: [5] }).deletedNonBrowser).toEqual([51]);
     segmentCommands.apply_merge({
       segmentId: 6, prevSegmentId: 5, forced: false, aiProvider: "p", aiModel: "m", outputText: "回邮件、填表",
       structuredJson: JSON.stringify({ v: 2, title: "回邮件、填表", seen_frames: ["51", "52", "61", "62"] }), categories: null,
     });
-    expect(marks(5)).toEqual([]);
-    expect(marks(6)).toEqual([51]);
     expect(aiFrameCommands.ai_segment_frame_refs({ segmentIds: [6] }).deletedNonBrowser).toEqual([51]);
   });
 
-  it("段整个删掉以后，它的记录跟着清掉", () => {
-    expect(marks(4)).toHaveLength(15);
-    expect(mediaCommands.delete_app_frames({ appId: "notes.exe" })).toBe(1);
+  it("段整个删掉以后记录还在：历史重放（ai_deleted_frames）仍认得出这些帧是干净的", async () => {
+    expect(await mediaCommands.delete_app_frames({ appId: "notes.exe" })).toBe(1);
     expect(aiFrameCommands.ai_segment_frame_refs({ segmentIds: [4] }).segments).toEqual([]);
-    expect(marks(4)).toEqual([]);
+    expect(aiFrameCommands.ai_deleted_frames({ ids: [31, 45, 46] })).toEqual({ nonBrowser: [31, 45, 46] });
+  });
+
+  it("不是任何段的样本的帧（默认 5 秒一帧、20 秒一张样本，大约 3/4 的帧）删掉以后也记下", async () => {
+    const db = openDatabase();
+    try {
+      const frame = db.prepare(`INSERT INTO screenshots (id, device_id, captured_at, file_path, content_hash, app_id) VALUES (?, 'd1', ?, ?, ?, 'term.exe')`);
+      frame.run(70, T0 + 70 * 60_000, "f/70.webp", "h70");
+      frame.run(71, T0 + 71 * 60_000, "f/71.webp", "h71");
+    } finally {
+      db.close();
+    }
+    expect(await mediaCommands.delete_app_frames({ appId: "term.exe" })).toBe(2);
+    expect(aiFrameCommands.ai_deleted_frames({ ids: [70, 71] })).toEqual({ nonBrowser: [70, 71] });
   });
 });

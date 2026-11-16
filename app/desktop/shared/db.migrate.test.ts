@@ -1,0 +1,116 @@
+/**
+ * 升到 16：删掉的截图改按 id 区间记进 deleted_clean_frames（和段无关），segment_samples 按 screenshot_id 加索引。
+ * - 老表 deleted_nonbrowser_frames 里的帧并进来，老表删掉；
+ * - 库里从没有过网页记录（也没有记号）时，升级前删掉的帧都不可能是排除的网站：id 空洞全记成干净的，
+ *   升级前删过截图的动态摘要不会因为「无法确认」在 AI 对话里扣下；有过网页记录的库不补。
+ * 临时目录里的库，不碰真实数据。
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+const tmp = vi.hoisted(() => ({ dir: "" }));
+vi.mock("./paths.js", () => ({ dataDir: () => tmp.dir, resourcesDir: () => tmp.dir }));
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { addCleanFrameRanges, idRuns, openDatabase } from "./db.js";
+
+beforeAll(() => {
+  tmp.dir = mkdtempSync(join(tmpdir(), "sm-db-migrate-"));
+});
+
+afterAll(() => {
+  try {
+    rmSync(tmp.dir, { recursive: true, force: true });
+  } catch {
+    /* Windows 上库文件可能还被占着 */
+  }
+});
+
+/** 一个「升级前」的库：帧 1–10，删过 3、4 和最后的 9、10；老表里记着 4 不是浏览器的帧 */
+function oldDatabase(name: string, setup: (db: DatabaseSync) => void = () => {}): string {
+  const path = join(tmp.dir, `${name}.db`);
+  const db = openDatabase(path);
+  try {
+    db.exec("INSERT INTO devices (id, name, platform) VALUES ('d1', 'pc', 'windows')");
+    const frame = db.prepare(`INSERT INTO screenshots (id, device_id, captured_at, file_path, content_hash, app_id)
+      VALUES (?, 'd1', ?, ?, ?, ?)`);
+    for (let id = 1; id <= 10; id++) frame.run(id, 1_700_000_000_000 + id * 5000, `f/${id}.webp`, `h${id}`, id % 2 ? "chrome.exe" : "code.exe");
+    db.exec("DELETE FROM screenshots WHERE id IN (3, 4, 9, 10)");
+    db.exec(`CREATE TABLE deleted_nonbrowser_frames (screenshot_id INTEGER NOT NULL, segment_id INTEGER NOT NULL,
+      PRIMARY KEY (screenshot_id, segment_id)) WITHOUT ROWID`);
+    db.exec("INSERT INTO deleted_nonbrowser_frames VALUES (4, 1), (4, 2)");
+    db.exec("DELETE FROM deleted_clean_frames");
+    setup(db);
+    db.exec("PRAGMA user_version = 15");
+  } finally {
+    db.close();
+  }
+  return path;
+}
+
+function inspect(path: string) {
+  const db = openDatabase(path);
+  try {
+    return {
+      version: Number(db.prepare("PRAGMA user_version").get()!.user_version),
+      ranges: db.prepare("SELECT first_id, last_id FROM deleted_clean_frames ORDER BY first_id").all().map((r) => [Number(r.first_id), Number(r.last_id)]),
+      oldTable: db.prepare("SELECT 1 AS x FROM sqlite_master WHERE name = 'deleted_nonbrowser_frames'").get() !== undefined,
+      sampleIndex: db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = 'idx_segment_samples_screenshot'").get() !== undefined,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+describe("升到 16", () => {
+  it("从没有过网页记录：升级前删掉的帧（浏览器的、不是样本的、最后几帧）全记成干净的；老表并进来后删掉", () => {
+    const path = oldDatabase("never");
+    expect(inspect(path)).toEqual({ version: 16, ranges: [[3, 4], [9, 10]], oldTable: false, sampleIndex: true });
+    // 再打开一次不重复做
+    expect(inspect(path).ranges).toEqual([[3, 4], [9, 10]]);
+  });
+
+  it("有过网页记录（行删光了也算）：只并进老表记着的非浏览器帧，别的升级前删掉的帧照旧无法确认", () => {
+    const path = oldDatabase("had-events", (db) => {
+      db.exec(`INSERT INTO browser_events (ts, received_at, source, session_id, kind) VALUES (1, 1, 's', 's', 'hello')`);
+      db.exec("DELETE FROM browser_events");
+    });
+    expect(inspect(path)).toEqual({ version: 16, ranges: [[4, 4]], oldTable: false, sampleIndex: true });
+  });
+
+  it("有删记录时留下的记号：同样不补", () => {
+    const path = oldDatabase("tombstones", (db) => db.exec("INSERT INTO browser_frame_exclusions (screenshot_id, created_at) VALUES (5, 1)"));
+    expect(inspect(path).ranges).toEqual([[4, 4]]);
+  });
+});
+
+describe("deleted_clean_frames 的区间", () => {
+  it("idRuns：顺序、重复不限，连续的 id 合成一段", () => {
+    expect(idRuns([5, 1, 2, 3, 3, 9, 7, 8])).toEqual([[1, 3], [5, 5], [7, 9]]);
+    expect(idRuns([])).toEqual([]);
+  });
+
+  it("addCleanFrameRanges：和相邻、重叠的已有区间合成一段，不相邻的分开放", () => {
+    const db = openDatabase(join(tmp.dir, "ranges.db"));
+    try {
+      const ranges = () => db.prepare("SELECT first_id, last_id FROM deleted_clean_frames ORDER BY first_id").all()
+        .map((r) => [Number(r.first_id), Number(r.last_id)]);
+      addCleanFrameRanges(db, [[10, 12], [20, 20]]);
+      expect(ranges()).toEqual([[10, 12], [20, 20]]);
+      addCleanFrameRanges(db, [[13, 14]]);
+      expect(ranges()).toEqual([[10, 14], [20, 20]]);
+      addCleanFrameRanges(db, [[8, 9], [16, 19]]);
+      expect(ranges()).toEqual([[8, 14], [16, 20]]);
+      addCleanFrameRanges(db, [[15, 15]]);
+      expect(ranges()).toEqual([[8, 20]]);
+      addCleanFrameRanges(db, [[30, 31], [5, 6]].sort((a, b) => a[0] - b[0]) as [number, number][]);
+      expect(ranges()).toEqual([[5, 6], [8, 20], [30, 31]]);
+      addCleanFrameRanges(db, [[1, 40]]);
+      expect(ranges()).toEqual([[1, 40]]);
+    } finally {
+      db.close();
+    }
+  });
+});

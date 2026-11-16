@@ -183,10 +183,10 @@ describe("删网页记录后，排除的网站对已有截图仍然有效", () =
     expect(context([31, 32]).excludedFrameIds).toEqual([31, 32]);
   });
 
-  it("删掉截图时一起删掉它的记号", () => {
+  it("删掉截图时一起删掉它的记号", async () => {
     withDb((db) => addFrame(db, 41, T(9, 0), "x", "chrome.exe"));
     expect(tombstones().length).toBeGreaterThan(0);
-    expect(mediaCommands.delete_app_frames({ appId: "chrome.exe" })).toBe(18);
+    expect(await mediaCommands.delete_app_frames({ appId: "chrome.exe" })).toBe(18);
     expect(tombstones()).toEqual([]);
   });
 });

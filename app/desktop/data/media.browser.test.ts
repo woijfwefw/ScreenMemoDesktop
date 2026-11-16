@@ -139,7 +139,7 @@ describe("删帧时一起删的浏览器记录", () => {
     expect(remaining().map((r) => r.ts)).toEqual([to]);
   });
 
-  it("删一个浏览器应用的全部帧：同一种浏览器的记录一起删，认得出品牌的浏览器不动别人的记录；非浏览器应用不动记录", () => {
+  it("删一个浏览器应用的全部帧：同一种浏览器的记录一起删，认得出品牌的浏览器不动别人的记录；非浏览器应用不动记录", async () => {
     reset([
       { ts: NOW - DAY, browser: "chrome" },
       { ts: NOW - DAY + 1, browser: "edge" },
@@ -154,12 +154,12 @@ describe("删帧时一起删的浏览器记录", () => {
     } finally {
       db.close();
     }
-    expect(mediaCommands.delete_app_frames({ appId: "code.exe" })).toBe(1);
+    expect(await mediaCommands.delete_app_frames({ appId: "code.exe" })).toBe(1);
     expect(remaining()).toHaveLength(4);
-    expect(mediaCommands.delete_app_frames({ appId: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" })).toBe(1);
+    expect(await mediaCommands.delete_app_frames({ appId: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" })).toBe(1);
     expect(remaining().map((r) => r.browser)).toEqual(["edge", null, "chromium"]);
     // 扩展认不出品牌的浏览器（记成 chromium）：没有帧也照样删它的记录
-    expect(mediaCommands.delete_app_frames({ appId: "vivaldi.exe" })).toBe(0);
+    expect(await mediaCommands.delete_app_frames({ appId: "vivaldi.exe" })).toBe(0);
     expect(remaining().map((r) => r.browser)).toEqual(["edge", null]);
   });
 });
