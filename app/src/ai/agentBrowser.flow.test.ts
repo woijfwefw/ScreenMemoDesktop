@@ -44,7 +44,7 @@ const host = vi.hoisted(() => ({
   segmentFails: new Set<number>(),
   /** ai_segment_frame_refs 命令失败 */
   refsFails: false,
-  /** 已经删掉、删的时候数据层记下了不是浏览器的帧（deleted_nonbrowser_frames） */
+  /** 已经删掉、删的时候数据层确认干净的帧（deleted_clean_frames） */
   deletedNonBrowser: new Set<number>(),
   /** ai_frame_times 命令失败 */
   timesFails: false,
