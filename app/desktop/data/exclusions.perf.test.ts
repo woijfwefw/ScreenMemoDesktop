@@ -13,7 +13,7 @@ const tmp = vi.hoisted(() => ({ dir: "" }));
 const aligned = vi.hoisted(() => ({ frames: 0 }));
 vi.mock("../shared/paths.js", () => ({ dataDir: () => tmp.dir, resourcesDir: () => tmp.dir }));
 vi.mock("../shared/runtime.js", () => ({ nativeModule: () => ({}) }));
-// 数一数对齐了多少帧次（数据层所有对齐都走 alignFrames）
+// 数一数对齐了多少帧次（数据层所有对齐都走 alignFrames；判断能不能发给 AI、删记录 / 删帧时走 alignFramesGuarded）
 vi.mock("../shared/browser-align.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../shared/browser-align.js")>();
   return {
@@ -21,6 +21,10 @@ vi.mock("../shared/browser-align.js", async (importOriginal) => {
     alignFrames: (...args: Parameters<typeof actual.alignFrames>) => {
       aligned.frames += args[0].length;
       return actual.alignFrames(...args);
+    },
+    alignFramesGuarded: (...args: Parameters<typeof actual.alignFramesGuarded>) => {
+      aligned.frames += args[0].length;
+      return actual.alignFramesGuarded(...args);
     },
   };
 });

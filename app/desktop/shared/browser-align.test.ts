@@ -243,7 +243,8 @@ describe("alignFrames", () => {
     expect(blurred[0]).toBeNull();
   });
 
-  it("排除域名、无痕标签没有网址和标题，帧对不上（截图本来也不该有）", () => {
+  // 只是显示网址用的对齐对不上；守卫漏截时，截图能不能发给 AI 另按焦点认（alignFramesGuarded，见 browser-align.guard.test.ts）
+  it("排除域名、无痕标签没有网址和标题，带标题的帧对不上", () => {
     const events = [
       ev(at(0), "tab_activated", { windowId: 1, tabId: 10, focused: true, excluded: true }),
       ev(at(10), "tab_activated", { windowId: 2, tabId: 20, focused: true, incognito: true }),
