@@ -344,12 +344,13 @@ function beginRequest(id: string): CliRequest {
   return request;
 }
 
-async function attachChild(request: CliRequest, owned: OwnedChild, label = "启动 CLI 失败"): Promise<void> {
+async function attachChild(request: CliRequest, owned: OwnedChild, label = "启动 Claude Code CLI 失败"): Promise<void> {
   request.child = owned;
   try {
     await owned.started;
   } catch (error) {
-    throw new Error(`${label}: ${message(error)}`);
+    // 全角冒号：和拉取模型的「启动 … 失败：」同一句，界面按语言重说（settings/ai/util.tsx cliReasonText）
+    throw new Error(`${label}：${message(error)}`);
   }
   if (request.cancelled || disposing) {
     await stopChild(owned);

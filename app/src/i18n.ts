@@ -1517,6 +1517,20 @@ const EN: Record<string, string> = {
   "CLI 输出不是 JSON：{e}": "The CLI's output isn't JSON: {e}",
   "动态事件 #{id} 不存在": "Moment #{id} doesn't exist",
   "Skill 不存在或未启用：{name}": "Skill not found or not enabled: {name}",
+  // AI 对话（复查）：工具卡片上的工具报错和「无法确认」说明（ai/agent.ts、ai/segmentExclusion.ts、ai/provider.ts）。
+  // 中文原句同时写给模型看（「没有发给你」）；卡片是给用户看的，英文说成「没有发给 AI」
+  "开始时间格式无效，请使用 YYYY-MM-DD HH:mm": "Invalid start time; use YYYY-MM-DD HH:mm",
+  "结束时间格式无效，请使用 YYYY-MM-DD HH:mm": "Invalid end time; use YYYY-MM-DD HH:mm",
+  "MCP 服务不存在": "MCP server not found",
+  "upsert 需要 name 与 url": "upsert needs a name and a url",
+  "尚未配置子代理模型": "No model is set up for subagents",
+  "本地 CLI 模式由 CLI 自己完成代理循环": "In local CLI mode, the CLI runs its own agent loop",
+  "尚未配置 AI 提供商": "No AI provider is set up",
+  "尚未选择图片生成模型": "No image generation model is selected",
+  "这些动态事件归纳时看过的截图有一部分已经删除（浏览器的截图，或者较早删除的），无法确认那些截图是否来自「设置 › 浏览器」里排除的网站，摘要（以及涉及那些截图的经过和图片描述）没有发给你。如实告诉用户，不要猜测内容；用户仍想让 AI 读到时，可以在动态页重新归纳这些事件，但新的摘要只根据还在的截图写，会替换原来的摘要":
+    "Some screenshots these moments were summarized from have been deleted (browser screenshots, or ones deleted earlier), so there's no way to confirm whether they came from sites excluded in Settings › Browser. Their summaries (and the steps and image descriptions involving those screenshots) weren't sent to the AI. To let the AI read them, re-summarize these moments on the Moments page; the new summary is written only from the remaining screenshots and replaces the original",
+  "这些动态事件已经不在了（合并进了别的事件或被删除），无法确认它们的摘要是否涉及「设置 › 浏览器」里排除的网站，没有发给你；需要时重新检索":
+    "These moments no longer exist (merged into other moments or deleted), so there's no way to confirm whether their summaries involve sites excluded in Settings › Browser. They weren't sent to the AI; search again if needed",
 };
 
 let pref: LangPref = (() => {

@@ -471,4 +471,29 @@ describe("stderr 上的警告不算失败；进程真的提前退出时报出真
     process.env.FAKE_CLAUDE_MODE = "midcrash";
     expect(await errorOf(json("claude"))).toBe("Claude Code CLI 提前退出（退出码 7）：Error: fake claude crashed mid-answer");
   });
+
+  it("可执行文件（原生安装的 .exe）被卸载 / 挪走：对话和结构化都报「启动 … 失败：」全角冒号的原句（界面按它认，见 cliReasonText）", async () => {
+    const missing = (name: string) => join(root, "gone", isWin ? `${name}.exe` : name);
+    const run = async (kind: "codex" | "claude") => {
+      const events: any[] = [];
+      await cliCommands.cli_run(
+        { args: { kind, path: missing(kind), prompt: "p", model: "", effort: "", requestId: `m${Math.random()}` } },
+        { emit: (e: any) => events.push(e) } as any,
+      );
+      return events;
+    };
+    const claude = await run("claude");
+    expect(claude).toHaveLength(1);
+    expect(claude[0].type).toBe("error");
+    expect(claude[0].message).toMatch(/^启动 Claude Code CLI 失败：spawn .*claude(\.exe)? ENOENT$/);
+    const codex = await run("codex");
+    expect(codex.at(-1).type).toBe("error");
+    expect(codex.at(-1).message).toMatch(/^启动 Codex app-server 失败：spawn .*codex(\.exe)? ENOENT$/);
+    const error = await errorOf(
+      cliCommands.cli_generate_json({
+        args: { kind: "claude", path: missing("claude"), prompt: "p", model: "", effort: "", requestId: `mj${Math.random()}`, schema: '{"type":"object"}', addDir: "", maxTurns: 1 },
+      }) as Promise<unknown>,
+    );
+    expect(error).toMatch(/^启动 Claude Code CLI 失败：spawn .*ENOENT$/);
+  });
 });
