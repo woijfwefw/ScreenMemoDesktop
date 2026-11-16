@@ -41,6 +41,9 @@ describe("chatErrorText（英文界面）", () => {
       "The CLI returned nothing (it may not be signed in; run it once in a terminal to sign in)",
     );
     expect(chatErrorText("Codex 没有返回内容")).toBe("Codex returned nothing");
+    expect(chatErrorText("Codex 生成失败")).toBe("Codex couldn't generate a reply");
+    expect(chatErrorText("Codex app-server 未返回 thread id")).toBe("The Codex app-server didn't return a thread id");
+    expect(chatErrorText("Codex app-server 返回错误")).toBe("The Codex app-server returned an error");
     expect(chatErrorText("模型 4 分钟没有任何输出，已中止。多为网络/代理链路僵死，请检查后重试。")).toBe(
       "The model produced no output for 4 min, so the request was stopped. This is usually a stuck network or proxy connection; check it and try again.",
     );

@@ -1502,6 +1502,9 @@ const EN: Record<string, string> = {
   "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）":
     "The CLI returned nothing (it may not be signed in; run it once in a terminal to sign in)",
   "Codex 没有返回内容": "Codex returned nothing",
+  "Codex 生成失败": "Codex couldn't generate a reply",
+  "Codex app-server 未返回 thread id": "The Codex app-server didn't return a thread id",
+  "Codex app-server 返回错误": "The Codex app-server returned an error",
   "模型 {n} 分钟没有任何输出，已中止。多为网络/代理链路僵死，请检查后重试。":
     "The model produced no output for {n} min, so the request was stopped. This is usually a stuck network or proxy connection; check it and try again.",
   "该 CLI 尚未登录：请在终端运行一次 `claude`，输入 /login 完成登录后重试":
