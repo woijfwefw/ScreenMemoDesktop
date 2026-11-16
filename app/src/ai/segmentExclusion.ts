@@ -7,9 +7,14 @@
  * - 一段文字看过哪些截图：新数据记在 structured_json 的 seen_frames（归纳、合并时写，见 segmentResult.ts）；
  *   老数据不知道，按这一段现在的全部样本、加上结果里引用到的帧算（合并只会让样本变多，所以是更大的范围）。
  *   只读帧 id 和拍摄时间（数据层 ai_segment_frame_refs，一页动态一条命令），不读 OCR。
- * - 看过的截图里有数据层已经没有的（截图删了）：删帧会连「删记录前留下的记号」一起删，再也看不出它是不是排除的网站，
- *   按无法确认处理——和「段已经不在」「判断读不到」一样，摘要不发（下面「有」的那几条照样适用，删掉的帧算进去）。
- *   老数据只有被经过、逐图描述、代表截图引用到的帧看得出删过；在动态页重新归纳这一段后，新的 seen_frames 只有还在的截图。
+ * - 看过的截图里有数据层已经没有的（截图删了）：删帧会连「删记录前留下的记号」一起删，再也看不出它是不是排除的网站。
+ *   只有浏览器的帧可能对上排除的网站：删非浏览器的帧（历史过期、按应用删截图）时数据层记下了（deletedNonBrowser），
+ *   这些照常算干净的，不因此扣下摘要。其余的（浏览器的帧、记录之前删的）按无法确认处理——和「段已经不在」「判断读不到」
+ *   一样，摘要不发（下面「有」的那几条照样适用，这些帧算进去）。
+ *   老数据只有被经过、逐图描述、代表截图引用到的帧看得出删过；在动态页重新归纳这一段后，新的 seen_frames 只有还在的截图
+ *   （新的摘要只看还在的截图写，会替换原来的摘要）。
+ * - 逐图描述的检索（search_ai_image_meta）和 get_segment_result 是同一个判断：一条描述只看这段看过的截图里落在它的范围内、
+ *   现在属于排除网站或者删了无法确认的帧（rangeTouches / idsInRange），不看范围里归纳时就没发给模型的样本。
  * - 看过的截图里没有现在属于排除网站的（和截图同一道数据层判断，browserExclusion.ts）、也没有删掉的：照常发。
  *   归纳时排除规则已经在的，那些截图根本没发给模型，seen_frames 里没有它们，摘要照常发。
  * - 有：
@@ -33,8 +38,9 @@ export const SUMMARY_WITHHELD_NOTE =
 
 /** 这段动态看过的截图有一部分已经删除、无法确认时的说明（给模型看） */
 export const SEGMENT_FRAMES_DELETED_NOTE =
-  "这些动态事件归纳时看过的截图有一部分已经删除，无法确认那些截图是否来自「设置 › 浏览器」里排除的网站，" +
-  "摘要（以及涉及那些截图的经过和图片描述）没有发给你；如实告诉用户，需要时可以在动态页重新归纳这些事件";
+  "这些动态事件归纳时看过的截图有一部分已经删除（浏览器的截图，或者较早删除的），无法确认那些截图是否来自「设置 › 浏览器」里排除的网站，" +
+  "摘要（以及涉及那些截图的经过和图片描述）没有发给你。如实告诉用户，不要猜测内容；用户仍想让 AI 读到时，可以在动态页重新归纳这些事件，" +
+  "但新的摘要只根据还在的截图写，会替换原来的摘要";
 
 /** 老的历史结果里引用的动态事件已经不在了（合并进了别的事件或被删除）时的说明 */
 export const SEGMENT_UNVERIFIED_NOTE =
@@ -54,6 +60,20 @@ export function rangeTouches(from: unknown, to: unknown, excluded: ReadonlySet<n
   const hi = Math.max(a, b);
   for (const id of excluded) if (id >= lo && id <= hi) return true;
   return false;
+}
+
+/**
+ * ids 里落在截图 id 范围 [from, to]（规则同 rangeTouches）里的那些；读不出范围时是全部 ids（不知道就当涉及）。
+ * rangeTouches(from, to, set) === idsInRange(from, to, set).length > 0
+ */
+export function idsInRange(from: unknown, to: unknown, ids: Iterable<number>): number[] {
+  const a = idOf(from);
+  const b = to === undefined || to === null || to === "" ? a : idOf(to);
+  const list = [...ids];
+  if (a === null || b === null) return list;
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  return list.filter((id) => id >= lo && id <= hi);
 }
 
 export type RedactedSegment = {
@@ -115,7 +135,12 @@ export function redactSegmentText(
 
 /** 数据层 ai_segment_frame_refs 的返回（desktop/data/aiFrames.ts） */
 type FrameRef = { segmentId: number; seenFrames: unknown; sampleIds: number[]; refIds: number[] };
-type FrameRefsReply = { segments: FrameRef[]; frames: { id: number; capturedAt: number }[] };
+type FrameRefsReply = {
+  segments: FrameRef[];
+  frames: { id: number; capturedAt: number }[];
+  /** 已经删掉、删的时候记下了不是浏览器的帧（不可能是排除的网站）；没有这一项时当作没有记录（无法确认） */
+  deletedNonBrowser?: unknown;
+};
 
 const idArray = (v: unknown): number[] => (Array.isArray(v) ? v.map(Number).filter((n) => Number.isSafeInteger(n)) : []);
 const union = (...lists: number[][]) => [...new Set(lists.flat())];
@@ -140,9 +165,15 @@ async function frameRefs(segmentIds: readonly number[]): Promise<FrameRefsReply>
 
 /** 一段要筛的截图 */
 export type SegmentCheck = {
-  /** 记进工具结果（exclusion_check）、之后重放按它重筛的截图 id */
+  /**
+   * 记进工具结果（exclusion_check）、之后重放按它重筛的截图 id：这段看过的截图，去掉删的时候记下了不是浏览器的
+   * （不可能是排除的网站）
+   */
   ids: number[];
-  /** 其中数据层已经没有的（截图删了）：删帧时连「删记录前留下的记号」一起删了，看不出它是不是排除的网站，按无法确认处理 */
+  /**
+   * 其中数据层已经没有的（截图删了），而且看不出是不是排除的网站（浏览器的帧、记录之前删的）：删帧时连「删记录前
+   * 留下的记号」一起删了，按无法确认处理
+   */
   missing: number[];
 };
 
@@ -151,27 +182,33 @@ export type SegmentChecks = {
   bySegment: Map<number, SegmentCheck>;
   /** 这些段要筛的、现在还在的帧（去重；只有 id 和拍摄时间，筛查只要这些） */
   frames: ScreenableFrame[];
+  /** 数据层给的、现在还在的全部帧（这些段看过的、现在的样本、结果里引用到的；只有 id 和拍摄时间） */
+  existing: Map<number, ScreenableFrame>;
 };
 
+/** 回复里删的时候记下了不是浏览器的帧；读不出来当作没有记录 */
+const nonBrowserOf = (reply: FrameRefsReply) => new Set(idArray(reply.deletedNonBrowser));
+
 /**
- * 一批段（search_segments 的一页，或 get_segment_result 的一段）这次要筛的截图：一条数据命令，只读 id 和拍摄时间，
- * 不读 OCR 全文和区域坐标。命令失败时抛错，调用方当作判断读不到（BrowserCheckError）。
+ * 一批段（search_segments 的一页，get_segment_result 的一段，或 search_ai_image_meta 一页涉及的段）这次要筛的截图：
+ * 一条数据命令，只读 id 和拍摄时间，不读 OCR 全文和区域坐标。命令失败时抛错，调用方当作判断读不到（BrowserCheckError）。
  */
 export async function segmentChecks(segmentIds: readonly number[]): Promise<SegmentChecks> {
-  if (segmentIds.length === 0) return { bySegment: new Map(), frames: [] };
+  if (segmentIds.length === 0) return { bySegment: new Map(), frames: [], existing: new Map() };
   const reply = await frameRefs(segmentIds);
   const existing = new Map<number, ScreenableFrame>();
   for (const f of reply.frames) {
     if (Number.isSafeInteger(f?.id) && Number.isFinite(f?.capturedAt)) existing.set(f.id, timedFrame(f));
   }
+  const clean = nonBrowserOf(reply);
   const bySegment = new Map<number, SegmentCheck>();
   const wanted = new Set<number>();
   for (const ref of reply.segments) {
-    const own = freshIds(ref);
+    const own = freshIds(ref).filter((id) => existing.has(id) || !clean.has(id));
     own.forEach((id) => wanted.add(id));
     bySegment.set(Number(ref.segmentId), { ids: own, missing: own.filter((id) => !existing.has(id)) });
   }
-  return { bySegment, frames: [...wanted].flatMap((id) => existing.get(id) ?? []) };
+  return { bySegment, frames: [...wanted].flatMap((id) => existing.get(id) ?? []), existing };
 }
 
 /** 老的历史结果（没记 exclusion_check）重放时一段要筛的截图 id：记在本进程里，每段只读一次；null = 这一段已经不在了 */
@@ -188,10 +225,13 @@ export async function legacySegmentIds(segmentIds: readonly number[]): Promise<M
   }
   if (need.length > 0) {
     const reply = await frameRefs(need);
+    // 删的时候记下了不是浏览器的帧不可能是排除的网站，不用筛
+    const clean = nonBrowserOf(reply);
+    const present = new Set(reply.frames.map((f) => Number(f?.id)));
     const found = new Map(reply.segments.map((ref) => [Number(ref.segmentId), legacyIds(ref)]));
     for (const id of need) {
       const own = found.get(id);
-      const value = own && own.length > 0 ? own : null;
+      const value = own && own.length > 0 ? own.filter((frame) => present.has(frame) || !clean.has(frame)) : null;
       out.set(id, value);
       legacy.set(id, value);
     }

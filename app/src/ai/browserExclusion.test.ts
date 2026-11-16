@@ -12,6 +12,10 @@ const host = vi.hoisted(() => ({
   ctxNull: false,
   /** ai_frame_times 返回的不是数组 */
   timesBroken: false,
+  /** 已经删掉、删的时候数据层记下了不是浏览器的帧 */
+  deletedNonBrowser: new Set<number>(),
+  /** ai_deleted_frames 命令失败 */
+  deletedFails: false,
   /** 数据层判定为排除网站的帧 */
   excluded: new Set<number>(),
   frames: [] as { id: number; capturedAt: number; appId: string }[],
@@ -39,6 +43,9 @@ vi.mock("../platform", () => ({
       case "ai_frame_times":
         if (host.timesBroken) return null;
         return host.frames.filter((f) => (args.ids as number[]).includes(f.id)).map((f) => ({ id: f.id, capturedAt: f.capturedAt }));
+      case "ai_deleted_frames":
+        if (host.deletedFails) throw new Error("data worker busy");
+        return { nonBrowser: (args.ids as number[]).filter((id) => host.deletedNonBrowser.has(id)) };
       default:
         return null;
     }
@@ -77,6 +84,8 @@ beforeEach(() => {
   host.ctxFails = false;
   host.ctxNull = false;
   host.timesBroken = false;
+  host.deletedNonBrowser = new Set();
+  host.deletedFails = false;
   host.excluded = new Set();
   host.frames = [];
   host.invoke.length = 0;
@@ -193,7 +202,7 @@ describe("screenFrames", () => {
 });
 
 describe("rescreenIds（历史重放）", () => {
-  const none = () => ({ withheld: new Set<number>(), unsure: false, missing: new Set<number>() });
+  const none = () => ({ withheld: new Set<number>(), unsure: false, missing: new Set<number>(), deleted: new Set<number>() });
 
   it("指纹没变：不再问数据层", async () => {
     host.excluded = new Set([1]);
@@ -270,6 +279,27 @@ describe("rescreenIds（历史重放）", () => {
     host.invoke.length = 0;
     expect(await rescreenIds([1, 9], "stale")).toEqual({ ...none(), missing: new Set([9]) });
     expect(dataCalls()).toEqual([]);
+  });
+
+  it("删掉的帧里，删的时候数据层记下了不是浏览器的：放进 deleted（不可能是排除的网站），不算 missing；结论同样记下", async () => {
+    host.frames = [f(1, 0)];
+    host.deletedNonBrowser = new Set([8]);
+    expect(await rescreenIds([1, 8, 9], "stale")).toEqual({ ...none(), missing: new Set([9]), deleted: new Set([8]) });
+    expect(host.invoke.find((c) => c.cmd === "ai_deleted_frames")?.args.ids).toEqual([8, 9]);
+    host.invoke.length = 0;
+    expect(await rescreenIds([1, 8, 9], "stale")).toEqual({ ...none(), missing: new Set([9]), deleted: new Set([8]) });
+    expect(dataCalls()).toEqual([]);
+  });
+
+  it("问「记下了没有」失败：删掉的帧都按无法确认（missing），不记结论，下一轮再问", async () => {
+    host.frames = [f(1, 0)];
+    host.deletedNonBrowser = new Set([8]);
+    host.deletedFails = true;
+    expect(await rescreenIds([1, 8], "stale")).toEqual({ ...none(), missing: new Set([8]) });
+    host.deletedFails = false;
+    host.invoke.length = 0;
+    expect(await rescreenIds([1, 8], "stale")).toEqual({ ...none(), deleted: new Set([8]) });
+    expect(dataCalls()).toContain("ai_deleted_frames");
   });
 
   it("ai_frame_times 返回的不是列表：当作判断读不到，不当作「全都删了」", async () => {

@@ -1280,13 +1280,19 @@ function parseImageReference(value: any): number | null {
   return /^[+-]?\d+$/.test(raw) ? Number(raw) : null;
 }
 
+/** 逐图描述的 from_file / to_file 原样（字符串或数字）；别的写法为 null */
+function rawFrameRef(value: unknown): string | number | null {
+  return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value)) ? value : null;
+}
+
 /**
  * 逐图描述检索。每条带：
- *   frameIds         描述范围里的全部样本帧（按顺序，不截断）。渲染端（agent.ts search_ai_image_meta）查询时按它筛帧，
- *                    工具结果里原样存成 frame_ids；之后改了排除规则，历史重放（imageMetaModelOutput）也只按 frame_ids 重筛，
- *                    所以这里必须给全：只给前几张的话，范围后段的帧后来被排除，含那些画面的描述还会再发给服务商。
- *                    任何一帧现在不能发给 AI，整条描述都不发。
+ *   frameIds         描述范围里现在的全部样本帧（按顺序，不截断）：发给模型作可引用的帧、给 UI 缓存。
  *   coveredFrameIds  同 frameIds（早先的调用方按这个名字读）。
+ *   fromFile/toFile  描述写的截图范围，原样（同 structured_json 里的 from_file / to_file）。渲染端（agent.ts search_ai_image_meta）
+ *                    按这段看过的截图（seen_frames）里落在这个范围的、现在属于排除网站或删了无法确认的帧决定扣不扣这条描述，
+ *                    和 get_segment_result 同一个判断；不按 frameIds：它是现在的样本，含归纳时就被拿掉、模型没看过的帧，
+ *                    也不含已经删掉的帧。
  */
 function aiSearchImageMeta(args: any = {}) {
   const db = openDatabase();
@@ -1356,6 +1362,8 @@ function searchImageMeta(db: DatabaseSync, args: any) {
         ...(keywords.length ? { keywords } : {}),
         frameIds: covered,
         coveredFrameIds: covered,
+        fromFile: rawFrameRef(item?.from_file),
+        toFile: rawFrameRef(item?.to_file),
         apps: [...apps],
         aiProvider: row.ai_provider ?? null,
         aiModel: row.ai_model ?? null,
@@ -1509,6 +1517,9 @@ function applyMerge(args: any): SegmentRow {
     }
     ids.sort((left, right) => left.captured_at - right.captured_at || left.id - right.id);
     run(db, 'UPDATE ai_usage_events SET segment_id = ?1 WHERE segment_id = ?2', [segmentId, prevSegmentId]);
+    // 上一段删掉的非浏览器截图的记录并进留下的这段：合并后的文字看过两边的截图（seen_frames 取并集，见 desktop/data/aiFrames.ts）
+    run(db, 'UPDATE OR IGNORE deleted_nonbrowser_frames SET segment_id = ?1 WHERE segment_id = ?2', [segmentId, prevSegmentId]);
+    run(db, 'DELETE FROM deleted_nonbrowser_frames WHERE segment_id = ?1', [prevSegmentId]);
     run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [prevSegmentId]);
     run(db, 'DELETE FROM segment_results WHERE segment_id = ?1', [prevSegmentId]);
     run(db, 'DELETE FROM segments WHERE id = ?1', [prevSegmentId]);

@@ -16,8 +16,12 @@
  * - 重新筛的结论按「现在的指纹 + 帧 id」记在本进程里（每次真正问过数据层都会记）：同一指纹下每帧最多问一次，
  *   旧对话、改过规则的对话之后每一轮的重放都不再问数据层。记下的结论不会因为之后才到的浏览器事件而变——这和
  *   指纹没变的历史结果本来就不再重筛是同一个取舍；新调用的工具总是现问。
- * - 重新筛时数据层已经没有的帧（截图删了）：删帧会连「删记录前留下的记号」一起删，再也看不出它是不是排除的网站，
- *   按无法确认处理（rescreenIds 的 missing），调用方一律不发。重筛只读帧 id 和拍摄时间（ai_frame_times），不读 OCR。
+ * - 重新筛时数据层已经没有的帧（截图删了）：删帧会连「删记录前留下的记号」一起删，再也看不出它是不是排除的网站。
+ *   只有浏览器的帧可能对上排除的网站：删非浏览器的帧时数据层记下了（ai_deleted_frames），这些算干净的（rescreenIds 的 deleted）；
+ *   其余（浏览器的帧、记录之前删的）按无法确认处理（rescreenIds 的 missing），调用方一律不发。
+ *   重筛只读帧 id 和拍摄时间（ai_frame_times），不读 OCR。
+ * - 记下的结论只管「是不是排除的网站」：截图之后才删的，结论照旧成立（筛的时候它还在）；要读图的调用方（get_images）
+ *   每次读之前自己现查还在不在，不拿结论当「还在」。
  */
 import { invoke } from "../platform";
 import type { FrameRow } from "../types";
@@ -61,6 +65,18 @@ export async function frameTimes(ids: readonly number[]): Promise<ScreenableFram
   const rows = await invoke<{ id: number; capturedAt: number }[]>("ai_frame_times", { ids });
   if (!Array.isArray(rows)) throw new Error("ai_frame_times returned no list");
   return rows.filter((r) => Number.isSafeInteger(r?.id) && Number.isFinite(r?.capturedAt)).map(timedFrame);
+}
+
+/**
+ * 这批（已经不在的）帧里，删的时候数据层记下了不是浏览器的帧（不可能是排除的网站）；返回的不对时抛错，
+ * 调用方当作没有记录（无法确认）
+ */
+export async function deletedNonBrowserFrames(ids: readonly number[]): Promise<Set<number>> {
+  if (ids.length === 0) return new Set();
+  const reply = await invoke<{ nonBrowser: number[] }>("ai_deleted_frames", { ids });
+  if (!reply || typeof reply !== "object" || !Array.isArray(reply.nonBrowser)) throw new Error("ai_deleted_frames returned no list");
+  const asked = new Set(ids);
+  return new Set(reply.nonBrowser.map(Number).filter((id) => asked.has(id)));
 }
 
 /** 主进程的浏览器设置；读不到（旧版主进程）为 null，这时以数据层自己读到的策略为准 */
@@ -125,8 +141,11 @@ export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (it
 /** 最多记几个指纹的结论（改来改去时旧的先丢）、每个指纹最多记多少帧 */
 const VERDICT_KEYS = 4;
 const VERDICT_FRAMES = 50_000;
-/** 一帧的结论：true = 属于排除的网站，false = 不是，"gone" = 数据层已经没有这一帧（截图删了，无法确认） */
-type Verdict = boolean | "gone";
+/**
+ * 一帧的结论：true = 属于排除的网站，false = 不是，"gone" = 数据层已经没有这一帧（截图删了，无法确认），
+ * "deleted" = 截图删了，删的时候记下了不是浏览器的帧（不可能是排除的网站）。删掉的 id 不会再用，两种结论都不会过期
+ */
+type Verdict = boolean | "gone" | "deleted";
 /** 指纹 → 帧 id → 结论 */
 const verdicts = new Map<string, Map<number, Verdict>>();
 
@@ -205,11 +224,13 @@ export type Rescreened = {
   withheld: Set<number>;
   /** 判断读不到 */
   unsure: boolean;
-  /** 数据层已经没有的帧（截图删了）：无法确认是不是排除的网站，调用方一律不发 */
+  /** 数据层已经没有的帧（截图删了），而且看不出是不是排除的网站（浏览器的帧、记录之前删的）：调用方一律不发 */
   missing: Set<number>;
+  /** 数据层已经没有的帧，删的时候记下了不是浏览器的帧：不可能是排除的网站，文字照常发；图已经读不出来 */
+  deleted: Set<number>;
 };
 
-const nothing = (unsure = false): Rescreened => ({ withheld: new Set(), unsure, missing: new Set() });
+const nothing = (unsure = false): Rescreened => ({ withheld: new Set(), unsure, missing: new Set(), deleted: new Set() });
 
 /**
  * 历史里的工具结果再发之前：筛查时的指纹和现在一样就什么都不用做；不一样（中途改了排除规则 / 老结果没有指纹）
@@ -218,7 +239,8 @@ const nothing = (unsure = false): Rescreened => ({ withheld: new Set(), unsure, 
  * 判断读不到时 unsure = true：ids 是数组时这些 id 全部算作不能发；ids 是函数、而且它自己失败了时 withheld 是空的，
  * 调用方要按 unsure 把整条结果当作不能发。
  * 数据层已经没有的帧放在 missing 里（也记下结论，下一轮不再为它们问）：删帧时连记号一起删了，看不出它是不是
- * 排除的网站，和判断读不到一样当作不能发。
+ * 排除的网站，和判断读不到一样当作不能发。其中删的时候记下了不是浏览器的，放在 deleted 里：不可能是排除的网站。
+ * 问「记下了没有」失败时这些帧照样算 missing，但不记结论，下一轮再问。
  */
 export async function rescreenIds(
   ids: readonly number[] | (() => Promise<readonly number[]>),
@@ -244,19 +266,23 @@ export async function rescreenIds(
     const verdict = table?.get(id);
     if (verdict === undefined) ask.push(id);
     else if (verdict === "gone") out.missing.add(id);
+    else if (verdict === "deleted") out.deleted.add(id);
     else if (verdict) out.withheld.add(id);
   }
   if (ask.length === 0) return out;
+  let gone: number[];
   try {
     const frames = await frameTimes(ask);
     const screened = await screenFrames(frames, policy);
     for (const id of screened.withheld) out.withheld.add(id);
     const found = new Set(frames.map((f) => f.id));
-    const gone = ask.filter((id) => !found.has(id));
-    for (const id of gone) out.missing.add(id);
-    rememberVerdicts(now, gone, () => "gone");
-    return out;
+    gone = ask.filter((id) => !found.has(id));
   } catch {
-    return { withheld: new Set(unique), unsure: true, missing: new Set() };
+    return { ...nothing(true), withheld: new Set(unique) };
   }
+  if (gone.length === 0) return out;
+  const clean = await deletedNonBrowserFrames(gone).catch(() => null);
+  for (const id of gone) (clean?.has(id) ? out.deleted : out.missing).add(id);
+  if (clean) rememberVerdicts(now, gone, (id) => (clean.has(id) ? "deleted" : "gone"));
+  return out;
 }

@@ -31,6 +31,7 @@ import {
   BROWSER_CHECK_FAILED,
   BrowserCheckError,
   deletedNote,
+  frameTimes,
   rescreenIds,
   screenFrames,
   withheldNote,
@@ -41,6 +42,7 @@ import {
   SEGMENT_FRAMES_DELETED_NOTE,
   SEGMENT_UNVERIFIED_NOTE,
   SUMMARY_WITHHELD_NOTE,
+  idsInRange,
   legacySegmentIds,
   redactSegmentText,
   segmentChecks,
@@ -86,6 +88,13 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
  * 不发文字，结果里写明跳过了几帧。exclusion_key 是筛查时的策略指纹，只给下面的 toModelOutput 用、不发给模型：
  * 之后每一轮重放历史时，指纹变了（用户中途加了排除规则）就按新规则把历史结果再筛一遍。
  */
+
+/** get_images 读图时有 n 帧的截图已经删除（或文件读不出来）、没有加载的说明（给模型看） */
+const imagesGoneNote = (n: number) =>
+  `有 ${n} 帧的截图已经删除或读不出来，这次没有加载。回答时如实说明，不要猜测画面内容`;
+
+/** get_images 读图前查不到截图还在不在：一张都不读（给模型看） */
+const IMAGES_UNCHECKED = "暂时无法确认这些截图是否还在，这次没有加载它们，请稍后重试";
 
 /** 工具结果里关于排除网站的字段：跳过了才写 skipped_*（descriptions = 一并跳过的图片描述条数） */
 const exclusionFields = (key: string, skipped: number, descriptions = 0) => ({
@@ -136,12 +145,78 @@ async function frameListModelOutput({ output }: { output: any }) {
   };
 }
 
-/** 逐图描述的结果：任何一帧现在属于排除网站（或者截图删了、无法确认），整条描述都不发（描述可能写的就是那张图的内容） */
+/**
+ * search_ai_image_meta 结果里记下的筛查依据（exclusion_check，不发给模型）：每段看过的截图 id、每条描述（和 matches 一一对应）
+ * 的截图范围。读不出来（老结果没有、格式不对）为 null
+ */
+function imageMetaCheck(value: unknown, count: number): { segments: Map<number, number[]>; ranges: [unknown, unknown][] } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { segments, ranges } = value as { segments?: unknown; ranges?: unknown };
+  if (!segments || typeof segments !== "object" || Array.isArray(segments) || !Array.isArray(ranges) || ranges.length !== count) return null;
+  const bySegment = new Map<number, number[]>();
+  for (const [id, ids] of Object.entries(segments as Record<string, unknown>)) {
+    if (!Array.isArray(ids)) return null;
+    bySegment.set(Number(id), ids.map(Number).filter((n) => Number.isSafeInteger(n)));
+  }
+  return { segments: bySegment, ranges: ranges.map((r): [unknown, unknown] => (Array.isArray(r) ? [r[0], r[1]] : [null, null])) };
+}
+
+/**
+ * 逐图描述的结果重放。新结果（记了 exclusion_check）：和执行时同一个判断——这段看过的截图里落在描述范围内的，有现在属于
+ * 排除网站或者删了无法确认的，整条描述不发；可引用的 frame_ids 去掉现在不能发的、已经删掉的。
+ * 老结果：任何一帧现在属于排除网站（或者截图删了、无法确认），整条描述都不发（描述可能写的就是那张图的内容）
+ */
 async function imageMetaModelOutput({ output }: { output: any }) {
   if (!output || typeof output !== "object" || output.error) return { type: "json" as const, value: output ?? null };
-  const { exclusion_key, ...rest } = output;
+  const { exclusion_key, exclusion_check, ...rest } = output;
   const matches: any[] = Array.isArray(rest.matches) ? rest.matches : [];
   const idsOf = (m: any): number[] => (Array.isArray(m?.frame_ids) ? m.frame_ids.map(Number) : []);
+  const check = imageMetaCheck(exclusion_check, matches.length);
+  if (check) {
+    const all = [...new Set([...[...check.segments.values()].flat(), ...matches.flatMap(idsOf)])];
+    const { withheld, unsure, missing, deleted } = await rescreenIds(all, exclusion_key);
+    if (withheld.size === 0 && missing.size === 0 && deleted.size === 0) return { type: "json" as const, value: rest };
+    // 判断读不到：一条都不发
+    if (unsure) {
+      return { type: "json" as const, value: { ...rest, count: 0, matches: [], ...rescreenedFields(rest, { excluded: all.length, deleted: 0, unsure }) } };
+    }
+    const excludedFrames = new Set<number>();
+    const goneFrames = new Set<number>();
+    let descriptions = 0;
+    let unverified = 0;
+    const kept: any[] = [];
+    matches.forEach((m, i) => {
+      const seen = check.segments.get(Number(m?.segment_id));
+      if (!seen) {
+        unverified += 1;
+        return;
+      }
+      const [from, to] = check.ranges[i];
+      const excluded = idsInRange(from, to, seen.filter((id) => withheld.has(id)));
+      const gone = idsInRange(from, to, seen.filter((id) => missing.has(id)));
+      if (excluded.length > 0 || gone.length > 0) {
+        excluded.forEach((id) => excludedFrames.add(id));
+        gone.forEach((id) => goneFrames.add(id));
+        if (excluded.length > 0) descriptions += 1;
+        return;
+      }
+      const frameIds = idsOf(m).filter((id) => {
+        if (withheld.has(id)) excludedFrames.add(id);
+        return !withheld.has(id) && !missing.has(id) && !deleted.has(id);
+      });
+      kept.push(Array.isArray(m?.frame_ids) ? { ...m, frame_ids: frameIds } : m);
+    });
+    return {
+      type: "json" as const,
+      value: {
+        ...rest,
+        count: kept.length,
+        matches: kept,
+        ...rescreenedFields(rest, { excluded: excludedFrames.size, deleted: goneFrames.size, unsure, descriptions }),
+        ...(unverified > 0 ? { unverified_descriptions: unverified, unverified_note: SEGMENT_UNVERIFIED_NOTE } : {}),
+      },
+    };
+  }
   const all = matches.flatMap(idsOf);
   const { withheld, unsure, missing } = await rescreenIds(all, exclusion_key);
   if (withheld.size === 0 && missing.size === 0) return { type: "json" as const, value: rest };
@@ -350,7 +425,11 @@ type ImageMetaSearchResult = {
     description: string;
     /** v2 的逐图关键词（老主进程 / 老数据没有） */
     keywords?: string[];
+    /** 描述范围里现在的样本帧 */
     frameIds: number[];
+    /** 描述写的截图范围，原样（structured_json 的 from_file / to_file）；没有时按读不出范围算 */
+    fromFile?: unknown;
+    toFile?: unknown;
     apps: string[];
     aiProvider?: string | null;
     aiModel?: string | null;
@@ -660,36 +739,76 @@ export function buildChatAgent(
             limit: limit ?? 20,
             offset: offset ?? 0,
           });
-          const ids = [...new Set(result.items.flatMap((item) => item.frameIds))];
-          // 描述涉及的帧现在属于排除的网站：整条描述都不发（描述是在加排除规则之前、看着那张图写的）
-          let withheld = new Set<number>();
-          let exclusion: ReturnType<typeof exclusionFields> | null = null;
-          if (ids.length > 0) {
-            const frames = await invoke<FrameRow[]>("frames_by_ids", { ids });
-            const screened = await screenFrames(frames);
-            onFrames(screened.allowed);
-            withheld = new Set(screened.withheld);
-            const dropped = result.items.filter((item) => item.frameIds.some((id) => withheld.has(id))).length;
-            exclusion = exclusionFields(screened.key, withheld.size, dropped);
+          // 描述是归纳时看着截图写的：和 get_segment_result 同一个判断（segmentExclusion.ts）。一条命令读这一页涉及的段
+          // 看过哪些截图（seen_frames；老数据用样本加上结果里引用到的帧），只看落在这条描述范围里、现在属于排除网站
+          // 或者删了无法确认的帧，有就整条不发；范围里归纳时就没发给模型的样本不算（描述写的时候没看过它们）。
+          // frameIds（范围里现在的样本）只当可引用的帧发给模型、给 UI 缓存：现在属于排除网站的、已经不在的拿掉
+          let checks: SegmentChecks;
+          try {
+            checks = await segmentChecks([...new Set(result.items.map((item) => item.segmentId))]);
+          } catch {
+            throw new BrowserCheckError();
           }
-          const items = withheld.size ? result.items.filter((item) => !item.frameIds.some((id) => withheld.has(id))) : result.items;
+          const screenIds = new Set(checks.frames.map((f) => f.id));
+          for (const item of result.items) for (const id of item.frameIds ?? []) if (checks.existing.has(id)) screenIds.add(id);
+          const screened = await screenFrames([...screenIds].map((id) => checks.existing.get(id)!));
+          const withheld = new Set(screened.withheld);
+          const excludedFrames = new Set<number>();
+          const deletedFrames = new Set<number>();
+          let excludedDescriptions = 0;
+          let unverified = 0;
+          const kept: { item: ImageMetaSearchResult["items"][number]; frameIds: number[]; seen: number[] }[] = [];
+          for (const item of result.items) {
+            const check = checks.bySegment.get(item.segmentId);
+            // 检索和读截图之间这段被合并 / 删掉了
+            if (!check) {
+              unverified += 1;
+              continue;
+            }
+            const excluded = idsInRange(item.fromFile, item.toFile, check.ids.filter((id) => withheld.has(id)));
+            const deleted = idsInRange(item.fromFile, item.toFile, check.missing);
+            if (excluded.length > 0 || deleted.length > 0) {
+              excluded.forEach((id) => excludedFrames.add(id));
+              deleted.forEach((id) => deletedFrames.add(id));
+              if (excluded.length > 0) excludedDescriptions += 1;
+              continue;
+            }
+            const frameIds = (item.frameIds ?? []).filter((id) => {
+              if (withheld.has(id)) excludedFrames.add(id);
+              return checks.existing.has(id) && !withheld.has(id);
+            });
+            kept.push({ item, frameIds, seen: check.ids });
+          }
+          // UI 缓存（[frame: id] 证据缩略图）只要能发的帧；读不到整行不影响结果
+          const cite = [...new Set(kept.flatMap((k) => k.frameIds))];
+          if (cite.length > 0) {
+            const rows = await invoke<FrameRow[]>("frames_by_ids", { ids: cite }).catch(() => [] as FrameRow[]);
+            if (Array.isArray(rows)) onFrames(rows.filter((row) => cite.includes(row.id)));
+          }
           return {
             tool: "search_ai_image_meta",
             query: query?.trim() ?? "",
-            count: items.length,
+            count: kept.length,
             total_count: result.totalCount,
             has_more: result.hasMore,
             next_offset: result.hasMore ? (offset ?? 0) + result.items.length : null,
-            ...(exclusion ?? {}),
-            matches: items.map((item) => ({
+            ...exclusionFields(screened.key, excludedFrames.size, excludedDescriptions),
+            ...(deletedFrames.size > 0 ? { skipped_deleted: deletedFrames.size, deleted_note: deletedNote(deletedFrames.size) } : {}),
+            ...(unverified > 0 ? { unverified_descriptions: unverified, unverified_note: SEGMENT_UNVERIFIED_NOTE } : {}),
+            matches: kept.map(({ item, frameIds }) => ({
               segment_id: item.segmentId,
               start_local: fmtLocal(item.startTime),
               end_local: fmtLocal(item.endTime),
               apps: item.apps,
               description: item.description,
               ...(item.keywords?.length ? { keywords: item.keywords } : {}),
-              frame_ids: item.frameIds,
+              frame_ids: frameIds,
             })),
+            // 重放按它重筛（不发给模型）：每段看过的截图 id、每条描述的截图范围（和 matches 一一对应）
+            exclusion_check: {
+              segments: Object.fromEntries(kept.map(({ item, seen }) => [String(item.segmentId), seen])),
+              ranges: kept.map(({ item }) => [item.fromFile ?? null, item.toFile ?? null]),
+            },
           };
         }),
       toModelOutput: imageMetaModelOutput,
@@ -718,27 +837,38 @@ export function buildChatAgent(
             frames: screened.allowed.map((f) => ({ id: f.id, time_local: fmtLocal(f.capturedAt), app: appName(f.appId) })),
           };
         }),
-      // 图片在这里才真正读出来发给模型；每一轮重放历史也走这里，所以发之前按现在的排除规则再确认一次
+      // 图片在这里才真正读出来发给模型；每一轮重放历史也走这里，所以发之前按现在的排除规则再确认一次。
+      // 读图前每一轮都现查这几帧还在不在（只读 id）：记下的结论只管是不是排除的网站，截图之后才删的照样读不出来，也不该再发。
+      // 单张读失败（截图删了、文件没了）只跳过那一张；这里抛错的话整轮请求发不出去，之后每一轮重放都一样
       toModelOutput: async ({ output }) => {
         if (output.error) return { type: "error-text" as const, value: output.error };
         const ids: number[] = Array.isArray(output.frame_ids) ? output.frame_ids : [];
-        const { withheld, unsure, missing } = await rescreenIds(ids, output.exclusion_key);
-        const send = ids.filter((id) => !withheld.has(id) && !missing.has(id)).slice(0, 12);
+        const { withheld, unsure, missing, deleted } = await rescreenIds(ids, output.exclusion_key);
+        const wanted = ids.filter((id) => !withheld.has(id) && !missing.has(id) && !deleted.has(id)).slice(0, 12);
         const dropped = ids.filter((id) => withheld.has(id)).length;
-        const deleted = ids.filter((id) => missing.has(id)).length;
         const skipped = (Number(output.skipped_excluded) || 0) + (unsure ? 0 : dropped);
-        const files = await Promise.all(
-          send.map(async (id) => ({
-            type: "file" as const,
-            data: { type: "data" as const, data: await invoke<string>("frame_image_base64", { id, maxDim: 1280 }) },
-            mediaType: "image/jpeg",
-          })),
+        let present: Set<number> | null = new Set();
+        if (wanted.length > 0) present = await frameTimes(wanted).then((rows) => new Set(rows.map((f) => f.id)), () => null);
+        const loaded = await Promise.all(
+          wanted.map(async (id) => {
+            if (!present?.has(id)) return null;
+            const data = await invoke<string>("frame_image_base64", { id, maxDim: 1280 }).catch(() => null);
+            return typeof data === "string" && data ? { id, data } : null;
+          }),
         );
+        const sent = loaded.flatMap((image) => (image ? [image] : []));
+        const files = sent.map((image) => ({
+          type: "file" as const,
+          data: { type: "data" as const, data: image.data },
+          mediaType: "image/jpeg",
+        }));
+        const gone = ids.filter((id) => missing.has(id) || deleted.has(id)).length + (present ? wanted.length - sent.length : 0);
         const lines = [
-          send.length > 0 ? `已按顺序加载 frame id：${send.join(", ")}。请只依据这些图片观察。` : "没有加载任何截图。",
+          sent.length > 0 ? `已按顺序加载 frame id：${sent.map((image) => image.id).join(", ")}。请只依据这些图片观察。` : "没有加载任何截图。",
           ...(skipped > 0 ? [withheldNote(skipped)] : []),
           ...(unsure && dropped > 0 ? [BROWSER_CHECK_FAILED] : []),
-          ...(deleted > 0 ? [deletedNote(deleted)] : []),
+          ...(present === null ? [IMAGES_UNCHECKED] : []),
+          ...(gone > 0 ? [imagesGoneNote(gone)] : []),
         ];
         return {
           type: "content" as const,
