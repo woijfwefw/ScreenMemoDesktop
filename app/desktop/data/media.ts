@@ -8,7 +8,7 @@ import { getHistorySettings, persistHistorySettings } from "../settings.js";
 import { browserEventScope } from "./queries.js";
 import {
   browserFrameExclusionCount, clearBrowserFrameExclusions, deleteBrowserEventsKeepingExclusions, deleteInBatchesAsync,
-  framesPossiblyExcluded, type FrameScope,
+  framesPossiblyExcluded, possiblyExcludedRulesKey, type FrameScope,
 } from "./segments.js";
 import { yieldTurn } from "./dispatch.js";
 
@@ -337,6 +337,11 @@ function rollbackQuietly(database: Database): void {
  * 当干净的，不因为删了截图就扣下留下来的摘要（desktop/data/aiFrames.ts）。和段无关：不是样本的帧也记。
  * scope 是这批帧的范围（只引用 screenshots 的列），删之前按它判断；每一批删之前也按它再筛一遍：两批之间别的命令跑过
  * （dispatch.ts），比如用户刚收藏了一张要过期的帧，就不删它。
+ * 两批之间改过的东西，「确认干净」也要认，按每帧真正删掉那一刻算，不按删除开始那一刻（复审 data-refix#2、integration#2）：
+ *   - 排除规则（possiblyExcludedRulesKey）：每批删之前比一次，变了就按新规则对还没删的帧重算 framesPossiblyExcluded，
+ *     并进 unsure。只会多、不会少：中途把网站移出清单，开始时扣下的帧照样扣下。规则没变不重算（删几十万帧时每批重算太慢）；
+ *   - 记号：中途删网页记录会给还没删到的帧留下记号（deleteBrowserEventsKeepingExclusions）。每批在事务里、删记号之前查这一批
+ *     带记号的浏览器帧，并进 unsure，不然记号连帧一起删掉，这帧还被记成干净。
  * 每批只碰这批帧自己的行（segment_samples 按 screenshot_id 有索引，删截图行的外键检查也走它）和它们所在的段，
  * 一批一个短事务；批大小按耗时调、隔一会儿让出写锁和数据 worker（deleteInBatchesAsync），引擎、宿主照常写库，
  * 时间线、动态页的命令不用等整个删除跑完。带 OCR 全文的帧主要花在 FTS5 trigram 索引上（screenshots_ad 触发器
@@ -350,11 +355,15 @@ async function deleteFrames(
   thumbs: ThumbIndex,
 ): Promise<number> {
   if (frames.length === 0) return 0;
+  // 先读规则再算：读完到算完之间规则又变了，下一批会再算一次（多算一次没关系；反过来会漏掉新规则）
+  let rules = possiblyExcludedRulesKey();
   const unsure = framesPossiblyExcluded(database, scope);
   const sorted = [...frames].sort((a, b) => a.id - b.id);
   const stillInScope = database.prepare(
     `SELECT id FROM screenshots WHERE id IN (SELECT value FROM json_each(?)) AND (${scope.sql})`,
   );
+  const markedFrames = database.prepare(`SELECT s.id, s.app_id FROM browser_frame_exclusions e
+    JOIN screenshots s ON s.id = e.screenshot_id WHERE e.screenshot_id IN (SELECT value FROM json_each(?))`);
   const removeSamples = database.prepare(
     "DELETE FROM segment_samples WHERE screenshot_id IN (SELECT value FROM json_each(?)) RETURNING segment_id",
   );
@@ -371,10 +380,20 @@ async function deleteFrames(
     const ids: number[] = [];
     for (const frame of batch) if (current.has(frame.id) && removeFileOf(frame)) ids.push(frame.id);
     if (ids.length === 0) return 0;
+    const latest = possiblyExcludedRulesKey();
+    if (latest !== rules) {
+      // 两批之间改了排除规则：还没删的帧（id 升序删，就是这一批起往后的）按新规则再算
+      rules = latest;
+      for (const id of framesPossiblyExcluded(database, { sql: `(${scope.sql}) AND id >= ?`, params: [...scope.params, ids[0]] })) {
+        unsure.add(id);
+      }
+    }
     const list = JSON.stringify(ids);
     let gone: number[];
     database.exec("BEGIN IMMEDIATE");
     try {
+      // 删的那一刻带着记号的（两批之间删网页记录时留下的）不算干净：记号马上就跟着帧删了
+      for (const row of markedFrames.all(list)) if (browserFamilyOf(row.app_id as string | null)) unsure.add(Number(row.id));
       const segments = [...new Set(removeSamples.all(list).map((row) => Number(row.segment_id)))];
       removeMarks.run(list);
       gone = removeFrames.all(list).map((row) => Number(row.id));
