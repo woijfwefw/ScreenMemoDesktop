@@ -25,7 +25,7 @@ let claudeHome = "";
 let logFile = "";
 let pidFile = "";
 const saved: Record<string, string | undefined> = {};
-const ENV_KEYS = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_MODEL", "FAKE_CODEX_FIXTURE", "FAKE_CODEX_MODE", "FAKE_CODEX_REJECT", "FAKE_CLAUDE_FIXTURE", "FAKE_CLAUDE_MODE", "FAKE_LOG", "FAKE_PID_FILE"];
+const ENV_KEYS = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_MODEL", "FAKE_CODEX_FIXTURE", "FAKE_CODEX_MODE", "FAKE_CODEX_REJECT", "FAKE_CODEX_STDERR", "FAKE_CLAUDE_FIXTURE", "FAKE_CLAUDE_MODE", "FAKE_CLAUDE_STDERR", "FAKE_LOG", "FAKE_PID_FILE"];
 
 function wrapper(dir: string, name: string, script: string): string {
   if (isWin) {
@@ -120,7 +120,9 @@ beforeEach(async () => {
   });
   delete process.env.FAKE_CODEX_MODE;
   delete process.env.FAKE_CODEX_REJECT;
+  delete process.env.FAKE_CODEX_STDERR;
   delete process.env.FAKE_CLAUDE_MODE;
+  delete process.env.FAKE_CLAUDE_STDERR;
   delete process.env.ANTHROPIC_MODEL;
   rmSync(join(codexHome, "models_cache.json"), { force: true });
   rmSync(join(codexHome, "config.toml"), { force: true });
@@ -387,5 +389,63 @@ describe("Codex 运行（cli_run / cli_generate_json）的模型与档位", () =
     const turn = turns().find((l) => l.method === "turn/start")!;
     expect(turn.params).not.toHaveProperty("effort");
     expect(turn.params.outputSchema).toEqual({ type: "object" });
+  });
+});
+
+describe("stderr 上的警告不算失败；进程真的提前退出时报出真正的原因", () => {
+  const errorOf = (p: Promise<unknown>) => p.then(() => "", (e) => (e instanceof Error ? e.message : String(e)));
+  const chat = async (kind: "codex" | "claude") => {
+    const events: any[] = [];
+    const path = kind === "codex" ? codexCmd : claudeCmd;
+    await cliCommands.cli_run({ args: { kind, path, prompt: "p", model: "", effort: "", requestId: `w${Math.random()}` } }, { emit: (e: any) => events.push(e) } as any);
+    return events;
+  };
+  const json = (kind: "codex" | "claude") =>
+    cliCommands.cli_generate_json({
+      args: { kind, path: kind === "codex" ? codexCmd : claudeCmd, prompt: "p", model: "", effort: "", requestId: `wj${Math.random()}`, schema: '{"type":"object"}', addDir: "", maxTurns: 1 },
+    }) as Promise<any>;
+  beforeEach(() => {
+    process.env.FAKE_CODEX_STDERR = "warn";
+    process.env.FAKE_CLAUDE_STDERR = "warn";
+  });
+
+  it("Codex 启动时在 stderr 打「忽略了不认识的配置项」（ERROR 级日志）但照常服务：对话、结构化、拉取模型都成功", async () => {
+    const events = await chat("codex");
+    expect(events.at(-1)).toEqual({ type: "done", ok: true });
+    expect(events).toContainEqual({ type: "delta", text: '{"ok":true}' });
+    expect((await json("codex")).output).toBe('{"ok":true}');
+    const r = await list({ provider: "codex-cli", path: codexCmd, refresh: true });
+    expect(r.source).toBe("app-server");
+    expect(r.error).toBeUndefined();
+  });
+
+  it("Codex 结构化：警告之后进程真的退出了，错误里是真正的原因和退出码，不是开头那段配置警告", async () => {
+    process.env.FAKE_CODEX_MODE = "crash";
+    const error = await errorOf(json("codex"));
+    expect(error).toBe("Codex app-server 提前退出（退出码 7）：Error: fake codex crashed after turn/start");
+  });
+
+  it("Codex 对话：警告之后什么都没说就退出，报退出码，不拿警告的最后一行当原因", async () => {
+    process.env.FAKE_CODEX_MODE = "vanish";
+    const events = await chat("codex");
+    expect(events.at(-1)).toEqual({ type: "error", message: "Codex app-server 提前退出（退出码 7）" });
+  });
+
+  it("拉取 Codex 模型：警告之后退出，报退出码，不拿警告的最后一行当原因", async () => {
+    process.env.FAKE_CODEX_MODE = "exit";
+    const r = await list({ provider: "codex-cli", path: codexCmd, refresh: true });
+    expect(r.error).toBe("Codex 提前退出（退出码 3）");
+  });
+
+  it("Claude Code：stderr 有警告照常成功；真的退出时不把警告里的 unrecognized 当成旧版参数去重试，报真正的原因", async () => {
+    expect((await chat("claude")).at(-1)).toEqual({ type: "done", ok: true });
+    expect((await json("claude")).output).toBe('{"ok":true}');
+    expect((await list({ provider: "claude-cli", path: claudeCmd, refresh: true })).error).toBeUndefined();
+    process.env.FAKE_CLAUDE_MODE = "crash";
+    writeFileSync(logFile, "");
+    const events = await chat("claude");
+    expect(events.at(-1)).toEqual({ type: "error", message: "Claude Code CLI 提前退出（退出码 7）：Error: fake claude crashed" });
+    expect(spawns()).toBe(1);
+    expect(await errorOf(json("claude"))).toBe("Claude Code CLI 提前退出（退出码 7）：Error: fake claude crashed");
   });
 });
