@@ -213,6 +213,12 @@ export type SegmentResultV2 = {
   warnings: string[];
   originals?: OriginalV2[];
   merge?: { source: "text" | "fallback" };
+  /**
+   * 写这段文字时真正发给模型的截图 id（排除网站的图拿掉、抽稀之后的那些；合并 = 两边的并集）。
+   * AI 对话据此判断这段文字有没有看过现在被排除的网站的截图（segmentExclusion.ts）。
+   * 没有这一项 = 老数据，或者合并时有一边是老数据：不知道看过哪些，按这一段的全部样本算。
+   */
+  seen_frames?: string[];
 };
 
 /* ---------------- 宽容读取 ---------------- */
@@ -345,6 +351,7 @@ export function readV2(json: string | null | undefined | Record<string, unknown>
   if (!o || o.v !== RESULT_VERSION) return null;
   const originals = arr(o.originals).map(readOriginal).filter((x): x is OriginalV2 => !!x);
   const merge = obj(o.merge);
+  const seen = readSeenFrames(o.seen_frames);
   return {
     v: 2,
     lang: str(o.lang) || "zh-Hans",
@@ -361,7 +368,28 @@ export function readV2(json: string | null | undefined | Record<string, unknown>
     warnings: strList(o.warnings),
     ...(originals.length ? { originals } : {}),
     ...(merge && (merge.source === "text" || merge.source === "fallback") ? { merge: { source: merge.source } } : {}),
+    ...(seen ? { seen_frames: seen } : {}),
   };
+}
+
+/** seen_frames 原样读：不是数组、或者有一项不是 id，整个当作没有（宁可按全部样本算，也不按一份坏的清单放行） */
+function readSeenFrames(v: unknown): string[] | null {
+  if (!Array.isArray(v)) return null;
+  const ids = v.map(idStr);
+  return ids.every((id): id is string => id !== undefined && /^\d+$/.test(id)) ? [...new Set(ids as string[])] : null;
+}
+
+/** 一条 structured_json 记下的「写这段文字时发给模型的截图 id」；老数据、不是 v2、读不出来时为 null */
+export function seenFramesOf(json: string | null | undefined | Record<string, unknown>): number[] | null {
+  const o = typeof json === "string" || json == null ? parseResultJson(json) : json;
+  if (!o || o.v !== RESULT_VERSION) return null;
+  return seenFrameIdsOf(o.seen_frames);
+}
+
+/** seen_frames 字段的原始值（数据层 ai_segment_frame_refs 原样给的）→ 帧 id；规则同 readV2，读不出来为 null */
+export function seenFrameIdsOf(v: unknown): number[] | null {
+  const seen = readSeenFrames(v);
+  return seen ? seen.map(Number) : null;
 }
 
 /** structured_json 是不是 v2（只看版本号，不做完整读取） */

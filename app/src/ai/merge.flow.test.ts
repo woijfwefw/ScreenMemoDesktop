@@ -196,6 +196,28 @@ describe("tryMergeBackward（假的提供商）", () => {
     expect(calls.invoke.some((c) => c.cmd === "update_merge_decision" && c.args.reason === "都在玩同一个游戏")).toBe(true);
   });
 
+  it("两边都记了写文字时看过的截图：合并后记并集；有一边是老数据（没记）就不写，AI 对话按全部样本判断", async () => {
+    const withSeen = (seg: SegmentRow, seen: string[]): SegmentRow => ({
+      ...seg,
+      result: { ...seg.result!, structuredJson: JSON.stringify({ ...JSON.parse(seg.result!.structuredJson!), seen_frames: seen }) },
+    });
+    const prev = withSeen(v2(1, 0, "第一次挑战"), ["100", "101"]);
+    const cur = withSeen(v2(2, 5, "第二次挑战"), ["200", "201", "101"]);
+    calls.pairs = [{ prev, cur }];
+    await tryMergeBackward(settings, cur, appName);
+    const merged = JSON.parse(calls.invoke.find((c) => c.cmd === "apply_merge")!.args.structuredJson as string);
+    expect([...merged.seen_frames].sort()).toEqual(["100", "101", "200", "201"]);
+
+    calls.invoke = [];
+    calls.stream = [];
+    const old = v2(3, 0, "老数据");
+    const cur2 = withSeen(v2(4, 5, "新数据"), ["400"]);
+    calls.pairs = [{ prev: old, cur: cur2 }];
+    await tryMergeBackward(settings, cur2, appName);
+    const merged2 = JSON.parse(calls.invoke.find((c) => c.cmd === "apply_merge")!.args.structuredJson as string);
+    expect(merged2.seen_frames).toBeUndefined();
+  });
+
   it("合并总结调用失败：判定已经说是同一件事，用原始事件兜底合并（C4）", async () => {
     calls.summaryFails = true;
     const prev = v2(1, 0, "第一次挑战");
@@ -264,15 +286,16 @@ describe("合并判定：当前被排除的网站的截图不发", () => {
     expect(calls.invoke.find((c) => c.cmd === "update_merge_decision")?.args).toMatchObject({ segmentId: 2, prevSegmentId: 1, reason: MERGE_ALL_EXCLUDED });
   });
 
-  it("关了接收：不读上下文、不排除", async () => {
+  it("关了接收：排除网站的截图照样不发（数据层这时仍给 excludedFrameIds）", async () => {
     const prev = v2(1, 0, "第一次挑战");
     const cur = v2(2, 5, "第二次挑战");
     calls.pairs = [{ prev, cur }];
     calls.browserPolicy = { ...POLICY, enabled: false };
     calls.browserCtx = ctxExcluding(range(100, 15));
     await tryMergeBackward(settings, cur, appName);
-    expect(calls.invoke.some((c) => c.cmd === "segment_browser_context")).toBe(false);
-    expect(calls.stream[0].images).toBe(16);
+    expect(calls.invoke.find((c) => c.cmd === "segment_browser_context")?.args).toMatchObject({ includeSearches: false, includeDownloads: false });
+    expect(calls.stream[0].images).toBe(15);
+    expect(sentImages().every((id) => id >= 200)).toBe(true);
   });
 
   it("强制合并不判定、不发图，也就不用读浏览器上下文", async () => {

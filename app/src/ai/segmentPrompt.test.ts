@@ -337,9 +337,12 @@ describe("构建前重读策略（planBrowserContext）", () => {
     expect(p.downloads.map((d) => d.filename)).toEqual(["notes.pdf"]);
   });
 
-  it("关了接收：什么都不加，也不排除；读不到上下文：什么都不变", () => {
+  it("关了接收：什么都不加，但排除网站的图照样拿掉（excludedFrameIds 和兜底的两道都算）；读不到上下文：什么都不变", () => {
     const off = plan({ policy: { ...policy, enabled: false } });
-    expect(off.excluded.size + off.pages.size + off.searches.length + off.downloads.length).toBe(0);
+    expect(off.pages.size + off.searches.length + off.downloads.length).toBe(0);
+    expect([...off.excluded].sort()).toEqual([4, 5, 8]);
+    const offIds = plan({ policy: { ...policy, enabled: false }, ctx: { pages: [], searches: [], downloads: [], excludedFrameIds: [3, 99] } });
+    expect([...offIds.excluded]).toEqual([3]);
     const none = plan({ ctx: null });
     expect(none.excluded.size + none.pages.size).toBe(0);
   });

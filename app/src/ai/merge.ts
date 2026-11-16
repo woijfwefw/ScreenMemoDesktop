@@ -54,6 +54,7 @@ import {
   previewSegment,
   readKeyActions,
   readV2,
+  seenFramesOf,
   splitMergedParts,
   type CategoryKey,
   type EntityV2,
@@ -422,7 +423,23 @@ export type MergeBuildInput = {
   lang: string;
   start: number;
   end: number;
+  /** 两边写文字时看过的截图的并集（mergedSeenFrames）；有一边不知道就是 null，落库时不写 seen_frames */
+  seen?: string[] | null;
 };
+
+/**
+ * 合并后的文字是两边原文拼起来、再由纯文字调用改写的（合并判定看的图不进正文），所以看过的截图 = 两边的并集。
+ * 有一边没记（老数据）就不知道：返回 null，AI 对话按全部样本判断。
+ */
+export function mergedSeenFrames(...sides: readonly SegmentRow[]): string[] | null {
+  const out = new Set<string>();
+  for (const side of sides) {
+    const seen = seenFramesOf(side.result?.structuredJson ?? null);
+    if (!seen) return null;
+    for (const id of seen) out.add(String(id));
+  }
+  return [...out];
+}
 
 const duration = (o: OriginalV2) => (finite(o.start_ms) && finite(o.end_ms) ? Math.max(0, o.end_ms - o.start_ms) : 0);
 
@@ -597,6 +614,7 @@ export function buildMergedV2(out: Partial<MergeSummaryOutput> | null, inp: Merg
     warnings: [...warnings],
     originals,
     merge: { source: fallback ? "fallback" : "text" },
+    ...(inp.seen ? { seen_frames: [...inp.seen] } : {}),
   };
   return { structured, outputText: composeOutputText(title, summary), categoriesJson: JSON.stringify(categories) };
 }
@@ -916,6 +934,7 @@ async function mergeLoop(
       lang: lang.tag,
       start,
       end,
+      seen: mergedSeenFrames(prev, cur),
     });
     cur = await persistMerge(settings, prev, cur, built, everForced);
     await recordDecision(cur.id, prev.id, successfulMergeReason, everForced, successfulDecisionJson);

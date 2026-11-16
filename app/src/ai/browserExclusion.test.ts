@@ -1,6 +1,7 @@
 /**
  * AI 对话发截图 / 文字前的排除网站筛查（browserExclusion.ts）：和归纳同一道数据层判断（segment_browser_context 的
- * excludedFrameIds），按时间分簇问、判断读不到时一律不发、策略指纹没变时历史结果不必再问。
+ * excludedFrameIds），按时间分簇问（同时最多问 CHECK_CONCURRENCY 簇）、判断读不到时一律不发、关了接收也照样排除、
+ * 策略指纹没变时历史结果不必再问；指纹变了重筛过一次的帧记下结论，之后每一轮不再问数据层。
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -9,6 +10,8 @@ const host = vi.hoisted(() => ({
   policyFails: false,
   ctxFails: false,
   ctxNull: false,
+  /** ai_frame_times 返回的不是数组 */
+  timesBroken: false,
   /** 数据层判定为排除网站的帧 */
   excluded: new Set<number>(),
   frames: [] as { id: number; capturedAt: number; appId: string }[],
@@ -33,6 +36,9 @@ vi.mock("../platform", () => ({
         };
       case "frames_by_ids":
         return host.frames.filter((f) => (args.ids as number[]).includes(f.id));
+      case "ai_frame_times":
+        if (host.timesBroken) return null;
+        return host.frames.filter((f) => (args.ids as number[]).includes(f.id)).map((f) => ({ id: f.id, capturedAt: f.capturedAt }));
       default:
         return null;
     }
@@ -47,8 +53,12 @@ vi.mock("../i18n", () => ({ currentLang: () => "zh" }));
 import {
   BROWSER_CHECK_FAILED,
   BrowserCheckError,
+  CHECK_CONCURRENCY,
   CLUSTER_GAP_MS,
+  clearScreeningCache,
   exclusionKey,
+  frameTimes,
+  mapLimit,
   rescreenIds,
   screenFrames,
   timeClusters,
@@ -66,9 +76,11 @@ beforeEach(() => {
   host.policyFails = false;
   host.ctxFails = false;
   host.ctxNull = false;
+  host.timesBroken = false;
   host.excluded = new Set();
   host.frames = [];
   host.invoke.length = 0;
+  clearScreeningCache();
 });
 
 describe("timeClusters", () => {
@@ -80,13 +92,25 @@ describe("timeClusters", () => {
 });
 
 describe("exclusionKey", () => {
-  it("只看接收开关和排除清单：顺序、大小写、重复不影响；清单变了指纹就变；清单原文不出现在指纹里", () => {
+  it("只看排除清单、跳过无痕和接收开关：顺序、大小写、重复不影响；清单变了指纹就变；清单原文不出现在指纹里", () => {
     const a = exclusionKey({ enabled: true, excludedDomains: ["bank.example", "mail.example"] });
     expect(exclusionKey({ enabled: true, recordSearch: false, excludedDomains: ["MAIL.example", "bank.example", "bank.example"] })).toBe(a);
     expect(exclusionKey({ enabled: true, excludedDomains: ["bank.example"] })).not.toBe(a);
     expect(a).not.toContain("bank");
-    expect(exclusionKey({ enabled: false, excludedDomains: ["bank.example"] })).toBe("off");
     expect(exclusionKey(null)).toBe("unknown");
+  });
+
+  it("关了接收也有自己的指纹（不再是一律放行的 \"off\"）：带着清单，切换接收开关、跳过无痕后历史结果重筛一次", () => {
+    const on = exclusionKey({ enabled: true, skipIncognito: true, excludedDomains: ["bank.example"] });
+    const off = exclusionKey({ enabled: false, skipIncognito: true, excludedDomains: ["bank.example"] });
+    expect(off).not.toBe("off");
+    expect(off).not.toBe(on);
+    expect(exclusionKey({ enabled: false, skipIncognito: true, excludedDomains: [] })).not.toBe(off);
+    expect(exclusionKey({ enabled: true, skipIncognito: false, excludedDomains: ["bank.example"] })).not.toBe(on);
+    // 没写 skipIncognito 按默认（跳过）算
+    expect(exclusionKey({ enabled: true, excludedDomains: ["bank.example"] })).toBe(on);
+    // 这一版之前记下的指纹（"on:…" / "off"）都对不上，历史结果按现在的规则重筛一次
+    expect(on.startsWith("on:")).toBe(false);
   });
 });
 
@@ -104,13 +128,45 @@ describe("screenFrames", () => {
     ]);
   });
 
-  it("关了接收：和归纳一样不按网站排除，也不问数据层", async () => {
+  it("关了接收：照样按数据层的 excludedFrameIds 排除（截图不发给服务商的承诺和接收开关无关）", async () => {
     host.policy = { ...POLICY, enabled: false };
     host.excluded = new Set([1]);
-    const r = await screenFrames([f(1, 0)]);
-    expect(r.allowed.map((x) => x.id)).toEqual([1]);
-    expect(r.withheld).toEqual([]);
-    expect(ctxCalls()).toEqual([]);
+    const r = await screenFrames([f(1, 0), f(2, 1)]);
+    expect(r.allowed.map((x) => x.id)).toEqual([2]);
+    expect(r.withheld).toEqual([1]);
+    expect(ctxCalls()).toEqual([{ frameIds: [1, 2], start: T0, end: T0 + MIN, includeSearches: false, includeDownloads: false }]);
+  });
+
+  it("簇很多时同时最多问 CHECK_CONCURRENCY 簇（数据 worker 是串行的，不一次把命令全排进去）", async () => {
+    const { invoke } = await import("../platform");
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    let inFlight = 0;
+    let peak = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args: Record<string, any> = {}) => {
+      if (cmd === "browser_settings") return POLICY;
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      inFlight -= 1;
+      return { pages: [], searches: [], downloads: [], excludedFrameIds: (args.frameIds as number[]).filter((id) => id % 2 === 0) };
+    });
+    try {
+      const frames = Array.from({ length: 10 }, (_, i) => f(i + 1, i * 60));
+      const r = await screenFrames(frames);
+      expect(r.withheld).toEqual([2, 4, 6, 8, 10]);
+      expect(peak).toBe(CHECK_CONCURRENCY);
+    } finally {
+      vi.mocked(invoke).mockImplementation(original);
+    }
+  });
+
+  it("mapLimit：保持顺序；一个失败整体失败", async () => {
+    expect(await mapLimit([3, 1, 2], 2, async (n) => n * 10)).toEqual([30, 10, 20]);
+    expect(await mapLimit([], 2, async (n: number) => n)).toEqual([]);
+    await expect(mapLimit([1, 2], 2, async (n) => {
+      if (n === 2) throw new Error("x");
+      return n;
+    })).rejects.toThrow("x");
   });
 
   it("读不到 browser_settings：以数据层的判断为准，照样筛", async () => {
@@ -137,10 +193,12 @@ describe("screenFrames", () => {
 });
 
 describe("rescreenIds（历史重放）", () => {
+  const none = () => ({ withheld: new Set<number>(), unsure: false, missing: new Set<number>() });
+
   it("指纹没变：不再问数据层", async () => {
     host.excluded = new Set([1]);
     const r = await rescreenIds([1, 2], exclusionKey(POLICY));
-    expect(r).toEqual({ withheld: new Set(), unsure: false });
+    expect(r).toEqual(none());
     expect(host.invoke.map((c) => c.cmd)).toEqual(["browser_settings"]);
   });
 
@@ -148,18 +206,115 @@ describe("rescreenIds（历史重放）", () => {
     host.frames = [f(1, 0), f(2, 1)];
     host.excluded = new Set([2]);
     const before = exclusionKey({ enabled: true, excludedDomains: [] });
-    expect(await rescreenIds([1, 2], before)).toEqual({ withheld: new Set([2]), unsure: false });
-    expect(await rescreenIds([1, 2], undefined)).toEqual({ withheld: new Set([2]), unsure: false });
+    expect(await rescreenIds([1, 2], before)).toEqual({ ...none(), withheld: new Set([2]) });
+    expect(await rescreenIds([1, 2], undefined)).toEqual({ ...none(), withheld: new Set([2]) });
   });
 
   it("重新筛时判断读不到：这些 id 全部当作不能发", async () => {
     host.frames = [f(1, 0), f(2, 1)];
     host.ctxFails = true;
-    expect(await rescreenIds([1, 2, 2], "stale")).toEqual({ withheld: new Set([1, 2]), unsure: true });
+    expect(await rescreenIds([1, 2, 2], "stale")).toEqual({ ...none(), withheld: new Set([1, 2]), unsure: true });
   });
 
   it("没有 id：什么都不问", async () => {
-    expect(await rescreenIds([], "stale")).toEqual({ withheld: new Set(), unsure: false });
+    expect(await rescreenIds([], "stale")).toEqual(none());
+    expect(host.invoke).toEqual([]);
+  });
+
+  const dataCalls = () => host.invoke.filter((c) => c.cmd !== "browser_settings").map((c) => c.cmd);
+
+  it("指纹对不上的历史结果：同一指纹下第一轮问过，之后每一轮都不再问数据层", async () => {
+    host.frames = [f(1, 0), f(2, 1), f(3, 300)];
+    host.excluded = new Set([2]);
+    expect(await rescreenIds([1, 2, 3], "stale")).toEqual({ ...none(), withheld: new Set([2]) });
+    expect(dataCalls()).toEqual(["ai_frame_times", "segment_browser_context", "segment_browser_context"]);
+    for (let turn = 0; turn < 3; turn += 1) {
+      host.invoke.length = 0;
+      expect(await rescreenIds([1, 2, 3], undefined)).toEqual({ ...none(), withheld: new Set([2]) });
+      expect(dataCalls()).toEqual([]);
+    }
+  });
+
+  it("重筛只读帧 id 和拍摄时间（ai_frame_times），不读带 OCR 全文和区域坐标的整行（frames_by_ids）", async () => {
+    host.frames = [f(1, 0), f(2, 1)];
+    host.excluded = new Set([2]);
+    await rescreenIds([1, 2], "stale");
+    expect(dataCalls()).not.toContain("frames_by_ids");
+    expect(ctxCalls()).toEqual([{ frameIds: [1, 2], start: T0, end: T0 + MIN, includeSearches: false, includeDownloads: false }]);
+  });
+
+  it("只问没问过的帧；新调用工具时问到的结论也直接用上", async () => {
+    host.frames = [f(1, 0), f(2, 1), f(3, 2), f(4, 3)];
+    host.excluded = new Set([2, 4]);
+    await screenFrames([f(1, 0), f(2, 1)]);
+    host.invoke.length = 0;
+    expect(await rescreenIds([1, 2, 3, 4], "stale")).toEqual({ ...none(), withheld: new Set([2, 4]) });
+    expect(host.invoke.find((c) => c.cmd === "ai_frame_times")?.args.ids).toEqual([3, 4]);
+    expect(ctxCalls().map((c) => c.frameIds)).toEqual([[3, 4]]);
+  });
+
+  it("规则又变了：按新指纹重新问，不拿旧指纹下的结论", async () => {
+    host.frames = [f(1, 0), f(2, 1)];
+    host.excluded = new Set([2]);
+    await rescreenIds([1, 2], "stale");
+    host.policy = { ...POLICY, excludedDomains: ["bank.example", "mail.example"] };
+    host.excluded = new Set([1, 2]);
+    host.invoke.length = 0;
+    expect(await rescreenIds([1, 2], "stale")).toEqual({ ...none(), withheld: new Set([1, 2]) });
+    expect(dataCalls()).toContain("segment_browser_context");
+  });
+
+  it("数据层已经没有的帧（截图删了，连记号一起删了）：放进 missing，按无法确认处理；记下结论，下一轮不再为它问", async () => {
+    host.frames = [f(1, 0)];
+    expect(await rescreenIds([1, 9], "stale")).toEqual({ ...none(), missing: new Set([9]) });
+    host.invoke.length = 0;
+    expect(await rescreenIds([1, 9], "stale")).toEqual({ ...none(), missing: new Set([9]) });
+    expect(dataCalls()).toEqual([]);
+  });
+
+  it("ai_frame_times 返回的不是列表：当作判断读不到，不当作「全都删了」", async () => {
+    host.frames = [f(1, 0)];
+    host.timesBroken = true;
+    expect(await rescreenIds([1], "stale")).toEqual({ ...none(), withheld: new Set([1]), unsure: true });
+  });
+
+  it("判断读不到时不记结论：下一轮再问", async () => {
+    host.frames = [f(1, 0)];
+    host.ctxFails = true;
+    expect((await rescreenIds([1], "stale")).unsure).toBe(true);
+    host.ctxFails = false;
+    host.excluded = new Set([1]);
+    expect(await rescreenIds([1], "stale")).toEqual({ ...none(), withheld: new Set([1]) });
+  });
+
+  it("读不到 browser_settings（指纹 unknown）：不记结论，每次都问", async () => {
+    host.policyFails = true;
+    host.frames = [f(1, 0)];
+    await rescreenIds([1], "stale");
+    host.invoke.length = 0;
+    await rescreenIds([1], "stale");
+    expect(dataCalls()).toContain("segment_browser_context");
+  });
+
+  it("ids 给的是函数：指纹没变时根本不调它；它失败了算 unsure", async () => {
+    const lazy = vi.fn(async () => [1]);
+    await rescreenIds(lazy, exclusionKey(POLICY));
+    expect(lazy).not.toHaveBeenCalled();
+    host.frames = [f(1, 0)];
+    host.excluded = new Set([1]);
+    expect(await rescreenIds(lazy, "stale")).toEqual({ ...none(), withheld: new Set([1]) });
+    expect(await rescreenIds(async () => {
+      throw new Error("x");
+    }, "stale")).toEqual({ ...none(), unsure: true });
+  });
+});
+
+describe("frameTimes", () => {
+  it("只要还在的帧的 id 和拍摄时间；没有 id 不问", async () => {
+    host.frames = [f(1, 0), f(2, 1)];
+    expect(await frameTimes([1, 9])).toEqual([{ id: 1, capturedAt: T0, appId: null }]);
+    host.invoke.length = 0;
+    expect(await frameTimes([])).toEqual([]);
     expect(host.invoke).toEqual([]);
   });
 });
