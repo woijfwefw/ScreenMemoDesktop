@@ -50,6 +50,8 @@ const host = vi.hoisted(() => ({
   timesFails: false,
   /** frame_image_base64 读不出来的帧（文件没了、解码失败）；数据层没有的帧也读不出来（截图不存在） */
   imageFails: new Set<number>(),
+  /** 对话服务保存的模型列表（能不能看图） */
+  chatModels: undefined as { id: string; caps?: { vision?: boolean }; override?: { vision?: boolean } }[] | undefined,
   invoke: [] as { cmd: string; args: Record<string, any> }[],
 }));
 
@@ -123,14 +125,16 @@ vi.mock("./provider", async (importOriginal) => {
   const real = await importOriginal<typeof import("./provider")>();
   return {
     ...real,
-    resolveContext: () => ({ entry: { id: "fake", name: "fake", provider: "fake-provider", baseUrl: "" }, model: "fake-model", inputPricePerMillion: 0, outputPricePerMillion: 0 }),
+    resolveContext: () => ({ entry: { id: "fake", name: "fake", provider: "fake-provider", baseUrl: "", models: host.chatModels }, model: "fake-model", inputPricePerMillion: 0, outputPricePerMillion: 0 }),
     isCliProviderType: () => false,
     isContextConfigured: () => true,
     buildModel: () => ({}),
   };
 });
 
-import { buildChatAgent } from "./agent";
+import { IMAGES_NO_VISION, ScreenMemoChatTransport, buildChatAgent, imagesHistoryNote, markImageHistory } from "./agent";
+import { ToolLoopAgent } from "ai";
+import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
 import { buildMemoryContext } from "./cliModel";
 import { BROWSER_CHECK_FAILED, clearScreeningCache, exclusionKey } from "./browserExclusion";
 import { SEGMENT_FRAMES_DELETED_NOTE, SEGMENT_UNVERIFIED_NOTE, clearSegmentSampleCache } from "./segmentExclusion";
@@ -169,6 +173,7 @@ beforeEach(() => {
   host.deletedNonBrowser = new Set();
   host.timesFails = false;
   host.imageFails = new Set();
+  host.chatModels = undefined;
   host.invoke.length = 0;
   cached = [];
   clearScreeningCache();
@@ -295,6 +300,87 @@ describe("get_images", () => {
       expect(unchecked.value[0].text).toContain("没有加载任何截图");
       expect(unchecked.value[0].text).toContain("暂时无法确认这些截图是否还在");
     });
+  });
+});
+
+describe("get_images 的图只在调用它的这一轮发", () => {
+  const imagesPart = (output: unknown) => ({ type: "tool-get_images", toolCallId: "c1", state: "output-available", input: { ids: [1, 3] }, output });
+  const history = (output: unknown) => [
+    { id: "u1", role: "user", parts: [{ type: "text", text: "看看 #1 #3" }] },
+    { id: "a1", role: "assistant", parts: [{ type: "step-start" }, imagesPart(output), { type: "text", text: "画面里是讲义 [frame: 1]" }] },
+    { id: "u2", role: "user", parts: [{ type: "text", text: "那后来呢" }] },
+  ];
+
+  it("markImageHistory：最后一条用户消息之前的 get_images 结果标成历史（副本，不改原消息）；没有要改的原样返回", async () => {
+    const out = await run("get_images", { ids: [1, 3] });
+    const messages = history(out);
+    const marked = markImageHistory(messages);
+    expect(marked).not.toBe(messages);
+    expect((marked[1].parts[1] as any).output).toMatchObject({ frame_ids: [1, 3], history_replay: true });
+    expect((messages[1].parts[1] as any).output).not.toHaveProperty("history_replay");
+    expect(marked[0]).toBe(messages[0]);
+    expect(marked[2]).toBe(messages[2]);
+    // 这一轮还在进行（最后一条是助手消息）：不算历史
+    const current = messages.slice(0, 2);
+    expect(markImageHistory(current)).toBe(current);
+    // 报错的结果不动
+    const failed = history({ error: "boom", duration_ms: 1 });
+    expect(markImageHistory(failed)).toBe(failed);
+  });
+
+  it("历史里的结果：只给一句说明，不读图、不现查", async () => {
+    const out = await run("get_images", { ids: [1, 3] });
+    host.invoke.length = 0;
+    const [, assistant] = markImageHistory(history(out));
+    const model = await toModel("get_images", (assistant.parts[1] as any).output);
+    expect(model).toEqual({ type: "text", value: imagesHistoryNote(2) });
+    expect(host.invoke).toEqual([]);
+  });
+
+  it("对话 transport：下一轮发给模型的历史里，上一轮 get_images 只剩说明，不再读那几张图", async () => {
+    const out = await run("get_images", { ids: [1, 3] });
+    host.invoke.length = 0;
+    const model = new MockLanguageModelV4({
+      doStream: {
+        stream: convertArrayToReadableStream<any>([
+          { type: "stream-start", warnings: [] },
+          { type: "text-start", id: "0" },
+          { type: "text-delta", id: "0", delta: "ok" },
+          { type: "text-end", id: "0" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: undefined },
+            usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
+          },
+        ]),
+      },
+    });
+    const transport = new ScreenMemoChatTransport({ agent: new ToolLoopAgent({ model, tools: tools() }) } as any);
+    const stream = await transport.sendMessages({ chatId: "c", trigger: "submit-message", messageId: undefined, abortSignal: undefined, messages: history(out) } as any);
+    const reader = stream.getReader();
+    while (!(await reader.read()).done);
+    const prompt = model.doStreamCalls[0].prompt;
+    const result = prompt.flatMap((m: any) => (Array.isArray(m.content) ? m.content : [])).find((p: any) => p.type === "tool-result");
+    expect(result.output).toEqual({ type: "text", value: imagesHistoryNote(2) });
+    expect(sentImages()).toEqual([]);
+  });
+
+  it("对话模型明确不能看图：不给 get_images（子代理也不给），提示词照实说；万一调到了也不读图", async () => {
+    host.chatModels = [{ id: "fake-model", caps: { vision: false } }];
+    const a = agent() as any;
+    expect(a.settings.activeTools).not.toContain("get_images");
+    expect(a.settings.activeTools).toContain("get_frame_text");
+    expect(String(a.settings.instructions)).toContain("当前对话模型不能看图");
+    const out = await run("get_images", { ids: [1, 3] });
+    host.invoke.length = 0;
+    expect(await toModel("get_images", out)).toEqual({ type: "text", value: IMAGES_NO_VISION });
+    expect(sentImages()).toEqual([]);
+    // 用户标记能看图：照常给
+    host.chatModels = [{ id: "fake-model", caps: { vision: false }, override: { vision: true } }];
+    expect((agent() as any).settings.activeTools).toBeUndefined();
+    // 说不准（没声明）：照常给
+    host.chatModels = undefined;
+    expect((agent() as any).settings.activeTools).toBeUndefined();
   });
 });
 

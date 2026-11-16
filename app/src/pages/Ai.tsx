@@ -10,7 +10,6 @@ import { Checkbox } from "@/components/motion/checkbox";
 import { Button } from "../ui/Button";
 import { convertFileSrc, invoke } from "../platform";
 import { useChat } from "@ai-sdk/react";
-import { DirectChatTransport } from "ai";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -19,7 +18,8 @@ import "katex/dist/katex.min.css";
 import type { FrameRow } from "../types";
 import { FrameThumbnail } from "../ui/FrameThumbnail";
 import { AiProviderLogo } from "../ui/AiProviderLogo";
-import { buildChatAgent } from "../ai/agent";
+import { ScreenMemoChatTransport, buildChatAgent } from "../ai/agent";
+import { chatErrorText, toolResultForDisplay } from "../ai/chatErrors";
 import { compactMessages, estimateTokens, messagesTokens, capForModel, needsCompaction } from "../ai/budget";
 import { Chart, parseChart, renderAppMarkers } from "../ai/render";
 import { Select } from "../ui/Select";
@@ -61,7 +61,8 @@ import { Image as AuiImage } from "@/components/assistant-ui/elements/image";
 import { ThreadListItems, ThreadListNew, ThreadListRoot, ThreadListSearch } from "@/components/assistant-ui/elements/thread-list.aui";
 import { ToolFallback } from "@/components/assistant-ui/elements/tool-fallback.aui";
 import { ContextBreakdown } from "@/components/assistant-ui/elements/context-breakdown";
-import { isContextConfigured, resolveContext, runtimeKey, type AiSettings } from "../ai/provider";
+import { isContextConfigured, protocolOf, resolveContext, runtimeKey, type AiSettings } from "../ai/provider";
+import { modelVision } from "../ai/choices";
 import { fillMissingPrices, getAiSettingsSnapshot, requestEditService, useAiSettings } from "../ai/settingsStore";
 import { ModelPicker } from "../ai/ModelPicker";
 import { AiServicesSection } from "../settings/ai/AiServicesSection";
@@ -656,7 +657,7 @@ const TOOL_LABELS: Record<string, string> = {
   current_time: "看了下时间",
 };
 const toolLabel = (name: string) =>
-  TOOL_LABELS[name] ??
+  (TOOL_LABELS[name] ? t(TOOL_LABELS[name]) : undefined) ??
   (name.startsWith("mcp__") ? `MCP · ${name.split("__").slice(-1)[0] || name}` : name);
 
 function toolSummary(part: any): string {
@@ -711,10 +712,10 @@ function toolSummary(part: any): string {
   }
 }
 
-/** 工具卡片上显示的摘要：报错走翻译（工具报错是写给模型的中文，英文界面也要看得懂），其余沿用 toolSummary */
+/** 工具卡片上显示的摘要：报错走翻译（工具报错是写给模型的中文，英文界面也要看得懂；带编号的原句按 chatErrorText 认），其余沿用 toolSummary */
 function toolSummaryText(part: any): string {
-  if (part.state === "output-error") return t(part.errorText || "执行失败");
-  if (part.output?.error) return tf("错误：{e}", { e: t(String(part.output.error)) });
+  if (part.state === "output-error") return chatErrorText(part.errorText || "执行失败");
+  if (part.output?.error) return tf("错误：{e}", { e: chatErrorText(String(part.output.error)) });
   return toolSummary(part);
 }
 
@@ -1021,13 +1022,16 @@ const SmText: FC = () => {
   );
 };
 
-/** 工具卡：update_todos 渲染成任务清单，其余走 elements 的 ToolFallback（工具名汉化） */
+/**
+ * 工具卡：update_todos 渲染成任务清单，其余走 elements 的 ToolFallback（工具名按界面语言）。
+ * 结果里的报错是写给模型的中文原句，显示时按界面语言重说（chatErrors.ts），存下来的结果不改
+ */
 const SmToolFallback: ToolCallMessagePartComponent = (part) => {
   if (part.toolName === "update_todos") {
     const raw = ((part.result as any)?.items ?? (part.args as any)?.items ?? []) as any[];
-    if (raw.length > 0) return <TodoList items={raw.map(toTodoItem)} title="任务清单" collapseOnComplete={false} />;
+    if (raw.length > 0) return <TodoList items={raw.map(toTodoItem)} title={t("任务清单")} collapseOnComplete={false} />;
   }
-  return <ToolFallback {...(part as any)} toolName={toolLabel(part.toolName)} />;
+  return <ToolFallback {...(part as any)} result={toolResultForDisplay(part.result)} toolName={toolLabel(part.toolName)} />;
 };
 
 /** assistant 消息尾注：生成图预览、网页出处、模型/耗时/用量统计（读原始 UIMessage） */
@@ -1353,12 +1357,15 @@ function ChatView({
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const settingsKey = runtimeKey(settings);
+  // 对话模型能不能看图（决定给不给 get_images）：用户改了标记、models.dev 目录晚到时也要重建
+  const chatVision = chatCtx && protocolOf(chatCtx.entry) !== "cli" ? modelVision(chatCtx.entry, chatCtx.model) : undefined;
   const transport = useMemo(() => {
     const settings = settingsRef.current;
     const ctx = resolveContext(settings, "chat");
     let startedAt = Date.now();
     let providerMetadata: unknown;
-    return new DirectChatTransport({
+    // 历史轮次的 get_images 只给模型一句说明、不再读图重发（agent.ts markImageHistory）
+    return new ScreenMemoChatTransport({
       agent: buildChatAgent(settings, {
         appName,
         onFrames: collectFrames,
@@ -1397,8 +1404,8 @@ function ChatView({
       },
       onError: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
     } as any);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- settings 经 settingsRef 读最新值，变化由 settingsKey 表达
-  }, [settingsKey, integrations, appName, collectFrames]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- settings 经 settingsRef 读最新值，变化由 settingsKey、chatVision 表达
+  }, [settingsKey, chatVision, integrations, appName, collectFrames]);
 
   // 整个 useChat 实例交给 useAISDKRuntime 驱动 assistant-ui（自定义 transport 原样保留）
   const chat = useChat<any>({
@@ -2045,7 +2052,8 @@ function ChatView({
 
             {(attachmentError || error) && (
               <div className="st-error" style={{ margin: "0 16px 8px" }}>
-                {attachmentError || String((error as any)?.message || error)}
+                {/* 对话报错（含本机 CLI 的「提前退出」、看门狗）是中文原句：按界面语言重说，CLI 自己的原话原样 */}
+                {attachmentError || chatErrorText(String((error as any)?.message || error))}
                 <button
                   className="link-quiet"
                   onClick={() => {
@@ -2053,7 +2061,7 @@ function ChatView({
                     clearError();
                   }}
                 >
-                  知道了
+                  {t("知道了")}
                 </button>
               </div>
             )}

@@ -83,6 +83,16 @@ export function effectiveModel(saved: SavedModel, entry: ProviderEntry | null, p
   return out;
 }
 
+/**
+ * 这个服务上的这个模型能不能看图：用户手动标记 > 上游声明 > models.dev 目录；都没说为 undefined（不按名字猜）。
+ * 只用于 API 服务（CLI 的能力看 cliInfo）
+ */
+export function modelVision(entry: ProviderEntry, modelId: string, peek: Peek = peekModelCatalog): boolean | undefined {
+  if (!modelId) return undefined;
+  const saved = entry.models?.find((m) => m.id === modelId) ?? { id: modelId };
+  return effectiveModel(saved, entry, peek).vision;
+}
+
 export function sortChoices<T extends Pick<EffectiveModel, "id" | "kind" | "releaseDate">>(list: T[]): T[] {
   return [...list].sort((a, b) => {
     const k = KIND_ORDER[a.kind] - KIND_ORDER[b.kind];

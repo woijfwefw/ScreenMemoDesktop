@@ -17,6 +17,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
+import { tf } from "@/i18n";
 
 const ANIMATION_DURATION = 200;
 
@@ -101,7 +102,7 @@ function ToolGroupTrigger({
   count: number;
   active?: boolean;
 }) {
-  const label = `${count} 个工具调用`;
+  const label = tf("{n} 个工具调用", { n: count });
 
   return (
     <CollapsibleTrigger

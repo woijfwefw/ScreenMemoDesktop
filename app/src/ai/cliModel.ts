@@ -171,13 +171,19 @@ export async function buildMemoryContext(
   );
 }
 
-/** 构建一个基于本地 CLI 的 LanguageModel。 */
+/**
+ * 构建一个基于本地 CLI 的 LanguageModel。
+ * opts.memory = false：不当屏幕记忆助手用（对话压缩这类纯文字任务）——不检索屏幕记忆、不加助手的前言和引用规则，
+ * 只把 system + 对话原样交给 CLI。缺省 true（对话）
+ */
 export function buildCliModel(
   entry: ProviderEntry,
   modelId: string,
   appName: (id: string | null) => string,
   onFrames?: (frames: FrameRow[]) => void,
+  opts: { memory?: boolean } = {},
 ): LanguageModelV4 {
+  const memory = opts.memory !== false;
   const kind = cliKind(entry.provider);
   // baseUrl 字段在 CLI 提供商里复用为可执行文件路径
   const binPath = entry.baseUrl.trim();
@@ -294,6 +300,7 @@ export function buildCliModel(
   };
 
   const buildFullPrompt = async (prompt: any[]) => {
+    if (!memory) return flattenPrompt(prompt);
     const question = lastUserText(prompt);
     const context = await buildMemoryContext(question, appName, onFrames);
     return [

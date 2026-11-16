@@ -1477,6 +1477,60 @@ const EN: Record<string, string> = {
   "找不到 Node.js 24+，无法生成浏览器助手的启动器": "Couldn't find Node.js 24+, so the browser helper's launcher can't be created",
   "安装包里缺少浏览器助手的启动器": "The browser helper's launcher is missing from the installation",
   "没有找到浏览器助手（browser/host.js）": "Couldn't find the browser helper (browser/host.js)",
+  // AI 对话：工具卡片（components/assistant-ui/elements/tool-fallback / tool-group、pages/Ai.tsx 的工具名）
+  "调用了": "Called",
+  "结果：": "Result:",
+  "出错：": "Error:",
+  "取消原因：": "Cancel reason:",
+  "{n} 个工具调用": "Tool calls: {n}",
+  "任务清单": "Task list",
+  "检索记忆": "Search memory",
+  "查看时间段": "View time range",
+  "搜索动态": "Search Moments",
+  "读取事件详情": "Read Moment details",
+  "获取事件样本": "Get Moment samples",
+  "搜索 OCR": "Search OCR",
+  "搜索图片描述": "Search image descriptions",
+  "查看图片": "View images",
+  "细读帧": "Read frame text",
+  "生成图片": "Generate image",
+  "更新计划": "Update plan",
+  "并行子代理": "Parallel subagents",
+  "读取 Skill": "Read skill",
+  "查看 MCP 服务": "List MCP servers",
+  "预览 MCP 配置": "Preview MCP config",
+  "配置 MCP 服务": "Configure MCP server",
+  "同步 MCP 工具": "Sync MCP tools",
+  "更新 MCP 工具": "Update MCP tool",
+  "看了下时间": "Checked the time",
+  // AI 对话：错误横幅和工具报错里的中文原句（ai/chatErrors.ts；主进程 desktop/cli.ts、ai/cliModel.ts 看门狗、ai/agent.ts 工具）
+  "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）":
+    "The CLI returned nothing (it may not be signed in; run it once in a terminal to sign in)",
+  "Codex 没有返回内容": "Codex returned nothing",
+  "模型 {n} 分钟没有任何输出，已中止。多为网络/代理链路僵死，请检查后重试。":
+    "The model produced no output for {n} min, so the request was stopped. This is usually a stuck network or proxy connection; check it and try again.",
+  "该 CLI 尚未登录：请在终端运行一次 `claude`，输入 /login 完成登录后重试":
+    "This CLI isn't signed in: run `claude` once in a terminal, enter /login to sign in, then try again",
+  "CLI 轮次用尽（图片较多时可调大轮次上限）": "The CLI ran out of turns (with many images, raise the turn limit)",
+  "CLI 返回失败：{e}": "The CLI reported a failure: {e}",
+  "CLI 返回失败（{e}）": "The CLI reported a failure ({e})",
+  "CLI 输出不是 JSON：{e}": "The CLI's output isn't JSON: {e}",
+  "动态事件 #{id} 不存在": "Moment #{id} doesn't exist",
+  "Skill 不存在或未启用：{name}": "Skill not found or not enabled: {name}",
+  // AI 对话（复查）：工具卡片上的工具报错和「无法确认」说明（ai/agent.ts、ai/segmentExclusion.ts、ai/provider.ts）。
+  // 中文原句同时写给模型看（「没有发给你」）；卡片是给用户看的，英文说成「没有发给 AI」
+  "开始时间格式无效，请使用 YYYY-MM-DD HH:mm": "Invalid start time; use YYYY-MM-DD HH:mm",
+  "结束时间格式无效，请使用 YYYY-MM-DD HH:mm": "Invalid end time; use YYYY-MM-DD HH:mm",
+  "MCP 服务不存在": "MCP server not found",
+  "upsert 需要 name 与 url": "upsert needs a name and a url",
+  "尚未配置子代理模型": "No model is set up for subagents",
+  "本地 CLI 模式由 CLI 自己完成代理循环": "In local CLI mode, the CLI runs its own agent loop",
+  "尚未配置 AI 提供商": "No AI provider is set up",
+  "尚未选择图片生成模型": "No image generation model is selected",
+  "这些动态事件归纳时看过的截图有一部分已经删除（浏览器的截图，或者较早删除的），无法确认那些截图是否来自「设置 › 浏览器」里排除的网站，摘要（以及涉及那些截图的经过和图片描述）没有发给你。如实告诉用户，不要猜测内容；用户仍想让 AI 读到时，可以在动态页重新归纳这些事件，但新的摘要只根据还在的截图写，会替换原来的摘要":
+    "Some screenshots these moments were summarized from have been deleted (browser screenshots, or ones deleted earlier), so there's no way to confirm whether they came from sites excluded in Settings › Browser. Their summaries (and the steps and image descriptions involving those screenshots) weren't sent to the AI. To let the AI read them, re-summarize these moments on the Moments page; the new summary is written only from the remaining screenshots and replaces the original",
+  "这些动态事件已经不在了（合并进了别的事件或被删除），无法确认它们的摘要是否涉及「设置 › 浏览器」里排除的网站，没有发给你；需要时重新检索":
+    "These moments no longer exist (merged into other moments or deleted), so there's no way to confirm whether their summaries involve sites excluded in Settings › Browser. They weren't sent to the AI; search again if needed",
 };
 
 let pref: LangPref = (() => {
