@@ -22,6 +22,7 @@ import {
   type CodexCache,
   type CodexConfig,
 } from "./cliModels.js";
+import { exitMessage, stderrReason } from "./cliStderr.js";
 
 type CliEvent =
   | { type: "delta"; text: string }
@@ -356,6 +357,13 @@ async function attachChild(request: CliRequest, owned: OwnedChild, label = "启�
   }
 }
 
+/** 等进程自己退出，最多 ms 毫秒（不杀它） */
+async function waitClosed(owned: OwnedChild, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([owned.closed, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+  if (timer) clearTimeout(timer);
+}
+
 async function releaseChild(request: CliRequest, owned: OwnedChild): Promise<void> {
   await stopChild(owned);
   if (request.child === owned) request.child = undefined;
@@ -517,8 +525,11 @@ async function runClaudeChat(args: CliRunArgs, request: CliRequest, context?: Co
       if (result.error) throw result.error;
       if (parser.error) throw new Error(parser.error);
       if (emitted) return;
-      if (!minimal && looksLikeBadFlag(owned.stderr)) continue;
-      throw new Error(owned.stderr.trim() || "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）");
+      // stderr 里的警告（哪怕带 unrecognized 字样）不是「旧版 CLI 不认识参数」，只看去掉警告后的原因
+      const reason = stderrReason(owned.stderr);
+      if (!minimal && looksLikeBadFlag(reason)) continue;
+      if (result.code !== 0 || result.signal) throw new Error(exitMessage("Claude Code CLI", owned.stderr, result));
+      throw new Error(reason || "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）");
     } finally {
       lines.close();
       await releaseChild(request, owned);
@@ -626,13 +637,16 @@ async function runClaudeJson(args: CliJsonArgs, request: CliRequest, context?: C
     const closed = await owned.closed;
     assertActive(request);
     if (closed.error) throw closed.error;
-    if (!result) throw new Error(`CLI 输出不是 JSON：${firstChars(raw, owned.stderr)}`);
+    if (!result) {
+      if (!raw.trim() && (closed.code !== 0 || closed.signal)) throw new Error(exitMessage("Claude Code CLI", owned.stderr, closed));
+      throw new Error(`CLI 输出不是 JSON：${firstChars(raw, stderrReason(owned.stderr))}`);
+    }
     const error = resultError(result);
     if (error) throw new Error(error);
     const output = result.structured_output !== undefined && result.structured_output !== null
       ? JSON.stringify(result.structured_output)
       : extractJsonBlock(typeof result.result === "string" ? result.result : "");
-    if (!output) throw new Error(`CLI 未产出结构化结果：${firstChars(typeof result.result === "string" ? result.result : "", owned.stderr)}`);
+    if (!output) throw new Error(`CLI 未产出结构化结果：${firstChars(typeof result.result === "string" ? result.result : "", stderrReason(owned.stderr))}`);
     return { output, usage: claudeUsage(result) };
   } finally {
     lines.close();
@@ -759,20 +773,21 @@ async function runCodexOnce(
         }
       }
     }
+    // stdout 在 turn/completed 之前就断了 = 进程真的退出了。先等它自己退出拿到退出码（杀掉的话退出码就不是它的了）。
+    // 原因只从 stderr 里挑：Codex 每次启动都会在那儿打日志 / 配置提示，开头那段不是退出的原因。
+    if (!completed) await waitClosed(owned, STOP_WAIT_MS);
     await releaseChild(request, owned);
     assertActive(request);
+    const earlyExit = async () => lastError || exitMessage("Codex app-server", owned.stderr, await owned.closed);
     if (structured) {
-      if (!completed) throw new Error(lastError || `Codex app-server 提前退出：${firstChars("", owned.stderr)}`);
+      if (!completed) throw new Error(await earlyExit());
       const raw = answer.trim() ? answer : streamed;
       const output = extractJsonBlock(raw);
-      if (!output) throw new Error(`Codex 未产出 JSON：${firstChars(raw, owned.stderr)}`);
+      if (!output) throw new Error(`Codex 未产出 JSON：${firstChars(raw, stderrReason(owned.stderr))}`);
       return { output, usage };
     }
     if (!sawDelta && answer) emit(context, { type: "delta", text: answer });
-    if (!sawDelta && !answer) {
-      const lastLine = owned.stderr.trim().split(/\r?\n/).reverse().find((line) => line.trim());
-      throw new Error(lastLine || "Codex 没有返回内容");
-    }
+    if (!sawDelta && !answer) throw new Error(completed ? "Codex 没有返回内容" : await earlyExit());
     return { output: answer || streamed, usage };
   } finally {
     lines.close();
@@ -938,10 +953,6 @@ function claudeRunEffort(path: string, model: string | null | undefined, effort:
   return info.defaultEffort ?? "";
 }
 
-function lastLine(text: string): string {
-  return text.trim().split(/\r?\n/).reverse().find((line) => line.trim())?.trim().slice(0, 300) ?? "";
-}
-
 /** 起一个列表用的子进程，按行读 stdout 交给 onLine；onLine 返回值即结果。总超时、任何出口都杀掉子进程。 */
 async function withListChild<T>(
   file: string,
@@ -974,7 +985,7 @@ async function withListChild<T>(
     }
     const closed = await owned.closed;
     if (closed.error) throw new Error(`启动 ${label} 失败：${message(closed.error)}`);
-    throw new Error(lastLine(owned.stderr) || `${label} 提前退出（退出码 ${closed.code ?? closed.signal ?? "?"}）`);
+    throw new Error(exitMessage(label, owned.stderr, closed));
   })();
   work.catch(() => {});
   timeout.catch(() => {});

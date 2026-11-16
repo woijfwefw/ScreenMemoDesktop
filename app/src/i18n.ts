@@ -1016,6 +1016,7 @@ const EN: Record<string, string> = {
   "不认识的 CLI 类型": "Unknown CLI type",
   "{cli} 没有在 {n} 秒内返回模型列表": "{cli} didn't return a model list within {n} seconds",
   "{cli} 提前退出（退出码 {code}）": "{cli} exited early (exit code {code})",
+  "{cli} 提前退出（退出码 {code}）：{e}": "{cli} exited early (exit code {code}): {e}",
   "启动 {cli} 失败：{e}": "Couldn't start {cli}: {e}",
   "Codex 初始化失败：{e}": "Codex failed to initialize: {e}",
   "Codex 返回的模型列表格式不对": "Codex returned a model list in an unexpected format",
