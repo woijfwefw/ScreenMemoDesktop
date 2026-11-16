@@ -1,5 +1,6 @@
 /**
- * 宿主会话：什么时候写库（关闭 / 暂停 / 浏览器被排除时不写）、规则变化立即推送、按来源的状态文件、启动失败、写库失败重试。
+ * 宿主会话：什么时候写库（关闭 / 暂停 / 浏览器一定被排除时不写，说不准时只写守卫要用的行）、规则变化立即推送、按来源的状态文件、
+ * 启动失败、写库失败重试。
  * 用临时数据目录和内存库，不碰真实数据目录。
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
@@ -25,7 +26,7 @@ function beat(at = clock) {
   writeFileSync(join(dir, "engine.heartbeat"), String(at));
 }
 function session(extra: Partial<ConstructorParameters<typeof HostSession>[0]> = {}) {
-  return new HostSession({ dataDir: dir, db, send: (m) => sent.push(m), now: () => clock, pid: 4242, env: {}, log: () => {}, origin: "chrome-extension://abc/", ...extra });
+  return new HostSession({ dataDir: dir, db, send: (m) => sent.push(m), now: () => clock, pid: 4242, env: {}, log: () => {}, origin: "chrome-extension://abc/", platform: "win32", ...extra });
 }
 const hello = (extra: Record<string, unknown> = {}) => ({ type: "hello", v: 2, source: SOURCE, browser: "chrome", browserVersion: "157", extensionVersion: "0.2.0", incognitoAllowed: false, ...extra });
 const tab = { id: 7, windowId: 1, active: true, url: "https://docs.example/", title: "Docs", incognito: false, audible: false };
@@ -145,6 +146,86 @@ describe("HostSession", () => {
     expect(disconnects()).toEqual([{ reason: "paused" }, { reason: "app_excluded" }, { reason: "disabled" }, null]);
   });
 
+  it("系统睡过、醒来时引擎先写了心跳：按 paused 收尾换新会话，推 enabled false → true 让扩展马上补发 checkpoint", () => {
+    const disconnects = () => (db.prepare("SELECT detail_json FROM browser_events WHERE kind = 'disconnect' ORDER BY id").all() as { detail_json: string | null }[])
+      .map((r) => (r.detail_json === null ? null : JSON.parse(r.detail_json)));
+    beat();
+    const s = session();
+    s.handle(hello());
+    s.handle(event());
+    // 平常每 5 秒一次：不换
+    for (let i = 0; i < 3; i += 1) {
+      clock += 5000;
+      beat();
+      s.tick();
+    }
+    expect(kinds()).toEqual(["hello", "tab_activated"]);
+    expect(policies()).toEqual([]);
+
+    // 睡了 20 分钟；醒来引擎先跑、写了新心跳，宿主这才 tick
+    clock += 20 * 60_000;
+    beat();
+    clock += 2000;
+    s.tick();
+    expect(kinds()).toEqual(["hello", "tab_activated", "disconnect", "hello"]);
+    expect(disconnects()).toEqual([{ reason: "paused" }]);
+    expect(policies()).toEqual([
+      { enabled: false, skipIncognito: true, recordDownloads: false, reason: "paused" },
+      { enabled: true, skipIncognito: true, recordDownloads: false, reason: null },
+    ]);
+    s.handle(event());
+    const all = rows();
+    expect(all[3].session_id).not.toBe(all[0].session_id);
+    expect(all[4]).toMatchObject({ kind: "tab_activated", session_id: all[3].session_id });
+    // 之后照常，不再换
+    clock += 5000;
+    beat();
+    s.tick();
+    expect(kinds()).toHaveLength(5);
+    expect(policies()).toHaveLength(2);
+  });
+
+  it("睡醒后第一条是扩展的消息：同样先换会话，这条消息记进新会话；ping 之类不消耗这次检查", () => {
+    beat();
+    const s = session();
+    s.handle(hello());
+    clock += 20 * 60_000;
+    beat();
+    s.handle({ type: "ping" });
+    expect(kinds()).toEqual(["hello"]);
+    clock += 100;
+    s.handle(event());
+    const all = rows();
+    expect(all.map((r) => r.kind)).toEqual(["hello", "disconnect", "hello", "tab_activated"]);
+    expect(all[3].session_id).toBe(all[2].session_id);
+    expect(policies().map((p) => p.enabled)).toEqual([false, true]);
+  });
+
+  it("睡醒时宿主先检查（心跳已经过期）：走普通的暂停 → 恢复，只换一次会话", () => {
+    beat();
+    const s = session();
+    s.handle(hello());
+    clock += 20 * 60_000;
+    s.tick(); // 心跳还是睡前的：暂停
+    expect(policies().at(-1)).toMatchObject({ enabled: false, reason: "paused" });
+    clock += 1000;
+    beat();
+    clock += 4000;
+    s.tick(); // 引擎写了心跳：恢复
+    expect(kinds()).toEqual(["hello", "disconnect", "hello"]);
+    expect(policies().map((p) => p.enabled)).toEqual([false, true]);
+  });
+
+  it("没在录制时睡过：醒来不写任何行", () => {
+    beat(T0 - 3600_000);
+    const s = session();
+    s.handle(hello());
+    clock += 20 * 60_000;
+    s.tick();
+    expect(kinds()).toEqual([]);
+    expect(policies()).toEqual([]);
+  });
+
   it("心跳阈值跟着采集间隔：max(30 秒, 3 × capture_interval_ms)", () => {
     config({ capture_interval_ms: 20_000 });
     beat(T0 - 50_000);
@@ -165,6 +246,103 @@ describe("HostSession", () => {
     s.handle(event());
     expect(kinds()).toEqual([]);
     expect(status()).toMatchObject({ paused: true, reason: "app_excluded" });
+  });
+
+  describe("说不准浏览器在不在 excluded_apps 里：只写守卫要用的行", () => {
+    const full = () => db.prepare("SELECT kind, session_id, window_id, tab_id, focused, url, domain, title, incognito, excluded, audible, transition, search_engine, search_query, detail_json FROM browser_events ORDER BY id").all() as Record<string, unknown>[];
+    const search = (q: string) => ({ type: "event", event: { kind: "navigation", ts: clock, tabId: 7, windowId: 1, active: true, url: `https://www.google.com/search?q=${q}`, transition: "typed" } });
+    const download = { type: "event", event: { kind: "download", ts: clock, download: { id: 3, url: "https://files.example/a.zip", filename: "C:\\Users\\x\\a.zip", state: "complete" } } };
+    const audible = { type: "event", event: { kind: "tab_audible", ts: clock, tab: { ...tab, audible: true }, focused: true } };
+
+    it("排除了 chromium.exe、扩展报 chromium（可能是没被排除、照常截图的 Arc）：不停记，只存标签 / 焦点 / 排除和无痕标记", () => {
+      beat();
+      config({ excluded_apps: ["chromium.exe"], excluded_domains: ["bank.example"], browser_record_downloads: true });
+      const s = session();
+      s.handle(hello({ browser: "chromium" }));
+      expect(sent[0]).toMatchObject({ type: "welcome", policy: { enabled: true, reason: null } });
+      expect(status()).toMatchObject({ paused: false, reason: null, guardOnly: true });
+      s.handle(event());
+      s.handle({ type: "event", event: { kind: "tab_activated", ts: clock, focused: true, tab: { ...tab, id: 8, url: "https://bank.example/", title: "Bank" } } });
+      s.handle({ type: "event", event: { kind: "window_focus", ts: clock, windowId: 2, tab: { id: 9, windowId: 2, active: true, url: "https://x.example/", title: "X", incognito: true } } });
+      s.handle(search("private+question"));
+      s.handle(download);
+      s.handle(audible);
+      const all = full();
+      expect(all.map((r) => r.kind)).toEqual(["hello", "tab_activated", "tab_activated", "window_focus", "navigation"]);
+      expect(JSON.parse(all[0].detail_json as string)).toMatchObject({ guardOnly: true });
+      for (const row of all.slice(1)) {
+        expect(row).toMatchObject({ url: null, domain: null, title: null, audible: null, transition: null, search_engine: null, search_query: null, detail_json: null });
+      }
+      expect(all[1]).toMatchObject({ tab_id: 7, window_id: 1, focused: 1, excluded: 0, incognito: 0 });
+      expect(all[2]).toMatchObject({ tab_id: 8, excluded: 1 });
+      expect(all[3]).toMatchObject({ tab_id: 9, window_id: 2, focused: 1, incognito: 1 });
+      expect(JSON.stringify(all)).not.toMatch(/docs\.example|Docs|private|google|a\.zip/);
+    });
+
+    it("排除了 arc.exe、扩展报 chromium：搜索词、网址不落库（被排除的浏览器的记录不会进抽屉和 AI 提示词）", () => {
+      beat();
+      config({ excluded_apps: ["arc.exe"] });
+      const s = session();
+      s.handle(hello({ browser: "chromium" }));
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: null });
+      s.handle(search("private+question"));
+      expect(db.prepare("SELECT count(*) AS n FROM browser_events WHERE search_query IS NOT NULL OR url IS NOT NULL OR domain IS NOT NULL").get()).toEqual({ n: 0 });
+      expect(kinds()).toEqual(["hello", "navigation"]);
+    });
+
+    it("品牌认得出、同品牌的进程只排除了一部分（macOS 只排除 Chrome 正式版）：同样只写守卫要用的行，不停记", () => {
+      beat();
+      config({ excluded_apps: ["com.google.Chrome"] });
+      const s = session({ platform: "darwin" });
+      s.handle(hello());
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: null });
+      s.handle(event());
+      expect(rows().map((r) => r.url)).toEqual([null, null]);
+      expect(status().guardOnly).toBe(true);
+    });
+
+    it("被排除的是别的品牌（扩展报 chrome、排除了 msedge.exe）：照常记完整的行（排除 chrome.exe 照旧停记，见 app_excluded 那条）", () => {
+      beat();
+      config({ excluded_apps: ["msedge.exe"] });
+      const s = session();
+      s.handle(hello());
+      s.handle(event());
+      expect(rows().map((r) => r.url)).toEqual([null, "https://docs.example/"]);
+      expect(status()).toMatchObject({ guardOnly: false, paused: false });
+    });
+
+    it("改 excluded_apps 让它开 / 关：换会话（disconnect 带 paused），推 false → true 让扩展按新写法补发状态", () => {
+      beat();
+      const s = session();
+      s.handle(hello({ browser: "chromium" }));
+      s.handle(event());
+      config({ excluded_apps: ["arc.exe"] });
+      clock += 5000;
+      beat();
+      s.tick();
+      expect(policies().map((p) => p.enabled)).toEqual([false, true]);
+      expect(status().guardOnly).toBe(true);
+      s.handle(event());
+      config({});
+      clock += 5000;
+      beat();
+      s.tick();
+      expect(policies().map((p) => p.enabled)).toEqual([false, true, false, true]);
+      expect(status().guardOnly).toBe(false);
+      s.handle(event());
+      const all = full();
+      expect(all.map((r) => r.kind)).toEqual(["hello", "tab_activated", "disconnect", "hello", "tab_activated", "disconnect", "hello", "tab_activated"]);
+      expect(all.map((r) => r.url)).toEqual([null, "https://docs.example/", null, null, null, null, null, "https://docs.example/"]);
+      expect(all[2].detail_json).toBe(JSON.stringify({ reason: "paused" }));
+      expect(JSON.parse(all[3].detail_json as string).guardOnly).toBe(true);
+      expect(JSON.parse(all[6].detail_json as string).guardOnly).toBeUndefined();
+      expect(new Set(all.map((r) => r.session_id)).size).toBe(3);
+      // 没变化就不再换
+      clock += 5000;
+      beat();
+      s.tick();
+      expect(policies()).toHaveLength(4);
+    });
   });
 
   it("改了设置不用等下一条事件：tick 发现 config.json 变了就立即推送新规则；排除清单不发给扩展", () => {
@@ -273,7 +451,11 @@ describe("HostSession", () => {
     expect(kinds()).toEqual(["hello"]);
     expect(db.prepare("SELECT received_at FROM browser_events").get()).toEqual({ received_at: firstAt });
     s.handle(event());
-    clock += 31_000;
+    // 30 秒后状态文件按心跳刷新（中间照常 tick：一下跳 30 秒以上会被当成系统睡过）
+    clock += 16_000;
+    beat();
+    s.tick();
+    clock += 15_000;
     beat();
     s.tick();
     expect(status()).toMatchObject({ error: null, errorCode: null, pendingRows: 0, written: 2 });

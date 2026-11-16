@@ -9,9 +9,9 @@
  * 写错的条目忽略，不影响其他设置（不像截图规则那样整份拒收）。
  *
  * 另外，宿主在「没有在录制」时也不写浏览记录（browserPauseReason）：引擎心跳过期（录制已停止 / 应用已退出），
- * 或者这个浏览器所属的进程在 excluded_apps 里。
+ * 或者这个浏览器所属的进程一定在 excluded_apps 里；说不准在不在时只写守卫要用的行（browserAppExclusion）。
  */
-import { browserFamilyOf, compatibleBrowser } from "./browser-align.js";
+import { browserAppKey, browserAppsReporting } from "./browser-align.js";
 import { normalizeDomainRule } from "./browser-url.js";
 
 export type UrlDetail = "full" | "domain";
@@ -88,19 +88,38 @@ export function heartbeatStaleAfterMs(captureIntervalMs: number): number {
 /** 宿主不写浏览记录的原因：disabled = 设置里关了接收；app_excluded = 浏览器在排除的应用里；paused = 没有在录制 */
 export type BrowserPauseReason = "disabled" | "app_excluded" | "paused";
 
-/** excluded_apps 里有没有和这个浏览器同一种的进程（认不出品牌时，任何同类浏览器被排除都算，宁可少记） */
-export function browserAppExcluded(config: unknown, browser: string | null): boolean {
+/**
+ * 扩展所在的浏览器进程和 excluded_apps：宿主只知道扩展报的品牌（browser），不知道它装在哪个 exe 里。
+ *   none：它不可能在被排除的进程里（报这个品牌的扩展可能在的进程一个都没排除，见 browserAppsReporting）→ 照常记；
+ *   all：一定在——报出了品牌，而且这个品牌在本平台上的进程全被排除了（Windows 上排除 chrome.exe 之于 chrome）→ 停记（app_excluded）；
+ *   some：可能在、也可能不在 → 只写守卫要用的行（session.ts guardRows）。品牌认不出（chromium）或没报（null）时
+ *     最多是 some：Arc、360 之类认不出品牌的扩展，宿主分不清它是在被排除的 chromium.exe 里，还是在没被排除、照常截图的
+ *     arc.exe 里。停记的话守卫没有它的标签状态，排除的网站和无痕窗口拦不住；照常记的话被排除的浏览器的网址、搜索词
+ *     会被记下（再进 AI 提示词）。同一品牌只排除了一部分（只排除 librewolf.exe，Firefox 和它的分支都报 firefox；
+ *     macOS 上只排除 Chrome 正式版）也是 some。
+ * 名字按 browserAppKey 比（只取文件名、不分大小写），和截图时认浏览器种类的写法一致。
+ */
+export type BrowserAppExclusion = "none" | "some" | "all";
+
+export function browserAppExclusion(config: unknown, browser: string | null, platform: string = process.platform): BrowserAppExclusion {
   const apps = record(config).excluded_apps;
-  if (!Array.isArray(apps)) return false;
-  return apps.some((app) => {
-    const family = typeof app === "string" ? browserFamilyOf(app) : null;
-    return family !== null && compatibleBrowser(browser, family);
-  });
+  if (!Array.isArray(apps) || apps.length === 0) return "none";
+  const excluded = new Set(apps.flatMap((app) => (typeof app === "string" ? browserAppKey(app) ?? [] : [])));
+  const candidates = browserAppsReporting(browser, platform);
+  const hits = candidates.filter((key) => excluded.has(key)).length;
+  if (hits === 0) return "none";
+  return hits === candidates.length && browser !== null && browser !== "chromium" ? "all" : "some";
+}
+
+/** 这个浏览器一定在 excluded_apps 里（见 browserAppExclusion 的 all）：宿主停记 */
+export function browserAppExcluded(config: unknown, browser: string | null, platform: string = process.platform): boolean {
+  return browserAppExclusion(config, browser, platform) === "all";
 }
 
 /**
- * 现在该不该写浏览记录；null = 照常写。
+ * 现在该不该写浏览记录；null = 照常写（可能只写守卫要用的行，见 browserAppExclusion）。
  *   heartbeatAt：engine.heartbeat 里的时间（读不到为 null）；时钟往回拨导致心跳在未来时当作新鲜的。
+ *   platform：宿主所在的平台（默认 process.platform），决定 excluded_apps 按 exe 名还是 bundle id 比。
  */
 export function browserPauseReason(input: {
   config: unknown;
@@ -109,9 +128,10 @@ export function browserPauseReason(input: {
   heartbeatAt: number | null;
   now: number;
   env?: Record<string, string | undefined>;
+  platform?: string;
 }): BrowserPauseReason | null {
   if (!input.policy.enabled) return "disabled";
-  if (browserAppExcluded(input.config, input.browser)) return "app_excluded";
+  if (browserAppExcluded(input.config, input.browser, input.platform)) return "app_excluded";
   const staleAfter = heartbeatStaleAfterMs(captureIntervalOf(input.config, input.env));
   if (input.heartbeatAt === null || input.now - input.heartbeatAt > staleAfter) return "paused";
   return null;

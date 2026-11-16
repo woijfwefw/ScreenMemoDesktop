@@ -11,10 +11,12 @@
  *
  * 纯函数 + 小状态机，数据层（动态抽屉）和采集引擎（按域名 / 无痕跳过截图）共用。
  *
- * 只有引擎守卫用到的部分（数据层的行里没有 pause，行为和以前一样）：
+ * 只有引擎守卫用到的部分（数据层的行里没有 pause、也不调 wake，行为和以前一样）：
  *   - 宿主因为暂停录制收尾的会话（disconnect 带 pause）照样算结束、不参与对齐，但它最后的标签状态留着，
  *     在同一来源有新会话报过状态之前只用来拦截（heldTabs），从不用来放行；
- *   - 状态还没跟上的来源（unsettled）：刚 hello 还没报标签和焦点，或者暂停后还没有新会话接上。
+ *   - 引擎发现自己被挂起过（系统睡眠，wake）：没结束、睡醒时已经超过 STALE_MS 没有事件的会话不算在线，
+ *     但它最后的标签状态同样只用来拦，直到它有了新事件、结束，或者醒来超过 STALE_MS；
+ *   - 状态还没跟上的来源（unsettled）：刚 hello 还没报标签和焦点，暂停后还没有新会话接上，或者睡醒后还没有新事件。
  */
 
 /** 扩展每 5 分钟发一次 checkpoint；超过这么久没有任何事件就当会话已经不在了（宿主崩溃、睡眠） */
@@ -88,14 +90,19 @@ type Session = {
   synced: boolean;
   /** 宿主因为暂停录制写 disconnect 收尾的时间；null = 没暂停过（在线，或者是真的断开） */
   pausedAt: number | null;
+  /** 引擎发现自己被挂起过（系统睡眠）、醒来时这个会话还没结束：醒来的时间（见 wake）；null = 没有 */
+  wokeAt: number | null;
 };
 
-/** 引擎守卫用：状态还没跟上的来源。fresh = 刚 hello、还没报前台标签；paused = 暂停收尾后还没有新会话报过状态 */
-export type UnsettledSource = { source: string; browser: string | null; kind: "fresh" | "paused" };
+/**
+ * 引擎守卫用：状态还没跟上的来源。fresh = 刚 hello、还没报前台标签；paused = 暂停收尾后还没有新会话报过状态；
+ * asleep = 睡醒后会话已经过期、还没有新事件
+ */
+export type UnsettledSource = { source: string; browser: string | null; kind: "fresh" | "paused" | "asleep" };
 
 const CHROMIUM = new Set(["chrome", "edge", "brave", "vivaldi", "opera", "chromium", "arc", "360", "qq", "sogou", "yandex"]);
 
-/** 前台进程 → 浏览器种类。Windows 是 exe 名，macOS 是 bundle id；不是已知浏览器返回 null。 */
+/** 前台进程 → 浏览器种类。Windows 是 exe 名，macOS 是 bundle id（键里带点的只用于 macOS）；不是已知浏览器返回 null。 */
 const BROWSER_APPS: Record<string, string> = {
   "chrome": "chrome", "com.google.chrome": "chrome", "com.google.chrome.beta": "chrome", "com.google.chrome.canary": "chrome",
   "msedge": "edge", "com.microsoft.edgemac": "edge", "com.microsoft.edgemac.beta": "edge", "com.microsoft.edgemac.dev": "edge",
@@ -109,10 +116,28 @@ const BROWSER_APPS: Record<string, string> = {
   "waterfox": "firefox", "librewolf": "firefox", "floorp": "firefox", "zen": "firefox",
 };
 
-export function browserFamilyOf(appId: string | null | undefined): string | null {
+/** 前台进程 / excluded_apps 里的一项 → BROWSER_APPS 键的写法：只取文件名、小写、去掉 .exe */
+export function browserAppKey(appId: string | null | undefined): string | null {
   if (!appId) return null;
-  const base = appId.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, "");
-  return BROWSER_APPS[base] ?? null;
+  return appId.split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, "") || null;
+}
+
+export function browserFamilyOf(appId: string | null | undefined): string | null {
+  const key = browserAppKey(appId);
+  // hasOwn：「constructor.exe」之类不能取到 Object 原型上的东西
+  return key !== null && Object.hasOwn(BROWSER_APPS, key) ? BROWSER_APPS[key] : null;
+}
+
+/**
+ * 报这个品牌（扩展的 browser）的扩展可能装在哪些浏览器进程里：BROWSER_APPS 的键，只取这个平台的写法
+ * （macOS 是 bundle id，别的平台是可执行文件名）。品牌认不出（chromium）可能是任何 Chromium 系浏览器
+ * （以 chrome.exe 运行的 Ungoogled Chromium 也报 chromium）；没报品牌（null）可能是任何浏览器；
+ * 别的品牌是同一种的所有进程（Firefox 和它的分支都报 firefox，macOS 上 Chrome 正式版 / Beta / Canary 都报 chrome）。
+ */
+export function browserAppsReporting(browser: string | null, platform: string): string[] {
+  const mac = platform === "darwin";
+  const fits = (family: string) => browser === null || (browser === "chromium" ? CHROMIUM.has(family) : family === browser);
+  return Object.entries(BROWSER_APPS).filter(([key, family]) => key.includes(".") === mac && fits(family)).map(([key]) => key);
 }
 
 /** 扩展报的浏览器（来自 userAgentData）和前台进程是不是同一种。认不出品牌的 Chromium 系扩展可以配任何 Chromium 系进程。 */
@@ -150,7 +175,7 @@ export class BrowserTimeline {
     if (!s) {
       s = {
         id: e.sessionId, source: e.source, browser: e.browser, lastAt: e.ts, ended: false, tabs: new Map(), active: new Map(), focused: null,
-        startedAt: e.ts, synced: false, pausedAt: null,
+        startedAt: e.ts, synced: false, pausedAt: null, wokeAt: null,
       };
       this.sessions.set(e.sessionId, s);
     }
@@ -295,9 +320,48 @@ export class BrowserTimeline {
     return s.pausedAt !== null && !this.syncedSince(s.source, s.pausedAt, s);
   }
 
-  /** 这个来源有没有暂停收尾、还没有新会话接上的会话（不分浏览器种类） */
-  pausedSource(source: string): boolean {
-    for (const s of this.sessions.values()) if (s.source === source && this.holding(s)) return true;
+  /**
+   * 睡醒后过期、还在等它的会话：没结束，at 时已经超过 STALE_MS 没有事件（所以不算在线），离醒来还不到 STALE_MS。
+   * 有了新事件就又在线了（按在线的状态判断），结束了就按 disconnect / hello 的规则走。
+   */
+  private asleep(s: Session, at: number): boolean {
+    return s.wokeAt !== null && !s.ended && at - s.lastAt > STALE_MS && at - s.wokeAt <= STALE_MS;
+  }
+
+  /** 最近一次和这个会话有关的时间：最后一条事件，或者睡醒（睡了很久的会话不能刚醒就被当成过期丢掉） */
+  private lastSign(s: Session): number {
+    return s.wokeAt === null ? s.lastAt : Math.max(s.lastAt, s.wokeAt);
+  }
+
+  /**
+   * 采集引擎发现自己被挂起过（两次检查之间隔了很久：系统睡眠），at = 醒来的时间。睡着时宿主和扩展也停着、什么都没发，
+   * 宿主醒来要等自己的下一次检查（最多 5 秒）才换会话；引擎先跑的话，睡前的会话已经超过 STALE_MS、不算在线，
+   * 排除的网站停在前台就会被截下来。所以没结束的会话记下醒来的时间，过期了也拿它的焦点标签只拦不放（见 asleep）。
+   * 上次记下以后没有新事件的不重记（宿主死了、一直没动静时不会每次睡醒都往后推）。
+   */
+  wake(at: number): void {
+    for (const s of this.sessions.values()) {
+      if (!s.ended && (s.wokeAt === null || s.lastAt > s.wokeAt)) s.wokeAt = at;
+    }
+  }
+
+  /** 这个来源有没有暂停收尾 / 睡醒后还没接上的会话（不分浏览器种类） */
+  pausedSource(source: string, at: number): boolean {
+    for (const s of this.sessions.values()) if (s.source === source && (this.holding(s) || this.asleep(s, at))) return true;
+    return false;
+  }
+
+  /**
+   * 这个来源现在有没有会话：在线（含刚 hello），或者暂停 / 睡醒后留着只拦不放。没有 = 浏览器关着，
+   * 或者刚启动、hello 还没写进库（引擎守卫按「冷启动」先等一下）。
+   * gone：已经知道宿主不在了的会话 id（宿主状态文件说它断开了 / 很久没刷新 / 进程没了，可库里没有 disconnect：
+   * 断电、强制关机、写库失败），不算。
+   */
+  present(source: string, at: number, gone?: ReadonlySet<string>): boolean {
+    for (const s of this.sessions.values()) {
+      if (s.source !== source || gone?.has(s.id)) continue;
+      if ((!s.ended && at - s.lastAt <= STALE_MS) || this.holding(s) || this.asleep(s, at)) return true;
+    }
     return false;
   }
 
@@ -305,13 +369,15 @@ export class BrowserTimeline {
    * 采集引擎用，只用来拦、不用来放行：宿主因暂停录制收尾的会话，暂停前有焦点窗口的活动标签。
    * 暂停期间扩展什么都不发，恢复录制后宿主最多 5 秒才发现、扩展再补发 checkpoint；这段时间里前台多半还是暂停前那一页。
    * 同一来源的新会话报过状态就作废；暂停超过 STALE_MS 也作废（和在线会话没动静多久算不在了一样）。
+   * 睡醒后过期的会话（见 wake）同样：它睡前的焦点标签，直到它有新事件、结束，或者醒来超过 STALE_MS。
    */
   heldTabs(appId: string | null, at: number): TabState[] {
     const family = browserFamilyOf(appId);
     if (!family) return [];
     const out: TabState[] = [];
     for (const s of this.sessions.values()) {
-      if (!this.holding(s) || at - s.pausedAt! > STALE_MS || !compatibleBrowser(s.browser, family)) continue;
+      const since = this.holding(s) ? s.pausedAt! : this.asleep(s, at) ? s.wokeAt! : null;
+      if (since === null || at - since > STALE_MS || !compatibleBrowser(s.browser, family)) continue;
       const tab = this.focusedTab(s);
       if (tab) out.push(tab);
     }
@@ -321,27 +387,30 @@ export class BrowserTimeline {
   /**
    * 采集引擎用：和前台进程同一种浏览器、状态还没跟上的来源——
    *   fresh：在线会话刚开始（startedAt 在 freshMs 内）、还没报过前台标签（hello 之后扩展马上补发 checkpoint）；
-   *   paused：宿主因暂停录制收了尾、同一来源还没有新会话报过状态（会话留到 STALE_MS × 4，和 prune 一致）。
+   *   paused：宿主因暂停录制收了尾、同一来源还没有新会话报过状态（会话留到 STALE_MS × 4，和 prune 一致）；
+   *   asleep：睡醒后已经过期、还没有新事件的会话（见 wake）。
    */
   unsettled(appId: string | null, at: number, freshMs: number): UnsettledSource[] {
     const family = browserFamilyOf(appId);
     if (!family) return [];
     const out: UnsettledSource[] = [];
     for (const s of this.sessions.values()) {
-      if (!compatibleBrowser(s.browser, family) || at - s.lastAt > STALE_MS * 4) continue;
+      if (!compatibleBrowser(s.browser, family) || at - this.lastSign(s) > STALE_MS * 4) continue;
       if (!s.ended && !s.synced && at - s.lastAt <= STALE_MS && at - s.startedAt < freshMs) {
         out.push({ source: s.source, browser: s.browser, kind: "fresh" });
       } else if (this.holding(s)) {
         out.push({ source: s.source, browser: s.browser, kind: "paused" });
+      } else if (this.asleep(s, at)) {
+        out.push({ source: s.source, browser: s.browser, kind: "asleep" });
       }
     }
     return out;
   }
 
-  /** 结束很久的会话不再参与任何判断，丢掉（暂停收尾、还没有新会话接上的留着，见 heldTabs / unsettled） */
+  /** 结束很久的会话不再参与任何判断，丢掉（暂停收尾、还没有新会话接上的留着，睡醒的从醒来算起，见 heldTabs / unsettled） */
   prune(at: number): void {
     for (const [id, s] of this.sessions) {
-      if ((s.ended && !this.holding(s)) || at - s.lastAt > STALE_MS * 4) this.sessions.delete(id);
+      if ((s.ended && !this.holding(s)) || at - this.lastSign(s) > STALE_MS * 4) this.sessions.delete(id);
     }
   }
 }

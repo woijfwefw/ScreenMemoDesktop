@@ -6,11 +6,16 @@
  *
  * 什么时候写库：只在「在录制」时（browserPauseReason 为 null）。
  *   - 设置里关了接收（disabled）：hello / disconnect 都不写，照常回 welcome，状态只写进状态文件；
- *   - 引擎心跳过期（paused：停止录制、应用退出）或这个浏览器在 excluded_apps 里（app_excluded）：不写事件行。
+ *   - 引擎心跳过期（paused：停止录制、应用退出）或这个浏览器一定在 excluded_apps 里（app_excluded）：不写事件行；
+ *   - 说不准这个浏览器在不在 excluded_apps 里（品牌认不出、同品牌的进程只排除了一部分，见 browserAppExclusion）：
+ *     照常录制，但只写守卫要用的行（guardRows：没有网址、域名、标题、搜索词、下载），hello 的 detail 带 guardOnly。
  *   从「在录制」变成不录制时写一行 disconnect 收尾，detail_json 里带暂停原因 {reason}（真的断开——stdin 结束——不带）；
  *   恢复时换一个新的 session_id 再写 hello，这样数据库里每段会话都有头有尾，对齐时不会把停录之前的标签状态安到之后的帧上。
  *   引擎守卫靠这个原因把暂停前的标签状态留着（只用来拦），直到恢复后扩展补发了 checkpoint。
  *   规则每 5 秒检查一次（tick），每条消息也会检查；有变化立刻推给扩展，扩展从关变开时马上补发 checkpoint。
+ *   系统睡过（两次检查之间墙钟走了比心跳过期阈值还久）而醒来时引擎先写了心跳：看起来一直在录制，但睡着时扩展
+ *   什么都没发、守卫手里的状态早就过期。照样按暂停（paused）收尾、换新会话，并推一次 enabled false → true，
+ *   让扩展马上补发 checkpoint（见 cycleSession）。
  *
  * 状态文件：<数据目录>/browser-host/<source>.status（每个扩展实例一份，多个浏览器不互相覆盖），
  * 另外照旧写 <数据目录>/browser-host.status（开发脚本 register-browser-host.mjs --status 读它）。
@@ -20,7 +25,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { browserPauseReason, readBrowserPolicy, type BrowserPauseReason, type BrowserPolicy } from "../shared/browser-policy.js";
+import {
+  browserAppExclusion, browserPauseReason, captureIntervalOf, heartbeatStaleAfterMs, readBrowserPolicy, type BrowserPauseReason, type BrowserPolicy,
+} from "../shared/browser-policy.js";
 import { blankRow, browserName, insertRows, rowsFor, sourceId, type EventRow, type SessionContext } from "./record.js";
 
 /** 2：hello / checkpoint 带 incognitoAllowed，标签和导航带 active，policy 带 reason / recordDownloads */
@@ -37,6 +44,20 @@ const PENDING_MAX_ROWS = 2000;
 const MAX_EVENTS_PER_MESSAGE = 1000;
 
 export type StartupError = { code: "db_open_failed" | "node_sqlite_missing"; message: string };
+
+/** 只写守卫要用的行时留下的事件：标签 / 窗口 / 焦点的变化（BrowserTimeline 只看这些），出声和下载不留 */
+const GUARD_KINDS = new Set(["tab_activated", "tab_updated", "window_focus", "window_removed", "checkpoint", "navigation"]);
+
+/**
+ * 说不准这个浏览器在不在 excluded_apps 里（browserAppExclusion 为 some）时落库的行：只留引擎守卫拦截要用的——
+ * 标签 / 窗口 id、焦点、是不是排除的网站、是不是无痕；网址、域名、标题、导航来源、搜索词、下载一概不存。
+ * 读取端对齐时这些行对不上任何窗口标题，也不会当成网页显示或发给 AI（没有网址和域名），只有对上排除的网站时让那一帧不发。
+ */
+export function guardRows(rows: readonly EventRow[]): EventRow[] {
+  return rows.filter((row) => GUARD_KINDS.has(row.kind)).map((row) => ({
+    ...row, url: null, domain: null, title: null, audible: null, transition: null, searchEngine: null, searchQuery: null, detail: null,
+  }));
+}
 
 export type ExtensionPolicy = {
   enabled: boolean;
@@ -66,6 +87,8 @@ export type HostStatus = {
   droppedWhilePaused: number;
   paused: boolean;
   reason: BrowserPauseReason | null;
+  /** 在录制，但说不准这个浏览器在不在 excluded_apps 里：只写守卫要用的行（不存网址、标题、搜索词、下载，见 guardRows） */
+  guardOnly: boolean;
   error: string | null;
   errorCode: string | null;
   errorAt: number | null;
@@ -84,6 +107,8 @@ export type HostOptions = {
   deviceId?: string | null;
   env?: Record<string, string | undefined>;
   log?: (...args: unknown[]) => void;
+  /** 宿主所在的平台（excluded_apps 按 exe 名还是 bundle id 比），默认 process.platform */
+  platform?: string;
 };
 
 type Pending = { rows: EventRow[]; now: number; ctx: SessionContext };
@@ -118,11 +143,16 @@ export class HostSession {
   private readonly origin: string | null;
   private readonly env: Record<string, string | undefined>;
   private readonly log: (...args: unknown[]) => void;
+  private readonly platform: string;
 
   private configStamp = "";
   private config: Record<string, unknown> = {};
   private policy: BrowserPolicy = readBrowserPolicy({});
   private reason: BrowserPauseReason | null = "paused";
+  /** 按现在的规则，录制时该不该只写守卫要用的行（browserAppExclusion 为 some） */
+  private wantGuardOnly = false;
+  /** 当前会话是不是只写守卫要用的行；没在录制时为 false。变了就换会话（见 sync） */
+  private guardOnly = false;
   private refreshedAt = -Infinity;
 
   private helloSeen = false;
@@ -149,6 +179,10 @@ export class HostSession {
   private errorCode: string | null = null;
   private errorAt: number | null = null;
   private pending: Pending[] = [];
+  /** 上一次 tick / 收到消息的墙钟时间 */
+  private activeAt: number | null = null;
+  /** 两次之间隔得比心跳过期阈值还久（宿主进程被挂起过：系统睡眠），下一次 sync 处理（见 cycleSession） */
+  private slept = false;
 
   constructor(options: HostOptions) {
     this.dir = options.dataDir;
@@ -160,6 +194,7 @@ export class HostSession {
     this.origin = options.origin ?? null;
     this.env = options.env ?? process.env;
     this.log = options.log ?? ((...args: unknown[]) => console.error(...args));
+    this.platform = options.platform ?? process.platform;
     this.ctx = { deviceId: options.deviceId ?? null, source: "", sessionId: randomUUID(), browser: null };
   }
 
@@ -167,6 +202,7 @@ export class HostSession {
   handle(raw: unknown): "exit" | undefined {
     if (this.closed || !isObject(raw)) return undefined;
     const now = this.now();
+    this.noteActive(now);
     if (raw.type === "hello") return this.onHello(raw, now);
     if (raw.type === "ping") {
       this.send({ type: "pong", ts: now });
@@ -186,7 +222,8 @@ export class HostSession {
       this.writeStatus(now);
       return undefined;
     }
-    const rows = events.flatMap((event) => rowsFor(event, this.policy, now));
+    const all = events.flatMap((event) => rowsFor(event, this.policy, now));
+    const rows = this.guardOnly ? guardRows(all) : all;
     if (rows.length > 0) this.write(rows, now);
     this.writeStatus(now);
     return undefined;
@@ -196,6 +233,7 @@ export class HostSession {
   tick(): void {
     if (this.closed) return;
     const now = this.now();
+    this.noteActive(now);
     this.sync(now, true);
     if (this.pending.length > 0) this.flush(now);
     if (this.helloSeen && now - this.statusWrittenAt >= STATUS_HEARTBEAT_MS) this.writeStatus(now, true);
@@ -247,6 +285,7 @@ export class HostSession {
       droppedWhilePaused: this.droppedWhilePaused,
       paused: !this.fatal && this.reason !== null,
       reason: this.fatal ? null : this.reason,
+      guardOnly: this.guardOnly,
       error: this.error,
       errorCode: this.errorCode,
       errorAt: this.errorAt,
@@ -271,6 +310,7 @@ export class HostSession {
   private onHello(m: Record<string, any>, now: number): "exit" | undefined {
     if (this.helloSeen) return undefined;
     this.helloSeen = true;
+    this.slept = false;
     this.connected = true;
     this.connectedAt = now;
     this.ctx.source = sourceId(m.source) ?? `anon-${this.ctx.sessionId}`;
@@ -294,6 +334,7 @@ export class HostSession {
     }
     this.refresh(now);
     this.recording = this.reason === null;
+    this.guardOnly = this.recording && this.wantGuardOnly;
     if (this.recording) this.beginSession(now);
     const policy = this.extensionPolicy();
     this.lastSentPolicy = JSON.stringify(policy);
@@ -340,7 +381,10 @@ export class HostSession {
         this.log("读取 config.json 失败，沿用上一份规则", error);
       }
     }
-    this.reason = browserPauseReason({ config: this.config, policy: this.policy, browser: this.ctx.browser, heartbeatAt: this.heartbeatAt(), now, env: this.env });
+    this.reason = browserPauseReason({
+      config: this.config, policy: this.policy, browser: this.ctx.browser, heartbeatAt: this.heartbeatAt(), now, env: this.env, platform: this.platform,
+    });
+    this.wantGuardOnly = browserAppExclusion(this.config, this.ctx.browser, this.platform) === "some";
   }
 
   /** engine.heartbeat 里的时间；内容读不出数字（正好在写）就用文件修改时间；没有文件为 null */
@@ -355,18 +399,49 @@ export class HostSession {
     }
   }
 
+  /** 记下这次 tick / 消息的墙钟时间；离上一次比心跳过期阈值还久，说明宿主进程被挂起过（系统睡眠） */
+  private noteActive(now: number): void {
+    const gap = heartbeatStaleAfterMs(captureIntervalOf(this.config, this.env));
+    if (this.activeAt !== null && now - this.activeAt > gap) this.slept = true;
+    this.activeAt = now;
+  }
+
   /** 重读规则，处理「开始 / 停止录制」的切换，规则变了就推给扩展 */
   private sync(now: number, force: boolean, push = true): void {
-    if (force || now - this.refreshedAt >= REFRESH_MIN_GAP_MS) this.refresh(now);
+    if (force || this.slept || now - this.refreshedAt >= REFRESH_MIN_GAP_MS) this.refresh(now);
     if (!this.helloSeen || this.fatal) return;
     const recording = this.reason === null;
+    const guardOnly = recording && this.wantGuardOnly;
+    const slept = push && this.slept;
+    if (push) this.slept = false;
     if (recording !== this.recording) {
       this.recording = recording;
+      this.guardOnly = guardOnly;
       if (recording) this.beginSession(now);
       else this.endSession(now);
       this.writeStatus(now, true);
+    } else if (recording && push && (slept || guardOnly !== this.guardOnly)) {
+      // 睡过；或者改了 excluded_apps，「只写守卫要用的行」开了 / 关了：换会话，扩展补发的状态按新的写法落库
+      this.guardOnly = guardOnly;
+      this.cycleSession(now);
     }
     if (push) this.pushPolicy();
+  }
+
+  /**
+   * 系统睡过、醒来时引擎先写了心跳（宿主先检查的话心跳已经过期，走的是普通的暂停 → 恢复）：
+   * 看起来一直在录制，可睡着时扩展什么都没发，引擎守卫手里是睡前的状态。按暂停收尾、换新会话（守卫把睡前的焦点标签
+   * 留着只拦不放，等新会话报了状态），再推一次 enabled false → true：扩展从关变开时马上补发 checkpoint，
+   * 不用等它自己 5 分钟一次的定时器（睡眠期间那个定时器也不走）。
+   * 「只写守卫要用的行」开关变了也这样换：旧会话里按旧写法存的标题不会留到新会话，新会话马上有一份按新写法存的状态。
+   */
+  private cycleSession(now: number): void {
+    this.endSession(now, "paused");
+    this.beginSession(now);
+    this.writeStatus(now, true);
+    this.send({ type: "policy", policy: { ...this.extensionPolicy(), enabled: false, reason: "paused" } });
+    // 下面的 pushPolicy 一定再推一次当前的（enabled: true）
+    this.lastSentPolicy = "";
   }
 
   private pushPolicy(): void {
@@ -390,14 +465,15 @@ export class HostSession {
         extensionVersion: this.hello.extensionVersion,
         platform: this.hello.platform,
         incognitoAllowed: this.incognitoAllowed,
+        ...(this.guardOnly ? { guardOnly: true } : {}),
       },
     }], now);
     this.helloRowWritten = true;
   }
 
-  /** 因为暂停（关了接收、停止录制、浏览器被排除）收尾：disconnect 带上原因，和浏览器关闭的 disconnect 区分开 */
-  private endSession(now: number): void {
-    if (this.helloRowWritten) this.write([{ ...blankRow(now, "disconnect"), detail: this.reason ? { reason: this.reason } : null }], now);
+  /** 因为暂停（关了接收、停止录制、浏览器被排除、系统睡过）收尾：disconnect 带上原因，和浏览器关闭的 disconnect 区分开 */
+  private endSession(now: number, reason: BrowserPauseReason | null = this.reason): void {
+    if (this.helloRowWritten) this.write([{ ...blankRow(now, "disconnect"), detail: reason ? { reason } : null }], now);
     this.helloRowWritten = false;
   }
 
