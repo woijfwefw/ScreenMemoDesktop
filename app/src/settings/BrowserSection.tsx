@@ -25,6 +25,7 @@ import {
   CLEAR_RANGES,
   DEFAULT_BROWSER_SETTINGS,
   actionErrors,
+  alsoConnected,
   alsoDisconnected,
   browserAlert,
   browserAlertSnapshot,
@@ -37,6 +38,7 @@ import {
   coerceStats,
   coveredBy,
   deletedCount,
+  disconnectNoteKind,
   errorText,
   extensionHelpPlan,
   extensionOutdated,
@@ -49,10 +51,11 @@ import {
   otherBrowsers,
   otherRegistration,
   othersDisconnected,
+  othersRegistered,
   recentDayKeys,
   recentDomains,
   restoreAt,
-  revokedInSettings,
+  revokedAmong,
   sameJson,
   setBrowserAlert,
   setupProgress,
@@ -570,6 +573,11 @@ const ConnectionGroup = memo(function ConnectionGroup({
   const anyRegistered = status.browsers.some((b) => b.registered);
   const steps = setupStepsView(stepsOpen, prog.connected);
   const disabled = busy !== null;
+  /** 「立即连接」只写回 target 的注册时会跟着连回来的浏览器；其中有在设置里断开过的就用警示的样式说（复审 S3） */
+  const connectAlso = (target: BrowserId, exclude?: string): AlsoConnect => {
+    const ids = alsoConnected(status, target, exclude);
+    return { ids, warn: revokedAmong(status, ids) };
+  };
 
   return (
     <Group
@@ -592,6 +600,7 @@ const ConnectionGroup = memo(function ConnectionGroup({
           b={b}
           also={confirm === b.id ? alsoDisconnected(status, b.id) : []}
           alsoOthers={confirm === b.id ? othersDisconnected(status, b.id) : []}
+          alsoConnect={connectAlso(b.id)}
           otherVia={status.otherVia}
           now={now}
           skipIncognito={skipIncognito}
@@ -609,6 +618,8 @@ const ConnectionGroup = memo(function ConnectionGroup({
           key={o.id}
           o={o}
           via={via}
+          registered={othersRegistered(status)}
+          alsoConnect={via ? connectAlso(via.id, o.id) : NO_ALSO_CONNECT}
           now={now}
           skipIncognito={skipIncognito}
           disabled={disabled}
@@ -682,6 +693,16 @@ const ConnectionGroup = memo(function ConnectionGroup({
 
 /** 中文用顿号、英文用逗号连起几个浏览器名 */
 const joinNames = (ids: readonly string[]) => ids.map(browserName).join(currentLang() === "en" ? ", " : "、");
+
+/** 几句直接拼起来：中文不加空格，英文用空格隔开 */
+const joinSentences = (parts: readonly string[]) => parts.join(currentLang() === "en" ? " " : "");
+
+/** 「立即连接」会连带连上的浏览器（见 alsoConnected）；warn = 其中有在设置里断开过的 */
+type AlsoConnect = { ids: string[]; warn: boolean };
+const NO_ALSO_CONNECT: AlsoConnect = { ids: [], warn: false };
+
+/** 连带连接的说明：其中有用户在设置里断开过的浏览器时用警示的样式 */
+const alsoConnectLine = (key: string, text: string, warn: boolean): ReactNode => (warn ? <Warn key={key}>{text}</Warn> : text);
 
 /** 版本和最近活动：「扩展 0.2.0 · 浏览器 157 · 最近活动 …」 */
 function sourceMeta(latest: SourceInfo | null, now: number): string | null {
@@ -777,17 +798,23 @@ function rowTitle(name: string, profiles: number): ReactNode {
  * 注册删了来源却还在线（旧宿主要等浏览器重启）、在设置里断开过（还没重新连接 / 重新连接了、等扩展自己重连）。没有返回 null
  */
 function disconnectNote(registered: boolean, sources: SourceInfo[], state: ConnState): string | null {
-  if (stillRecordingAfterRemoval(registered, state)) return t("连接信息已移除，但这个浏览器还在记录；最晚在浏览器重启后停止");
-  if (!revokedInSettings(sources, state)) return null;
-  return registered
-    ? t("已重新连接这台电脑：扩展会自动连上（最长约 10 分钟）；也可以在浏览器工具栏点开 ScreenMemo 扩展，点「重新连接」")
-    : t("已断开，ScreenMemo 不再接收这个浏览器的网页记录");
+  switch (disconnectNoteKind(registered, sources, state)) {
+    case "still_recording":
+      return t("连接信息已移除，但这个浏览器还在记录；最晚在浏览器重启后停止");
+    case "reconnected":
+      return t("已重新连接这台电脑：扩展会自动连上（最长约 10 分钟）；也可以在浏览器工具栏点开 ScreenMemo 扩展，点「重新连接」");
+    case "disconnected":
+      return t("已断开，ScreenMemo 不再接收这个浏览器的网页记录");
+    default:
+      return null;
+  }
 }
 
 function BrowserRow({
   b,
   also,
   alsoOthers,
+  alsoConnect,
   otherVia,
   now,
   skipIncognito,
@@ -804,6 +831,8 @@ function BrowserRow({
   also: BrowserId[];
   /** 确认断开时，会一起断开的 Opera、Vivaldi 等（它们借用 otherVia 的注册） */
   alsoOthers: string[];
+  /** 点「立即连接」只写回这个浏览器的注册，会跟着连回来的其他浏览器（Edge 退回读 Chrome 的键、借用 Chrome 注册的 Opera 等） */
+  alsoConnect: AlsoConnect;
   otherVia: BrowserId | null;
   now: number;
   skipIncognito: boolean;
@@ -838,6 +867,14 @@ function BrowserRow({
   }
   // Windows 上 Edge 找不到自己的注册时读 Chromium / Chrome 的：说清楚它连着的是谁的（#7 #10）
   if (b.registered && b.via && b.via !== b.id) lines.push(tf("使用 {name} 的连接信息", { name: browserName(b.via) }));
+  // 「立即连接」会连带连上的浏览器先说出来：用户可能刚断开过其中的 Edge（复审 S3）
+  if (!b.registered && b.installed && alsoConnect.ids.length > 0) {
+    const text = joinSentences([
+      tf("{names} 也会使用 {name} 的连接信息，点「立即连接」后会一起连接。", { names: joinNames(alsoConnect.ids), name }),
+      t("只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。"),
+    ]);
+    lines.push(alsoConnectLine("also-connect", text, alsoConnect.warn));
+  }
   lines.push(...sourceNotes(sources, b.state, b.id, now, skipIncognito, EXTENSION_PAGES[b.id]));
 
   const confirmText = tf(
@@ -854,9 +891,7 @@ function BrowserRow({
       : null,
   ].filter((part): part is string => part !== null);
   const alsoText =
-    alsoParts.length > 0
-      ? [...alsoParts, t("只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。")].join(currentLang() === "en" ? " " : "")
-      : null;
+    alsoParts.length > 0 ? joinSentences([...alsoParts, t("只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。")]) : null;
 
   return (
     <>
@@ -909,11 +944,14 @@ function BrowserRow({
 /**
  * Opera、Vivaldi 等借用别的浏览器的注册连上来的浏览器：没有自己的注册可断开（#17 #22）。
  * via = 它们借用的那个浏览器的状态行（Windows 上是 Google Chrome；不知道时 null）：说明用的是谁的连接信息；
- * 那份注册被删了（断开了 Chrome，或带 fallback 断开了 Edge）就说清楚原因，并给「立即连接」把它补回来（复审 settings#3 / cross#4）。
+ * 那份注册被删了（断开了 Chrome，或带 fallback 断开了 Edge）就说清楚原因，并给「立即连接」把它补回来（复审 settings#3 / cross#4）；
+ * 补回来时会连带连上的浏览器（Windows 上 Edge 自己的键没了会读 Chrome 的）点之前就列出来（复审 S3）。
  */
 function OtherBrowserRow({
   o,
   via,
+  registered,
+  alsoConnect,
   now,
   skipIncognito,
   disabled,
@@ -921,6 +959,10 @@ function OtherBrowserRow({
 }: {
   o: OtherBrowser;
   via: BrowserStatus | null;
+  /** 它们现在还找得到本应用的注册吗（见 othersRegistered：不知道借用谁的时，一份注册都不剩就是没有） */
+  registered: boolean;
+  /** 点「立即连接」写回 via 的注册时，除了 via 自己还会跟着连回来的浏览器（见 alsoConnected） */
+  alsoConnect: AlsoConnect;
   now: number;
   skipIncognito: boolean;
   disabled: boolean;
@@ -931,13 +973,23 @@ function OtherBrowserRow({
   const meta = sourceMeta(latestSource(o.sources), now);
   if (meta) lines.push(meta);
   const viaName = via ? browserName(via.id) : null;
-  // 不知道借用谁的注册时（macOS / Linux），按「还注册着」算，只看自己的连接状态
-  const registered = via ? via.registered : true;
   const afterDisconnect = disconnectNote(registered, o.sources, o.state);
   if (stillRecordingAfterRemoval(registered, o.state) && afterDisconnect) {
     lines.push(<Warn key="removed">{afterDisconnect}</Warn>);
   } else if (via && viaName && !via.registered) {
-    lines.push(tf("使用 {via} 的连接信息，它已被移除：点「立即连接」恢复（{via} 也会一起连接）", { via: viaName }));
+    const removed = tf("使用 {via} 的连接信息，它已被移除：点「立即连接」恢复（{names} 也会一起连接）", {
+      via: viaName,
+      names: joinNames([via.id, ...alsoConnect.ids]),
+    });
+    lines.push(
+      alsoConnect.ids.length > 0
+        ? alsoConnectLine(
+            "also-connect",
+            joinSentences([removed, t("只想停止一个浏览器的记录，可以在它的扩展页关闭 ScreenMemo 扩展。")]),
+            alsoConnect.warn,
+          )
+        : removed,
+    );
   } else if (afterDisconnect) {
     lines.push(afterDisconnect);
   } else if (o.state === "disconnected") {
@@ -1537,7 +1589,7 @@ const SitesGroup = memo(function SitesGroup({
       {offer && (
         <Confirm
           text={tf(
-            "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样（可以在下方「浏览器记录」里解除）。",
+            "{d} 已加入。同时删除这个网站已有的网页记录吗？截图不受影响；它们仍不会发给 AI，之后把网站移出清单也一样。不能按网站解除，只能在下方「浏览器记录」里把所有这类截图一起解除。",
             { d: offer.display },
           )}
           confirmLabel={t("删除记录")}
@@ -1814,6 +1866,8 @@ const DataGroup = memo(function DataGroup() {
 /**
  * 删网页记录时记下的「当时属于排除网站」的截图（复审 data#4，约定 C2）：网页记录删了，ScreenMemo 只记下这些截图（不记网站），
  * 它们照旧不发给 AI，之后把网站移出排除清单也一样。这里说明有多少张，并在确认后解除，让它们像普通截图一样可以发给 AI。
+ * 记号不记网站，只能全部一起解除：其中可能有仍在排除清单里的网站的截图（按时间清除、全部断开并清除、历史过期留下的收藏帧也会写记号），
+ * 行说明和确认里都写明，加网站时的提示也不再暗示能按网站解除（复审 S3）。
  * 数据进程还没有这组命令（旧版本）或者一张都没有时不显示。
  */
 function WithheldFrames() {
@@ -1862,7 +1916,7 @@ function WithheldFrames() {
           id="browserWithheld"
           title={t("不发给 AI 的截图")}
           desc={tf(
-            "删除网页记录时，有 {n} 张截图当时来自排除的网站。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站），它们仍不会发给 AI，即使之后把网站移出排除清单。",
+            "删除网页记录时，有 {n} 张截图当时来自排除的网站。网页记录删掉后，ScreenMemo 只记下了这些截图（不记网站），它们仍不会发给 AI，即使之后把网站移出排除清单。只能全部一起解除，其中可能有仍在排除清单里的网站的截图。",
             { n: count },
           )}
         >
@@ -1880,7 +1934,7 @@ function WithheldFrames() {
       {confirming && !!count && (
         <Confirm
           text={tf(
-            "允许把这 {n} 张截图发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站；之后会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。",
+            "允许把这 {n} 张截图全部发给 AI？它们的网页记录已经删除，ScreenMemo 不再知道它们来自哪个网站，只能全部一起解除，不能只放开某个网站的。其中可能有仍在排除清单里的网站的截图，它们也会像普通截图一样，在动态归纳和 AI 对话里发给所选的服务商。",
             { n: count },
           )}
           confirmLabel={t("允许发给 AI")}
