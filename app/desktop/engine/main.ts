@@ -3,7 +3,7 @@ import { setPriority } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { dataDir } from "../shared/paths.js";
-import { capture, disposeNative, frontmost } from "../shared/native.js";
+import { capture, disposeNative, frontmost, type FrontmostApp } from "../shared/native.js";
 import { CaptureRules } from "./config.js";
 import { FrameDeduper } from "./dedupe.js";
 import { recognizeVision } from "./ocr.js";
@@ -110,7 +110,7 @@ async function main(): Promise<void> {
       captureIntervalMs: Math.max(500, rules.captureIntervalMs ?? fallbackInterval),
     });
     let browserSkipping: GuardReason | null = null;
-    const browserBlocked = (app: { appId: string | null; windowTitle: string | null }) => {
+    const browserBlocked = (app: FrontmostApp) => {
       const policy = rules.browserPolicy;
       guard.poll(Date.now(), policy);
       const reason = guard.verdict(app, policy);
@@ -121,9 +121,9 @@ async function main(): Promise<void> {
       }
       return reason !== null;
     };
-    const allowed = (app: { appId: string | null; windowTitle: string | null }) => !rules.isExcluded(app.appId) && !browserBlocked(app);
+    const allowed = (app: FrontmostApp) => !rules.isExcluded(app.appId) && !browserBlocked(app);
     // 截图期间可能切了应用、切到了排除的页面：不管截图前是什么都再读一次前台，换了应用、或者按截完时的前台不该截就丢掉这一帧
-    const stillAllowed = async (app: { appId: string | null; windowTitle: string | null }) => keepCapturedFrame(app, await frontmost(), allowed);
+    const stillAllowed = async (app: FrontmostApp) => keepCapturedFrame(app, await frontmost(), allowed);
     let saved = 0;
     console.info("采集引擎已启动", { pid: process.pid, dataDir: directory });
     while (!stopping) {

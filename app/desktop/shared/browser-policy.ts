@@ -104,15 +104,18 @@ export type BrowserPauseReason = "disabled" | "app_excluded" | "paused";
  *   - 这些进程一个都没排除 → none；报出了品牌、而且这个品牌在本平台上的进程全被排除了（Windows 上排除 chrome.exe 之于 chrome）→ all；
  *     其余 → some：品牌认不出（chromium：Arc、360、Thorium，以 chrome.exe 运行的 Ungoogled Chromium）或没报（null）时最多是 some；
  *     同一品牌只排除了一部分（只排除 librewolf.exe，Firefox 和它的分支都报 firefox；macOS 上只排除 Chrome 正式版）也是 some；
- *   - 品牌认不出、没报，或者是 firefox（分支都报 firefox）时，排除清单里只要有本平台写法、BROWSER_APPS 里没有的项
- *     （whale.exe、browser.exe 这类表里没有的浏览器，也可能就是普通应用），也至少是 some：它可能就是这个浏览器（复审 host-ext#1）。
+ *   - 品牌认不出（chromium）或没报时，排除清单里只要有本平台写法、BROWSER_APPS 里没有的项
+ *     （whale.exe、browser.exe 这类表里没有的 Chromium 分支很多，也可能就是普通应用），也至少是 some：它可能就是这个浏览器
+ *     （复审 host-ext#1）。Firefox 不这样兜底：报 firefox 的分支常见的都在表里（Tor Browser 就是 firefox.exe），
+ *     排除了 KeePass、微信这类普通应用不能让 Firefox 只写守卫要用的行（复审 host-ext#1 跟进）。
+ *   宿主查不到浏览器进程时会按退避重查（browser-process.ts BrowserAppLookup），这里的推断多半只用一会儿。
  * 名字按 browserAppKey 比（只取文件名、不分大小写），和截图时认浏览器种类的写法一致。
  */
 export type BrowserAppExclusion = "none" | "some" | "all";
 
 const STRICTNESS: Record<BrowserAppExclusion, number> = { none: 0, some: 1, all: 2 };
-/** 表外的浏览器也会报的品牌：认不出品牌的 Chromium 分支报 chromium，Firefox 的分支都报 firefox */
-const OPEN_BRANDS = new Set(["chromium", "firefox"]);
+/** 表外的浏览器也会报的品牌：认不出品牌的 Chromium 分支都报 chromium（表外的分支很多） */
+const OPEN_BRANDS = new Set(["chromium"]);
 
 /** excluded_apps 里各项的 browserAppKey（类型不对的忽略） */
 function excludedAppKeys(config: unknown): Set<string> {

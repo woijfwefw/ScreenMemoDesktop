@@ -30,12 +30,15 @@
  *     状态文件说宿主已经不在了（connected 为 false、超过 HOST_STATUS_FRESH_MS 没刷新、pid 对应的进程没了）的会话
  *     不算：断电、强制关机，或关浏览器时 disconnect 没写进库，库里的会话看起来还在线，重新打开浏览器时一样要等；
  *   - 刚 hello、还没报前台标签（浏览器刚启动，或者恢复后 checkpoint 还没到）。
- * 只在前台窗口没人认领时才等：窗口标题对上了某个在线会话的活动标签（而且不敏感），前台就是那个会话的，不为别的来源等
- * （另一个浏览器配置关着时，开着的这个配置的普通页面照常截）。
- * 前四种从第一次因它拦截起最多拦 RESUME_GRACE_MS；来源一直不来（扩展被卸载、另一个配置没装扩展）时，前台一直是没人认领的
- * 窗口就只等这一次，不会一直不截（标题一直在变也一样）；前台离开过（被认领的窗口、别的应用）、再换到一个没人认领的窗口
- * （标题和开始等时不同）时从头再等——那可能就是这个来源刚打开、会话恢复出来的窗口。它接上过、下次再断开也重新等。
- * 第五种从 hello 起算。
+ * 只在前台窗口没人认领时才等：窗口标题对上了某个在线会话焦点窗口的活动标签（而且不敏感），前台就是那个会话的，
+ * 不为别的来源等（另一个浏览器配置关着时，开着的这个配置的普通页面照常截）。只对上非焦点窗口的标签不算认领：
+ * 那个会话的焦点不在这个窗口上（焦点是 -1 时前台一定不是它的），可能只是标题前缀撞上了。
+ * 前四种从第一次因它拦截起最多拦 RESUME_GRACE_MS；来源一直不来（扩展被卸载、另一个配置没装扩展）时就只等这一次，
+ * 不会一直不截（标题一直在变、在别的应用和浏览器之间来回切也一样）。只有看到这个来源可能正在启动的迹象才从头再等：
+ *   - 它的宿主写了启动标记（browser-host/<source>.starting，宿主一读到 hello 就写，比 hello 进库早），时间比开始等时新；
+ *   - 前台是一个开始等以后没见过的、同一种浏览器的进程（按 pid：浏览器刚启动或重启过，会话恢复出来的窗口可能就是它的）。
+ *   每个来源 REWAIT_MIN_GAP_MS 内最多从头再等一次（宿主一启动就失败、扩展反复重连时也不会一直不截）。
+ * 它接上过、下次再断开也重新等。第五种从 hello 起算。
  * 排除清单为空、也不跳过无痕时没什么可拦，不等。
  *
  * 读库失败：按退避间隔（1 秒起翻倍，最长 30 秒）重试，不会永久失效。失败期间沿用最后读到的状态（会话超过 STALE_MS
@@ -65,8 +68,10 @@ import {
 import { heartbeatStaleAfterMs, type BrowserPolicy } from "../shared/browser-policy.js";
 import { domainMatches } from "../shared/browser-url.js";
 import { isRevoked, parseRevocation, REVOCATION_FILE } from "../browser/revocation.js";
+import { parseStartingMarker, STARTING_SUFFIX } from "../browser/starting.js";
 
-type Frontmost = { appId: string | null; windowTitle: string | null };
+/** pid：前台窗口所属的进程（原生助手给；测试、旧版助手可能没有） */
+type Frontmost = { appId: string | null; windowTitle: string | null; pid?: number | null };
 
 /** 守卫只看这三个键（新加的搜索词、下载、网址精细度只影响宿主写什么） */
 export type GuardPolicy = Pick<BrowserPolicy, "enabled" | "skipIncognito" | "excludedDomains">;
@@ -134,6 +139,10 @@ const KNOWN_HOST_MS = 7 * 24 * 3600_000;
 /** 这个进程里从库里见过的来源最多记这么多（超了丢最久没见的） */
 const SEEN_MAX = 64;
 const DEFAULT_CAPTURE_INTERVAL_MS = 5000;
+/** 同一个来源从头再等（见 holds）的最小间隔：看到启动的迹象也不能让一个一直不来的来源把浏览器反复拦下 */
+export const REWAIT_MIN_GAP_MS = 10 * 60_000;
+/** 每个等待最多记这么多个见过的前台浏览器进程 */
+const HOLD_PIDS_MAX = 16;
 
 /** 状态文件说「连着、但在暂停」的宿主；at = 状态文件的 updatedAt（之后开始的会话才算恢复） */
 type PausedHost = { source: string; browser: string | null; at: number };
@@ -157,6 +166,9 @@ export function privateWindowTitle(appId: string | null, windowTitle: string | n
   return EDGE_PRIVATE_TITLE.test(normalizeTitle(windowTitle));
 }
 
+/** 一个还没跟上的来源的等待（见 BrowserGuard.holds） */
+type Hold = { since: number; pids: number[]; started: number; rewaitAt: number | null };
+
 /** 只为状态里的 live 记会话：规则和 BrowserTimeline 一样（hello 结束同一来源的旧会话，disconnect 结束本会话） */
 type SessionSeen = { source: string; lastAt: number; ended: boolean };
 
@@ -176,6 +188,27 @@ function writeAtomic(path: string, text: string): void {
     writeFileSync(path, text);
     try { rmSync(temp, { force: true }); } catch { /* 临时文件删不掉不要紧，下次同名覆盖 */ }
   }
+}
+
+/**
+ * 等过的来源要不要从头再等（见 BrowserGuard.holds）：记下这次看到的迹象（前台进程、启动标记），有新的迹象、而且离上次
+ * 从头等已经过了 REWAIT_MIN_GAP_MS 才从头等。间隔内看到的迹象照样记下（算用掉了），不留到间隔过后再拦。
+ */
+function rewait(hold: Hold, pid: number | null, started: number, now: number): boolean {
+  let sign = false;
+  // 宿主在开始等以后写了启动标记：这个来源正在启动（比开始等早的标记，那次等待已经盖住了）
+  if (started > hold.started) {
+    if (started > hold.since) sign = true;
+    hold.started = started;
+  }
+  // 前台换成了开始等以后没见过的同一种浏览器进程：浏览器刚启动或重启过（开始等时不知道前台进程的，第一次见到不算）
+  if (pid !== null && !hold.pids.includes(pid)) {
+    if (hold.pids.length > 0) sign = true;
+    hold.pids.push(pid);
+    if (hold.pids.length > HOLD_PIDS_MAX) hold.pids.shift();
+  }
+  if (!sign) return false;
+  return hold.rewaitAt === null || now < hold.rewaitAt || now - hold.rewaitAt >= REWAIT_MIN_GAP_MS;
 }
 
 export class BrowserGuard {
@@ -213,13 +246,17 @@ export class BrowserGuard {
   /** 这个进程里从库里见过的来源 → 浏览器种类、最后见到的时间（会话被 prune 掉也留着，冷启动用） */
   private readonly seen = new Map<string, { browser: string | null; at: number }>();
   /**
-   * 状态还没跟上的来源 → 第一次因它拦截的时间（RESUME_GRACE_MS 从这里算）和那时前台窗口的标题；跟上了就删掉，下次暂停 / 断开
-   * 重新计时。一直没跟上（等满了）的留着，前台一直是没人认领的窗口时不再等它（标题一直在变的窗口也不会被一直拦着）。
-   * away：开始等以后，前台离开过没人认领的这种浏览器窗口（被在线会话认领的窗口、别的应用、别的种类的浏览器，见 noteAway）——
-   * 之后又换到一个没人认领的窗口、标题和开始等时不同，就从头再等：那可能是这个来源刚打开、会话恢复出来的窗口
-   * （复审 guard-engine#1：多个配置时，别的配置的普通页面不能把等待用掉）
+   * 状态还没跟上的来源 → 等待：since = 第一次因它拦截的时间（RESUME_GRACE_MS 从这里算）；跟上了就删掉，下次暂停 / 断开
+   * 重新计时。一直没跟上（等满了）的留着，不再等它——标题一直在变、在别的应用和浏览器之间来回切也不再等。
+   * 只有看到它可能正在启动的迹象才从头再等（复审 guard-engine#1：多个配置时，B 关着的那段时间里等待已经用掉了，
+   * B 重新打开、会话恢复出排除的网站时要再等它；可没有迹象时不能光凭「前台换过窗口」就再等，不然浏览器会被反复拦下）：
+   *   pids：开始等以后见过的、同一种浏览器的前台进程，前台换成一个没见过的进程（浏览器刚启动或重启过）；
+   *   started：已经算过的这个来源的启动标记时间（hostStarts），宿主又写了更新的、而且比 since 新；
+   *   rewaitAt：上一次从头再等的时间，REWAIT_MIN_GAP_MS 内不再从头等（迹象照样记下，不留到以后再算）。
    */
-  private readonly holds = new Map<string, { since: number; browser: string | null; title: string; away: boolean }>();
+  private readonly holds = new Map<string, Hold>();
+  /** 来源 → 它的宿主最近一次写启动标记的时间（browser-host/<source>.starting，见 browser/starting.ts） */
+  private hostStarts = new Map<string, number>();
   /** 上一次 poll 的时间：和这次隔得比心跳过期阈值还久 = 引擎被挂起过（系统睡眠） */
   private polledAt: number | null = null;
   private captureIntervalMs: number;
@@ -258,15 +295,9 @@ export class BrowserGuard {
   verdict(app: Frontmost, policy: GuardPolicy, now = Date.now()): GuardReason | null {
     if (!policy.enabled) return null;
     const family = browserFamilyOf(app.appId);
-    if (!family) {
-      this.noteAway(null, false);
-      return null;
-    }
+    if (!family) return null;
     // 普通窗口的标题不会带 Edge 的「[InPrivate] - Microsoft Edge」后缀：不管扩展怎么说，先按标题认
-    if (policy.skipIncognito && privateWindowTitle(app.appId, app.windowTitle)) {
-      this.noteAway(family, true);
-      return "private_title";
-    }
+    if (policy.skipIncognito && privateWindowTitle(app.appId, app.windowTitle)) return "private_title";
     const reason = (tab: TabState): GuardReason | null => {
       if (tab.excluded || domainMatches(tab.domain, policy.excludedDomains)) return "excluded";
       return tab.incognito && policy.skipIncognito ? "incognito" : null;
@@ -279,10 +310,7 @@ export class BrowserGuard {
     // 标题对上了扩展看得见的标签：按它判断（规则可能是后加的）
     const match = this.timeline.match(app, now);
     const matched = match ? reason(match) : null;
-    if (matched) {
-      this.noteAway(family, true);
-      return matched;
-    }
+    if (matched) return matched;
     // 暂停收尾 / 睡醒后过期的会话留下的焦点标签：比在线的状态弱——别的在线会话的焦点标签和窗口标题对上了
     // （另一个浏览器配置在前台），就以在线的为准；否则敏感就不截
     if (!match || !this.timeline.isFocusedMatch(match)) {
@@ -291,22 +319,12 @@ export class BrowserGuard {
         if (r) return r;
       }
     }
-    // 前台窗口有在线会话认领（窗口标题对上了它的活动标签，而且不敏感）：前台就是它的，不为状态还没跟上的来源等，
-    // 也不消耗它们的等待（复审 guard-engine#1：配置 B 关着时，配置 A 的普通页面不该白等，更不该把 B 的等待用掉——
-    // B 重新打开、会话恢复出排除的网站时，那个窗口没人认领，要从头等它）
-    this.noteAway(family, match !== null);
-    if (match) return null;
+    // 前台窗口有在线会话认领（窗口标题对上了它焦点窗口的活动标签，而且不敏感）：前台就是它的，不为状态还没跟上的来源等，
+    // 也不消耗它们的等待（复审 guard-engine#1：配置 B 关着时，配置 A 的普通页面不该白等，更不该把 B 的等待用掉）。
+    // 只对上非焦点窗口的活动标签不算：那个会话的焦点不在这个窗口上（焦点是 -1 时前台一定不是它的），可能只是 B 会话恢复出来的
+    // 排除页的标题以 A 某个后台窗口的标题开头（A 的路由器页「Login」、B 的「Login - Example Bank」）
+    if (match && this.timeline.isFocusedMatch(match)) return null;
     return this.settling(app, family, policy, now) ? "resuming" : null;
-  }
-
-  /**
-   * 记下前台离开过没人认领的窗口（见 holds 的 away）：前台按标题认得出是哪个窗口了（在线会话的标签，或者 Edge 的
-   * InPrivate 窗口），或者换成了别的应用 / 别的种类的浏览器。family 为 null = 前台不是浏览器
-   */
-  private noteAway(family: string | null, claimed: boolean): void {
-    for (const hold of this.holds.values()) {
-      if (claimed || family === null || !compatibleBrowser(hold.browser, family)) hold.away = true;
-    }
   }
 
   /** 前台窗口是不是一个不该截的浏览器页面 */
@@ -332,8 +350,7 @@ export class BrowserGuard {
   /**
    * 前台窗口没人认领时（见 verdict）：和前台进程同一种浏览器里，有没有来源的状态还没跟上、还在等它的头 RESUME_GRACE_MS
    * （见文件开头「恢复录制的空窗」）。排除清单为空、也不跳过无痕时没什么可拦，不等。
-   * 每个来源从第一次因它拦截起等 RESUME_GRACE_MS；等满了，前台一直是没人认领的窗口就不再等。开始等以后前台离开过
-   * （被认领的窗口、别的应用），现在又换到一个没人认领的窗口（标题和开始等时不同）：从头再等。
+   * 每个来源从第一次因它拦截起等 RESUME_GRACE_MS；等满了就不再等，除非看到它可能正在启动的迹象（见 holds、rewait）。
    */
   private settling(app: Frontmost, family: string, policy: GuardPolicy, now: number): boolean {
     if (policy.excludedDomains.length === 0 && !policy.skipIncognito) return false;
@@ -351,13 +368,17 @@ export class BrowserGuard {
       if (!waiting.has(source) && compatibleBrowser(browser, family) && this.absent(source, now)) waiting.set(source, browser);
     }
     this.forgetSettled(now);
-    const title = normalizeTitle(app.windowTitle);
+    const pid = typeof app.pid === "number" && Number.isSafeInteger(app.pid) && app.pid > 0 ? app.pid : null;
     let holding = fresh;
-    for (const [source, browser] of waiting) {
+    for (const source of waiting.keys()) {
+      const started = this.hostStarts.get(source) ?? -Infinity;
       let hold = this.holds.get(source);
-      if (!hold || now < hold.since || (hold.away && hold.title !== title)) {
-        hold = { since: now, browser, title, away: false };
+      if (!hold || now < hold.since) {
+        hold = { since: now, pids: pid === null ? [] : [pid], started, rewaitAt: null };
         this.holds.set(source, hold);
+      } else if (rewait(hold, pid, started, now)) {
+        hold.since = now;
+        hold.rewaitAt = now;
       }
       if (now - hold.since < RESUME_GRACE_MS) holding = true;
     }
@@ -408,12 +429,28 @@ export class BrowserGuard {
     const known: PausedHost[] = [];
     const gone = new Set<string>();
     const revoked = new Set<string>();
-    let names: string[] = [];
+    const starts = new Map<string, number>();
+    let all: string[] = [];
     try {
-      names = readdirSync(this.hostStatusDir).filter((name) => name.endsWith(".status")).slice(0, HOST_STATUS_MAX_FILES);
+      all = readdirSync(this.hostStatusDir);
     } catch {
       // 目录还不存在（从没连过扩展）
     }
+    const valid = (source: string) => /^[A-Za-z0-9-]{8,64}$/.test(source) && !source.startsWith("anon-");
+    // 启动标记（宿主一读到 hello 就写，见 browser/starting.ts）：这个来源正在启动，hello 可能还没进库
+    for (const name of all.filter((n) => n.endsWith(STARTING_SUFFIX)).slice(0, HOST_STATUS_MAX_FILES)) {
+      const source = name.slice(0, -STARTING_SUFFIX.length);
+      if (!valid(source)) continue;
+      try {
+        const marker = parseStartingMarker(readFileSync(join(this.hostStatusDir, name), "utf8"));
+        if (!marker || now - marker.at > KNOWN_HOST_MS) continue;
+        starts.set(source, marker.at);
+        known.push({ source, browser: marker.browser, at: marker.at });
+      } catch {
+        // 读的时候正好在改名：这次跳过
+      }
+    }
+    const names = all.filter((name) => name.endsWith(".status")).slice(0, HOST_STATUS_MAX_FILES);
     // 断开标记：读不到（没有、正在改名）当没断开
     let revocation: ReturnType<typeof parseRevocation> = null;
     if (names.length > 0) {
@@ -425,7 +462,7 @@ export class BrowserGuard {
     }
     for (const name of names) {
       const source = name.slice(0, -".status".length);
-      if (!/^[A-Za-z0-9-]{8,64}$/.test(source) || source.startsWith("anon-")) continue;
+      if (!valid(source)) continue;
       try {
         const raw = JSON.parse(readFileSync(join(this.hostStatusDir, name), "utf8")) as Record<string, unknown> | null;
         if (typeof raw?.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) continue;
@@ -436,8 +473,10 @@ export class BrowserGuard {
         const alive = raw.connected === true && now - host.at <= HOST_STATUS_FRESH_MS && (pid === null || this.processAlive(pid));
         if (alive && raw.paused === true) paused.push(host);
         if (!alive && typeof raw.sessionId === "string") gone.add(raw.sessionId);
-        // 宿主收尾时写了断开过；或者断开时浏览器关着、没有宿主去写，按断开标记里的品牌认（还连着的宿主几秒内自己会退出）
-        if ((raw.revoked === true && raw.connected !== true) || (!alive && isRevoked(revocation, host.browser))) revoked.add(source);
+        // 宿主收尾时写了断开过；或者断开时浏览器关着、没有宿主去写，按断开标记里的品牌认（还连着的宿主几秒内自己会退出）。
+        // 状态文件之后又有宿主启动过（启动标记更新）：宿主写标记前查过断开标记，它没被断开（重新连接过）
+        const restarted = (starts.get(source) ?? -Infinity) > host.at;
+        if (!restarted && ((raw.revoked === true && raw.connected !== true) || (!alive && isRevoked(revocation, host.browser)))) revoked.add(source);
       } catch {
         // 读的时候正好坏了 / 被删了：这次跳过
       }
@@ -446,6 +485,7 @@ export class BrowserGuard {
     this.knownHosts = known;
     this.goneSessions = gone;
     this.revokedSources = revoked;
+    this.hostStarts = starts;
   }
 
   private read(now: number): void {
@@ -543,6 +583,7 @@ export class BrowserGuard {
     this.knownHosts = [];
     this.goneSessions = new Set();
     this.revokedSources = new Set();
+    this.hostStarts = new Map();
     this.hostsReadAt = -Infinity;
     this.holds.clear();
     this.seen.clear();

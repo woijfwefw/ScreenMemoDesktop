@@ -9,6 +9,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../shared/db.js";
+import { BrowserAppLookup } from "./browser-process.js";
 import { HostSession, type HostStatus } from "./session.js";
 
 const SOURCE = "11111111-2222-3333-4444-555555555555";
@@ -370,6 +371,36 @@ describe("HostSession", () => {
       // 查不到（null）：按品牌推断，回到只写守卫要用的行
       s.setBrowserApp(null);
       expect(policies().at(-1)).toMatchObject({ enabled: true, reason: "guard_only" });
+    });
+
+    it("第一次没查到浏览器进程（PowerShell 超时）：先按品牌推断；后台重查认出来了就照常记，和 host.ts 的接法一样（复审 host-ext#1 跟进）", async () => {
+      beat();
+      config({ excluded_apps: ["KeePass.exe", "WeChat.exe"] });
+      const timers: (() => void)[] = [];
+      let calls = 0;
+      const lookup = new BrowserAppLookup(async () => (calls++ < 2 ? null : "thorium.exe"), [30_000, 120_000], {
+        set: (callback) => timers.push(callback),
+        clear: () => {},
+      });
+      // host.ts：一开始就排除了应用，先查一次（4 秒内查完了，结果是 null）
+      const s = session({ browserApp: await lookup.first(), requestBrowserApp: () => { throw new Error("已经查过了"); } });
+      lookup.onFound((app) => s.setBrowserApp(app));
+      s.handle(hello({ browser: "chromium" }));
+      expect(sent[0].policy).toMatchObject({ enabled: true, reason: "guard_only" });
+      s.handle(event());
+      expect(rows().map((r) => r.url)).toEqual([null, null]);
+      // 30 秒后重查：还是查不到
+      timers.shift()!();
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      expect(policies()).toEqual([]);
+      // 2 分钟后再查：认出是 thorium.exe（不在排除清单里）→ 换会话，照常记
+      timers.shift()!();
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      expect(policies().map((p) => p.enabled)).toEqual([false, true]);
+      expect(policies()[1]).toMatchObject({ reason: null });
+      s.handle(event());
+      expect(rows().at(-1)!.url).toBe("https://docs.example/");
+      expect(status().guardOnly).toBe(false);
     });
 
     it("改 excluded_apps 让它开 / 关：换会话（disconnect 带 paused），推 false → true 让扩展按新写法补发状态", () => {

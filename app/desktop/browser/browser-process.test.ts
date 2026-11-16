@@ -2,7 +2,7 @@
  * 宿主认自己的浏览器进程（复审 host-ext#1）：沿父进程链跳过启动器，找到拉起宿主的浏览器。
  */
 import { describe, expect, it } from "vitest";
-import { appBundleOf, browserProcessApp, browserProcessOf, isLauncher, parseProcessTable } from "./browser-process.js";
+import { appBundleOf, BrowserAppLookup, browserProcessApp, browserProcessOf, isLauncher, parseProcessTable } from "./browser-process.js";
 
 describe("browserProcessOf", () => {
   it("Windows：浏览器 → cmd.exe → node.exe，从 cmd.exe 往上找到浏览器（表外的 Whale 也认）", () => {
@@ -60,4 +60,98 @@ describe("browserProcessApp", () => {
     expect(app).toMatch(/^[^\\/]+$/);
     expect(app).toBe(app?.toLowerCase());
   }, 30_000);
+});
+
+describe("BrowserAppLookup（复审 host-ext#1 跟进：查到 null 不当最终结果）", () => {
+  /** 手动推进的定时器：记下排了哪些延迟，fire() 跑最早排的那个 */
+  function manualTimers() {
+    const queue: { callback: () => void; ms: number; id: number }[] = [];
+    let next = 0;
+    return {
+      queue,
+      timers: {
+        set: (callback: () => void, ms: number) => {
+          const id = next++;
+          queue.push({ callback, ms, id });
+          return id;
+        },
+        clear: (timer: unknown) => {
+          const index = queue.findIndex((entry) => entry.id === timer);
+          if (index >= 0) queue.splice(index, 1);
+        },
+      },
+      async fire() {
+        const entry = queue.shift();
+        entry?.callback();
+        // 让重查的 Promise 跑完
+        for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      },
+    };
+  }
+
+  it("第一次查不到（PowerShell 超时）：按 30 秒、2 分钟、10 分钟重查，查到了交给 onFound，之后不再查", async () => {
+    const answers: (string | null | Error)[] = [null, null, "firefox.exe"];
+    let calls = 0;
+    const clock = manualTimers();
+    const lookup = new BrowserAppLookup(async () => {
+      const answer = answers[calls++];
+      if (answer instanceof Error) throw answer;
+      return answer ?? null;
+    }, [30_000, 120_000, 600_000], clock.timers);
+    const found: string[] = [];
+    lookup.onFound((app) => found.push(app));
+    expect(await lookup.first()).toBeNull();
+    // 第一次的结果只查一次
+    expect(await lookup.first()).toBeNull();
+    expect(calls).toBe(1);
+    expect(clock.queue.map((entry) => entry.ms)).toEqual([30_000]);
+    await clock.fire();
+    expect(calls).toBe(2);
+    expect(found).toEqual([]);
+    expect(clock.queue.map((entry) => entry.ms)).toEqual([120_000]);
+    await clock.fire();
+    expect(calls).toBe(3);
+    expect(found).toEqual(["firefox.exe"]);
+    expect(clock.queue).toEqual([]);
+  });
+
+  it("查询抛错也当查不到；重查次数有上限；宿主退出后不再查；第一次就查到了不重查", async () => {
+    let calls = 0;
+    const clock = manualTimers();
+    const failing = new BrowserAppLookup(async () => {
+      calls += 1;
+      throw new Error("powershell.exe blocked");
+    }, [10, 20], clock.timers);
+    expect(await failing.first()).toBeNull();
+    await clock.fire();
+    await clock.fire();
+    expect(calls).toBe(3);
+    expect(clock.queue).toEqual([]);
+
+    const stopped = new BrowserAppLookup(async () => null, [10], clock.timers);
+    await stopped.first();
+    expect(clock.queue).toHaveLength(1);
+    stopped.stop();
+    expect(clock.queue).toEqual([]);
+
+    let ok = 0;
+    const direct = new BrowserAppLookup(async () => {
+      ok += 1;
+      return "chrome.exe";
+    }, [10], clock.timers);
+    expect(await direct.first()).toBe("chrome.exe");
+    expect(ok).toBe(1);
+    expect(clock.queue).toEqual([]);
+  });
+
+  it("重查先查到、onFound 后来才设：设的时候立刻回调", async () => {
+    const clock = manualTimers();
+    let calls = 0;
+    const lookup = new BrowserAppLookup(async () => (calls++ === 0 ? null : "thorium.exe"), [10], clock.timers);
+    await lookup.first();
+    await clock.fire();
+    const found: string[] = [];
+    lookup.onFound((app) => found.push(app));
+    expect(found).toEqual(["thorium.exe"]);
+  });
 });

@@ -105,3 +105,96 @@ export async function browserProcessApp(platform: string = process.platform, sta
     return null;
   }
 }
+
+/** 查不到时隔多久再查（第 1、2、3 次重查），之后不再查 */
+export const LOOKUP_RETRY_MS = [30_000, 2 * 60_000, 10 * 60_000] as const;
+
+type Timers = {
+  set: (callback: () => void, ms: number) => unknown;
+  clear: (timer: unknown) => void;
+};
+
+const realTimers: Timers = {
+  set: (callback, ms) => {
+    const timer = setTimeout(callback, ms);
+    // 不让重查拖住宿主退出（stdin 结束后就该退了）
+    timer.unref?.();
+    return timer;
+  },
+  clear: (timer) => clearTimeout(timer as NodeJS.Timeout),
+};
+
+/**
+ * 宿主认浏览器进程（复审 host-ext#1 跟进）：只在需要时查（排除了应用），第一次的结果由 first() 给出、只查一次。
+ * 查到 null（PowerShell 超时——开机时浏览器自启、恢复会话、系统很忙；被 AppLocker 之类禁了；进程链一时没对上）不当最终结果：
+ * 按 LOOKUP_RETRY_MS 退避重查，查到了就交给 onFound（宿主据此 setBrowserApp，和改了设置一样换会话）。
+ * 不然一次失败就在宿主存活期间（扩展端口开着时可以是整个浏览器会话）一直按品牌推断，品牌认不出时可能一直只写守卫要用的行。
+ */
+export class BrowserAppLookup {
+  private firstLookup: Promise<string | null> | null = null;
+  private retries = 0;
+  private timer: unknown = null;
+  private stopped = false;
+  private found: string | null = null;
+  private listener: ((app: string) => void) | null = null;
+
+  constructor(
+    private readonly query: () => Promise<string | null> = () => browserProcessApp(),
+    private readonly delays: readonly number[] = LOOKUP_RETRY_MS,
+    private readonly timers: Timers = realTimers,
+  ) {}
+
+  /** 第一次查的结果（只查一次；查不到时后台开始重查） */
+  first(): Promise<string | null> {
+    return this.firstLookup ??= this.attempt();
+  }
+
+  /** 重查查到了就回调（已经查到过的立刻回调）；只回调一次 */
+  onFound(listener: (app: string) => void): void {
+    this.listener = listener;
+    if (this.found !== null) listener(this.found);
+  }
+
+  /** 宿主退出：不再重查 */
+  stop(): void {
+    this.stopped = true;
+    if (this.timer !== null) this.timers.clear(this.timer);
+    this.timer = null;
+  }
+
+  private async run(): Promise<string | null> {
+    try {
+      return await this.query();
+    } catch {
+      return null;
+    }
+  }
+
+  private async attempt(): Promise<string | null> {
+    const app = await this.run();
+    if (app === null) this.schedule();
+    return app;
+  }
+
+  private schedule(): void {
+    if (this.stopped || this.timer !== null || this.retries >= this.delays.length) return;
+    const delay = this.delays[this.retries];
+    this.retries += 1;
+    this.timer = this.timers.set(() => {
+      this.timer = null;
+      void this.retry();
+    }, delay);
+  }
+
+  private async retry(): Promise<void> {
+    if (this.stopped) return;
+    const app = await this.run();
+    if (this.stopped) return;
+    if (app === null) {
+      this.schedule();
+      return;
+    }
+    this.found = app;
+    this.listener?.(app);
+  }
+}

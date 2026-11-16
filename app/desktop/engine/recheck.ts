@@ -9,7 +9,8 @@
  * 帧仍按截图前的前台记应用和标题：应用核对过是同一个。
  */
 
-export type Frontmost = { appId: string | null; windowTitle: string | null };
+/** pid：前台窗口所属的进程（原生助手给，浏览器守卫用它认出刚启动的浏览器；可能没有） */
+export type Frontmost = { appId: string | null; windowTitle: string | null; pid?: number };
 
 /** 截完图后这一帧还能不能存；allowed 和截图前用的是同一个判断（没被排除、浏览器守卫不拦） */
 export function keepCapturedFrame(before: Frontmost, after: Frontmost, allowed: (app: Frontmost) => boolean): boolean {
