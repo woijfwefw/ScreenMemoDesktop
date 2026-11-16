@@ -143,7 +143,7 @@ describe("删网页记录后，排除的网站对已有截图仍然有效", () =
 
   it("关闭接收时记下的帧照样不发给 AI（只是不再给网站、标题）", () => {
     config({ browser_extension_enabled: false });
-    expect(context([1, 2, 3, 4])).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [1, 2] });
+    expect(context([1, 2, 3, 4])).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [1, 2], missingFrameIds: [] });
   });
 
   it("删一个没有排除的网站的记录：不记任何帧", () => {

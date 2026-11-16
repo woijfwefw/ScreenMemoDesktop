@@ -217,14 +217,14 @@ describe("读取时套用当前策略", () => {
     expect(s.titles[0]).toEqual({ appId: "chrome.exe", title: "Pull requests · acme/app - Google Chrome", frames: 3, frameIds: [2, 3, 4] });
     expect(segmentCommands.frame_page({ frameId: 2 })).toBeNull();
     // 不能发给 AI 的帧照样算（跳过无痕默认开：102 是当时记下的无痕页），别的什么都不给
-    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [102] });
+    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [102], missingFrameIds: [] });
   });
 
   it("关闭接收时，排除的网站照样不发给 AI（以前拦下的截图不会因为关了接收就放出去）", () => {
     config({ browser_extension_enabled: false, excluded_domains: ["google.com", "news.example"] });
-    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [101, 102, 103, 104] });
+    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [101, 102, 103, 104], missingFrameIds: [] });
     config({ browser_extension_enabled: false, browser_skip_incognito: false });
-    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [] });
+    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [], missingFrameIds: [] });
   });
 
   it("后来才排除的网站（含子域名、Unicode 写法）：清掉网址、域名、标题，帧按窗口标题统计", () => {
@@ -299,6 +299,7 @@ describe("segment_browser_context（AI 归纳）", () => {
       downloads: [],
       // 102 是当时没跳过的无痕页：现在跳过无痕（默认），截图不发给 AI
       excludedFrameIds: [102],
+      missingFrameIds: [],
     });
   });
 

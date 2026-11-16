@@ -224,6 +224,27 @@ describe("单段归纳 + 浏览器扩展", () => {
     expect(host.stream[0].prompt).not.toContain("bilibili.com");
   });
 
+  it("样本读到以后删掉了、删的时候没确认干净（missingFrameIds）：图和窗口标题都不发，不算看过；全删光了按没有样本失败", async () => {
+    host.ctx = { pages: [], searches: [], downloads: [], excludedFrameIds: [], missingFrameIds: [3] };
+    await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
+    expect(images()).toEqual([1, 2, 4]);
+    expect(host.stream[0].prompt).not.toContain("Bank");
+    const structured = JSON.parse(saved()!.structuredJson);
+    expect(structured.seen_frames).toEqual(["1", "2", "4"]);
+    // 不是排除的网站（看不出），不记 browser_excluded
+    expect(structured.warnings).not.toContain(BROWSER_EXCLUDED_WARNING);
+
+    host.invoke.length = 0;
+    host.stream.length = 0;
+    host.ctx = { pages: [], searches: [], downloads: [], excludedFrameIds: [2], missingFrameIds: [1, 3, 4] };
+    await expect(runSegment(settings(), seg(), appName, undefined, undefined, { merge: false })).rejects.toThrow(ALL_EXCLUDED_ERROR);
+    host.invoke.length = 0;
+    host.ctx = { pages: [], searches: [], downloads: [], excludedFrameIds: [], missingFrameIds: [1, 2, 3, 4] };
+    await expect(runSegment(settings(), seg(), appName, undefined, undefined, { merge: false })).rejects.toThrow("该窗口没有采样帧");
+    expect(images()).toEqual([]);
+    expect(host.stream).toHaveLength(0);
+  });
+
   it("落库时记下这段文字看过哪些截图（排除网站的图不算）：AI 对话据此判断摘要还能不能发", async () => {
     await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
     expect(JSON.parse(saved()!.structuredJson).seen_frames).toEqual(["1", "4"]);
@@ -238,7 +259,7 @@ describe("单段归纳 + 浏览器扩展", () => {
     expect(saved()).toBeDefined();
   });
 
-  it("只有 excludedFrameIds（数据层的唯一来源）也能拿掉；读不到 browser_settings（旧版主进程）时同样拿掉", async () => {
+  it("只有 excludedFrameIds（数据层判定排除网站的依据）也能拿掉；读不到 browser_settings（旧版主进程）时同样拿掉", async () => {
     host.ctx = { pages: [], searches: [], downloads: [], excludedFrameIds: [3, 99] };
     await runSegment(settings(), seg(), appName, undefined, undefined, { merge: false });
     expect(images()).toEqual([1, 2, 4]);

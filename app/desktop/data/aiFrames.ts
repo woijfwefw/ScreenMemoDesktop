@@ -67,9 +67,9 @@ function frameTimes(db: DatabaseSync, ids: readonly number[]): FrameTime[] {
 
 /**
  * 这批帧里已经删掉、删的时候确认了不是排除网站的帧（落在 deleted_clean_frames 的某个区间里；还在的帧不算），按 id 排。
- * 每个 id 按主键找一次「起点不大于它的最后一个区间」
+ * 每个 id 按主键找一次「起点不大于它的最后一个区间」。segment_browser_context 也用它算 missingFrameIds
  */
-function deletedNonBrowser(db: DatabaseSync, ids: readonly number[]): number[] {
+export function deletedNonBrowser(db: DatabaseSync, ids: readonly number[]): number[] {
   if (ids.length === 0 || !db.prepare('SELECT 1 AS x FROM deleted_clean_frames LIMIT 1').get()) return [];
   const unique = [...new Set(ids)];
   const marked: number[] = [];

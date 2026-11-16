@@ -6,7 +6,14 @@
  * get_frame_text、搜索 OCR、事件样本、逐图描述、动态摘要）和本地 CLI 的检索上下文走同一道判断：
  * - 帧按拍摄时间切成簇（相邻两帧隔了超过 CLUSTER_GAP_MS 就另起一簇），每簇问一次数据层。检索结果可能横跨几个月，
  *   整批一起问的话数据层要把这几个月的浏览器事件全读出来对齐；分簇后每张帧照样有完整的回看窗口（数据层的 LOOKBACK_MS）。
- *   同时最多 CHECK_CONCURRENCY 簇在问：数据 worker 是串行的，一次全排进去的话时间线、动态页的命令都得排在它们后面。
+ *   同时最多 CHECK_CONCURRENCY 簇在问：数据 worker 按到达顺序一次跑一条命令（desktop/data/dispatch.ts），
+ *   一次全排进去的话时间线、动态页的命令都得排在它们后面。
+ * - 数据 worker 不是把一条命令从头跑到尾才轮到下一条：删一个应用的截图、历史过期这些长任务在两批之间先跑已经排着的
+ *   普通命令（dispatch.ts 的 yieldTurn）。调用方「先读帧（OCR、样本、段看过的截图），再问排除」是两条命令，删除跑着时
+ *   两条之间必然隔着一批删除，问的时候帧可能已经不在了。数据层在同一条命令里读帧、判断，回复里另给
+ *   missingFrameIds：请求了、已经删掉、删的时候又没确认干净（不在 deleted_clean_frames 里）的帧。这些和下面「重新筛时
+ *   数据层已经没有的帧」同一条规则，按无法确认处理：不进 allowed（文字、图片都不发，Screened.missing），相关摘要扣下，
+ *   结论记成 "gone"，不记成「不是排除网站」。删的时候确认干净的已删帧照旧算干净。旧版数据 worker 没有这一项，和以前一样。
  * - 关了「接收浏览器扩展的网页记录」也照样排除：数据层这时仍按当前排除清单、删记录前留下的记号和无痕页面给出
  *   excludedFrameIds（只是不再给站点、标题、搜索词），截图不发给服务商的承诺和接收开关无关。
  * - 判断读不到（命令失败）：抛 BrowserCheckError，调用方一律不发。归纳那边读不到时照常发（兼容旧版主进程）；
@@ -21,8 +28,8 @@
  *   （rescreenIds 的 deleted）；其余（删的时候可能是排除网站的、有过网页记录的库里升级前删的）按无法确认处理
  *   （rescreenIds 的 missing），调用方一律不发。
  *   重筛只读帧 id 和拍摄时间（ai_frame_times），不读 OCR。
- * - 记下的结论只管「是不是排除的网站」：截图之后才删的，结论照旧成立（筛的时候它还在）；要读图的调用方（get_images）
- *   每次读之前自己现查还在不在，不拿结论当「还在」。
+ * - 记下的结论只管「是不是排除的网站」：筛完以后才删的，结论照旧成立（筛的时候它还在）；筛的时候已经不在的见上面的
+ *   missingFrameIds。要读图的调用方（get_images）每次读之前自己现查还在不在，不拿结论当「还在」。
  */
 import { invoke } from "../platform";
 import type { FrameRow } from "../types";
@@ -186,13 +193,19 @@ export type Screened<T> = {
   allowed: T[];
   /** 属于排除网站、跳过的帧 id（去重、保持传入顺序） */
   withheld: number[];
+  /**
+   * 问排除的时候已经删掉、删的时候没确认干净的帧 id（数据层的 missingFrameIds；去重、保持传入顺序）：
+   * 看不出是不是排除的网站，不在 allowed 里，调用方按「截图已经删除、无法确认」写明（deletedNote）
+   */
+  missing: number[];
   /** 筛查时的策略指纹 */
   key: string;
 };
 
 /**
- * 筛掉属于当前被排除的网站的帧。policy 不传就现读一次（传 null = 已经读过但没读到）。
- * 总是现问数据层（不用记下的结论），问到的结论记下来给历史重放用。判断读不到时抛 BrowserCheckError。
+ * 筛掉属于当前被排除的网站的帧，以及问的时候已经删掉、删的时候没确认干净的帧（missing）。
+ * policy 不传就现读一次（传 null = 已经读过但没读到）。
+ * 总是现问数据层（不用记下的结论），问到的结论记下来给历史重放用（missing 记成 "gone"）。判断读不到时抛 BrowserCheckError。
  */
 export async function screenFrames<T extends ScreenableFrame>(
   frames: readonly T[],
@@ -200,20 +213,24 @@ export async function screenFrames<T extends ScreenableFrame>(
 ): Promise<Screened<T>> {
   const snapshot = policy === undefined ? await readBrowserPolicy() : policy;
   const key = exclusionKey(snapshot);
-  if (frames.length === 0) return { allowed: [], withheld: [], key };
-  let sets: Set<number>[];
+  if (frames.length === 0) return { allowed: [], withheld: [], missing: [], key };
+  let parts: Awaited<ReturnType<typeof readExcludedFrames>>[];
   try {
-    sets = await mapLimit(timeClusters(frames), CHECK_CONCURRENCY, (cluster) =>
+    parts = await mapLimit(timeClusters(frames), CHECK_CONCURRENCY, (cluster) =>
       readExcludedFrames(cluster, cluster[0].capturedAt, cluster[cluster.length - 1].capturedAt, snapshot),
     );
   } catch {
     throw new BrowserCheckError();
   }
-  const excluded = new Set(sets.flatMap((set) => [...set]));
-  rememberVerdicts(key, frames.map((f) => f.id), (id) => excluded.has(id));
+  const excluded = new Set(parts.flatMap((part) => [...part.excluded]));
+  const missing = new Set(parts.flatMap((part) => [...part.missing]));
+  // 已经删掉的帧不记成「不是排除网站」：删掉的 id 不会再用，"gone" 不会过期
+  rememberVerdicts(key, frames.map((f) => f.id), (id) => (missing.has(id) ? "gone" : excluded.has(id)));
+  const ids = (set: Set<number>) => [...new Set(frames.filter((f) => set.has(f.id)).map((f) => f.id))];
   return {
-    allowed: frames.filter((f) => !excluded.has(f.id)),
-    withheld: [...new Set(frames.filter((f) => excluded.has(f.id)).map((f) => f.id))],
+    allowed: frames.filter((f) => !excluded.has(f.id) && !missing.has(f.id)),
+    withheld: ids(excluded),
+    missing: ids(missing),
     key,
   };
 }
@@ -242,6 +259,8 @@ const nothing = (unsure = false): Rescreened => ({ withheld: new Set(), unsure, 
  * 数据层已经没有的帧放在 missing 里（也记下结论，下一轮不再为它们问）：删帧时连记号一起删了，看不出它是不是
  * 排除的网站，和判断读不到一样当作不能发。其中删的时候记下了不是浏览器的，放在 deleted 里：不可能是排除的网站。
  * 问「记下了没有」失败时这些帧照样算 missing，但不记结论，下一轮再问。
+ * ai_frame_times 时还在、问排除时已经删掉（中间隔着一批删除）的帧：数据层的 missingFrameIds 给出（screenFrames 的 missing），
+ * 同样放进 missing；删的时候确认干净的照旧算干净。
  */
 export async function rescreenIds(
   ids: readonly number[] | (() => Promise<readonly number[]>),
@@ -276,6 +295,7 @@ export async function rescreenIds(
     const frames = await frameTimes(ask);
     const screened = await screenFrames(frames, policy);
     for (const id of screened.withheld) out.withheld.add(id);
+    for (const id of screened.missing) out.missing.add(id);
     const found = new Set(frames.map((f) => f.id));
     gone = ask.filter((id) => !found.has(id));
   } catch {

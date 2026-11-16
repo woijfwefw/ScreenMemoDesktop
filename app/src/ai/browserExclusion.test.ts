@@ -146,7 +146,7 @@ describe("screenFrames", () => {
     expect(ctxCalls()).toEqual([{ frameIds: [1, 2], start: T0, end: T0 + MIN, includeSearches: false, includeDownloads: false }]);
   });
 
-  it("簇很多时同时最多问 CHECK_CONCURRENCY 簇（数据 worker 是串行的，不一次把命令全排进去）", async () => {
+  it("簇很多时同时最多问 CHECK_CONCURRENCY 簇（数据 worker 一次跑一条命令，不一次把命令全排进去）", async () => {
     const { invoke } = await import("../platform");
     const original = vi.mocked(invoke).getMockImplementation()!;
     let inFlight = 0;

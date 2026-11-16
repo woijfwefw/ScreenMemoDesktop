@@ -12,7 +12,7 @@ import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";
 import { resolvedCliModel } from "./cliInfo";
 import { languageLabel, outputLanguage } from "./outputLanguage";
-import { BROWSER_CHECK_FAILED, screenFrames, withheldNote, type Screened } from "./browserExclusion";
+import { BROWSER_CHECK_FAILED, deletedNote, screenFrames, withheldNote, type Screened } from "./browserExclusion";
 
 /** 对话的无响应上限。带 4 张附件时首个增量前要「上传 + 看图」，
  *  给 4 分钟；纯文本对话正常十几秒就有响应，误杀不了。 */
@@ -145,6 +145,7 @@ export async function buildMemoryContext(
     rows.filter((_, i) => i % stride === 0).slice(0, 12).forEach((f) => seen.set(f.id, f));
   }
   // 「设置 › 浏览器」里排除的网站：和对话工具同一道筛查（browserExclusion.ts），这些帧的 OCR 文字不进上下文；
+  // 检索之后、筛查之前删掉而且删的时候没确认干净的帧（删应用、历史过期跑着时）看不出是不是排除的网站，也不进上下文；
   // 判断读不到时这一轮一个片段都不带
   let screened: Screened<FrameRow>;
   try {
@@ -154,7 +155,8 @@ export async function buildMemoryContext(
     return `（${BROWSER_CHECK_FAILED}）`;
   }
   const frames = screened.allowed.sort((a, b) => b.capturedAt - a.capturedAt).slice(0, 24);
-  const skipped = screened.withheld.length > 0 ? `\n\n（${withheldNote(screened.withheld.length)}）` : "";
+  const skipped = (screened.withheld.length > 0 ? `\n\n（${withheldNote(screened.withheld.length)}）` : "") +
+    (screened.missing.length > 0 ? `\n\n（${deletedNote(screened.missing.length)}）` : "");
   // 关键：交给 UI 缓存，否则回答里的 [frame: id] 找不到对应帧，
   // 只能渲染成灰色的 #id 文本而不是可点的缩略图
   onFrames?.(frames);

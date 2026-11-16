@@ -9,6 +9,7 @@ import {
 import { readBrowserPolicy, type BrowserPolicy } from '../shared/browser-policy.js';
 import { displayDomain, domainMatches, searchQueryOf, stripSearchQuery } from '../shared/browser-url.js';
 import { yieldTurn } from './dispatch.js';
+import { deletedNonBrowser } from './aiFrames.js';
 
 type DbRow = Record<string, any>;
 type FrameRow = ReturnType<typeof frameRow>;
@@ -1086,9 +1087,17 @@ type BrowserContext = {
   downloads: { ts: number; filename: string; domain: string | null; state: DownloadState | null }[];
   /**
    * 对上了现在排除的网站的帧、跳过无痕时的无痕页面（excludedByPolicy），以及删浏览器记录前记下的帧（browser_frame_exclusions）：
-   * AI 请求里要把这些图整张拿掉。哪张图不能发，以这一项为准；关了接收也照样给
+   * AI 请求里要把这些图整张拿掉。哪些帧属于排除网站，以这一项为准（已删、无法确认的另见 missingFrameIds，也整张不发）；
+   * 关了接收也照样给
    */
   excludedFrameIds: number[];
+  /**
+   * 请求了、但问的时候已经不在 screenshots 里的帧，去掉删的时候确认了不是排除网站的（deleted_clean_frames）；按请求的顺序。
+   * 删帧会连记号一起删，再也看不出它是不是排除的网站，AI 一侧按「删了、无法确认」处理：文字、图片都不发，相关摘要扣下。
+   * 渲染端是先读帧（OCR、样本、段看过的截图）再问这里，两条命令之间数据 worker 可能删掉了一批（长任务两批之间先跑排着的命令，
+   * dispatch.ts）。和 excludedFrameIds 一样不看接收开关；旧版数据 worker 没有这一项
+   */
+  missingFrameIds: number[];
 };
 
 /**
@@ -1173,14 +1182,16 @@ function framesByIds(db: DatabaseSync, ids: readonly number[]): AlignableFrame[]
  *             按时间排、去掉连续重复，最多 8 条、每条 100 字；engine 是显示名（Google、Bing、Baidu…）
  *   downloads includeDownloads 且开着「记录下载」时：[start, end] 里的下载（同一下载取最后的状态），最多 8 条；
  *             state 是 'complete' | 'interrupted' | 'in_progress'（认不出为 null）
- *   excludedFrameIds 对上了排除网站的样本帧（含删浏览器记录前记下的帧、跳过无痕时的无痕页面）：哪张图不能发给 AI
+ *   excludedFrameIds 对上了排除网站的样本帧（含删浏览器记录前记下的帧、跳过无痕时的无痕页面）：哪些帧属于排除网站
  *             以它为准（pages 里不会出现这些帧）
+ *   missingFrameIds 请求了、问的时候已经删掉、删的时候又没确认干净的帧（见 BrowserContext）：和 excludedFrameIds
+ *             一样不能发（帧和它的判断在同一条命令里读，中间不会再插进删除）
  * 全部先过当前策略（visiblePage / excludedByPolicy）。关闭接收时 pages、searches、downloads 是空的，
- * excludedFrameIds 照样算（不看接收开关，见 excludedByPolicy）：关掉接收不能让以前拦下的截图发出去。
+ * excludedFrameIds、missingFrameIds 照样算（不看接收开关，见 excludedByPolicy）：关掉接收不能让以前拦下的截图发出去。
  */
 function segmentBrowserContext(args: any = {}): BrowserContext {
   const policy = browserReadPolicy();
-  const result: BrowserContext = { pages: [], searches: [], downloads: [], excludedFrameIds: [] };
+  const result: BrowserContext = { pages: [], searches: [], downloads: [], excludedFrameIds: [], missingFrameIds: [] };
   const ids = [...new Set((Array.isArray(args.frameIds) ? args.frameIds : [])
     .map(Number).filter((id: number) => Number.isSafeInteger(id)))] as number[];
   if (!policy.enabled && ids.length === 0) return result;
@@ -1188,8 +1199,15 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
   const wantDownloads = policy.enabled && args.includeDownloads === true && policy.recordDownloads;
   const db = openDatabase();
   try {
-    if (!policy.enabled && !exclusionPossible(db, policy)) return result;
     const byId = new Map(framesByIds(db, ids).map((frame) => [frame.id, frame]));
+    // 已经删掉的帧：删的时候确认干净的照旧算干净，其余看不出是不是排除的网站（排除规则里有没有东西都一样，
+    // 删的时候按当时的规则判断过）
+    const gone = ids.filter((id) => !byId.has(id));
+    if (gone.length > 0) {
+      const clean = new Set(deletedNonBrowser(db, gone));
+      result.missingFrameIds = gone.filter((id) => !clean.has(id));
+    }
+    if (!policy.enabled && !exclusionPossible(db, policy)) return result;
     const frames = ids.flatMap((id) => byId.get(id) ?? []);
     const matches = alignWithPolicy(db, frames, { ...policy, enabled: true });
     const fallbackSearches: BrowserContext['searches'] = [];

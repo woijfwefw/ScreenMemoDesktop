@@ -442,7 +442,11 @@ async function loadPreviousEvent(seg: SegmentRow): Promise<PrevEvent | null> {
  * 数据 worker 的 segment_browser_context 返回（desktop/data/segments.ts，已按当前策略过滤：关了接收时 pages / searches /
  * downloads 是空的，excludedFrameIds 照给；排除的网站、跳过的无痕页面不在 pages 里）。
  * - excludedFrameIds：对上了「现在被排除的网站」的样本帧（数据层用和抽屉、查看器同一道 excludedByPolicy 判断）。
- *   **这是哪张图不能发的唯一来源**：这些帧整张从请求里拿掉。
+ *   **哪些帧属于排除网站，以这一项为准**：这些帧整张从请求里拿掉（另外 missingFrameIds 里的帧也不发，见下一条）。
+ * - missingFrameIds：请求了、但问的时候已经删掉、删的时候又没确认干净（不在 deleted_clean_frames 里）的帧。
+ *   调用方先读帧（OCR、样本、段看过的截图）再问这里，两条命令之间数据 worker 可能删掉了一批（长任务两批之间先跑排着的命令，
+ *   desktop/data/dispatch.ts）；这些帧看不出是不是排除的网站，按「删了、无法确认」处理：文字、图片都不发。
+ *   旧版数据 worker 没有这一项，当作没有（和以前一样）。
  * - pages[].excluded / incognito：旧约定里的可选标记，数据层现在不写；读到了照样认（excluded 也算排除，incognito 不加站点）。
  * - searches[].engine：给人看的引擎名（Google、Bing、Baidu…），认不出时为 null；
  * - downloads[].state：'complete' | 'interrupted' | 'in_progress'，认不出时为 null。
@@ -460,6 +464,8 @@ export type SegmentBrowserContext = {
   downloads: { ts: number; filename: string; domain: string | null; state: "complete" | "interrupted" | "in_progress" | null }[];
   /** 旧版数据 worker 没有这一项 */
   excludedFrameIds?: number[];
+  /** 旧版数据 worker 没有这一项 */
+  missingFrameIds?: number[];
 };
 
 /** 主进程 browser_settings 的返回（只用到这几项） */
@@ -474,13 +480,18 @@ export type BrowserPolicySnapshot = {
 export type BrowserPlan = {
   /** 当前被排除的网站的帧：整张图不发 */
   excluded: Set<number>;
+  /**
+   * 问的时候已经删掉、删的时候没确认干净的帧（ctx.missingFrameIds）：看不出是不是排除的网站，和 excluded 一样
+   * 整张图、窗口标题都不发（不和 excluded 重叠）
+   */
+  missing: Set<number>;
   /** 帧 id → 索引里要写的站点 + 标签标题 */
   pages: Map<number, PromptPage>;
   searches: PromptSearch[];
   downloads: PromptDownload[];
 };
 
-const emptyPlan = (): BrowserPlan => ({ excluded: new Set(), pages: new Map(), searches: [], downloads: [] });
+const emptyPlan = (): BrowserPlan => ({ excluded: new Set(), missing: new Set(), pages: new Map(), searches: [], downloads: [] });
 
 /** 域名 → 小写 ASCII（punycode）主机名，和排除规则同一种写法；浏览器的 URL 会做 IDNA 转换 */
 function asciiHost(domain: string): string {
@@ -504,6 +515,8 @@ export function domainExcluded(domain: string | null | undefined, rules: readonl
  * 构建提示词前重读策略后，决定每张图带什么浏览器信息（纯函数，单测在 segmentPrompt.test.ts）：
  * - 当前被排除的网站：不加，并把那张图整个拿掉。以数据层的 excludedFrameIds 为准；另外两道只是兜底
  *   （旧约定里 pages[].excluded 标了的，以及站点命中现在的排除列表的），三者取并集，只会多拿掉、不会少拿掉；
+ * - 问的时候已经删掉、删的时候没确认干净的（missingFrameIds）：放进 missing，不加任何浏览器信息，调用方和 excluded
+ *   一样整张拿掉（看不出是不是排除的网站）；
  * - 关了接收（policy.enabled=false）：什么都不加，但照样按上一条拿掉排除网站的图——截图不发给服务商的承诺和接收开关无关
  *   （数据层这时仍给 excludedFrameIds）；
  * - 无痕页面：不加任何浏览器信息；
@@ -538,6 +551,11 @@ export function planBrowserContext(input: {
     if (!receiving || !ai.use || p.incognito === true || !p.domain) continue;
     if (p.how !== "title" && !(p.how === "focus" && !windowTitleForPrompt(f.windowTitle, input.appName(f.appId)))) continue;
     plan.pages.set(f.id, { site: p.domain, tabTitle: p.title });
+  }
+  for (const id of Array.isArray(ctx.missingFrameIds) ? ctx.missingFrameIds : []) {
+    if (!byFrame.has(id) || plan.excluded.has(id)) continue;
+    plan.missing.add(id);
+    plan.pages.delete(id);
   }
   if (receiving && ai.use && ai.searchesAndDownloads && policy) {
     if (policy.recordSearch !== false) {
@@ -582,10 +600,14 @@ export async function loadBrowserPlan(
   return planBrowserContext({ samples, appName, policy, ai, ctx: ctx && typeof ctx === "object" ? ctx : null, lang });
 }
 
+/** 一批帧里不能发的：属于当前被排除的网站的（excluded），问的时候已经删掉、删的时候没确认干净的（missing） */
+export type FrameExclusion = Pick<BrowserPlan, "excluded" | "missing">;
+
 /**
- * 策略已经读过（policy = null 表示没读到）之后，问数据层一批帧里哪些属于当前被排除的网站，和单段归纳同一道判断
- * （planBrowserContext 的 excluded）。关了接收也照样问（排除和接收开关无关）；**上下文读不到（命令失败 / 返回的不是对象）时抛错**，
- * 读不到怎么办由调用方定：归纳 / 合并判定当作没有排除（excludedBrowserFrames），AI 对话一律不发（browserExclusion.ts）。
+ * 策略已经读过（policy = null 表示没读到）之后，问数据层一批帧里哪些属于当前被排除的网站、哪些问的时候已经删掉而且
+ * 删的时候没确认干净，和单段归纳同一道判断（planBrowserContext 的 excluded / missing）。关了接收也照样问（排除和接收开关无关）；
+ * **上下文读不到（命令失败 / 返回的不是对象）时抛错**，读不到怎么办由调用方定：归纳 / 合并判定当作没有排除
+ * （excludedBrowserFrames），AI 对话一律不发（browserExclusion.ts）。旧版数据 worker 不给 missingFrameIds，missing 是空的。
  * start / end 只用来取本时段的搜索词和下载，这里两样都不要，传这批帧的时间范围即可。
  */
 export async function readExcludedFrames(
@@ -594,8 +616,8 @@ export async function readExcludedFrames(
   end: number,
   policy: BrowserPolicySnapshot | null,
   appName: (id: string | null) => string = () => "",
-): Promise<Set<number>> {
-  if (samples.length === 0) return new Set();
+): Promise<FrameExclusion> {
+  if (samples.length === 0) return { excluded: new Set(), missing: new Set() };
   const ctx = await invoke<SegmentBrowserContext>("segment_browser_context", {
     frameIds: samples.map((f) => f.id),
     start,
@@ -604,18 +626,20 @@ export async function readExcludedFrames(
     includeDownloads: false,
   });
   if (!ctx || typeof ctx !== "object") throw new Error("segment_browser_context returned no context");
-  return planBrowserContext({
+  const { excluded, missing } = planBrowserContext({
     samples,
     appName,
     policy,
     ai: { use: false, searchesAndDownloads: false },
     ctx,
     lang: "",
-  }).excluded;
+  });
+  return { excluded, missing };
 }
 
 /**
- * 一批帧里哪些属于当前被排除的网站（合并判定也看图，发图前用它筛掉）。读不到策略或上下文时返回空集合。
+ * 一批帧里不能发的（合并判定也看图，发图前用它筛掉）：属于当前被排除的网站的，以及问的时候已经删掉、
+ * 删的时候没确认干净的（图本来也读不出来了）。读不到策略或上下文时返回空集合。
  */
 export async function excludedBrowserFrames(
   samples: readonly FrameRow[],
@@ -625,7 +649,10 @@ export async function excludedBrowserFrames(
 ): Promise<Set<number>> {
   if (samples.length === 0) return new Set();
   const policy = await invoke<BrowserPolicySnapshot>("browser_settings").catch(() => null);
-  return readExcludedFrames(samples, start, end, policy, appName).catch(() => new Set<number>());
+  return readExcludedFrames(samples, start, end, policy, appName).then(
+    ({ excluded, missing }) => new Set([...excluded, ...missing]),
+    () => new Set<number>(),
+  );
 }
 
 /** 这一段的截图都属于已排除的网站：不发给模型（标记失败，说明原因） */
@@ -1093,9 +1120,13 @@ export async function runSegment(
     const lang = await resolveOutputLanguage();
 
     // 浏览器扩展：构建前重读策略。当前被排除的网站的截图整张拿掉（在抽稀之前，名额留给能发的图），
-    // 其余按设置给浏览器的图附上站点 + 标签标题
+    // 其余按设置给浏览器的图附上站点 + 标签标题。
+    // seg.samples 是批量开始时读的，之后可能删掉了一些（删应用、历史过期在两批之间让排着的命令先跑）：删的时候没确认干净的
+    // （browser.missing）看不出是不是排除的网站，窗口标题、图都不发
     const browser = await loadBrowserPlan(settings, seg, seg.samples, appName, lang.tag);
-    let samples = browser.excluded.size ? seg.samples.filter((f) => !browser.excluded.has(f.id)) : seg.samples;
+    const present = browser.missing.size ? seg.samples.filter((f) => !browser.missing.has(f.id)) : seg.samples;
+    if (present.length === 0) throw new Error("该窗口没有采样帧");
+    let samples = browser.excluded.size ? present.filter((f) => !browser.excluded.has(f.id)) : present;
     if (samples.length === 0) throw new Error(ALL_EXCLUDED_ERROR);
     // 采样超上限时均匀抽稀
     if (samples.length > IMAGE_HARD_LIMIT) {

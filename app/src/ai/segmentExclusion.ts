@@ -14,6 +14,9 @@
  *   和「段已经不在」「判断读不到」一样，摘要不发（下面「有」的那几条照样适用，这些帧算进去）。
  *   老数据只有被经过、逐图描述、代表截图引用到的帧看得出删过；在动态页重新归纳这一段后，新的 seen_frames 只有还在的截图
  *   （新的摘要只看还在的截图写，会替换原来的摘要）。
+ *   读看过哪些截图（ai_segment_frame_refs）和问排除（segment_browser_context）是两条命令，删应用、历史过期跑着时中间
+ *   隔着一批删除：那时还在、问排除时已经删掉、删的时候又没确认干净的帧，数据层在 missingFrameIds 里给出
+ *   （screenFrames 的 missing），同样算删了无法确认（missingOf）。
  * - 逐图描述的检索（search_ai_image_meta）和 get_segment_result 是同一个判断：一条描述只看这段看过的截图里落在它的范围内、
  *   现在属于排除网站或者删了无法确认的帧（rangeTouches / idsInRange），不看范围里归纳时就没发给模型的样本。
  * - 看过的截图里没有现在属于排除网站的（和截图同一道数据层判断，browserExclusion.ts）、也没有删掉的：照常发。
@@ -206,6 +209,16 @@ export type SegmentChecks = {
 const nonBrowserOf = (reply: FrameRefsReply) => new Set(idArray(reply.deletedNonBrowser));
 
 /**
+ * 一段看过的截图里删了、无法确认的：读看过哪些截图时就不在的（check.missing），加上那时还在、问排除时已经删掉、
+ * 删的时候又没确认干净的（screenFrames 的 missing，传 gone）。删应用、历史过期在两批之间让排着的命令先跑，
+ * 这两条命令之间可能隔着一批删除（browserExclusion.ts）。
+ */
+export function missingOf(check: SegmentCheck, gone: ReadonlySet<number>): number[] {
+  if (gone.size === 0) return check.missing;
+  return [...new Set([...check.missing, ...check.ids.filter((id) => gone.has(id))])];
+}
+
+/**
  * 一批段（search_segments 的一页，get_segment_result 的一段，或 search_ai_image_meta 一页涉及的段）这次要筛的截图：
  * 一条数据命令，只读 id 和拍摄时间，不读 OCR 全文和区域坐标。命令失败时抛错，调用方当作判断读不到（BrowserCheckError）。
  */
@@ -253,9 +266,10 @@ export async function segmentTextBlocks(segmentIds: readonly number[]): Promise<
     const checks = await segmentChecks(ids);
     const screened = await screenFrames(checks.frames);
     const withheld = new Set(screened.withheld);
+    const gone = new Set(screened.missing);
     for (const id of ids) {
       const check = checks.bySegment.get(id);
-      out.set(id, check ? new Set([...check.ids.filter((frame) => withheld.has(frame)), ...check.missing]) : null);
+      out.set(id, check ? new Set([...check.ids.filter((frame) => withheld.has(frame)), ...missingOf(check, gone)]) : null);
     }
   } catch {
     for (const id of ids) out.set(id, null);
