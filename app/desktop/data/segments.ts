@@ -770,6 +770,21 @@ const LATE_EVENTS_MS = 20 * 60_000;
 /** 要删的帧的范围（WHERE 子句，不带 WHERE；参数用 ?），只引用 screenshots 自己的列 */
 export type FrameScope = { sql: string; params: SQLInputValue[] };
 
+/** framesPossiblyExcluded 按的规则：不看接收开关；无痕页面不管现在跳不跳过无痕都算 */
+function possiblyExcludedPolicy(): BrowserReadPolicy {
+  return { ...browserReadPolicy(), enabled: true, skipIncognito: true };
+}
+
+/**
+ * framesPossiblyExcluded 用到的排除规则（排除清单；跳过无痕在那里总是算上）的指纹，一样就是按同一套规则算。
+ * 删帧要跑好几分钟（media.ts deleteFrames），每批删之前比一次：中途改了规则才按新规则重算还没删的帧。
+ * 只看会改变判断的部分：清单换个写法（大小写、www.、顺序）、改接收开关、搜索词、网址详略都不算变。
+ */
+export function possiblyExcludedRulesKey(): string {
+  const policy = possiblyExcludedPolicy();
+  return JSON.stringify([policy.skipIncognito, [...policy.excludedDomains].sort()]);
+}
+
 /**
  * 要删的帧（scope）里，删了以后看不出是不是排除网站的浏览器帧，删之前调（删帧时记「确认干净」用，见 media.ts deleteFrames）：
  *   - 删浏览器记录时留下了记号的（browser_frame_exclusions）；
@@ -779,6 +794,8 @@ export type FrameScope = { sql: string; params: SQLInputValue[] };
  *   - 有过网页记录、而且是刚截的（LATE_EVENTS_MS 内）：排队的事件可能还没到。
  * 不是浏览器的帧、对不上任何网页的、对上的网页不算排除的都不在里面：删的时候就确认干净了。
  * 和 framesLosingExclusion 一样只对齐敏感事件附近的帧（sensitiveEventTimes / candidateWindows），删几十万帧也只读这几块。
+ * 删帧开始时算一次；删除中途规则变了（possiblyExcludedRulesKey），deleteFrames 拿新规则对还没删的帧再算一次、并进来，
+ * 中途留下的记号它每批自己查。
  * 之后再改排除规则不影响已经删掉的帧（和删网页记录同一个取舍：删的时候认不出来的，之后也认不出来）。
  */
 export function framesPossiblyExcluded(db: DatabaseSync, scope: FrameScope, now = Date.now()): Set<number> {
@@ -791,7 +808,7 @@ export function framesPossiblyExcluded(db: DatabaseSync, scope: FrameScope, now 
   if (!everHadBrowserEvents(db)) return out;
   addBrowser(db.prepare(`SELECT id, app_id FROM screenshots
     WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ? AND (${scope.sql})`).iterate(now - LATE_EVENTS_MS, ...scope.params));
-  const policy: BrowserReadPolicy = { ...browserReadPolicy(), enabled: true, skipIncognito: true };
+  const policy = possiblyExcludedPolicy();
   const times = sensitiveEventTimes(db, policy, Number.MAX_SAFE_INTEGER);
   if (times.length === 0) return out;
   const frameRows = db.prepare(`SELECT id, captured_at, app_id, window_title, device_id FROM screenshots
