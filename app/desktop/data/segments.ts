@@ -3,8 +3,8 @@ import { everHadBrowserEvents, openDatabase } from '../shared/db.js';
 import { readConfig } from '../shared/config.js';
 import { frameRow, invalidateBrowserSourcesCache, latestHelloIds } from './queries.js';
 import {
-  alignFrames, BROWSER_EVENT_COLS, browserEventFromRow, browserFamilyOf, LOOKAHEAD_MS, LOOKBACK_MS, normalizeTitle,
-  type BrowserEvent, type BrowserMatch,
+  alignFrames, alignFramesGuarded, BROWSER_EVENT_COLS, browserEventFromRow, browserFamilyOf, LOOKAHEAD_MS, LOOKBACK_MS, normalizeTitle,
+  type AlignFrame, type BrowserEvent, type BrowserMatch, type GuardedMatch,
 } from '../shared/browser-align.js';
 import { readBrowserPolicy, type BrowserPolicy } from '../shared/browser-policy.js';
 import { displayDomain, domainMatches, searchQueryOf, stripSearchQuery } from '../shared/browser-url.js';
@@ -340,12 +340,24 @@ export function browserReadPolicy(config: Record<string, any> = readConfig()): B
 export type VisiblePage = { url: string; domain: string; title: string | null; how: BrowserMatch['how'] };
 
 /**
- * 当前策略下这一帧的截图不能发给 AI：落库时就排除的、命中现在的 excluded_domains（含子域名）的，
- * 以及跳过无痕时的无痕页面。不看接收开关：关了「接收浏览器扩展的网页记录」也照样算（只是不再给网址、标题这些），
- * 免得关掉接收后，以前拦下的截图又发给服务商。
+ * 当前策略下这个标签算排除：落库时就排除的、命中现在的 excluded_domains（含子域名）的，以及跳过无痕时的无痕页面。
+ * 不看接收开关：关了「接收浏览器扩展的网页记录」也照样算（只是不再给网址、标题这些），
+ * 免得关掉接收后，以前拦下的截图又发给服务商。一帧的截图能不能发给 AI 看 excludedFrame（还要照守卫规则②看焦点标签）。
  */
-export function excludedByPolicy(match: BrowserMatch | null | undefined, policy: BrowserReadPolicy): boolean {
+export function excludedByPolicy(
+  match: Pick<BrowserMatch, 'excluded' | 'incognito' | 'domain'> | null | undefined,
+  policy: BrowserReadPolicy,
+): boolean {
   return !!match && (match.excluded || (match.incognito && policy.skipIncognito) || domainMatches(match.domain, policy.excludedDomains));
+}
+
+/**
+ * 当前策略下这一帧的截图不能发给 AI（删的时候也不算确认干净）：对上的网页算排除（excludedByPolicy），
+ * 或者照引擎守卫规则②，截图那一刻（及之后 LOOKAHEAD_MS 内）在线、同一种浏览器的会话有焦点窗口的活动标签算排除，
+ * 不管帧有没有窗口标题（alignForExclusion / alignFramesGuarded 的 focus，复审 privacy#2）。
+ */
+export function excludedFrame(aligned: GuardedMatch, policy: BrowserReadPolicy): boolean {
+  return excludedByPolicy(aligned.match, policy) || excludedByPolicy(aligned.focus, policy);
 }
 
 /**
@@ -354,7 +366,7 @@ export function excludedByPolicy(match: BrowserMatch | null | undefined, policy:
  *   - 排除的网站（落库时或现在的清单，以及删记录前记下的帧，见 alignWithPolicy）、跳过无痕时的无痕页面：
  *     不给网址、域名、标题，帧照常按窗口标题统计；
  *   - 关掉「记录搜索词」：网址里的搜索词参数去掉（和宿主落库时同一组，见 withoutSearchTerms）；只记域名：网址只留到网站。
- * 返回 null = 这一帧当作没对上网页。截图能不能发给 AI 另看 excludedByPolicy（不看接收开关）。
+ * 返回 null = 这一帧当作没对上网页。截图能不能发给 AI 另看 excludedFrame（不看接收开关，还照守卫规则②看焦点标签）。
  */
 export function visiblePage(match: BrowserMatch | null | undefined, policy: BrowserReadPolicy): VisiblePage | null {
   if (!policy.enabled || !match || !match.url || !match.domain) return null;
@@ -446,11 +458,16 @@ function loadAlignEvents(db: DatabaseSync, from: number, to: number): DeviceEven
 }
 
 /**
- * 帧逐一对上标签（同样顺序返回），按设备分开：只用同一台设备（或没记设备）的扩展事件。
- * 窗口标题就是应用名的帧当作没有标题，让对齐退回「有焦点窗口的活动标签」。
+ * 帧逐一对齐（同样顺序返回），按设备分开：只用同一台设备（或没记设备）的扩展事件。
+ * 窗口标题就是应用名的帧当作没有标题，让对齐退回「有焦点窗口的活动标签」。不是浏览器的帧、没有事件时给 none()。
  */
-function alignBrowserFrames(frames: readonly AlignableFrame[], events: readonly DeviceEvent[]): (BrowserMatch | null)[] {
-  const out: (BrowserMatch | null)[] = new Array(frames.length).fill(null);
+function alignByDevice<T>(
+  frames: readonly AlignableFrame[],
+  events: readonly DeviceEvent[],
+  align: (frames: AlignFrame[], events: readonly DeviceEvent[]) => T[],
+  none: () => T,
+): T[] {
+  const out = frames.map(none);
   if (events.length === 0) return out;
   const byDevice = new Map<string, number[]>();
   frames.forEach((frame, i) => {
@@ -462,16 +479,33 @@ function alignBrowserFrames(frames: readonly AlignableFrame[], events: readonly 
   });
   for (const [device, indexes] of byDevice) {
     const own = device ? events.filter((event) => event.deviceId === null || event.deviceId === device) : events;
-    const matches = alignFrames(indexes.map((i) => ({
+    const aligned = align(indexes.map((i) => ({
       capturedAt: frames[i].capturedAt,
       appId: frames[i].appId,
       windowTitle: isAppNameTitle(frames[i].windowTitle, frames[i].appId) ? null : frames[i].windowTitle,
     })), own);
     indexes.forEach((i, k) => {
-      out[i] = matches[k];
+      out[i] = aligned[k];
     });
   }
   return out;
+}
+
+/** 帧逐一对上标签（显示网址用，见 alignByDevice） */
+function alignBrowserFrames(frames: readonly AlignableFrame[], events: readonly DeviceEvent[]): (BrowserMatch | null)[] {
+  return alignByDevice(frames, events, alignFrames, () => null);
+}
+
+const NO_GUARDED_MATCH: GuardedMatch = Object.freeze({ match: null, focus: null });
+
+/** 判断能不能发给 AI 用的对齐（见 alignFramesGuarded / excludedFrame）：焦点标签按 policy 判断敏感不敏感 */
+function alignBrowserFramesGuarded(
+  frames: readonly AlignableFrame[],
+  events: readonly DeviceEvent[],
+  policy: BrowserReadPolicy,
+): GuardedMatch[] {
+  return alignByDevice(frames, events, (own, ownEvents) => alignFramesGuarded(own, ownEvents, (tab) => excludedByPolicy(tab, policy)),
+    () => NO_GUARDED_MATCH);
 }
 
 /** 给的帧里记在 browser_frame_exclusions 的（删浏览器记录前对上排除网站的帧，见 deleteBrowserEventsKeepingExclusions） */
@@ -510,26 +544,48 @@ function withheldMatch(frame: AlignableFrame, match: BrowserMatch | null): Brows
  * 或者（按焦点认的帧）会退回更早的标签、被安到别的网页上。
  */
 function alignWithPolicy(db: DatabaseSync, frames: readonly AlignableFrame[], policy: BrowserReadPolicy): (BrowserMatch | null)[] {
+  return alignFramesFromDb(db, frames, policy, alignBrowserFrames, () => null, withheldMatch);
+}
+
+/**
+ * 判断截图能不能发给 AI 用的对齐（excludedFrame 的输入；segment_browser_context 的 excludedFrameIds）：
+ * alignWithPolicy 的结果（match，pages 照旧用它），再加照引擎守卫规则②认出的焦点标签（focus，见 alignFramesGuarded）。
+ * 抽屉、查看器显示网址不走这里：规则②只决定截图发不发，不改帧对上的网页。
+ */
+function alignForExclusion(db: DatabaseSync, frames: readonly AlignableFrame[], policy: BrowserReadPolicy): GuardedMatch[] {
+  return alignFramesFromDb(db, frames, policy, (all, events) => alignBrowserFramesGuarded(all, events, policy), () => NO_GUARDED_MATCH,
+    (frame, aligned) => ({ match: withheldMatch(frame, aligned.match), focus: aligned.focus }));
+}
+
+/** alignWithPolicy / alignForExclusion 共用：读 [最早一帧 − LOOKBACK_MS, 最晚一帧 + LOOKAHEAD_MS] 的事件对齐，再套记号 */
+function alignFramesFromDb<T>(
+  db: DatabaseSync,
+  frames: readonly AlignableFrame[],
+  policy: BrowserReadPolicy,
+  align: (frames: readonly AlignableFrame[], events: readonly DeviceEvent[]) => T[],
+  none: () => T,
+  withhold: (frame: AlignableFrame, aligned: T) => T,
+): T[] {
   const browserFrames = frames.filter((frame) => browserFamilyOf(frame.appId));
-  if (!policy.enabled || browserFrames.length === 0) return new Array(frames.length).fill(null);
+  if (!policy.enabled || browserFrames.length === 0) return frames.map(none);
   let lo = Infinity;
   let hi = -Infinity;
   for (const frame of browserFrames) {
     lo = Math.min(lo, frame.capturedAt);
     hi = Math.max(hi, frame.capturedAt);
   }
-  const matches = alignBrowserFrames(frames, loadAlignEvents(db, lo - LOOKBACK_MS, hi + LOOKAHEAD_MS + 1));
+  const out = align(frames, loadAlignEvents(db, lo - LOOKBACK_MS, hi + LOOKAHEAD_MS + 1));
   const withheld = withheldFrameIds(db, browserFrames.map((frame) => frame.id));
   if (withheld.size > 0) {
     frames.forEach((frame, i) => {
-      if (withheld.has(frame.id)) matches[i] = withheldMatch(frame, matches[i]);
+      if (withheld.has(frame.id)) out[i] = withhold(frame, out[i]);
     });
   }
-  return matches;
+  return out;
 }
 
 /**
- * 现在有没有可能有帧算排除（excludedByPolicy）：清单不空，或者有删记录时记下的帧、落库时就标了排除的行、
+ * 现在有没有可能有帧算排除（excludedFrame）：清单不空，或者有删记录时记下的帧、落库时就标了排除的行、
  * 跳过无痕时的无痕行。都是索引上的一次查找；全都没有时不用对齐。
  */
 function exclusionPossible(db: DatabaseSync, policy: BrowserReadPolicy): boolean {
@@ -553,10 +609,11 @@ const SENSITIVE_COLS = 'id, ts, kind, session_id, window_id, focused, title';
 /**
  * 这一行自己就可能让帧对上（不用看别的行）：
  *   - 有标题：帧的窗口标题可能对上它（任何窗口的活动标签都比，见 BrowserTimeline.match）；
- *   - 让窗口有焦点（window_focus、focused <> 0）：没有标题的帧按焦点认得到它；
+ *   - 让窗口有焦点（window_focus、focused <> 0）：按焦点认得到它（没有标题的帧，以及判断能不能发给 AI 时照守卫规则②的所有帧，
+ *     见 alignFramesGuarded）；
  *   - 不知道是哪个窗口：没法往下判断，当它能对上。
  * 剩下的是后台窗口里没有标题的行（扩展每 5 分钟的 checkpoint 会把每个窗口的活动标签都报一遍，排除 / 无痕的照样报，
- * 只是没有标题）：标题对不上，只有这个窗口在附近有过焦点，按焦点认的帧才可能对上它，见 sensitiveEventTimes。
+ * 只是没有标题）：标题对不上，只有这个窗口在附近有过焦点，按焦点认才可能认到它，见 sensitiveEventTimes。
  */
 function triggersAlone(row: DbRow): boolean {
   return normalizeTitle(typeof row.title === 'string' ? row.title : null) !== ''
@@ -569,7 +626,8 @@ function triggersAlone(row: DbRow): boolean {
  * 现在可能让帧算排除的事件时间（升序）：落库时就标了排除的行、域名命中现在清单的行、跳过无痕时的无痕行；只看 id ≤ ceiling，
  * 只看会改标签状态的几种事件（STATE_KINDS）。
  * 后台窗口里没有标题的这类行（triggersAlone 为假）只有在同一会话、同一窗口前后 LOOKBACK_MS 内有过焦点
- * （window_focus 或 focused <> 0 的行）时才算：按焦点认帧，得那个窗口有焦点、活动标签是它；焦点要在帧之前 LOOKBACK_MS 里设上，
+ * （window_focus 或 focused <> 0 的行）时才算：按焦点认（没有标题的帧，或者照守卫规则②），得那个窗口有焦点、活动标签是它；
+ * 焦点要在帧之前 LOOKBACK_MS 里设上（或者帧之后 LOOKAHEAD_MS 内切过去），
  * 帧又在这一行之后 LOOKBACK_MS 里，所以焦点行离这一行不超过 LOOKBACK_MS。焦点切到别的标签（带 tabId 的 window_focus、
  * 别的标签的 tab_activated）会换掉活动标签，算进来只是多对齐几块，不会漏。这样后台窗口里一直开着排除网站或无痕页、
  * 却从没切过去时，它每 5 分钟的 checkpoint 不会让整段历史都去对齐。
@@ -662,8 +720,8 @@ function candidateWindows(times: readonly number[]): [number, number][] {
  * 帧要算排除，回看窗口里得有一条敏感事件（sensitiveEventTimes），所以只看这些事件附近的帧（candidateWindows），
  * 删一个没排除的网站、或者清单里的网站很少去时，绝大多数历史根本不读。每块再按顺序做便宜的判断：
  *   1. 事件窗口 [块开头 − LOOKBACK_MS, 块结尾 + LOOKAHEAD_MS) 里没有要删的行（按 ts 索引的 EXISTS）→ 删了也不变，跳过；
- *   2. 读块里的帧（非浏览器帧不对齐）和事件，对齐一遍，删前算排除的帧才是候选；
- *   3. 候选帧再拿删后还在的事件对齐一遍（对齐结果只看截图那一刻之前的事件，和同批还有哪些帧无关）；
+ *   2. 读块里的帧（非浏览器帧不对齐）和事件，对齐一遍，删前算排除的帧（excludedFrame，含照守卫规则②按焦点认的）才是候选；
+ *   3. 候选帧再拿删后还在的事件对齐一遍（对齐结果只看截图那一刻之前、之后 LOOKAHEAD_MS 以内的事件，和同批还有哪些帧无关）；
  *      删后一条事件都不剩（清除全部就是这样）就不用对齐，全部记下。
  */
 function framesLosingExclusion(db: DatabaseSync, scope: BrowserEventScope, ceiling: number): number[] {
@@ -686,17 +744,17 @@ function framesLosingExclusion(db: DatabaseSync, scope: BrowserEventScope, ceili
     const events = eventRows.all(...scope.params, from, to, ceiling).map((row) => ({
       ...browserEventFromRow(row), deviceId: (row.device_id as string | null) ?? null, doomed: Number(row.doomed) !== 0,
     }));
-    const before = alignBrowserFrames(frames, events);
-    const losing = frames.filter((_frame, i) => excludedByPolicy(before[i], policy));
+    const before = alignBrowserFramesGuarded(frames, events, policy);
+    const losing = frames.filter((_frame, i) => excludedFrame(before[i], policy));
     if (losing.length === 0) continue;
     const rest = events.filter((event) => !event.doomed);
     if (rest.length === 0) {
       for (const frame of losing) out.add(frame.id);
       continue;
     }
-    const after = alignBrowserFrames(losing, rest);
+    const after = alignBrowserFramesGuarded(losing, rest, policy);
     losing.forEach((frame, i) => {
-      if (!excludedByPolicy(after[i], policy)) out.add(frame.id);
+      if (!excludedFrame(after[i], policy)) out.add(frame.id);
     });
   }
   return [...out];
@@ -714,7 +772,8 @@ export type FrameScope = { sql: string; params: SQLInputValue[] };
 /**
  * 要删的帧（scope）里，删了以后看不出是不是排除网站的浏览器帧，删之前调（删帧时记「确认干净」用，见 media.ts deleteFrames）：
  *   - 删浏览器记录时留下了记号的（browser_frame_exclusions）；
- *   - 按当时的规则算排除的（excludedByPolicy，同 segment_browser_context 的 excludedFrameIds，不看接收开关）；
+ *   - 按当时的规则算排除的（excludedFrame，同 segment_browser_context 的 excludedFrameIds，不看接收开关；
+ *     带窗口标题的帧也照守卫规则②看截图那一刻有焦点的标签）；
  *     无痕页面不管现在跳不跳过无痕都算（跳过无痕默认开，关掉期间截的无痕页面之后又打开跳过时要扣下）；
  *   - 有过网页记录、而且是刚截的（LATE_EVENTS_MS 内）：排队的事件可能还没到。
  * 不是浏览器的帧、对不上任何网页的、对上的网页不算排除的都不在里面：删的时候就确认干净了。
@@ -739,9 +798,9 @@ export function framesPossiblyExcluded(db: DatabaseSync, scope: FrameScope, now 
   for (const [start, end] of candidateWindows(times)) {
     const frames = frameRows.all(start, end, ...scope.params).map(alignableFrame).filter((frame) => browserFamilyOf(frame.appId));
     if (frames.length === 0) continue;
-    const matches = alignBrowserFrames(frames, loadAlignEvents(db, start - LOOKBACK_MS, end + LOOKAHEAD_MS));
+    const aligned = alignBrowserFramesGuarded(frames, loadAlignEvents(db, start - LOOKBACK_MS, end + LOOKAHEAD_MS), policy);
     frames.forEach((frame, i) => {
-      if (excludedByPolicy(matches[i], policy)) out.add(frame.id);
+      if (excludedFrame(aligned[i], policy)) out.add(frame.id);
     });
   }
   return out;
@@ -1085,7 +1144,8 @@ type BrowserContext = {
   searches: { ts: number; engine: string | null; query: string }[];
   downloads: { ts: number; filename: string; domain: string | null; state: DownloadState | null }[];
   /**
-   * 对上了现在排除的网站的帧、跳过无痕时的无痕页面（excludedByPolicy），以及删浏览器记录前记下的帧（browser_frame_exclusions）：
+   * 对上了现在排除的网站的帧、跳过无痕时的无痕页面，截图那一刻有焦点的标签是这样的帧（照守卫规则②，不管有没有窗口标题；
+   * 见 excludedFrame），以及删浏览器记录前记下的帧（browser_frame_exclusions）：
    * AI 请求里要把这些图整张拿掉。哪张图不能发，以这一项为准；关了接收也照样给
    */
   excludedFrameIds: number[];
@@ -1173,9 +1233,10 @@ function framesByIds(db: DatabaseSync, ids: readonly number[]): AlignableFrame[]
  *             按时间排、去掉连续重复，最多 8 条、每条 100 字；engine 是显示名（Google、Bing、Baidu…）
  *   downloads includeDownloads 且开着「记录下载」时：[start, end] 里的下载（同一下载取最后的状态），最多 8 条；
  *             state 是 'complete' | 'interrupted' | 'in_progress'（认不出为 null）
- *   excludedFrameIds 对上了排除网站的样本帧（含删浏览器记录前记下的帧、跳过无痕时的无痕页面）：哪张图不能发给 AI
+ *   excludedFrameIds 对上了排除网站的样本帧（含删浏览器记录前记下的帧、跳过无痕时的无痕页面，以及照守卫规则②截图那一刻
+ *             焦点在这些页面上的帧，不管有没有窗口标题，见 excludedFrame）：哪张图不能发给 AI
  *             以它为准（pages 里不会出现这些帧）
- * 全部先过当前策略（visiblePage / excludedByPolicy）。关闭接收时 pages、searches、downloads 是空的，
+ * 全部先过当前策略（visiblePage / excludedFrame）。关闭接收时 pages、searches、downloads 是空的，
  * excludedFrameIds 照样算（不看接收开关，见 excludedByPolicy）：关掉接收不能让以前拦下的截图发出去。
  */
 function segmentBrowserContext(args: any = {}): BrowserContext {
@@ -1191,11 +1252,11 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
     if (!policy.enabled && !exclusionPossible(db, policy)) return result;
     const byId = new Map(framesByIds(db, ids).map((frame) => [frame.id, frame]));
     const frames = ids.flatMap((id) => byId.get(id) ?? []);
-    const matches = alignWithPolicy(db, frames, { ...policy, enabled: true });
+    const aligned = alignForExclusion(db, frames, { ...policy, enabled: true });
     const fallbackSearches: BrowserContext['searches'] = [];
     frames.forEach((frame, i) => {
-      const match = matches[i];
-      if (excludedByPolicy(match, policy)) {
+      const match = aligned[i].match;
+      if (excludedFrame(aligned[i], policy)) {
         result.excludedFrameIds.push(frame.id);
         return;
       }

@@ -9,6 +9,10 @@
  *      就是它，有焦点的窗口优先；帧没有标题时才退回「有焦点窗口的活动标签」，且只在唯一一个候选会话时。
  * 标题对不上就不认：宁可这一帧没有网址，也不把网址安到别的页面上。
  *
+ * 截图能不能发给 AI、删的时候算不算干净另走 alignFramesGuarded：除了上面的结果，再照引擎守卫的规则②（browser-guard.ts）
+ * 给出截图那一刻（及之后 LOOKAHEAD_MS 内）在线、兼容会话有焦点窗口的敏感标签，不管帧有没有标题——排除 / 无痕的标签不存标题，
+ * 带标题的帧按标题永远对不上它（复审 privacy#2）。只用于排除判断，不用于显示网址。
+ *
  * 纯函数 + 小状态机，数据层（动态抽屉）和采集引擎（按域名 / 无痕跳过截图）共用。
  *
  * 只有引擎守卫用到的部分（数据层的行里没有 pause、也不调 wake，行为和以前一样）：
@@ -318,6 +322,30 @@ export class BrowserTimeline {
     });
   }
 
+  /** 同 focusedTabs，带上会话（how = focus）：数据层照守卫规则②判断截图能不能发给 AI 用（见 alignFramesGuarded） */
+  focusedMatches(appId: string | null, at: number): BrowserMatch[] {
+    const family = browserFamilyOf(appId);
+    if (!family) return [];
+    return this.live(at, family).flatMap((s) => {
+      const tab = this.focusedTab(s);
+      return tab ? [BrowserTimeline.result(s, tab, "focus")] : [];
+    });
+  }
+
+  /** 和前台进程同一种浏览器、at 时在线的会话 id */
+  liveSessionIds(appId: string | null, at: number): Set<string> {
+    const family = browserFamilyOf(appId);
+    return new Set(family ? this.live(at, family).map((s) => s.id) : []);
+  }
+
+  /** 这个会话 at 时有焦点窗口的活动标签；会话已经结束、超过 STALE_MS 没有事件、没有有焦点的窗口时为 null */
+  sessionFocus(sessionId: string, at: number): BrowserMatch | null {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.ended || at - s.lastAt > STALE_MS) return null;
+    const tab = this.focusedTab(s);
+    return tab ? BrowserTimeline.result(s, tab, "focus") : null;
+  }
+
   /** 对上的是不是那个会话有焦点窗口的活动标签（窗口标题和扩展的焦点两边都这么说） */
   isFocusedMatch(match: BrowserMatch): boolean {
     const s = this.sessions.get(match.sessionId);
@@ -439,14 +467,74 @@ export class BrowserTimeline {
 export function alignFrames(frames: readonly AlignFrame[], events: readonly BrowserEvent[]): (BrowserMatch | null)[] {
   const out: (BrowserMatch | null)[] = new Array(frames.length).fill(null);
   if (frames.length === 0 || events.length === 0) return out;
-  const sorted = [...events].sort((a, b) => a.ts - b.ts || (a.id ?? 0) - (b.id ?? 0));
-  const order = frames.map((_, i) => i).sort((a, b) => frames[a].capturedAt - frames[b].capturedAt);
+  const sorted = byTime(events);
   const timeline = new BrowserTimeline();
   let next = 0;
-  for (const index of order) {
+  for (const index of captureOrder(frames)) {
     const frame = frames[index];
     while (next < sorted.length && sorted[next].ts <= frame.capturedAt) timeline.apply(sorted[next++]);
     out[index] = timeline.match(frame, frame.capturedAt) ?? lookahead(frame, sorted, next);
+  }
+  return out;
+}
+
+const byTime = (events: readonly BrowserEvent[]) => [...events].sort((a, b) => a.ts - b.ts || (a.id ?? 0) - (b.id ?? 0));
+const captureOrder = (frames: readonly AlignFrame[]) => frames.map((_, i) => i).sort((a, b) => frames[a].capturedAt - frames[b].capturedAt);
+
+/**
+ * alignFramesGuarded 的一帧：
+ *   match 和 alignFrames 的结果一样（显示网址只用它）；
+ *   focus 照引擎守卫规则②认出的敏感标签（见 alignFramesGuarded），没有为 null。
+ */
+export type GuardedMatch = { match: BrowserMatch | null; focus: BrowserMatch | null };
+
+/**
+ * 判断截图能不能发给 AI、删的时候算不算干净用（数据层 excludedFrame 的输入）：alignFrames 的结果，再照引擎守卫的规则②
+ * （browser-guard.ts：在线会话有焦点窗口的活动标签敏感就不截）找这一帧的敏感标签，不管帧有没有窗口标题——
+ *   - 截图那一刻：和前台进程兼容（compatibleBrowser）、在线的会话，有焦点窗口的活动标签 sensitive 说敏感；
+ *   - 截图之后 LOOKAHEAD_MS 内：截图那一刻就在线的这些会话来了事件，事件之后它有焦点窗口的活动标签敏感（焦点切到了排除 / 无痕
+ *     标签，或者焦点标签导航到了排除的网站）。事件比截图晚几百毫秒落库、时间也晚一点时，截到的多半已经是新标签。
+ * 宿主给排除 / 无痕的页面不存标题，带标题的帧按标题永远对不上它：守卫因为事件晚到漏截的帧，只有这样才认得出来（复审 privacy#2）。
+ * 防止扣多了：截图那一刻已经结束（disconnect、同一来源重新 hello）、超过 STALE_MS 没有事件、和前台进程不是同一种浏览器的会话
+ * 不看；会话没有有焦点的窗口（浏览器失焦，focused 为 -1 或还不知道）时也不套。截图之后才连上的会话也不看。
+ * frames、events 的要求同 alignFrames；sensitive 由调用方按当前规则给（排除的网站、跳过无痕时的无痕页面）。
+ */
+export function alignFramesGuarded(
+  frames: readonly AlignFrame[],
+  events: readonly BrowserEvent[],
+  sensitive: (tab: BrowserMatch) => boolean,
+): GuardedMatch[] {
+  const out: GuardedMatch[] = frames.map(() => ({ match: null, focus: null }));
+  if (frames.length === 0 || events.length === 0) return out;
+  const sorted = byTime(events);
+  const timeline = new BrowserTimeline();
+  // 往后看用的第二份状态：比 timeline 多走到「这一帧 + LOOKAHEAD_MS」，记下每条事件之后它那个会话有焦点窗口的活动标签。
+  // 帧按时间走，两份状态都只往前走，一次扫描还是 O(帧数 + 事件数)
+  const ahead = new BrowserTimeline();
+  const after: (BrowserMatch | null)[] = new Array(sorted.length).fill(null);
+  let next = 0;
+  let aheadNext = 0;
+  for (const index of captureOrder(frames)) {
+    const frame = frames[index];
+    while (next < sorted.length && sorted[next].ts <= frame.capturedAt) timeline.apply(sorted[next++]);
+    while (aheadNext < sorted.length && sorted[aheadNext].ts <= frame.capturedAt + LOOKAHEAD_MS) {
+      const event = sorted[aheadNext];
+      ahead.apply(event);
+      // 不晚于这一帧的事件以后的帧也用不上（它们更晚）
+      if (event.ts > frame.capturedAt) after[aheadNext] = ahead.sessionFocus(event.sessionId, event.ts);
+      aheadNext += 1;
+    }
+    const match = timeline.match(frame, frame.capturedAt) ?? lookahead(frame, sorted, next);
+    let focus = timeline.focusedMatches(frame.appId, frame.capturedAt).find(sensitive) ?? null;
+    if (!focus && next < aheadNext) {
+      // [next, aheadNext) 正好是 (截图时间, 截图时间 + LOOKAHEAD_MS] 里的事件
+      const live = timeline.liveSessionIds(frame.appId, frame.capturedAt);
+      for (let k = next; k < aheadNext && !focus; k += 1) {
+        const tab = after[k];
+        if (tab && live.has(tab.sessionId) && sensitive(tab)) focus = tab;
+      }
+    }
+    out[index] = { match, focus };
   }
   return out;
 }

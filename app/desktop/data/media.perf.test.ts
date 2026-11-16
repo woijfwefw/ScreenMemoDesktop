@@ -89,8 +89,9 @@ beforeAll(() => {
       const k = day * 288 + 100;
       const at = BASE + k * SEGMENT_MS + 10_000;
       tab.run(at, at, `s${Math.floor(k / 288)}`);
-      // 下一次 checkpoint（at + 4 分 51 秒）又报回 News
-      for (let id = Math.ceil((at - BASE) / STEP) + 2; frameAt(id) < at + 280_000; id++) {
+      // 下一次 checkpoint（at + 4 分 51 秒）又报回 News：在那之前有焦点的一直是网银，这段时间的 Chrome 帧都算网银
+      // （窗口标题对不上也一样，照守卫规则②，复审 privacy#2）
+      for (let id = Math.ceil((at - BASE) / STEP) + 2; frameAt(id) < at + SEGMENT_MS - 9000; id++) {
         if (!isChrome(id)) continue;
         retitle.run(id);
         bankFrames.push(id);

@@ -441,7 +441,8 @@ async function loadPreviousEvent(seg: SegmentRow): Promise<PrevEvent | null> {
 /**
  * 数据 worker 的 segment_browser_context 返回（desktop/data/segments.ts，已按当前策略过滤：关了接收时 pages / searches /
  * downloads 是空的，excludedFrameIds 照给；排除的网站、跳过的无痕页面不在 pages 里）。
- * - excludedFrameIds：对上了「现在被排除的网站」的样本帧（数据层用和抽屉、查看器同一道 excludedByPolicy 判断）。
+ * - excludedFrameIds：对上了「现在被排除的网站」的样本帧（数据层 excludedFrame：对上的网页按和抽屉、查看器同一道
+ *   excludedByPolicy 判断，再照引擎守卫规则②看截图那一刻有焦点的标签，不管帧有没有窗口标题）。
  *   **这是哪张图不能发的唯一来源**：这些帧整张从请求里拿掉。
  * - pages[].excluded / incognito：旧约定里的可选标记，数据层现在不写；读到了照样认（excluded 也算排除，incognito 不加站点）。
  * - searches[].engine：给人看的引擎名（Google、Bing、Baidu…），认不出时为 null；

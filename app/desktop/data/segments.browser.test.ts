@@ -222,7 +222,8 @@ describe("读取时套用当前策略", () => {
 
   it("关闭接收时，排除的网站照样不发给 AI（以前拦下的截图不会因为关了接收就放出去）", () => {
     config({ browser_extension_enabled: false, excluded_domains: ["google.com", "news.example"] });
-    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [101, 102, 103, 104] });
+    // 105 的窗口标题对不上本机任何标签，但截图那一刻本机 Chrome 有焦点的是 news.example：照守卫规则②也算（复审 privacy#2）
+    expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [101, 102, 103, 104, 105] });
     config({ browser_extension_enabled: false, browser_skip_incognito: false });
     expect(context()).toEqual({ pages: [], searches: [], downloads: [], excludedFrameIds: [] });
   });
@@ -333,10 +334,11 @@ describe("segment_browser_context（AI 归纳）", () => {
   });
 
   it("排除只看 excludedFrameIds：和 pages 不重叠，pages 不带 excluded / incognito 标记；按焦点认出的帧也算", () => {
-    // 规则按宿主同一套写法规范化（www. 去掉）；103（标题就是浏览器名）、104（没有标题）是按焦点认出的
+    // 规则按宿主同一套写法规范化（www. 去掉）；103（标题就是浏览器名）、104（没有标题）是按焦点认出的；
+    // 105 的标题对不上本机任何标签，截图那一刻本机 Chrome 有焦点的是 news.example，照守卫规则②也算（复审 privacy#2）
     config({ excluded_domains: ["news.example", "www.google.com"] });
     const r = context();
-    expect(r.excludedFrameIds).toEqual([101, 102, 103, 104]);
+    expect(r.excludedFrameIds).toEqual([101, 102, 103, 104, 105]);
     expect(r.pages).toEqual([]);
     // 默认跳过的无痕页不在 pages 里，截图也不发给 AI（和排除的网站一样列进 excludedFrameIds）
     config(null);
