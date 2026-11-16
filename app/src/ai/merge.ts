@@ -12,6 +12,10 @@
  *   涉及 / 敏感操作由代码合并（不靠模型，敏感操作一条都不会丢），逐图描述从两边继承；正文里**不再**追加 `<!--sm:original-->`；
  * - 合并总结那次调用失败或者什么都没写：用原始事件拼出一条（标题取最长的那段，正文按时间把每段的正文接起来，经过首尾相接），
  *   merge.source = "fallback"——判定已经说是同一件事，内容一个字都不丢。
+ * - 「设置 › 浏览器」里排除的网站：判定的图先拿掉这些截图；两边已有的文字（标题、正文、经过、原文）也是看着截图写的，
+ *   每次发之前按 AI 对话同一条规则现查（segmentExclusion.ts segmentTextBlocks）。有一边看过的截图里现在有属于排除网站的、
+ *   删了无法确认的、或者判断不了：判定里这一边只给时间、应用、截图数和不涉及那些截图的经过（文字和截图都发不了就不判定，
+ *   MERGE_SIDE_WITHHELD）；合并总结不调模型，直接用原始事件在本地拼一条（同上面的兜底，warnings 记 text_withheld）。
  * 输出语言跟随界面语言（outputLanguage.ts），不写死中文。
  *
  * 两条不能动的约定：
@@ -66,6 +70,7 @@ import {
   type StepV2,
 } from "./segmentResult";
 import { appsBySamples, cleanLine, cleanNarrative, cleanTitleText } from "./segmentFinalize";
+import { segmentTextBlocks, sendableSteps, textSendable, type SegmentTextBlock } from "./segmentExclusion";
 import { redactSecrets } from "./redact";
 import { legacySteps, toEventVM, type StepVM } from "../pages/dynamics/eventVM";
 import { clockToMs, parseStructured as parseUiStructured, partSpanOf, segCategories } from "../pages/dynamics/model";
@@ -81,6 +86,13 @@ const MAX_MERGE_ROUNDS = 50;
 const MAX_CANDIDATES = 30;
 /** 判定要看图，但两段的截图都属于当前被排除的网站：一张都不发，不判定（判定原因经 t() 显示） */
 export const MERGE_ALL_EXCLUDED = "两段的截图都来自已排除的网站，没有发给 AI，无法判定";
+/**
+ * 有一边的摘要看过现在不能发的截图（排除的网站、删了无法确认的，或者判断不了），它能发的截图和经过也一样都没有：
+ * 判定只剩时间和应用，不判定（判定原因经 t() 显示）
+ */
+export const MERGE_SIDE_WITHHELD = "有一段的截图和摘要都不能发给 AI（涉及已排除的网站，或者无法确认），无法判定";
+/** 合并总结因为有一边的文字不能发、没有调模型，用原始事件在本地拼的（warnings 里记一笔，诊断用） */
+export const TEXT_WITHHELD_WARNING = "text_withheld";
 
 export type MergeLimits = {
   mergeEnabled?: boolean | null;
@@ -247,11 +259,27 @@ function sideFacts(seg: SegmentRow): { keyActions: KeyActionV2[]; entities: Enti
   return { keyActions: readKeyActions(s?.key_actions), entities: [], apps };
 }
 
-/** 一段在判定提示词里的样子：标题 / 正文 / 经过 / 类别（老格式走 eventVM） */
-export function decisionSideOf(seg: SegmentRow, appName: (id: string | null) => string): DecisionSide {
+/**
+ * 一段在判定提示词里的样子：标题 / 正文 / 经过 / 类别（老格式走 eventVM）。
+ * block 是这段文字现在要扣下的截图（segmentExclusion.ts segmentTextBlocks）：有要扣下的、或者判断不了（null）时，
+ * 标题、正文、类别都不给，经过只给截图范围不涉及那些截图的（规则同 get_segment_result；老格式没有截图范围，一条都不给），
+ * 另给应用和截图数（按样本算，不是看着截图写的）。
+ */
+export function decisionSideOf(seg: SegmentRow, appName: (id: string | null) => string, block: SegmentTextBlock): DecisionSide {
   const json = seg.result?.structuredJson ?? null;
   const v2 = readV2(json);
   const base = { start: seg.startTime, end: seg.endTime };
+  if (!textSendable(block)) {
+    const steps = v2 && block ? sendableSteps(v2.steps, block) : [];
+    return {
+      ...base,
+      title: "",
+      summary: "",
+      steps: steps.map((s) => ({ start: s.start_ms, label: s.label })),
+      categories: [],
+      withheld: { apps: appsBySamples(seg.samples, appName), samples: seg.samples.length },
+    };
+  }
   if (v2) {
     return {
       ...base,
@@ -425,6 +453,8 @@ export type MergeBuildInput = {
   end: number;
   /** 两边写文字时看过的截图的并集（mergedSeenFrames）；有一边不知道就是 null，落库时不写 seen_frames */
   seen?: string[] | null;
+  /** 有一边的文字不能发，合并总结没有调模型（out = null）：warnings 记 text_withheld */
+  textWithheld?: boolean;
 };
 
 /**
@@ -526,6 +556,7 @@ export function buildMergedV2(out: Partial<MergeSummaryOutput> | null, inp: Merg
   let summary = out ? redactSecrets(cleanNarrative(typeof out.overall_summary === "string" ? out.overall_summary : "", lang), lang) : "";
   const fallback = !title && !summary;
   if (out && fallback) warnings.add("merge_empty");
+  if (inp.textWithheld) warnings.add(TEXT_WITHHELD_WARNING);
 
   let steps: StepV2[] = [];
   let notes: string[] = [];
@@ -827,10 +858,15 @@ async function mergeLoop(
     if (!forced) {
       if (unionSamples.length === 0) return stop(prev.id, "两段都没有采样帧，无法判定");
       // 判定要看图：当前被排除的网站的截图先整张拿掉（和单段归纳同一道判断），名额留给能发的图再均匀抽。
-      // 合并总结是纯文字调用，不发图，不用筛。
       const excluded = await excludedBrowserFrames(unionSamples, start, end, appName);
       const aiSamples = evenPick(excluded.size ? unionSamples.filter((f) => !excluded.has(f.id)) : unionSamples, IMAGE_HARD_LIMIT);
       if (aiSamples.length === 0) return stop(prev.id, MERGE_ALL_EXCLUDED);
+      // 两边的标题、正文、经过、类别也是看着截图写的：看过的截图里现在有属于排除网站的、删了无法确认的（或者判断不了），
+      // 这一边按 AI 对话同一条规则收窄，只给时间、应用、截图数和不涉及那些截图的经过
+      const blocks = await segmentTextBlocks([prev.id, cur.id]);
+      const prevSide = decisionSideOf(prev, appName, blocks.get(prev.id) ?? null);
+      const curSide = decisionSideOf(cur, appName, blocks.get(cur.id) ?? null);
+      if (blindSide(prev, prevSide, aiSamples) || blindSide(cur, curSide, aiSamples)) return stop(prev.id, MERGE_SIDE_WITHHELD);
       if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
       if (opts.shouldYield?.()) break;
       opts.onProgress?.("merge_decision", "判定是否同一事件", cur.id);
@@ -838,7 +874,7 @@ async function mergeLoop(
       try {
         const result = await callModel(
           settings,
-          buildDecisionPrompt(decisionSideOf(prev, appName), decisionSideOf(cur, appName), lang, mergeAddon),
+          buildDecisionPrompt(prevSide, curSide, lang, mergeAddon),
           aiSamples,
           decisionSchemaFor(frame),
           decisionSchemaFor(frame, true),
@@ -884,42 +920,49 @@ async function mergeLoop(
       finite(a.start_ms) && finite(b.start_ms) ? a.start_ms - b.start_ms : 0,
     );
     const cands = mergeCandidates(originals, unionSamples, appName);
+    // 原文是看着截图写的，没法按截图拆开：发之前现查一次（判定可能跑了几十秒，强制合并没有判定），有一边看过的截图里
+    // 现在有属于排除网站的、删了无法确认的、或者判断不了，就不调模型，直接用原始事件在本地拼一条（内容一个字不丢；
+    // 合并后的 seen_frames 仍是两边的并集，AI 对话照样扣下这段摘要）
+    const summaryBlocks = await segmentTextBlocks([prev.id, cur.id]);
+    const textWithheld = !textSendable(summaryBlocks.get(prev.id)) || !textSendable(summaryBlocks.get(cur.id));
     let out: MergeSummaryOutput | null = null;
-    try {
-      const result = await callModel(
-        settings,
-        buildMergeSummaryPrompt({
-          lang,
-          start,
-          end,
-          shares: sharesText(unionSamples, appName, frame),
-          forced,
-          originals: originals.map((o) => promptOriginal(o, { start, end })),
-          candidates: cands.list,
-          addon: mergeAddon,
-        }),
-        [],
-        mergeSummarySchemaFor(frame),
-        mergeSummarySchemaFor(frame, true),
-        frame,
-        opts.signal,
-        opts.onStream,
-      );
-      out = result.value as MergeSummaryOutput;
-      const usageCtx = resolveContext(settings, "segments");
-      if (usageCtx) {
-        await recordAiUsage({
-          segmentId: cur.id,
-          operation: "merge_summary",
-          entry: usageCtx.entry,
-          model: usageCtx.model,
-          usage: result.usage,
-        }).catch(() => {});
+    if (!textWithheld) {
+      try {
+        const result = await callModel(
+          settings,
+          buildMergeSummaryPrompt({
+            lang,
+            start,
+            end,
+            shares: sharesText(unionSamples, appName, frame),
+            forced,
+            originals: originals.map((o) => promptOriginal(o, { start, end })),
+            candidates: cands.list,
+            addon: mergeAddon,
+          }),
+          [],
+          mergeSummarySchemaFor(frame),
+          mergeSummarySchemaFor(frame, true),
+          frame,
+          opts.signal,
+          opts.onStream,
+        );
+        out = result.value as MergeSummaryOutput;
+        const usageCtx = resolveContext(settings, "segments");
+        if (usageCtx) {
+          await recordAiUsage({
+            segmentId: cur.id,
+            operation: "merge_summary",
+            entry: usageCtx.entry,
+            model: usageCtx.model,
+            usage: result.usage,
+          }).catch(() => {});
+        }
+      } catch (e) {
+        if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
+        // 判定已经说是同一件事：总结没写出来就用原始事件拼一条（内容一个字都不丢），而不是放弃合并
+        out = null;
       }
-    } catch (e) {
-      if (opts.signal?.aborted) return stop(prev.id, "已取消，未执行合并");
-      // 判定已经说是同一件事：总结没写出来就用原始事件拼一条（内容一个字都不丢），而不是放弃合并
-      out = null;
     }
 
     // 落库前最后一道：合并总结也可能跑了很久
@@ -935,6 +978,7 @@ async function mergeLoop(
       start,
       end,
       seen: mergedSeenFrames(prev, cur),
+      textWithheld,
     });
     cur = await persistMerge(settings, prev, cur, built, everForced);
     await recordDecision(cur.id, prev.id, successfulMergeReason, everForced, successfulDecisionJson);
@@ -952,6 +996,15 @@ async function mergeLoop(
     forced = false;
   }
   return rounds > 0 ? { kind: "merged", seg: cur, rounds } : { kind: "skipped", reason: "没有可合并的事件" };
+}
+
+/**
+ * 判定里这一边什么都看不到：文字扣下了、能发的经过一条不剩，发出去的截图里也没有它的。这时判定只剩时间和应用，不判定
+ */
+function blindSide(seg: SegmentRow, side: DecisionSide, sent: readonly FrameRow[]): boolean {
+  if (!side.withheld || side.steps.some((s) => s.label.trim())) return false;
+  const own = new Set(seg.samples.map((f) => f.id));
+  return !sent.some((f) => own.has(f.id));
 }
 
 /** 硬限制预检：返回非空字符串表示禁止合并的原因。 */

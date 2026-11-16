@@ -26,9 +26,13 @@
  *   在动态页重新归纳这一段后，新的摘要不再看那些截图，又能整条发了。
  * - 工具结果里记下筛查用的截图 id（exclusion_check，不发给模型）：之后改了排除规则、历史结果重放时按它重筛，
  *   不用再问这一段现在看过哪些（重新归纳过的段 seen_frames 变了，但历史里的是旧文字）。
+ * - 动态页自己也会把已有的摘要再发给服务商：合并判定（两边的标题、正文、经过、类别）、合并总结（两边的原文）、
+ *   下一段归纳的「上一条动态」（标题）。这些走同一条规则（segmentTextBlocks），每次发之前现查：
+ *   判定里这一边只给时间、应用、截图数和不涉及那些截图的经过；合并总结不调模型，在本地用原文拼一条；
+ *   「上一条动态」不提。判断读不到时一样按「有」处理，归纳和合并照常往下走。
  */
 import { invoke } from "../platform";
-import { timedFrame, type ScreenableFrame } from "./browserExclusion";
+import { screenFrames, timedFrame, type ScreenableFrame } from "./browserExclusion";
 import { parseResultJson, readV2, seenFrameIdsOf } from "./segmentResult";
 
 /** 一段动态的摘要因为看过排除网站的截图而没发时的说明（给模型看） */
@@ -85,6 +89,17 @@ export type RedactedSegment = {
   descriptions: number;
 };
 
+/**
+ * 经过里还能发的那些：截图范围（from_frame..to_frame）不涉及 excluded 里的帧的；没有起始截图、范围读不出来的不发。
+ * get_segment_result 和合并判定共用这一条
+ */
+export function sendableSteps<T extends { from_frame?: string; to_frame?: string }>(
+  steps: readonly T[],
+  excluded: ReadonlySet<number>,
+): T[] {
+  return steps.filter((s) => s.from_frame !== undefined && !rangeTouches(s.from_frame, s.to_frame, excluded));
+}
+
 /** structured_json 去掉只给本地用的字段（seen_frames）再发；读不出来就原样 */
 function withoutInternal(json: string): string {
   const o = parseResultJson(json);
@@ -110,7 +125,7 @@ export function redactSegmentText(
     const descriptions = Array.isArray(raw?.image_descriptions) ? raw!.image_descriptions.length : 0;
     return { outputText: "", structuredJson: "", withheld: true, descriptions };
   }
-  const steps = v2.steps.filter((s) => s.from_frame !== undefined && !rangeTouches(s.from_frame, s.to_frame, excluded));
+  const steps = sendableSteps(v2.steps, excluded);
   const imageDescriptions = v2.image_descriptions.filter((d) => !rangeTouches(d.from_file, d.to_file, excluded));
   const frames = v2.frames.filter((f) => {
     const id = idOf(f.frame);
@@ -209,6 +224,42 @@ export async function segmentChecks(segmentIds: readonly number[]): Promise<Segm
     bySegment.set(Number(ref.segmentId), { ids: own, missing: own.filter((id) => !existing.has(id)) });
   }
   return { bySegment, frames: [...wanted].flatMap((id) => existing.get(id) ?? []), existing };
+}
+
+/* ---------------- 动态页自己发已有的摘要（合并判定、合并总结、下一段归纳的「上一条动态」） ---------------- */
+
+/**
+ * 一段已有的文字（标题、正文、经过、合并前的原文……）现在要扣下的截图：这段看过的截图里现在属于排除网站的、
+ * 删了无法确认的（和 search_segments / get_segment_result 同一条规则）。
+ * - 空集合：可以原样发；
+ * - 非空：标题、正文、涉及、记下的、敏感操作、类别、合并前的原文都不发，经过只留截图范围不涉及这些帧的（sendableSteps）；
+ * - null：判断不了（段已经不在、数据层命令失败、筛查读不到），整段文字都不发。
+ */
+export type SegmentTextBlock = ReadonlySet<number> | null;
+
+/** 这段文字可以原样发（判断过了，看过的截图里没有要扣下的） */
+export const textSendable = (block: SegmentTextBlock | undefined): boolean => !!block && block.size === 0;
+
+/**
+ * 一批段各自要扣下的截图（segmentChecks + screenFrames，一条数据命令读看过哪些截图，再按簇问排除）。
+ * 不抛错：读不到时这些段都是 null（宁可少发），调用方退回只用时间、应用和截图，不让归纳、合并失败。
+ */
+export async function segmentTextBlocks(segmentIds: readonly number[]): Promise<Map<number, SegmentTextBlock>> {
+  const ids = [...new Set(segmentIds)];
+  const out = new Map<number, SegmentTextBlock>();
+  if (ids.length === 0) return out;
+  try {
+    const checks = await segmentChecks(ids);
+    const screened = await screenFrames(checks.frames);
+    const withheld = new Set(screened.withheld);
+    for (const id of ids) {
+      const check = checks.bySegment.get(id);
+      out.set(id, check ? new Set([...check.ids.filter((frame) => withheld.has(frame)), ...check.missing]) : null);
+    }
+  } catch {
+    for (const id of ids) out.set(id, null);
+  }
+  return out;
 }
 
 /** 老的历史结果（没记 exclusion_check）重放时一段要筛的截图 id：记在本进程里，每段只读一次；null = 这一段已经不在了 */
