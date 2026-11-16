@@ -37,7 +37,8 @@
  * 不会一直不截（标题一直在变、在别的应用和浏览器之间来回切也一样）。只有看到这个来源可能正在启动的迹象才从头再等：
  *   - 它的宿主写了启动标记（browser-host/<source>.starting，宿主一读到 hello 就写，比 hello 进库早），时间比开始等时新；
  *   - 前台是一个开始等以后没见过的、同一种浏览器的进程（按 pid：浏览器刚启动或重启过，会话恢复出来的窗口可能就是它的）。
- *   每个来源 REWAIT_MIN_GAP_MS 内最多从头再等一次（宿主一启动就失败、扩展反复重连时也不会一直不截）。
+ *   两种迹象各有一份名额：每个来源 REWAIT_MIN_GAP_MS 内因进程、因启动标记各最多从头再等一次（宿主一启动就失败、扩展
+ *   反复重连时也不会一直不截）；浏览器重启这种常常白等的进程迹象不占启动标记的名额（复审 engine-refix#1）。
  * 它接上过、下次再断开也重新等。第五种从 hello 起算。
  * 排除清单为空、也不跳过无痕时没什么可拦，不等。
  *
@@ -139,7 +140,10 @@ const KNOWN_HOST_MS = 7 * 24 * 3600_000;
 /** 这个进程里从库里见过的来源最多记这么多（超了丢最久没见的） */
 const SEEN_MAX = 64;
 const DEFAULT_CAPTURE_INTERVAL_MS = 5000;
-/** 同一个来源从头再等（见 holds）的最小间隔：看到启动的迹象也不能让一个一直不来的来源把浏览器反复拦下 */
+/**
+ * 同一个来源因同一种迹象（新的前台进程 / 启动标记，见 rewait）从头再等（见 holds）的最小间隔：看到启动的迹象也不能让
+ * 一个一直不来的来源把浏览器反复拦下
+ */
 export const REWAIT_MIN_GAP_MS = 10 * 60_000;
 /** 每个等待最多记这么多个见过的前台浏览器进程 */
 const HOLD_PIDS_MAX = 16;
@@ -167,7 +171,7 @@ export function privateWindowTitle(appId: string | null, windowTitle: string | n
 }
 
 /** 一个还没跟上的来源的等待（见 BrowserGuard.holds） */
-type Hold = { since: number; pids: number[]; started: number; rewaitAt: number | null };
+type Hold = { since: number; pids: number[]; started: number; pidRewaitAt: number | null; markerRewaitAt: number | null };
 
 /** 只为状态里的 live 记会话：规则和 BrowserTimeline 一样（hello 结束同一来源的旧会话，disconnect 结束本会话） */
 type SessionSeen = { source: string; lastAt: number; ended: boolean };
@@ -190,25 +194,42 @@ function writeAtomic(path: string, text: string): void {
   }
 }
 
+/** 离上次因这种迹象从头等已经过了 REWAIT_MIN_GAP_MS（没等过、时钟往回拨了也算） */
+function rewaitDue(at: number | null, now: number): boolean {
+  return at === null || now < at || now - at >= REWAIT_MIN_GAP_MS;
+}
+
 /**
  * 等过的来源要不要从头再等（见 BrowserGuard.holds）：记下这次看到的迹象（前台进程、启动标记），有新的迹象、而且离上次
- * 从头等已经过了 REWAIT_MIN_GAP_MS 才从头等。间隔内看到的迹象照样记下（算用掉了），不留到间隔过后再拦。
+ * 因同一种迹象从头等已经过了 REWAIT_MIN_GAP_MS 才从头等，并记下这种迹象的时间。两种迹象各算各的名额（复审 engine-refix#1）：
+ * 浏览器重启、前台切到另一个兼容浏览器这种进程迹象常常是白等（这个配置没跟着打开），不能让它把启动标记的名额也占掉——
+ * 之后在同一个浏览器进程里真打开这个配置时，靠的只有宿主写的启动标记。间隔内看到的迹象照样记下（算用掉了），
+ * 不留到间隔过后再拦；所以每个来源 REWAIT_MIN_GAP_MS 内最多因进程、因标记各从头等一次，不会一直不截。
  */
 function rewait(hold: Hold, pid: number | null, started: number, now: number): boolean {
-  let sign = false;
+  let markerSign = false;
+  let pidSign = false;
   // 宿主在开始等以后写了启动标记：这个来源正在启动（比开始等早的标记，那次等待已经盖住了）
   if (started > hold.started) {
-    if (started > hold.since) sign = true;
+    if (started > hold.since) markerSign = true;
     hold.started = started;
   }
   // 前台换成了开始等以后没见过的同一种浏览器进程：浏览器刚启动或重启过（开始等时不知道前台进程的，第一次见到不算）
   if (pid !== null && !hold.pids.includes(pid)) {
-    if (hold.pids.length > 0) sign = true;
+    if (hold.pids.length > 0) pidSign = true;
     hold.pids.push(pid);
     if (hold.pids.length > HOLD_PIDS_MAX) hold.pids.shift();
   }
-  if (!sign) return false;
-  return hold.rewaitAt === null || now < hold.rewaitAt || now - hold.rewaitAt >= REWAIT_MIN_GAP_MS;
+  let again = false;
+  if (markerSign && rewaitDue(hold.markerRewaitAt, now)) {
+    hold.markerRewaitAt = now;
+    again = true;
+  }
+  if (pidSign && rewaitDue(hold.pidRewaitAt, now)) {
+    hold.pidRewaitAt = now;
+    again = true;
+  }
+  return again;
 }
 
 export class BrowserGuard {
@@ -252,7 +273,9 @@ export class BrowserGuard {
    * B 重新打开、会话恢复出排除的网站时要再等它；可没有迹象时不能光凭「前台换过窗口」就再等，不然浏览器会被反复拦下）：
    *   pids：开始等以后见过的、同一种浏览器的前台进程，前台换成一个没见过的进程（浏览器刚启动或重启过）；
    *   started：已经算过的这个来源的启动标记时间（hostStarts），宿主又写了更新的、而且比 since 新；
-   *   rewaitAt：上一次从头再等的时间，REWAIT_MIN_GAP_MS 内不再从头等（迹象照样记下，不留到以后再算）。
+   *   pidRewaitAt / markerRewaitAt：上一次因新进程 / 因启动标记从头再等的时间，各自 REWAIT_MIN_GAP_MS 内不再因同一种
+   *   迹象从头等（迹象照样记下，不留到以后再算）。分开记是因为进程迹象常常是白等（浏览器重启、切到另一个兼容浏览器，
+   *   这个配置没跟着打开），不能把之后真打开它时的启动标记压下去（复审 engine-refix#1）。
    */
   private readonly holds = new Map<string, Hold>();
   /** 来源 → 它的宿主最近一次写启动标记的时间（browser-host/<source>.starting，见 browser/starting.ts） */
@@ -374,11 +397,10 @@ export class BrowserGuard {
       const started = this.hostStarts.get(source) ?? -Infinity;
       let hold = this.holds.get(source);
       if (!hold || now < hold.since) {
-        hold = { since: now, pids: pid === null ? [] : [pid], started, rewaitAt: null };
+        hold = { since: now, pids: pid === null ? [] : [pid], started, pidRewaitAt: null, markerRewaitAt: null };
         this.holds.set(source, hold);
       } else if (rewait(hold, pid, started, now)) {
         hold.since = now;
-        hold.rewaitAt = now;
       }
       if (now - hold.since < RESUME_GRACE_MS) holding = true;
     }
