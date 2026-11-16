@@ -9,7 +9,9 @@ export function openDatabase(path = join(dataDir(), "screenmemo.db")): DatabaseS
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   try {
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
+    // busy_timeout 要最先设：journal_mode 这一句也要拿锁，别的连接（引擎、宿主、数据 worker）正写着时，
+    // 没设忙等就会立刻报 database is locked
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
     migrate(db, path);
     return db;
   } catch (error) {
@@ -303,6 +305,14 @@ function migrate(db: DatabaseSync, path: string): void {
       );
       CREATE INDEX IF NOT EXISTS idx_browser_events_ts ON browser_events(ts);
       CREATE INDEX IF NOT EXISTS idx_browser_events_domain ON browser_events(domain, ts);
+      -- 部分索引，只收标了排除 / 无痕的少数行：删浏览器记录前找「哪些帧可能算排除」、AI 筛帧前判断有没有可能排除时
+      -- 不用整表扫描（desktop/data/segments.ts sensitiveEventTimes / exclusionPossible）
+      CREATE INDEX IF NOT EXISTS idx_browser_events_excluded ON browser_events(ts) WHERE excluded <> 0;
+      CREATE INDEX IF NOT EXISTS idx_browser_events_incognito ON browser_events(ts) WHERE incognito <> 0;
+      -- 让窗口有焦点的行（window_focus、focused <> 0），按会话 + 窗口：删浏览器记录前判断后台窗口里停着的排除 / 无痕标签
+      -- 附近有没有切到过这个窗口（desktop/data/segments.ts sensitiveEventTimes）。查询的条件要和这里的 WHERE 一字不差才用得上
+      CREATE INDEX IF NOT EXISTS idx_browser_events_focus ON browser_events(session_id, window_id, ts)
+        WHERE focused <> 0 OR kind = 'window_focus';
       -- 删浏览器记录而截图留着时（desktop/data/segments.ts deleteBrowserEventsKeepingExclusions）：
       -- 删之前对上「排除的网站」、删了就认不出来的帧。只存帧 id，不存网站、网址、标题；读取时这些帧照旧当排除网站处理。
       CREATE TABLE IF NOT EXISTS browser_frame_exclusions (

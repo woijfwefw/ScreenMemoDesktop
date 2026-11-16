@@ -142,4 +142,83 @@ describe("searchQueryOf / stripSearchQuery", () => {
     expect(stripSearchQuery(null)).toBeNull();
     expect(searchQueryOf(stripSearchQuery("https://www.bing.com/search?q=a&pq=a"))).toBeNull();
   });
+
+  it("Google 结果页只留不含输入内容的参数：gs_lp 这类把搜索词编码在里面的参数、片段都去掉", () => {
+    // gs_lp 是 base64 的 protobuf，解码后就是 "divorce lawyer near me"
+    const google = "https://www.google.com/search?q=divorce+lawyer+near+me&source=hp&ei=abc&iflsig=x&oq=divorce+law"
+      + "&gs_lp=Egdnd3Mtd2l6IhZkaXZvcmNlIGxhd3llciBuZWFyIG1l&sclient=gws-wiz&gs_ssp=eJzj4tVP1zc0TEsqTi6vKj&si=AKbGX_x&kgmid=/m/0x&hl=en&tbm=isch#imgrc=abc";
+    expect(stripSearchQuery(google)).toBe("https://www.google.com/search?hl=en&tbm=isch");
+    expect(stripSearchQuery("https://www.google.de/search?q=a&udm=2&start=10&sca_esv=1&stick=H4sI")).toBe("https://www.google.de/search?udm=2&start=10");
+  });
+
+  it("图片、视频、新闻搜索也是搜索：认得出搜索词，关掉时同样去掉", () => {
+    const cases: [string, string, string, string][] = [
+      ["https://www.bing.com/images/search?q=hiv+test+clinic&qpvt=hiv+test+clinic&form=HDRSC3&first=1", "bing", "hiv test clinic",
+        "https://www.bing.com/images/search?form=HDRSC3&first=1"],
+      ["https://www.bing.com/videos/search?q=a+b&FORM=HDRSC4", "bing", "a b", "https://www.bing.com/videos/search?FORM=HDRSC4"],
+      ["https://www.bing.com/news/search?q=x&qft=interval", "bing", "x", "https://www.bing.com/news/search?qft=interval"],
+      ["https://www.bing.com/shop?q=shoes&FORM=SHOPTB", "bing", "shoes", "https://www.bing.com/shop?FORM=SHOPTB"],
+      ["https://image.baidu.com/search/index?tn=baiduimage&ie=utf-8&word=%E7%8C%AB", "baidu", "猫", "https://image.baidu.com/search/index?tn=baiduimage&ie=utf-8"],
+      ["https://yandex.ru/images/search?text=cats&from=tabbar", "yandex", "cats", "https://yandex.ru/images/search?from=tabbar"],
+      ["https://yandex.com/video/search?text=cats", "yandex", "cats", "https://yandex.com/video/search"],
+      ["https://images.search.yahoo.com/search/images?p=cats&fr=yfp", "yahoo", "cats", "https://images.search.yahoo.com/search/images?fr=yfp"],
+      ["https://uk.search.yahoo.com/search?p=cats&fr=yfp", "yahoo", "cats", "https://uk.search.yahoo.com/search?fr=yfp"],
+      ["https://search.yahoo.co.jp/image/search?p=%E7%8C%AB&ei=UTF-8", "yahoo", "猫", "https://search.yahoo.co.jp/image/search?ei=UTF-8"],
+      ["https://www.ecosia.org/images?q=cats", "ecosia", "cats", "https://www.ecosia.org/images"],
+      ["https://search.brave.com/videos?q=cats&source=web", "brave", "cats", "https://search.brave.com/videos?source=web"],
+      ["https://kagi.com/images?q=cats", "kagi", "cats", "https://kagi.com/images"],
+      ["https://pic.sogou.com/pics?query=%E7%8C%AB&w=05009900", "sogou", "猫", "https://pic.sogou.com/pics?w=05009900"],
+      ["https://image.so.com/i?q=%E7%8C%AB&src=srp", "so360", "猫", "https://image.so.com/i?src=srp"],
+    ];
+    for (const [url, engine, query, stripped] of cases) {
+      expect(searchQueryOf(url)).toEqual({ engine, query });
+      expect(stripSearchQuery(url)).toBe(stripped);
+      expect(searchQueryOf(stripSearchQuery(url))).toBeNull();
+    }
+    // 同一网站的别的页面不动
+    expect(stripSearchQuery("https://www.bing.com/maps?q=paris")).toBe("https://www.bing.com/maps?q=paris");
+    expect(stripSearchQuery("https://image.baidu.com/user/fav?word=x")).toBe("https://image.baidu.com/user/fav?word=x");
+  });
+
+  it("值和搜索词一模一样的别的参数也去掉（引擎另带的一份）", () => {
+    expect(stripSearchQuery("https://www.youtube.com/results?search_query=lofi+beats&sp=x&copy=lofi%20beats"))
+      .toBe("https://www.youtube.com/results?sp=x");
+  });
+
+  it("Bing 视频点开结果后的播放页也是搜索页：q、qpvt 去掉，视频 id 这类参数留着", () => {
+    const url = "https://www.bing.com/videos/riverview/relatedvideo?q=hiv+test+clinic&qpvt=hiv+test+clinic&mid=8A1B2C&FORM=VRDGAR";
+    expect(searchQueryOf(url)).toEqual({ engine: "bing", query: "hiv test clinic" });
+    expect(stripSearchQuery(url)).toBe("https://www.bing.com/videos/riverview/relatedvideo?mid=8A1B2C&FORM=VRDGAR");
+    expect(searchQueryOf(stripSearchQuery(url))).toBeNull();
+  });
+
+  it("百度网页搜索只留不含输入内容的参数：prefixsug（敲到一半的输入，还多编码了一层）、rsv_* 一族都去掉", () => {
+    const url = "https://www.baidu.com/s?ie=utf-8&f=3&rsv_bp=1&tn=baidu&wd=hiv%20test%20clinic&oq=hiv%2520te&rsv_pq=d2f1a0&rsv_t=8a1bXYZ"
+      + "&rqlang=cn&rsv_enter=1&rsv_dl=ts_0&rsv_sug3=7&rsv_sug1=5&rsv_sug7=100&rsv_sug2=1&rsv_btype=i&prefixsug=hiv%2520te&rsp=0&inputT=1830&rsv_sug4=2460";
+    expect(searchQueryOf(url)).toEqual({ engine: "baidu", query: "hiv test clinic" });
+    expect(stripSearchQuery(url)).toBe("https://www.baidu.com/s?ie=utf-8&f=3&tn=baidu&rqlang=cn");
+    // 手机版用 word
+    expect(stripSearchQuery("https://m.baidu.com/s?word=%E5%A4%A9%E6%B0%94&sa=ts_1&prefixsug=%E5%A4%A9&pn=10")).toBe("https://m.baidu.com/s?pn=10");
+    // 百度图片的 prefixsug
+    expect(stripSearchQuery("https://image.baidu.com/search/index?tn=baiduimage&word=hiv+test&prefixsug=hiv%2520te"))
+      .toBe("https://image.baidu.com/search/index?tn=baiduimage");
+  });
+
+  it("Naver 的 acq（选自动补全之前敲进去的内容）去掉，别的参数留着", () => {
+    const url = "https://search.naver.com/search.naver?where=nexearch&sm=top_sug.pre&fbm=0&acr=1&acq=hiv+te&qdt=0&ie=utf8&query=hiv+test+clinic";
+    expect(stripSearchQuery(url)).toBe("https://search.naver.com/search.naver?where=nexearch&sm=top_sug.pre&fbm=0&acr=1&qdt=0&ie=utf8");
+  });
+
+  it("没列出来的参数，值是敲到一半的搜索词、或者把整个搜索词包在里面，也去掉；不相干的参数不动", () => {
+    expect(stripSearchQuery("https://search.brave.com/search?q=hiv+test+clinic&source=web&typed=HIV+te"))
+      .toBe("https://search.brave.com/search?source=web");
+    expect(stripSearchQuery("https://duckduckgo.com/?q=hiv+test&t=h_&prev=hiv+test+clinic+near+me&ia=web"))
+      .toBe("https://duckduckgo.com/?t=h_&ia=web");
+    // 值多编码了一层
+    expect(stripSearchQuery("https://www.ecosia.org/search?q=hiv+test&typed=hiv%2520t&method=index"))
+      .toBe("https://www.ecosia.org/search?method=index");
+    // 一个字的搜索词不拿来比「包含」（不然什么参数都删了）
+    expect(stripSearchQuery("https://www.bing.com/news/search?q=x&qft=interval&form=NWRFSH"))
+      .toBe("https://www.bing.com/news/search?qft=interval&form=NWRFSH");
+  });
 });

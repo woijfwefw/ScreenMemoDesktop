@@ -168,30 +168,61 @@ export function domainMatches(domain: string | null | undefined, rules: readonly
 
 /**
  * params：从前往后取第一个有值的作为搜索词；strip：「记录搜索词」关闭时要从网址里删掉的参数
- * （除了搜索词本身，还有引擎自己带的「原始输入」「上一次搜索」这类同样是搜索词的参数）。
+ * （除了搜索词本身，还有引擎自己带的「原始输入」「上一次搜索」这类同样是搜索词的参数）；
+ * keep：只留这些参数，别的参数连同片段一起删。给参数多、还在不断加新参数的结果页用：Google 的 gs_lp、gs_ssp、si、stick
+ * 这类参数把输入内容编码在里面（base64 的 protobuf），百度的 rsv_* 一族，要删的列不全，只能列要留的。
  */
-type SearchRule = { engine: string; host: RegExp; path: RegExp; params: readonly string[]; strip?: readonly string[] };
+type SearchRule = {
+  engine: string;
+  host: RegExp;
+  path: RegExp;
+  params: readonly string[];
+  strip?: readonly string[];
+  keep?: readonly string[];
+};
+
+/** Google 结果页关掉「记录搜索词」后留下的参数：界面语言、地区、结果类型（图片 / 新闻…）、翻页、安全搜索这类，都不含输入内容 */
+const GOOGLE_KEEP = ["hl", "gl", "lr", "cr", "tbm", "udm", "start", "num", "safe", "filter", "nfpr", "pws", "ie", "oe", "sourceid", "client"];
+/**
+ * 百度网页搜索同理：rsv_* 一族参数多（rsv_pq、rsv_t、rsv_sug1…），prefixsug 是选联想词前敲到一半的输入，
+ * 只留编码、来源、结果页类型、翻页、时间筛选这些不含输入内容的参数
+ */
+const BAIDU_KEEP = ["ie", "f", "tn", "ch", "pn", "rn", "ct", "cl", "lm", "gpc", "rqlang"];
 
 /**
  * 常见搜索引擎与站内搜索的结果页。面向全球用户：不只 Google / Bing，
- * 也有 Baidu、Yandex、Naver、Yahoo! JAPAN、Seznam、Qwant 等各地区常用的引擎。
+ * 也有 Baidu、Yandex、Naver、Yahoo! JAPAN、Seznam、Qwant 等各地区常用的引擎；图片、视频、新闻搜索也算。
  */
 const SEARCH_RULES: readonly SearchRule[] = [
-  { engine: "google", host: /(^|\.)google\.[a-z.]+$/, path: /^\/search$/, params: ["q"], strip: ["q", "oq", "as_q", "as_epq", "as_oq"] },
-  { engine: "bing", host: /(^|\.)bing\.com$/, path: /^\/search$/, params: ["q"], strip: ["q", "pq"] },
+  { engine: "google", host: /(^|\.)google\.[a-z.]+$/, path: /^\/search$/, params: ["q"], keep: GOOGLE_KEEP },
+  {
+    // 结果页，以及从视频结果点进去的播放页（/videos/riverview/relatedvideo?q=…&qpvt=…）
+    engine: "bing", host: /(^|\.)bing\.com$/, path: /^\/(((images|videos|news)\/)?search|shop)$|^\/videos\/riverview\//,
+    params: ["q"], strip: ["q", "pq", "qpvt"],
+  },
   { engine: "duckduckgo", host: /(^|\.)duckduckgo\.com$/, path: /^\/(html\/?)?$/, params: ["q"] },
-  { engine: "baidu", host: /(^|\.)baidu\.com$/, path: /^\/s$/, params: ["wd", "word"], strip: ["wd", "word", "oq", "bs"] },
-  { engine: "yandex", host: /(^|\.)(yandex\.[a-z.]+|ya\.ru)$/, path: /^\/search\/?$/, params: ["text"] },
-  { engine: "yahoo", host: /^search\.yahoo\.(com|co\.jp)$/, path: /^\/search/, params: ["p"] },
-  { engine: "naver", host: /^(m\.)?search\.naver\.com$/, path: /^\/search\.naver$/, params: ["query"], strip: ["query", "oquery"] },
-  { engine: "ecosia", host: /(^|\.)ecosia\.org$/, path: /^\/search$/, params: ["q"] },
-  { engine: "brave", host: /^search\.brave\.com$/, path: /^\/search$/, params: ["q"] },
+  { engine: "baidu", host: /(^|\.)baidu\.com$/, path: /^\/s$/, params: ["wd", "word"], keep: BAIDU_KEEP },
+  {
+    engine: "baidu", host: /^image\.baidu\.com$/, path: /^\/search\/(index|flip|detail)$/, params: ["word", "queryWord"],
+    strip: ["word", "queryWord", "oq", "prefixsug"],
+  },
+  { engine: "yandex", host: /(^|\.)(yandex\.[a-z.]+|ya\.ru)$/, path: /^\/((images|video)\/)?search\/?$/, params: ["text"] },
+  {
+    engine: "yahoo", host: /^([a-z]{2}\.)?((images|video|news)\.)?search\.yahoo\.(com|co\.jp)$/,
+    path: /^\/((image|video)\/)?search/, params: ["p"],
+  },
+  // acq：选自动补全之前敲进去的内容
+  { engine: "naver", host: /^(m\.)?search\.naver\.com$/, path: /^\/search\.naver$/, params: ["query"], strip: ["query", "oquery", "acq"] },
+  { engine: "ecosia", host: /(^|\.)ecosia\.org$/, path: /^\/(search|images|videos|news)$/, params: ["q"] },
+  { engine: "brave", host: /^search\.brave\.com$/, path: /^\/(search|images|videos|news)$/, params: ["q"] },
   { engine: "startpage", host: /(^|\.)startpage\.com$/, path: /^\/(sp|do)\/search$/, params: ["query", "q"] },
   { engine: "qwant", host: /(^|\.)qwant\.com$/, path: /^\/$/, params: ["q"] },
   { engine: "seznam", host: /^search\.seznam\.cz$/, path: /^\/$/, params: ["q"], strip: ["q", "oq"] },
   { engine: "sogou", host: /(^|\.)sogou\.com$/, path: /^\/(web|sogou)$/, params: ["query"], strip: ["query", "oq"] },
+  { engine: "sogou", host: /^pic\.sogou\.com$/, path: /^\/(pics|d)$/, params: ["query"], strip: ["query", "oq"] },
   { engine: "so360", host: /^(www\.)?so\.com$/, path: /^\/s$/, params: ["q"], strip: ["q", "pq"] },
-  { engine: "kagi", host: /(^|\.)kagi\.com$/, path: /^\/search$/, params: ["q"] },
+  { engine: "so360", host: /^image\.so\.com$/, path: /^\/(i|view)$/, params: ["q"], strip: ["q", "pq"] },
+  { engine: "kagi", host: /(^|\.)kagi\.com$/, path: /^\/(search|images|videos|news)$/, params: ["q"] },
   { engine: "youtube", host: /(^|\.)youtube\.com$/, path: /^\/results$/, params: ["search_query"], strip: ["search_query", "oq"] },
   { engine: "bilibili", host: /^search\.bilibili\.com$/, path: /^\/(all|video)?$/, params: ["keyword"] },
   { engine: "github", host: /^github\.com$/, path: /^\/search$/, params: ["q"] },
@@ -217,27 +248,63 @@ function searchPage(url: string | null | undefined): { parsed: URL; rule: Search
   return rule ? { parsed, rule } : null;
 }
 
-/** 结果页网址里的搜索词；不是已知的搜索页返回 null。 */
-export function searchQueryOf(url: string | null | undefined): { engine: string; query: string } | null {
-  const hit = searchPage(url);
-  if (!hit) return null;
-  for (const name of hit.rule.params) {
-    const value = hit.parsed.searchParams.get(name)?.replace(/\s+/g, " ").trim();
-    if (value) return { engine: hit.rule.engine, query: value.slice(0, 500) };
+const searchText = (value: string) => value.replace(/\s+/g, " ").trim();
+
+/** 这一页的搜索词（整理过空白，没截断）；没有返回 null */
+function searchTermOf(parsed: URL, rule: SearchRule): string | null {
+  for (const name of rule.params) {
+    const value = searchText(parsed.searchParams.get(name) ?? "");
+    if (value) return value;
   }
   return null;
 }
 
-/** 「记录搜索词」关闭时：从已知搜索结果页的网址里删掉搜索词参数；别的网址原样返回。 */
+/** 结果页网址里的搜索词；不是已知的搜索页返回 null。 */
+export function searchQueryOf(url: string | null | undefined): { engine: string; query: string } | null {
+  const hit = searchPage(url);
+  if (!hit) return null;
+  const query = searchTermOf(hit.parsed, hit.rule);
+  return query ? { engine: hit.rule.engine, query: query.slice(0, 500) } : null;
+}
+
+/**
+ * 参数值是不是搜索词的一份或一截：和搜索词相同（Bing 图片的 qpvt）、是它的开头（敲到一半就选了联想词：百度的 prefixsug、
+ * Naver 的 acq、Bing 的 pq），或者把整个搜索词包在里面（两个字以上才比，免得一个字母的搜索词把什么都删了）。
+ * 值有时多编码了一层（prefixsug=hiv%2520te），解开一层再比一次。只在已知搜索页上用，误删的只是不要紧的参数。
+ */
+function carriesTerm(value: string, term: string): boolean {
+  for (const raw of new Set([value, decodeOnce(value)])) {
+    const text = searchText(raw).toLowerCase();
+    if (text && (term.startsWith(text) || (term.length >= 2 && text.includes(term)))) return true;
+  }
+  return false;
+}
+
+/**
+ * 「记录搜索词」关闭时：从已知搜索结果页的网址里删掉搜索词参数；别的网址原样返回。宿主落库和数据层读取都用这一个。
+ * 有 keep 的规则只留 keep 里的参数、去掉片段；别的规则删 strip（没有就是 params）里的参数，
+ * 再删值带着搜索词的参数（carriesTerm：引擎另带的一份、敲到一半的输入）。
+ */
 export function stripSearchQuery(url: string | null): string | null {
   const hit = searchPage(url);
   if (!hit) return url;
+  const { parsed, rule } = hit;
+  const term = searchTermOf(parsed, rule)?.toLowerCase() ?? null;
+  const named = new Set(rule.strip ?? rule.params);
+  const keep = rule.keep ? new Set(rule.keep) : null;
   let changed = false;
-  for (const name of hit.rule.strip ?? hit.rule.params) {
-    if (hit.parsed.searchParams.has(name)) {
-      hit.parsed.searchParams.delete(name);
+  for (const name of [...new Set(parsed.searchParams.keys())]) {
+    const drop = keep
+      ? !keep.has(name)
+      : named.has(name) || (term !== null && parsed.searchParams.getAll(name).some((value) => carriesTerm(value, term)));
+    if (drop) {
+      parsed.searchParams.delete(name);
       changed = true;
     }
   }
-  return changed ? hit.parsed.href : url;
+  if (keep && parsed.hash) {
+    parsed.hash = "";
+    changed = true;
+  }
+  return changed ? parsed.href : url;
 }
