@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { History, Monitor, Search, SearchX, Sparkles, X } from "lucide-react";
+import { History, Monitor, Search, SearchX, X } from "lucide-react";
+import { AiAssistantIcon } from "../shell/AiIcon";
 import type { FrameRow, HomeStats } from "../types";
 import type { Page } from "../shell/types";
 import { useIncrementalGrid } from "../hooks";
@@ -562,7 +563,7 @@ export default function TimelinePage({
                       </div>
                       {seg && (
                         <div className="tp-hour-event" title={seg.summary ? `${seg.title}\n${seg.summary}` : seg.title}>
-                          <Sparkles aria-hidden />
+                          <AiAssistantIcon aria-hidden />
                           <span className="t">{seg.title}</span>
                           <span className="sep" />
                           <time>

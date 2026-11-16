@@ -7,11 +7,11 @@ import {
   MessageSquare,
   PencilLine,
   Search,
-  Sparkles,
   SquareTerminal,
   Wrench,
 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AiAssistantIcon } from "@/shell/AiIcon";
 import { EASE_OUT, SPRING_LAYOUT } from "@/lib/ease";
 import { cn } from "@/lib/utils";
 import type {
@@ -204,7 +204,7 @@ function ToolRow({ item }: { item: AgentActivityTool }) {
 }
 
 function TraceIcon({ kind }: { kind: AgentActivityTrace["kind"] }) {
-  if (kind === "thinking") return <Sparkles className="size-4" />;
+  if (kind === "thinking") return <AiAssistantIcon className="size-4" />;
   if (kind === "message") return <MessageSquare className="size-4" />;
   if (kind === "write") return <PencilLine className="size-4" />;
   if (kind === "run") return <SquareTerminal className="size-4" />;

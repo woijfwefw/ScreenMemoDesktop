@@ -9,7 +9,8 @@
  * 顶部留白 16 + 卡片上边框 1 + 标题 43 = 60 = --scrub-h。
  */
 import { useEffect, useMemo, useRef } from "react";
-import { ChevronRight, Sparkles } from "lucide-react";
+import { ChevronRight } from "lucide-react";
+import { AiAssistantIcon } from "../shell/AiIcon";
 import { tf, useT } from "../i18n";
 import type { FrameRow } from "../types";
 import { dayStartMs } from "./bins";
@@ -175,7 +176,7 @@ export function TodayAside({
             </ol>
           ) : (
             <div className="ta-empty">
-              <Sparkles size={20} strokeWidth={1.75} aria-hidden className="ta-empty-icon" />
+              <AiAssistantIcon size={20} strokeWidth={1.75} aria-hidden className="ta-empty-icon" />
               <span className="ta-empty-title">还没有动态</span>
               <span className="ta-empty-hint">
                 {isToday ? "AI 会在后台把每段时间自动归纳成动态。" : "可以到动态页为这一天补全动态。"}

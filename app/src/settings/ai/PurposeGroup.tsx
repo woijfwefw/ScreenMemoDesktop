@@ -3,7 +3,7 @@
  * 绑定坏了（服务密钥失效、服务不再列出这个模型、归纳模型不能看图、图片绑在不支持的协议上）在行说明下面直接说，并给出动作。
  */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Sparkles } from "lucide-react";
+import { AiAssistantIcon } from "../../shell/AiIcon";
 import { t, tf, useT } from "../../i18n";
 import { Group, Row } from "../parts";
 import { Input } from "@/components/motion/input";
@@ -149,7 +149,7 @@ function PurposeRow({
             <span className="sai-row-extras">
               {auto && (
                 <span className="sai-auto-tag">
-                  <Sparkles size={12} strokeWidth={2} aria-hidden />
+                  <AiAssistantIcon size={13} strokeWidth={1.75} aria-hidden />
                   {t("已自动选择，可随时更换")}
                 </span>
               )}

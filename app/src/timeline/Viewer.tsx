@@ -12,7 +12,6 @@ import {
   Minus,
   Plus,
   Scan,
-  Sparkles,
   Star,
   X,
 } from "lucide-react";
@@ -20,6 +19,7 @@ import { convertFileSrc, invoke } from "../platform";
 import type { FrameRow, HomeStats } from "../types";
 import { fmtSize, parseRegions } from "../format";
 import { AiProviderLogo } from "../ui/AiProviderLogo";
+import { AiAssistantIcon } from "../shell/AiIcon";
 import { isNsfwFrame, isPrivateFrame, useMediaProtection } from "../mediaPrivacy";
 import { t, tf } from "../i18n";
 import { splitKeywords, webLinkTip, webLinkView, type AiRange } from "../pages/dynamics/model";
@@ -593,7 +593,7 @@ export default function Viewer({
                   <div className="vw-field">
                     <div className="vw-field-label">
                       <span className="l">
-                        <Sparkles aria-hidden />
+                        <AiAssistantIcon aria-hidden />
                         {t("AI 图片描述")}
                       </span>
                       {aiRange && aiRange.n > 1 && (
