@@ -1,0 +1,606 @@
+/* =====================================================================
+   M3 Process：assistant 消息骨架、过程行（TurnProcess 三层）、交给 AI 的内容（StepContext）、审批 / 结果卡、压缩分隔线、错误卡。
+   前缀 .aip-；字号 / 字重 / 间距 / 圆角只用 theme.css 的 token；焦点环只写 :focus-visible。
+   状态只用文字、勾、转圈和 --accent-fill 小点表示：卡片不加彩色左竖条，也不给标题区染色（规格 §5.7、§12）。
+   ===================================================================== */
+
+/* 只做按钮基线（零优先级），后面每个类自己的样式一定压得住 */
+:where(.aip-line, .aip-textbtn, button.aip-step-row, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more) {
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+/* ---------------- 消息骨架 ---------------- */
+.aip-message {
+  /* 不用 content-visibility：它带 paint containment，会把正文里就地弹出的预览 / 菜单裁掉 */
+  position: relative;
+  outline-offset: var(--sp-1);
+  border-radius: var(--r-2);
+}
+/* assistant 正文 15px / 1.8（规格 §2.2）；回答内部各块间距 --sp-3 */
+.aip-message-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: var(--fs-5);
+  line-height: var(--lh-read);
+  overflow-wrap: break-word;
+}
+.aip-answer { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+
+/* 卡片共同外观：1px 线、--r-3、surface */
+.aip-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  font-size: var(--fs-4);
+  line-height: var(--lh-ui);
+}
+
+/* 卡片里的按钮：沿用 .sh-btn（32 高、--r-2、焦点环），这里只补描边和实心。
+   都写成 .sh-btn.aip-*：和 shell.css 的 .sh-btn / .sh-btn svg 改的是同样的属性（border、height、padding、color），
+   靠特异度赢，不靠开发 / 打包时不同的 css 先后 */
+.sh-btn.aip-btn {
+  border-color: var(--border-strong);
+  background: var(--bg-window);
+}
+.sh-btn.aip-btn:hover { background: var(--bg-accent); }
+.sh-btn.aip-btn svg { color: var(--text-secondary); }
+.sh-btn.aip-btn-sm { height: var(--ctl-md); padding: 0 var(--sp-3); }
+.sh-btn.aip-btn-ghost { border-color: transparent; background: none; color: var(--text-secondary); }
+.sh-btn.aip-btn-ghost:hover { background: var(--bg-hover); color: var(--text-primary); }
+/* 全页唯一的实心主按钮（审批卡「允许」） */
+.sh-btn.aip-btn-solid {
+  border-color: transparent;
+  background: var(--accent-solid);
+  color: var(--on-accent);
+  box-shadow: var(--hilite-top);
+}
+.sh-btn.aip-btn-solid svg { color: currentColor; }
+.sh-btn.aip-btn-solid:hover { background: var(--accent-solid-hover); }
+.sh-btn.aip-btn-solid:active { background: var(--accent-solid-press); }
+/* 上面几条和 shell.css 的 .sh-btn:focus-visible 一样是 0,2,0：焦点环在这里再写一次（0,3,0），不靠 css 先后 */
+.sh-btn.aip-btn:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sh-btn.aip-btn-solid:focus-visible { box-shadow: var(--hilite-top), 0 0 0 3px var(--accent-soft); }
+
+/* 文字按钮：中性，悬停才变珊瑚（每屏珊瑚文字 ≤3，静止时不算） */
+.aip-textbtn {
+  display: inline-flex;
+  align-items: center;
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-1);
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.aip-textbtn:hover { color: var(--accent); background: var(--bg-hover); }
+
+:is(.aip-line, .aip-textbtn, .aip-step-row, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more, .aip-ctx-text):focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 3px var(--accent-soft);
+}
+
+.aip-sep, .aip-d { color: var(--text-faint); }
+.aip-dot {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--accent-fill);
+}
+.aip-spin { color: var(--info); animation: aip-spin 1s linear infinite; }
+@keyframes aip-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .aip-spin { animation-duration: 3s; }
+}
+.aip-ic-warn { color: var(--warn); }
+
+/* =====================================================================
+   过程行 · 第一层（一句话，唯一计时）
+   ===================================================================== */
+.aip-process { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.aip-line-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.aip-line {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--sp-1) + var(--sp-h));
+  min-width: 0;
+  max-width: calc(100% + var(--sp-2));
+  height: var(--ctl-md);
+  margin-left: calc(-1 * var(--sp-2));
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-2);
+  font-size: var(--fs-4);
+  line-height: var(--lh-tight);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+button.aip-line:hover { background: var(--bg-hover); color: var(--text-primary); }
+.aip-line.is-static { cursor: default; }
+.aip-line[data-live] { color: var(--text-primary); }
+.aip-line-ic { display: inline-grid; place-items: center; flex: none; width: 16px; height: 16px; color: var(--text-muted); }
+.aip-line-ic[data-kind="error"] { color: var(--warn); }
+.aip-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.aip-time { flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.aip-line-chev { flex: none; color: var(--text-muted); }
+.aip-process[data-kind="error"] .aip-line-text { color: var(--warn); }
+
+/* =====================================================================
+   过程行 · 第二层（步骤）：贴边的活动列表——不画边框卡片、不画竖线；下面一条分隔线和正文隔开。
+   一行一个动作：16px 图标 | 一句话 · meta | 用时 ⌄。整行是按钮（能展开时），悬停整行浅底
+   ===================================================================== */
+.aip-steps {
+  margin-top: var(--sp-1);
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--separator);
+  font-size: var(--fs-4);
+  line-height: 20px;
+}
+.aip-step { position: relative; min-width: 0; }
+.aip-step-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  column-gap: 10px;
+  align-items: center;
+  width: calc(100% + 2 * var(--sp-2));
+  min-height: var(--ctl-md);
+  margin-inline: calc(-1 * var(--sp-2));
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-2);
+  color: var(--text-secondary);
+  text-align: start;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+button.aip-step-row:hover { background: var(--bg-hover); color: var(--text-primary); }
+.aip-step-ic { display: grid; place-items: center; width: 16px; height: 20px; color: var(--text-muted); }
+.aip-step-txt { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; white-space: nowrap; }
+/* 长句（CLI 原因）换行，不截断 */
+.aip-step-txt.is-wrap { white-space: normal; }
+.aip-step-txt.is-wrap .aip-step-label { overflow-wrap: anywhere; }
+.aip-step-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.aip-step-meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+/* 标签只在放不下时让位：先省略 meta，再省略标签 */
+.aip-step-label { flex: 0 1 auto; }
+.aip-q { color: var(--text-secondary); }
+.aip-step-end { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--sp-1); min-width: 14px; }
+.aip-step-mt { font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.aip-chev { flex: none; color: var(--text-muted); opacity: 0; transition: opacity var(--dur-1) var(--ease); }
+.aip-step-row:hover .aip-chev,
+.aip-step-row:focus-visible .aip-chev,
+.aip-step-row[aria-expanded="true"] .aip-chev,
+.aip-group > .aip-step-row .aip-chev { opacity: 1; }
+.aip-step-body { padding-inline-start: 26px; } /* 16 + 10：对齐文字那一列 */
+.aip-step-body:empty { display: none; }
+.aip-step-body > * + * { margin-top: var(--sp-1); }
+.aip-step-body:has(> .aip-ctx) { padding-bottom: var(--sp-2); }
+.aip-step[data-status="running"] > .aip-step-row { color: var(--text-primary); }
+.aip-step[data-status="running"] > .aip-step-row .aip-step-ic { color: var(--info); }
+.aip-step[data-status="error"] > .aip-step-row .aip-step-ic { color: var(--warn); }
+.aip-step-ds {
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.aip-step-ds.is-error { font-size: var(--fs-3); line-height: 18px; color: var(--text-secondary); }
+.aip-step-body > .aip-step-ds:first-child { margin-top: calc(-1 * var(--sp-h)); }
+
+/* 合并组展开后的子步骤：对齐在文字列下面，行矮一点；完成的只是一个小圆点 */
+.aip-substeps .aip-step-row { min-height: 24px; padding-block: var(--sp-h); }
+.aip-substeps .aip-step-label { color: var(--text-secondary); }
+.aip-sub-dot { width: 4px; height: 4px; border-radius: var(--r-full); background: var(--text-faint); }
+
+/* 计划里还没做的 ○ */
+.aip-todo-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: var(--r-full);
+  box-shadow: inset 0 0 0 1.5px var(--border-strong);
+}
+.aip-step.is-todo .aip-step-label { color: var(--text-muted); }
+
+/* 旁白：推理和工具之间的说明，13px 次要色；完成后超过 4 行先折起来 */
+.aip-narr {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: 10px;
+  margin-block: var(--sp-1);
+}
+.aip-narr > :is(.aip-reasoning, .aip-note-text, .aip-narr-label) { grid-column: 2; }
+.aip-narr > .aip-step-ic { color: var(--info); }
+.aip-narr-label { color: var(--text-secondary); }
+.aip-reasoning,
+.aip-note-text {
+  min-width: 0;
+  font-size: var(--fs-4);
+  line-height: var(--lh-text);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+/* 推理里的 markdown 不再是 15px 黑字（.aim-md 自己写的是正文字号） */
+.aip-reasoning .aim-md { font-size: inherit; line-height: inherit; color: inherit; }
+.aip-reasoning .aim-md p { margin-bottom: var(--sp-1); }
+.aip-reasoning .aim-md > :last-child { margin-bottom: 0; }
+.aip-narr.is-clamped :is(.aip-reasoning .aim-md, .aip-note-text) {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.aip-narr-more { grid-column: 2; justify-self: start; margin-inline-start: calc(-1 * var(--sp-1)); }
+
+/* 交给 AI 的内容（步骤展开）：嵌入底色、--r-2；不另开滚动区（条数靠「先列 8 条」控制）；条目之间是分隔线，不是彩色竖条 */
+.aip-ctx {
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-2);
+  background: var(--bg-inset);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-secondary);
+}
+.aip-ctx-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); min-height: var(--ctl-sm); margin-bottom: var(--sp-1); }
+.aip-ctx-cap { font-size: var(--fs-3); font-weight: var(--fw-medium); color: var(--text-muted); }
+.aip-ctx-close { margin-inline-end: calc(-1 * var(--sp-1)); }
+/* 一节（AI 收到的报错、翻页的每一页）：节与节之间一条分隔线 */
+.aip-ctx-sec + .aip-ctx-sec,
+.aip-ctx-errs + :is(.aip-ctx-list, .aip-ctx-notes, .aip-ctx-sub, .aip-ctx-shots, .aip-ctx-steps) {
+  margin-top: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--separator);
+}
+.aip-ctx-h { margin-bottom: var(--sp-1); font-weight: var(--fw-medium); color: var(--text-secondary); }
+.aip-ctx-errlist { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); }
+.aip-ctx-err { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: var(--sp-2); align-items: baseline; }
+.aip-ctx-n { color: var(--text-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.aip-ctx-raw { font-family: var(--font-mono); font-size: var(--fs-3); line-height: 18px; color: var(--text-secondary); white-space: pre-wrap; }
+/* 翻页的每一页：标题行是开关（第 2 页 · 50 段 ⌄）。收着的几页挨着排成一列开关，不逐页画分隔线；展开的那一页前后才有线 */
+.aip-ctx-page-h { gap: var(--sp-1); margin-inline-start: calc(-1 * var(--sp-1)); font-weight: var(--fw-medium); font-variant-numeric: tabular-nums; }
+.aip-ctx-page-h > svg { flex: none; color: var(--text-muted); }
+.aip-ctx-page > .aip-ctx-page-h + * { margin-top: var(--sp-1); }
+.aip-ctx-page + .aip-ctx-page { margin-top: 0; padding-top: 0; border-top: 0; }
+.aip-ctx-page:has(> .aip-ctx-page-h[aria-expanded="true"]) + .aip-ctx-page,
+.aip-ctx-page + .aip-ctx-page:has(> .aip-ctx-page-h[aria-expanded="true"]) {
+  margin-top: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--separator);
+}
+.aip-ctx-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-2); }
+.aip-ctx-item { display: grid; gap: var(--sp-h); min-width: 0; }
+.aip-ctx-item + .aip-ctx-item { padding-top: var(--sp-2); border-top: 1px solid var(--separator); }
+.aip-ctx-head { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+/* 只占内容宽（条目是 grid，不让整行都能点） */
+.aip-ctx-open { display: flex; align-items: center; justify-self: start; gap: var(--sp-2); min-width: 0; max-width: 100%; border-radius: var(--r-1); }
+.aip-ctx-open:hover :is(.aip-ctx-meta, .aip-ctx-title) {
+  text-decoration: underline;
+  text-decoration-color: var(--border-control);
+  text-underline-offset: 3px;
+}
+/* 截图条目：左边 128×72 的缩略图，右边时刻 · 应用、截图文字 */
+.aip-ctx-frame { display: grid; grid-template-columns: 128px minmax(0, 1fr); column-gap: var(--sp-3); align-items: start; }
+.aip-ctx-fbody { display: grid; gap: var(--sp-h); min-width: 0; }
+.aip-ctx-thumb {
+  display: block;
+  flex: none;
+  width: 128px;
+  height: 72px;
+  border-radius: var(--r-1);
+  overflow: hidden;
+  background: var(--bg-raised);
+  box-shadow: var(--hairline);
+  cursor: zoom-in;
+}
+.aip-ctx-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.aip-ctx-thumb:hover { box-shadow: var(--hairline-strong), 0 0 0 3px var(--bg-hover); }
+/* 查看截图（get_images）：只有缩略图，排成一排 */
+.aip-ctx-shots { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.aip-ctx-shots + .aip-ctx-list { margin-top: var(--sp-2); }
+@container ai-main (max-width: 520px) {
+  .aip-ctx-frame { grid-template-columns: 96px minmax(0, 1fr); }
+  .aip-ctx-frame > .aip-ctx-thumb { width: 96px; height: 54px; }
+}
+/* 时间 · 应用：窄的时候和标题一起省略，不把框撑出横向滚动 */
+.aip-ctx-meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.aip-ctx-title {
+  min-width: 0;
+  color: var(--text-primary);
+  font-weight: var(--fw-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aip-ctx-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.aip-ctx-text.is-clamped { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.aip-ctx-sub, .aip-ctx-pending { color: var(--text-muted); overflow-wrap: anywhere; }
+.aip-ctx-steps { margin: 0; padding-left: var(--sp-4); display: grid; gap: var(--sp-h); }
+.aip-ctx-list + .aip-ctx-steps { margin-top: var(--sp-1); }
+.aip-ctx-more {
+  justify-self: start;
+  margin-left: calc(-1 * var(--sp-1));
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-1);
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+}
+.aip-ctx-more:hover { color: var(--text-primary); background: var(--bg-hover); }
+/* 列表下面的「再显示 N 条」（外层不是 grid，单独给上边距） */
+:is(.aip-ctx, .aip-ctx-page) > .aip-ctx-more { margin-top: var(--sp-1); }
+.aip-ctx-notes {
+  list-style: none;
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-2) 0 0;
+  border-top: 1px solid var(--separator);
+  display: grid;
+  gap: var(--sp-h);
+  color: var(--text-muted);
+  text-wrap: pretty;
+}
+/* 只有说明（没有条目）时不要上面那条分隔线 */
+.aip-ctx-top + .aip-ctx-notes { margin-top: 0; padding-top: 0; border-top: 0; }
+.aip-ctx-page-h + .aip-ctx-notes { padding-top: 0; border-top: 0; }
+
+/* 子代理：缩进列出每个助手的进度 */
+.aip-sub { list-style: none; margin: var(--sp-1) 0 0; padding: 0; display: grid; gap: var(--sp-h); }
+.aip-sub-row {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  column-gap: var(--sp-2);
+  align-items: center;
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+.aip-sub-ic { display: grid; place-items: center; color: var(--text-muted); }
+.aip-sub-row[data-status="error"] .aip-sub-ic { color: var(--warn); }
+.aip-sub-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aip-sub-err { grid-column: 2 / -1; color: var(--text-muted); overflow-wrap: anywhere; }
+
+/* 生成图：在 generate_image 那一步的位置 */
+.aip-gen {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: var(--sp-2);
+  width: 100%;
+  margin-top: calc(var(--sp-1) + var(--sp-h));
+}
+.aip-process > .aip-gen { margin-top: var(--sp-1); }
+.aip-gen-item { display: block; cursor: zoom-in; border-radius: var(--r-2); }
+/* 图框：正方形、12px 圆角、凸起面底色；成图铺满裁切 */
+.aip-gen-frame {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  overflow: hidden;
+  border-radius: var(--r-4);
+  background: var(--bg-raised);
+}
+.aip-gen-frame > img { display: block; width: 100%; height: 100%; object-fit: cover; }
+/* 还在生成：图框里一个转圈 + 一行状态（不可点） */
+.aip-gen-item.is-pending { cursor: default; }
+.aip-gen-item.is-pending > .aip-gen-frame {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  text-align: center;
+}
+.aip-gen-status { color: var(--text-muted-raised); font-size: var(--fs-3); line-height: var(--lh-ui); }
+
+/* =====================================================================
+   审批卡（configure_mcp_server）
+   ===================================================================== */
+.aip-appr {
+  padding: var(--sp-3) var(--sp-4);
+  border-color: var(--border-strong);
+}
+.aip-appr.is-settled { border-color: var(--border); }
+.aip-appr-hd {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  line-height: 20px;
+  color: var(--text-primary);
+}
+.aip-appr-hd > svg { flex: none; color: var(--text-secondary); }
+.aip-appr-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aip-appr-st {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--sp-1) + var(--sp-h));
+  margin-left: auto;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.aip-appr-p {
+  margin: calc(var(--sp-1) + var(--sp-h)) 0 0;
+  font-size: var(--fs-4);
+  line-height: 20px;
+  color: var(--text-secondary);
+}
+.aip-appr-box {
+  display: grid;
+  gap: var(--sp-1);
+  margin-top: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-2);
+  background: var(--bg-inset);
+  font-size: var(--fs-4);
+  line-height: 20px;
+  color: var(--text-primary);
+}
+.aip-appr-server { min-width: 0; }
+.aip-appr-line { display: flex; align-items: baseline; gap: calc(var(--sp-1) + var(--sp-h)); min-width: 0; white-space: nowrap; }
+.aip-appr-name { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; font-weight: var(--fw-medium); }
+.aip-appr-url { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); }
+.aip-appr-dim { font-size: var(--fs-3); color: var(--text-muted); }
+.aip-appr-checks {
+  display: grid;
+  gap: var(--sp-h);
+  margin-top: var(--sp-2);
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+.aip-appr-checks > div { display: flex; align-items: center; gap: calc(var(--sp-1) + var(--sp-h)); }
+.aip-appr-checks svg { flex: none; color: var(--text-muted); }
+.aip-appr-conseq {
+  margin-top: calc(var(--sp-1) + var(--sp-h));
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-muted);
+}
+.aip-appr-conseq b { font-weight: var(--fw-medium); color: var(--text-secondary); }
+.aip-appr-acts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-3); }
+.aip-appr:focus-visible { outline: none; box-shadow: 0 0 0 1px var(--ring), 0 0 0 4px var(--accent-soft); }
+
+/* =====================================================================
+   结果卡
+   ===================================================================== */
+.aip-result {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  column-gap: var(--sp-3);
+  align-items: center;
+  padding: var(--sp-3);
+}
+.aip-result-ic {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+}
+.aip-result-main { min-width: 0; }
+.aip-result-k {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+.aip-result-k > svg { flex: none; color: var(--success); }
+.aip-result-k[data-tone="error"] > svg { color: var(--warn); }
+.aip-result-c {
+  font-size: var(--fs-4);
+  font-weight: var(--fw-medium);
+  line-height: 22px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.aip-result-p { font-size: var(--fs-3); line-height: 16px; color: var(--text-muted); }
+.aip-result-acts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1); }
+@container ai-main (max-width: 560px) {
+  .aip-result { grid-template-columns: 40px minmax(0, 1fr); row-gap: var(--sp-2); }
+  .aip-result-acts { grid-column: 2; }
+}
+
+/* =====================================================================
+   压缩分隔线
+   ===================================================================== */
+.aip-compact { display: flex; flex-direction: column; gap: var(--sp-2); margin: var(--sp-3) 0; }
+.aip-message > .aip-compact:first-child { margin-top: 0; margin-bottom: var(--sp-6); }
+.aip-message > .aip-compact:last-child { margin-top: var(--sp-6); margin-bottom: 0; }
+.aip-compact-line {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-muted);
+}
+.aip-compact-line::before,
+.aip-compact-line::after {
+  content: "";
+  flex: 1 1 16px;
+  min-width: 16px;
+  height: 1px;
+  background: var(--separator);
+}
+.aip-compact-text { min-width: 0; text-align: center; text-wrap: balance; }
+.aip-compact-body {
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--fs-4);
+  line-height: var(--lh-text);
+  max-height: 360px;
+  overflow: auto;
+}
+
+/* =====================================================================
+   错误卡（消息里一次；连接就失败时在输入框上方）
+   ===================================================================== */
+.aip-error-wrap { display: block; }
+.aip-error {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  column-gap: var(--sp-2);
+  align-items: start;
+  padding: var(--sp-3) var(--sp-4);
+}
+.aip-error-ic { margin-top: var(--sp-h); color: var(--warn); }
+.aip-error-main { min-width: 0; }
+.aip-error-title { font-size: var(--fs-4); font-weight: var(--fw-semibold); line-height: 20px; color: var(--text-primary); }
+.aip-error-text {
+  margin-top: var(--sp-h);
+  font-size: var(--fs-4);
+  line-height: 20px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.aip-error-acts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
+.aip-error-close { margin: calc(-1 * var(--sp-1)) calc(-1 * var(--sp-2)) 0 0; }
+.aip-thread-error { margin-bottom: var(--sp-2); }

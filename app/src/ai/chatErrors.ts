@@ -1,5 +1,5 @@
 /**
- * AI 对话里给用户看的报错（对话上方的错误横幅、工具卡片、AI 调用日志）：主进程的 CLI 包装、看门狗和工具报错写的是中文原句
+ * AI 对话里给用户看的报错（对话上方的错误横幅、工具卡片、过程行）：主进程的 CLI 包装、看门狗和工具报错写的是中文原句
  * （工具报错同时是写给模型的，必须保持中文），显示时认得出的按当前界面语言重说一遍；CLI、服务商自己的原话原样保留。
  */
 import { t, tf } from "../i18n";
@@ -17,6 +17,16 @@ const CHAT_REASONS: [RegExp, string, string[]][] = [
   // 旧版主进程启动对话进程失败时用的是半角冒号（现在和拉取模型一样用全角，由 cliReasonText 认）
   [/^启动 (.+?) 失败: (.+)$/s, "启动 {cli} 失败：{e}", ["cli", "e"]],
   [/^(.+?) 不支持图片生成接口$/s, "{name} 不支持图片生成接口", ["name"]],
+  // 工具参数（ai/toolArgs.ts localRange）
+  [
+    /^(start_local|end_local)「(.+)」读不懂：写本地时间 YYYY-MM-DD 或 YYYY-MM-DD HH:mm，例如 2026-11-16 或 2026-11-16 09:30$/s,
+    "{field}「{value}」读不懂：写本地时间 YYYY-MM-DD 或 YYYY-MM-DD HH:mm，例如 2026-11-16 或 2026-11-16 09:30",
+    ["field", "value"],
+  ],
+  [/^start_local（(.+)）要早于 end_local（(.+)）；只写日期的 end_local 包含那一整天$/s, "start_local（{start}）要早于 end_local（{end}）；只写日期的 end_local 包含那一整天", ["start", "end"]],
+  // 参数没通过校验：本机 CLI（cliTools.ts「Invalid input for 工具: …」）和 AI SDK（「Invalid input for tool 工具: …」）。
+  // 后面的细节是写给模型照着改的，卡片上只说哪个工具
+  [/^Invalid input for (?:tool )?([A-Za-z0-9_-]+): .+$/s, "{name} 的参数不对，AI 会按说明改好再调用", ["name"]],
 ];
 
 /**

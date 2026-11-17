@@ -718,7 +718,7 @@
 }
 .vw-btn:hover:not(:disabled) { background: var(--bg-accent); }
 .vw-btn:disabled { color: var(--text-muted); opacity: .6; }
-.vw-btn.grow { flex: 1; }
+.vw-btn.is-grow { flex: 1; }
 .vw-btn svg { width: 16px; height: 16px; color: var(--text-muted); }
 .vw-btn:hover:not(:disabled) svg { color: var(--text-primary); }
 .vw-btn.starred svg { color: var(--accent-fill); fill: var(--accent-fill); }

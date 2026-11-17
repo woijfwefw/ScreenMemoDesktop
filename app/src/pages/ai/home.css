@@ -1,0 +1,189 @@
+/* =====================================================================
+   M6 Home：S1 空态（问候、能力说明、快捷任务、「我的模板」弹层）。
+   前缀 .aih-；字号 / 间距 / 圆角只用 theme.css 的 token（少数 6 / 10px 写成 token 的派生）；中文不小于 --fs-3；
+   焦点环只写 :focus-visible；选中 / 悬停只用中性底（--bg-hover / --bg-active），没有珊瑚描边、没有彩色左竖条。
+   ===================================================================== */
+
+/* 按钮基线：零优先级，下面每个类自己的样式一定压得住（和 ai.css 的元素基线同为零优先级，本文件在它之后加载） */
+:where(.aih-link, .aih-task, .aih-tpl-del) {
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.aih-sp { flex: 1 1 auto; min-width: var(--sp-2); }
+
+/* 文字链接：中性色（每屏珊瑚文字链接 ≤3，这里一个都不用），悬停加底 */
+.aih-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-h);
+  height: var(--ctl-sm);
+  padding: 0 calc(var(--sp-1) + var(--sp-h));
+  border-radius: var(--r-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-tight);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.aih-link svg { flex: none; color: var(--text-muted); }
+.aih-link:hover,
+.aih-link.is-open { background: var(--bg-hover); color: var(--text-primary); }
+.aih-link:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.aih-link-tx { overflow: hidden; text-overflow: ellipsis; }
+
+.aih-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+}
+
+/* ---------------- 问候 + 能力说明（Welcome 插槽，输入框之前） ---------------- */
+.aih-hero { margin-bottom: var(--sp-4); text-align: center; }
+.aih-greeting {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--fs-7);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--tr-tight);
+  line-height: var(--lh-tight);
+  color: var(--text-primary);
+  text-wrap: balance;
+}
+.aih-lede {
+  max-width: 600px;
+  margin: var(--sp-2) auto 0;
+  font-size: var(--fs-4);
+  line-height: var(--lh-ui);
+  color: var(--text-secondary);
+  text-wrap: balance;
+}
+
+/* ---------------- 输入框之后（WelcomeAfterComposer 插槽：只有快捷任务） ----------------
+   ViewportFooter 的子元素之间有 16px 间距：先往回收到 8px，快捷任务再按自己的上边距（.aih-sec）往下放 */
+.aih-below {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-top: calc(var(--sp-2) - var(--sp-4));
+  padding-bottom: var(--sp-4);
+}
+
+.aih-sec { margin-top: var(--sp-5); min-width: 0; }
+
+/* 区头：小号半粗，右边是文字链接 */
+.aih-h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--ctl-sm);
+  margin: 0 0 var(--sp-2);
+  white-space: nowrap;
+}
+.aih-h2-t {
+  margin: 0;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+  color: var(--text-secondary);
+}
+.aih-h2 > .aih-link:last-child,
+.aih-h2 > .aih-popwrap:last-child { margin-right: calc(-1 * (var(--sp-1) + var(--sp-h))); }
+
+/* ---------------- 快捷任务（按这一栏的宽度：≥600 三列 / 400–600 两列 / <400 chip） ---------------- */
+.aih-tasks-box { container: aih-qt / inline-size; }
+.aih-tasks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-2); }
+.aih-task {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  column-gap: calc(var(--sp-2) + var(--sp-h));
+  align-items: start;
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-3);
+  text-align: left;
+  transition: background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.aih-task:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+.aih-task:active { background: var(--bg-active); }
+.aih-task:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.aih-task-ic { display: flex; margin-top: var(--sp-h); color: var(--text-secondary); }
+.aih-task-tx { display: flex; flex-direction: column; min-width: 0; }
+.aih-task-t {
+  font-size: var(--fs-4);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-ui);
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.aih-task-d {
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+/* 「+ 存为我的模板」：虚线卡，底色透明 */
+.aih-task-save { border-style: dashed; border-color: var(--border-strong); background: transparent; }
+.aih-task-save .aih-task-ic { color: var(--text-muted); }
+.aih-task-save .aih-task-t { color: var(--text-secondary); }
+
+@container aih-qt (max-width: 599px) {
+  .aih-tasks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container aih-qt (max-width: 399px) {
+  .aih-tasks { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .aih-task {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    height: var(--ctl-md);
+    padding: 0 var(--sp-3) 0 var(--sp-2);
+    border-radius: var(--r-2);
+  }
+  .aih-task-ic { margin-top: 0; }
+  .aih-task-ic svg { width: var(--icon-sm); height: var(--icon-sm); }
+  .aih-task-d { display: none; }
+}
+
+/* 「我的模板 ›」弹层 */
+.aih-popwrap { position: relative; }
+.aih-tpl-pop { width: 280px; max-width: calc(100vw - 2 * var(--sp-4)); }
+.aih-tpl-row { display: flex; align-items: center; gap: var(--sp-h); border-radius: var(--r-1); }
+.aih-tpl-row:hover { background: var(--bg-accent); }
+.aih-tpl-item { flex: 1 1 auto; min-width: 0; }
+.aih-tpl-item:hover { background: transparent; }
+.aih-tpl-del {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  margin-right: var(--sp-1);
+  border-radius: var(--r-1);
+  color: var(--text-muted);
+  opacity: 0;
+}
+.aih-tpl-row:hover .aih-tpl-del,
+.aih-tpl-row:has(:focus-visible) .aih-tpl-del { opacity: 1; }
+.aih-tpl-del:hover { background: var(--bg-hover); color: var(--text-primary); }
+.aih-tpl-del:focus-visible { outline: none; opacity: 1; box-shadow: inset 0 0 0 1px var(--ring); }
+.aih-tpl-empty {
+  padding: var(--sp-3);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+  text-wrap: pretty;
+}
+.aih-tpl-empty-t { margin-bottom: var(--sp-1); font-size: var(--fs-4); color: var(--text-primary); }

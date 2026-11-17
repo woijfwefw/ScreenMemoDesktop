@@ -3,11 +3,20 @@
  * 无 key 命名负担、可增量覆盖。语言偏好：跟随系统 / 中文 / English。
  */
 import { useSyncExternalStore } from "react";
+import AI_SHARED_EN from "./pages/ai/strings/shared";
+import AI_RAIL_EN from "./pages/ai/strings/rail";
+import AI_ASIDE_EN from "./pages/ai/strings/aside";
+import AI_PROCESS_EN from "./pages/ai/strings/process";
+import AI_ANSWER_EN from "./pages/ai/strings/answer";
+import AI_COMPOSER_EN from "./pages/ai/strings/composer";
+import AI_HOME_EN from "./pages/ai/strings/home";
+import AI_VIEWER_EN from "./pages/ai/strings/viewer";
+import { UI_EN } from "./ui/strings";
 
 export type LangPref = "auto" | "zh" | "en";
 const KEY = "sm_lang";
 
-const EN: Record<string, string> = {
+const CORE_EN: Record<string, string> = {
   // 导航
   "记忆": "Memory",
   "数据": "Data",
@@ -46,6 +55,15 @@ const EN: Record<string, string> = {
   "切换设备": "Switch device",
   "切换到浅色": "Switch to light",
   "切换到深色": "Switch to dark",
+  // 侧栏的隐私遮挡开关（和设置里只糊敏感帧的「隐私模式」不是一回事，名字要分开）
+  "隐私遮挡": "Privacy screen",
+  "开启隐私遮挡：模糊截图和个人内容，方便截图展示": "Turn on privacy screen: blur screenshots and personal content so you can take screenshots to share",
+  "隐私遮挡已开启：截图和个人内容都已模糊，点击关闭": "Privacy screen is on: screenshots and personal content are blurred. Click to turn off",
+  // 侧栏底部的后台补全 / 重建按钮（还没有流式输出时的提示；标签后面接进度「3/12」）
+  "正在处理动态": "Processing moments",
+  "停止中": "Stopping",
+  "重建中": "Rebuilding",
+  "补全中": "Filling in",
   "收起侧栏": "Collapse sidebar",
   "展开侧栏": "Expand sidebar",
   "收起右栏": "Hide side panel",
@@ -523,6 +541,8 @@ const EN: Record<string, string> = {
   "强制合并": "Force merge",
   "当前判断原因：{reason}\n\n仍要跳过判断并与上一条事件强制合并吗？":
     "Current reason: {reason}\n\nSkip the check and force-merge with the previous event anyway?",
+  // 隐私遮挡开着时：原生确认框糊不到，不带判断原因
+  "仍要跳过判断并与上一条事件强制合并吗？": "Skip the check and force-merge with the previous event anyway?",
   "这一段还没有归纳 · 配置 AI 后会归纳出标题、摘要、关键操作和逐图描述":
     "Not summarized yet · set up AI to get a title, summary, key actions and per-image descriptions",
   "等待自动归纳 · 也可以现在归纳这一段": "Waiting for auto-summary · or summarize this segment now",
@@ -1446,6 +1466,47 @@ const EN: Record<string, string> = {
     "After the retention period, deletes screenshots, OCR text, related moments and browsing records from the same time; asks again before running",
   "确定永久删除 {n} 帧及同一时段的网页记录？": "Permanently delete {n} frames and the browsing records from the same time?",
   "确定永久删除所有已过期的截图和网页记录？": "Permanently delete all expired screenshots and browsing records?",
+  // 存储页 · 历史压缩与过期清理（pages/HistoryMaintenance.tsx）
+  "历史压缩与过期清理": "History compression and cleanup",
+  "正在读取设置…": "Loading settings…",
+  "历史压缩": "History compression",
+  "把超过所选天数的旧截图重新压缩成体积更小的 JPEG（有损，优先保住文字可读性）；OCR、备注、收藏和时间信息不变":
+    "Re-compresses screenshots older than the chosen age into smaller JPEGs (lossy, keeping text readable first); OCR text, notes, favorites and timestamps stay as they are",
+  "不压缩": "Never",
+  "{n} 天后": "After {n} days",
+  "1 年后": "After 1 year",
+  "单张目标体积": "Target size per screenshot",
+  "可输入 80–1000 KB；优先保留文字可读性，复杂画面可能略高于目标值":
+    "80–1000 KB. Text readability comes first, so busy screens may end up slightly over the target",
+  "单张目标体积（KB）": "Target size per screenshot (KB)",
+  "过期清理": "Expiry cleanup",
+  "永不过期": "Keep forever",
+  "保留 {n} 天": "Keep {n} days",
+  "保留 1 年": "Keep 1 year",
+  "保留 2 年": "Keep 2 years",
+  "始终保留收藏": "Always keep favorites",
+  "收藏截图保持原始质量，并跳过过期删除": "Favorite screenshots keep their original quality and are skipped by expiry cleanup",
+  "保留收藏": "Keep favorites",
+  "每天自动维护": "Daily automatic maintenance",
+  "应用启动后每天至多运行一次；默认关闭": "Runs at most once a day after the app starts; off by default",
+  "自动维护": "Automatic maintenance",
+  "正在计算可处理记录…": "Working out what can be processed…",
+  // 帧数可能是 1：英文写成「名词: 数字」，不用分单复数
+  "{n} 帧可压缩（{size}）": "Frames to compress: {n} ({size})",
+  "{n} 帧将过期（{size}）": "Frames to expire: {n} ({size})",
+  "压缩和过期清理均未启用": "Compression and expiry cleanup are both off",
+  "上次维护：{time}": "Last run: {time}",
+  "已压缩 {a} 帧、清理 {b} 帧，释放 {size}": "Frames compressed: {a}, deleted: {b}; freed {size}",
+  "；{n} 项未处理": "; not processed: {n}",
+  "确认维护": "Confirm and run",
+  "正在维护…": "Running…",
+  "立即维护": "Run now",
+  // 设置 › 浏览器 › 浏览器记录：清除范围下拉的名字（settings/BrowserSection.tsx）
+  "要清除的时间范围": "Time range to clear",
+  // 首次启动引导的导航按钮（onboarding/Onboarding.tsx）
+  "开始设置": "Get started",
+  "进入 ScreenMemo": "Start using ScreenMemo",
+  "继续": "Continue",
   // 浏览器扩展：设置 › AI 的「浏览器信息」（settings/ai/BrowserAiToggle.tsx）
   "浏览器信息": "Browser info",
   "用于动态归纳": "For Moment summaries",
@@ -1502,6 +1563,13 @@ const EN: Record<string, string> = {
   "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）":
     "The CLI returned nothing (it may not be signed in; run it once in a terminal to sign in)",
   "Codex 没有返回内容": "Codex returned nothing",
+  // 主进程 desktop/cliEvents.ts：Codex 的锁定（关掉它自己读文件、跑命令、联网的能力）做不到 / 漏了时不跑、停掉
+  "没能读到 Codex 的功能列表，无法关掉它自己读文件、运行命令的能力，这次没有运行。请稍后重试；一直这样就更新 Codex":
+    "Couldn't read Codex's feature list, so its own file and command access couldn't be turned off and this didn't run. Try again in a moment; if this keeps happening, update Codex.",
+  "Codex 版本太旧（不支持 config/read），无法关掉你在 Codex 里配置的 MCP 服务，这次没有运行。请更新 Codex 后重试":
+    "This Codex is too old (no config/read), so the MCP servers you set up in Codex couldn't be turned off and this didn't run. Update Codex, then try again.",
+  "Codex 用了 ScreenMemo 关掉的能力（读文件、运行命令、联网或别的 MCP 服务），为了保护你的截图，这一轮已停止":
+    "Codex used a capability ScreenMemo turns off (reading files, running commands, going online or another MCP server), so this turn was stopped to protect your screenshots.",
   "Codex 生成失败": "Codex couldn't generate a reply",
   "Codex app-server 未返回 thread id": "The Codex app-server didn't return a thread id",
   "Codex app-server 返回错误": "The Codex app-server returned an error",
@@ -1519,6 +1587,16 @@ const EN: Record<string, string> = {
   // 中文原句同时写给模型看（「没有发给你」）；卡片是给用户看的，英文说成「没有发给 AI」
   "开始时间格式无效，请使用 YYYY-MM-DD HH:mm": "Invalid start time; use YYYY-MM-DD HH:mm",
   "结束时间格式无效，请使用 YYYY-MM-DD HH:mm": "Invalid end time; use YYYY-MM-DD HH:mm",
+  // 工具参数（ai/toolArgs.ts、ai/agent.ts）：时间写错、范围是空的、参数没通过校验（细节是写给模型的，卡片上只说哪个工具）
+  "{field}「{value}」读不懂：写本地时间 YYYY-MM-DD 或 YYYY-MM-DD HH:mm，例如 2026-11-16 或 2026-11-16 09:30":
+    "Couldn't read {field} “{value}”: use local time YYYY-MM-DD or YYYY-MM-DD HH:mm, e.g. 2026-11-16 or 2026-11-16 09:30",
+  "start_local（{start}）要早于 end_local（{end}）；只写日期的 end_local 包含那一整天":
+    "start_local ({start}) must be earlier than end_local ({end}); a date-only end_local includes that whole day",
+  "时间范围是空的：end_local 要晚于 start_local（不填 end_local 时算到现在，start_local 不能是将来）":
+    "The time range is empty: end_local must be later than start_local (without end_local it runs until now, so start_local can't be in the future)",
+  "这个 ScreenMemo 进程还不能按应用统计用时（需要重启 ScreenMemo）。请告诉用户重启后再问；现在可以先用 search_segments 看这段时间的动态":
+    "This ScreenMemo process can't break down time by app yet. Restart ScreenMemo and ask again",
+  "{name} 的参数不对，AI 会按说明改好再调用": "{name} got invalid input; the AI will fix it and call again",
   "MCP 服务不存在": "MCP server not found",
   "upsert 需要 name 与 url": "upsert needs a name and a url",
   "尚未配置子代理模型": "No model is set up for subagents",
@@ -1538,6 +1616,70 @@ const EN: Record<string, string> = {
     "{d} added. Also delete the browsing records already stored for this site? Screenshots aren't affected; they still won't be sent to the AI, even if you later remove the site from the list. This can't be lifted per site, only for all such screenshots at once (private / InPrivate window screenshots left by deleted records included) under Browser records below.",
   "已断开，但清除网页记录失败：{e}": "Disconnected, but couldn't clear browsing records: {e}",
   "清除网页记录失败：{e}": "Couldn't clear browsing records: {e}",
+  // 应用详情：按应用设置
+  "对这个应用使用自定义设置": "Use custom settings for this app",
+  "已自定义——下方未设置的项仍跟随全局": "Customized — anything not set below still follows the global settings",
+  "跟随全局设置；打开后可单独定制": "Follows the global settings; turn on to customize",
+  "按应用自定义": "Custom settings for this app",
+  "该应用在前台时的最小采集间隔": "Minimum capture interval while this app is in the foreground",
+  "跟随全局": "Use global",
+  "限制该应用每帧文件大小（自动质量二分，强制 JPEG）": "Limit each frame's file size for this app (quality found automatically; always JPEG)",
+  "始终开启": "Always on",
+  "始终关闭": "Always off",
+  "目标大小（KB）": "Target size (KB)",
+  "最低 50 KB": "Minimum 50 KB",
+  "删除该应用的全部截图": "Delete all screenshots of this app",
+  "不可恢复；不会把应用从记录范围移除": "Can't be undone. The app stays in your capture scope",
+  "删除全部": "Delete all",
+  // 动态页：补全 / 重建对话框、空状态
+  "看最近有记录的一天：{day}": "Go to the latest day with records: {day}",
+  "正在停止当前请求…": "Stopping the current request…",
+  "重建动态": "Rebuild moments",
+  "补全动态": "Fill in moments",
+  "删除所选范围内的全部事件卡片，重新规划并归纳。会重新消耗 AI 调用。":
+    "Deletes every moment card in the chosen range, then plans and summarizes again. This uses AI calls again.",
+  "扫描所选范围，规划并归纳缺失的时间窗；已完成的卡片保持不动。":
+    "Scans the chosen range, then plans and summarizes the missing windows. Finished cards stay as they are.",
+  "全部日期": "All dates",
+  "共 {n} 天": "{n} days",
+  "使用模型：{model}": "Model: {model}",
+  "未选模型": "No model selected",
+  "未配置": "Not set up",
+  "开始重建": "Start rebuild",
+  "开始补全": "Start fill-in",
+  // 时间线：空状态
+  "今天没有收藏的帧": "No favorites today",
+  "这一天没有收藏的帧": "No favorites on this day",
+  "搜索结果里没有收藏的帧": "No favorites in the search results",
+  "今天没有写过备注的帧": "No frames with notes today",
+  "这一天没有写过备注的帧": "No frames with notes on this day",
+  "搜索结果里没有写过备注的帧": "No frames with notes in the search results",
+  "在卡片右上角点星标，或在查看器里收藏。": "Click the star at a card's top-right corner, or favorite it in the viewer.",
+  "在查看器里给某一帧写句备注，它会进入全文检索。": "Write a note on a frame in the viewer and it becomes searchable.",
+  "当前筛选条件下没有帧": "No frames match the current filters",
+  "搜索有结果，只是被应用 / 设备筛选挡住了。": "There are search results, but the app / device filters hide them.",
+  "这一天有记录，只是被应用 / 设备筛选挡住了。": "This day has records, but the app / device filters hide them.",
+  "清除筛选": "Clear filters",
+  "没有找到匹配的画面": "No matching screens found",
+  "换个词试试——OCR 已索引画面里的所有文字。": "Try other words — OCR has indexed all the text on screen.",
+  "引擎正在记录，稍等片刻就会出现新的帧。": "Recording is on; new frames will show up in a moment.",
+  "到「设置」里开始录制，这里会持续出现你的屏幕记忆。": "Start recording in Settings, and your screen history will keep showing up here.",
+  "去开始录制": "Start recording",
+};
+
+/* AI 助手页（设计 R）各模块自己的词典：pages/ai/strings/*.ts；控件套件自带的文案：ui/strings.ts。
+   先铺模块词典、再铺核心词典：同一个中文 key 以核心为准（同一句中文在全应用只有一种英文）。 */
+const EN: Record<string, string> = {
+  ...AI_SHARED_EN,
+  ...AI_RAIL_EN,
+  ...AI_ASIDE_EN,
+  ...AI_PROCESS_EN,
+  ...AI_ANSWER_EN,
+  ...AI_COMPOSER_EN,
+  ...AI_HOME_EN,
+  ...AI_VIEWER_EN,
+  ...UI_EN,
+  ...CORE_EN,
 };
 
 let pref: LangPref = (() => {
@@ -1572,7 +1714,8 @@ const langSnapshot = () => lang;
 
 /** 组件内订阅语言变化；返回翻译函数。 */
 export function useT() {
-  useSyncExternalStore(subscribe, langSnapshot);
+  // 第三个参数：服务端渲染 / renderToStaticMarkup（测试）时用同一个快照
+  useSyncExternalStore(subscribe, langSnapshot, langSnapshot);
   return t;
 }
 

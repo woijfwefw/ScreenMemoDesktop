@@ -1,0 +1,391 @@
+/* =====================================================================
+   M5 Composer：输入框里的上下文卡、范围 chip、「+」菜单、/ 菜单、冲突提示和「将带上」、上下文圆环、气泡上的附加上下文行。
+   前缀 .aic-；输入框外框本身（.aui-composer-shell）归 F（ai.css）。
+   字号 / 间距 / 圆角只用 theme.css 的 token；选中用中性 --bg-accent / --bg-active + ✓，不用珊瑚；焦点环只写 :focus-visible。
+   中文字不小于 --fs-3（12px）；--fs-2 只给 kbd 里的 / 这类拉丁字符。
+   ===================================================================== */
+
+/* ---------------- 小按钮 / 文字链接（卡片、提示行、弹层里） ---------------- */
+.aic-b {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  height: var(--ctl-md);
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2);
+  background: var(--bg-window);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-tight);
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+}
+.aic-b:hover:not(:disabled) { background: var(--bg-accent); }
+.aic-b:disabled { opacity: .45; cursor: default; }
+.aic-b.sm { height: var(--ctl-sm); padding: 0 var(--sp-2); font-size: var(--fs-3); }
+.aic-b.ghost { border-color: transparent; background: none; color: var(--text-secondary); }
+.aic-b.ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+.aic-b:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+.aic-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-h);
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-1) 0 var(--sp-2);
+  border-radius: var(--r-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+}
+.aic-link:hover { background: var(--bg-hover); color: var(--text-primary); text-decoration: underline; text-underline-offset: 2px; }
+.aic-link svg { flex: none; color: var(--text-muted); }
+.aic-link:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+
+/* 圆形 ×（上下文卡、chip、模板） */
+.aic-x {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-full);
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.aic-x:hover { background: var(--bg-hover); color: var(--text-primary); }
+.aic-x:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+
+.aic-kb {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 18px;
+  margin-left: auto;
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2);
+  font-weight: var(--fw-regular);
+  color: var(--text-muted-raised);
+}
+
+/* ---------------- 输入框上方：冲突提示 + 「将带上」 ---------------- */
+.aic-notices {
+  display: grid;
+  gap: var(--sp-1);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-secondary);
+}
+.aic-conflict {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-2);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-inset);
+}
+.aic-conflict-ic { flex: none; color: var(--info); }
+.aic-conflict-tx { flex: 1 1 240px; min-width: 0; }
+.aic-conflict-acts { display: inline-flex; align-items: center; gap: var(--sp-1); flex: none; margin-left: auto; }
+.aic-carry { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; padding: 0 var(--sp-h) 0 var(--sp-2); color: var(--text-muted); }
+.aic-carry-tx { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aic-carry-tx b { font-weight: var(--fw-regular); color: var(--text-secondary); }
+
+/* ---------------- 输入框里：上下文卡 ---------------- */
+.aic-ctx-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-h) var(--sp-h) 0; }
+.aic-ctx {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) 24px;
+  align-items: center;
+  column-gap: var(--sp-2);
+  width: min(100%, 340px);
+  padding: var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-inset);
+  cursor: default;
+}
+.aic-ctx.aic-ctx-static { grid-template-columns: 64px minmax(0, 1fr); width: min(100%, 320px); margin-top: var(--sp-1); background: var(--bg-surface); }
+.aic-ctx-thumb {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 40px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  color: var(--text-muted);
+}
+button.aic-ctx-thumb { cursor: zoom-in; }
+.aic-ctx-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.aic-ctx-thumb:focus-visible { outline: none; box-shadow: 0 0 0 1px var(--ring); }
+.aic-ctx-text { min-width: 0; }
+.aic-ctx-k {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.aic-ctx-k > span { overflow: hidden; text-overflow: ellipsis; }
+.aic-ctx-k svg { flex: none; color: var(--text-muted); }
+.aic-ctx-c {
+  font-size: var(--fs-4);
+  line-height: 20px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------------- 输入框里：范围 chip ---------------- */
+.aic-chips { display: flex; flex-wrap: wrap; gap: var(--sp-1); padding: 0 var(--sp-h); }
+.aic-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  max-width: 280px;
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-h) 0 var(--sp-2);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-full);
+  background: var(--bg-window);
+  font-size: var(--fs-4);
+  line-height: var(--lh-tight);
+  color: var(--text-primary);
+  white-space: nowrap;
+  cursor: default;
+}
+.aic-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.aic-chip-lead { flex: none; color: var(--text-muted); }
+.aic-chip .sh-appicon { flex: none; }
+.aic-chip .aic-x { width: 18px; height: 18px; }
+.aic-chip:focus-visible { outline: none; border-style: solid; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* ---------------- 「+」按钮 ---------------- */
+.aic-add { display: inline-flex; flex: none; }
+.aic-plus {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2);
+  background: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.aic-plus:hover,
+.aic-plus.open { background: var(--bg-accent); color: var(--text-primary); }
+.aic-plus:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* 「+」后面的模型选择（ComposerModelPicker）：可以被挤窄，触发器自己省略 */
+.aic-model-slot { display: flex; align-items: center; min-width: 0; }
+
+/* ---------------- 弹层（.sh-pop + .sh-cmd-*；ComposerPopover 给 fixed 位置和最大高度） ---------------- */
+.sh-pop.aic-pop {
+  top: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* 弹层自己滚：列表不再自带滚动区 */
+.aic-menu .sh-cmd-list.aic-menu-list { max-height: none; overflow: visible; }
+.aic-menu .sh-cmd-item.aic-dis { color: var(--text-muted); cursor: default; }
+.aic-menu .sh-cmd-item.aic-dis .sh-cmd-ic { opacity: .6; }
+.aic-menu .sh-cmd-item:not(.aic-dis):not(:disabled):hover { background: var(--bg-accent); }
+/* 和 shell.css 的 .sh-cmd-name（flex: 1）在同一元素上：复合选择器靠特异度赢，不靠 css 先后 */
+.sh-cmd-name.aic-flex-none { flex: none; }
+.aic-hint { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-3); color: var(--text-muted); white-space: nowrap; }
+.aic-chev { flex: none; margin-left: auto; color: var(--text-muted); }
+.aic-menu .sh-cmd-cnt.aic-dur { min-width: 76px; text-align: right; }
+.sh-cmd-empty.aic-empty { padding: var(--sp-3) var(--sp-2); }
+
+/* 时间预设：选中 = 中性底 + ✓（不用珊瑚） */
+.aic-rng { display: flex; flex-wrap: wrap; gap: var(--sp-1); padding: 0 var(--sp-2) var(--sp-1); }
+.aic-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-h);
+  height: var(--ctl-md);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: none;
+  font-size: var(--fs-4);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.aic-pill:hover,
+.aic-pill.hl { background: var(--bg-hover); color: var(--text-primary); }
+.aic-pill.on { background: var(--bg-accent); border-color: var(--border-strong); color: var(--text-primary); font-weight: var(--fw-medium); }
+.aic-pill svg { flex: none; color: var(--text-primary); }
+.aic-pill:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+
+.aic-group-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-h);
+  height: 20px;
+  margin: calc(-1 * var(--sp-h)) calc(-1 * var(--sp-1)) calc(-1 * var(--sp-h)) 0;
+  padding: 0 var(--sp-h) 0 var(--sp-1);
+  border-radius: var(--r-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.aic-group-link:hover { background: var(--bg-accent); color: var(--text-primary); }
+.aic-group-link:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+
+/* 子列表的返回行 */
+.aic-sub-head { padding: var(--sp-h) 0 var(--sp-1); }
+.aic-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-h);
+  height: var(--ctl-md);
+  padding: 0 var(--sp-2) 0 var(--sp-1);
+  border-radius: var(--r-1);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-medium);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.aic-back:hover { background: var(--bg-accent); color: var(--text-primary); }
+.aic-back:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+
+/* 收藏的截图：32×20 缩略图 */
+.aic-fav-thumb { flex: none; width: 32px; height: 20px; border-radius: var(--r-1); background: var(--bg-raised); object-fit: cover; }
+
+/* 「自定义…」月历（复用 .sh-cal-*；选中 / 区间用中性底，「今天」用中性细环） */
+.aic-cal { padding: var(--sp-h) var(--sp-1) var(--sp-2); }
+.aic-cal .sh-cal-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); column-gap: var(--sp-h); }
+.aic-cal .sh-cal-day.today { font-weight: var(--fw-semibold); box-shadow: inset 0 0 0 1px var(--border-control); }
+.aic-cal .sh-cal-day.aic-in { background: var(--bg-accent); }
+.aic-cal .sh-cal-day.aic-end { background: var(--bg-active); font-weight: var(--fw-semibold); }
+.aic-cal .sh-cal-day.outside.aic-in { background: color-mix(in srgb, var(--bg-accent) 50%, transparent); }
+.aic-cal-hint { padding: var(--sp-2) var(--sp-1) 0; font-size: var(--fs-3); line-height: var(--lh-ui); color: var(--text-muted); }
+
+/* ---------------- / 菜单：快捷任务和我的模板 ---------------- */
+.aic-tpl { position: relative; display: flex; align-items: stretch; border-radius: var(--r-1); }
+.aic-tpl-main {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  flex: 1;
+  min-width: 0;
+  min-height: var(--row-md);
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-1);
+  text-align: left;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.aic-tpl.hl .aic-tpl-main,
+.aic-tpl-main:hover { background: var(--bg-accent); }
+.aic-tpl-main:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.aic-tpl-ic { flex: none; margin-top: var(--sp-h); color: var(--text-muted); }
+.aic-tpl-text { display: flex; flex-direction: column; min-width: 0; }
+.aic-tpl-title { font-size: var(--fs-4); line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aic-tpl-desc { font-size: var(--fs-3); line-height: 16px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aic-tpl:has(.aic-tpl-del) .aic-tpl-main { padding-right: 32px; }
+.aic-tpl-del { position: absolute; top: 50%; right: var(--sp-1); transform: translateY(-50%); visibility: hidden; }
+.aic-tpl:hover .aic-tpl-del,
+.aic-tpl:has(:focus-visible) .aic-tpl-del { visibility: visible; }
+
+/* ---------------- 上下文圆环（≥70% 才出现；≥90% --warn） ---------------- */
+.aic-ring {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--r-full);
+  background: none;
+  cursor: pointer;
+}
+.aic-ring:hover,
+.aic-ring.open { background: var(--bg-hover); }
+.aic-ring:focus-visible { outline: none; box-shadow: 0 0 0 1px var(--ring); }
+.aic-ring-track { stroke: var(--bg-raised); }
+.aic-ring-bar { stroke: var(--text-secondary); transition: stroke-dashoffset .4s ease; }
+.aic-ring.warn .aic-ring-bar { stroke: var(--warn); }
+@media (prefers-reduced-motion: reduce) { .aic-ring-bar { transition: none; } }
+.aic-ring-body { padding: var(--sp-3); }
+.aic-ring-title { font-size: var(--fs-4); font-weight: var(--fw-semibold); color: var(--text-primary); }
+.aic-ring-text { margin: var(--sp-1) 0 var(--sp-3); font-size: var(--fs-3); line-height: var(--lh-ui); color: var(--text-secondary); }
+.aic-ring-acts { display: flex; align-items: center; gap: var(--sp-2); }
+.aic-ring-hint { font-size: var(--fs-3); color: var(--text-muted); }
+
+/* ---------------- 用户气泡：顶部折叠的上下文卡、底部范围行 ---------------- */
+.aic-atts { display: grid; gap: var(--sp-1); margin: var(--sp-h) 0 var(--sp-2); }
+.aic-att-line {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-1);
+  border-radius: var(--r-2);
+  background: var(--bg-hover);
+  font-size: var(--fs-3);
+  line-height: 16px;
+  text-align: left;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.aic-att-line:hover { color: var(--text-primary); }
+.aic-att-line:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.aic-att-thumb {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 15px;
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  object-fit: cover;
+  color: var(--text-muted);
+}
+.aic-att-tx { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aic-att-chev { flex: none; color: var(--text-muted); transition: transform .15s ease; }
+.aic-att.open .aic-att-chev { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) { .aic-att-chev { transition: none; } }
+.aic-scope-line {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-1);
+  margin-top: var(--sp-1);
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-muted);
+}
+.aic-scope-line svg { flex: none; }
+.aic-scope-line > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

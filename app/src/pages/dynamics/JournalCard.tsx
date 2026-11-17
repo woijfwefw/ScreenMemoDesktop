@@ -8,10 +8,13 @@
  */
 import { memo, useLayoutEffect, useMemo, useRef, type MouseEvent } from "react";
 import { ChevronDown, GitMerge, PanelRightClose, PanelRightOpen, RotateCcw, ShieldAlert, Trash2 } from "lucide-react";
-import { Loader } from "@/components/motion/loader";
+import { Spinner } from "../../ui/Spinner";
 import type { SegmentRow } from "../../ai/segments";
 import type { FrameRow } from "../../types";
+import type { AskAiContext } from "../ai/types";
+import { AiAssistantIcon } from "../../shell/AiIcon";
 import { currentLang, t, tf, useT } from "../../i18n";
+import "../../timeline/aiEntry.css";
 import { appShares, evenPick, firstLine, isRiskyAction, keyActionLabel, segFrames, type SegState } from "./model";
 import { eventVMOf, type EventVM } from "./eventVM";
 import { fitBoxes } from "./fit";
@@ -50,7 +53,46 @@ export type CardProps = {
   mergeText?: string;
   ctx: RowCtx;
   actions: RowActions;
+  /** 可选「问 AI」（已归纳的段，悬停 / 键盘聚焦时出现）：Dynamics 用 segmentAskContext 拼上下文交给 App。要稳定引用（卡片是 memo 的） */
+  onAskAi?: (seg: SegmentRow) => void;
 };
+
+/**
+ * 「问 AI」带去 AI 页的上下文：这一段的 id、日期、起止和标题（已归纳才有），外加一张代表截图当上下文卡的缩略图。
+ * 只带 id 和显示用的字段；真正发给模型的内容由 AI 页按守卫规则（segmentExclusion / aiFrames）现取。
+ * day = 这一段列在哪一天（动态页正在看的那天）。
+ */
+export function segmentAskContext(seg: SegmentRow, day: string, appName: (id: string | null) => string): AskAiContext {
+  const vm = seg.status === "completed" && seg.result ? eventVMOf(seg, appName) : null;
+  const title = vm?.title?.trim() || undefined;
+  const cover = coverFrames(vm, descSourceOf(seg).ordered, 1)[0];
+  return {
+    source: "dynamics",
+    kind: "segment",
+    segment: { day, id: seg.id, title },
+    start: seg.startTime,
+    end: seg.endTime,
+    at: seg.startTime,
+    title,
+    frames: cover ? [cover] : undefined,
+  };
+}
+
+/** 卡片右侧控件列里的「问 AI」（同「详情」：悬停 / 键盘聚焦这张卡片时出现） */
+export function AskAiBtn({ seg, tabIndex, onAskAi }: { seg: SegmentRow; tabIndex: number; onAskAi: (seg: SegmentRow) => void }) {
+  return (
+    <button
+      type="button"
+      className="dy-ib dy-ask"
+      tabIndex={tabIndex}
+      aria-label={t("问 AI")}
+      title={t("就这段动态问 AI")}
+      onClick={stop(() => onAskAi(seg))}
+    >
+      <AiAssistantIcon size={15} strokeWidth={1.75} aria-hidden />
+    </button>
+  );
+}
 
 /** 代表截图：模型挑的（老格式按描述推出来的），不在界面拿到的样本里时取 id 最近的一张；不够就均匀补 */
 export function coverFrames(vm: EventVM | null, ordered: readonly FrameRow[], n = 3): FrameRow[] {
@@ -136,7 +178,7 @@ function DeleteBtn({ id, on, tabIndex, actions }: { id: number; on: boolean; tab
   );
 }
 
-export const JournalCard = memo(function JournalCard({ seg, state, open, selected, confirm, tabStop, streaming, mergeText, ctx, actions }: CardProps) {
+export const JournalCard = memo(function JournalCard({ seg, state, open, selected, confirm, tabStop, streaming, mergeText, ctx, actions, onAskAi }: CardProps) {
   useT();
   const { appName } = ctx;
   const doneLike = state === "done" || state === "merging";
@@ -319,12 +361,13 @@ export const JournalCard = memo(function JournalCard({ seg, state, open, selecte
           <div className="dy-ctl">
             {state === "running" || state === "merging" ? (
               <span className="dy-spin" title={state === "merging" ? mergeText ?? t("合并中") : t("归纳中")}>
-                <Loader variant="spinner" size={12} label={state === "merging" ? mergeText ?? t("合并中") : t("归纳中")} />
+                <Spinner size={12} label={state === "merging" ? mergeText ?? t("合并中") : t("归纳中")} />
               </span>
             ) : (
               <>
                 <CardChevron open tabIndex={tab} onClick={() => actions.onToggle(seg.id)} />
                 <DetailsBtn id={seg.id} selected={selected} tabIndex={tab} actions={actions} />
+                {onAskAi && doneLike && <AskAiBtn seg={seg} tabIndex={tab} onAskAi={onAskAi} />}
                 <DeleteBtn id={seg.id} on={confirm} tabIndex={tab} actions={actions} />
               </>
             )}
@@ -371,12 +414,13 @@ export const JournalCard = memo(function JournalCard({ seg, state, open, selecte
           <div className="dy-ctl">
             {state === "merging" ? (
               <span className="dy-spin" title={mergeText ?? t("合并中")}>
-                <Loader variant="spinner" size={12} label={mergeText ?? t("合并中")} />
+                <Spinner size={12} label={mergeText ?? t("合并中")} />
               </span>
             ) : (
               <>
                 <CardChevron open={false} tabIndex={tab} onClick={() => actions.onToggle(seg.id)} />
                 <DetailsBtn id={seg.id} selected={selected} tabIndex={tab} actions={actions} />
+                {onAskAi && <AskAiBtn seg={seg} tabIndex={tab} onAskAi={onAskAi} />}
                 <DeleteBtn id={seg.id} on={confirm} tabIndex={tab} actions={actions} />
               </>
             )}

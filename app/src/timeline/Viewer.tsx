@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { AskAiContext, DraftOrigin } from "../pages/ai/types";
 import {
+  Activity,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -9,6 +11,7 @@ import {
   EyeOff,
   FileText,
   FolderOpen,
+  LocateFixed,
   Minus,
   Plus,
   Scan,
@@ -17,14 +20,18 @@ import {
 } from "lucide-react";
 import { convertFileSrc, invoke } from "../platform";
 import type { FrameRow, HomeStats } from "../types";
+import type { SegmentRow } from "../ai/segments";
 import { fmtSize, parseRegions } from "../format";
 import { AiProviderLogo } from "../ui/AiProviderLogo";
 import { AiAssistantIcon } from "../shell/AiIcon";
 import { isNsfwFrame, isPrivateFrame, useMediaProtection } from "../mediaPrivacy";
-import { t, tf } from "../i18n";
+import { currentLang, t, tf, useT } from "../i18n";
 import { splitKeywords, webLinkTip, webLinkView, type AiRange } from "../pages/dynamics/model";
 import { WebLink } from "../pages/dynamics/WebEntry";
 import { AppIcon, fmtClock } from "./FrameCard";
+import { toDaySegment, type DaySegment } from "./segmentsView";
+import { hasAnyTerm, highlightTerms, termsIn, termsRegex } from "./highlight";
+import "./aiEntry.css";
 
 /** 动态页交给查看器的帧多带一个 aiRange：这条 AI 描述覆盖的首末两张的时间与张数（别的页面没有） */
 type ViewerFrame = FrameRow & { aiRange?: AiRange };
@@ -84,14 +91,89 @@ function useFramePage(frame: FrameRow): FramePage | null {
   return cachedPage(frame.id)?.page ?? null;
 }
 
+/* ---------- 这一帧落在哪一段动态里（「打开那一段动态」）：day_segments（动态页同一份数据），按天缓存 30 秒 ---------- */
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+/** 本地日期 YYYY-MM-DD（和 App 的 dayKey 一致） */
+const localDay = (ms: number) => {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+};
+const SEGS = new Map<string, { at: number; segs: DaySegment[] }>();
+const SEGS_TTL = 30_000;
+const SEGS_INFLIGHT = new Map<string, Promise<DaySegment[]>>();
+
+function daySegments(day: string): Promise<DaySegment[]> {
+  const hit = SEGS.get(day);
+  if (hit && Date.now() - hit.at < SEGS_TTL) return Promise.resolve(hit.segs);
+  let p = SEGS_INFLIGHT.get(day);
+  if (!p) {
+    // 只认已归纳完的段（toDaySegment：失败 / 待归纳 / 空正文的为 null），和时间线右栏一致
+    p = invoke<SegmentRow[]>("day_segments", { day })
+      .then((rows) => {
+        const segs = (rows ?? []).map(toDaySegment).filter((s): s is DaySegment => s !== null);
+        SEGS.set(day, { at: Date.now(), segs });
+        if (SEGS.size > 32) SEGS.delete(SEGS.keys().next().value as string);
+        return segs;
+      })
+      .finally(() => SEGS_INFLIGHT.delete(day));
+    SEGS_INFLIGHT.set(day, p);
+  }
+  return p;
+}
+
+/** 包含时刻 t 的那一段：几段都包含时取开始得最晚的（最贴近这一刻的那件事） */
+function segmentAt(segs: readonly DaySegment[], at: number): DaySegment | null {
+  let best: DaySegment | null = null;
+  for (const s of segs) {
+    if (s.startTime > at || s.endTime < at) continue;
+    if (!best || s.startTime > best.startTime || (s.startTime === best.startTime && s.endTime < best.endTime)) best = s;
+  }
+  return best;
+}
+
+/** 这一帧所在的动态段（找不到 / 还在查 / 不需要 = null）。凌晨第一个小时里的帧也到前一天找（跨午夜的段记在开始那天） */
+function useFrameSegment(at: number, enabled: boolean): { day: string; seg: DaySegment } | null {
+  const key = enabled ? `${at}` : "";
+  const [state, setState] = useState<{ key: string; hit: { day: string; seg: DaySegment } | null } | null>(null);
+  useEffect(() => {
+    if (!key) return;
+    let live = true;
+    const days = [localDay(at)];
+    const before = localDay(at - 3_600_000);
+    if (before !== days[0]) days.push(before);
+    void (async () => {
+      for (const day of days) {
+        try {
+          const seg = segmentAt(await daySegments(day), at);
+          if (seg) {
+            if (live) setState({ key, hit: { day, seg } });
+            return;
+          }
+        } catch {
+          /* 后端暂时不可用：不出现这个入口 */
+        }
+      }
+      if (live) setState({ key, hit: null });
+    })();
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return key && state?.key === key ? state.hit : null;
+}
+
 /* 帧详情对话框（E · 融合版）：左边大图舞台（缩放 / 平移 / OCR 命中框 / 隐私遮挡），
    右边 384px 信息面板（收藏 · 复制文字 · 打开所在文件夹，详情 | OCR 文本）。
    App.tsx 只负责 { frame, list } 状态与 patchFrame 同步；样式在 timeline/page.css 的 .vw-* 段。 */
 
 export type ViewerProps = {
   frame: FrameRow;
+  /** ← → 在这份列表里切换（时间线：当前显示的帧；AI 页：本回答引用的全部截图，按时间排） */
   list: FrameRow[];
-  /** 当前搜索词（"" = 不在搜索）→ 图上画 OCR 命中框、OCR 文本里标出命中 */
+  /** 高亮词（"" = 不高亮）：时间线搜索词（整句），或 AI 页传来的本轮检索词（几个词用空格 / 逗号隔开）
+   *  → 图上画 OCR 命中框、OCR 文本里标出命中（highlight.ts：整句出现就只标整句，否则标出现了的词） */
   highlight: string;
   appName: (id: string | null) => string;
   icons: Record<string, string>;
@@ -100,6 +182,15 @@ export type ViewerProps = {
   onClose: () => void;
   onToggleStar: (f: FrameRow) => void;
   onSaveNote: (f: FrameRow, note: string) => void;
+  /** 「问 AI」（M7 加按钮）：App 切到 AI 页、开新对话、把这一帧放进输入框的上下文卡 */
+  onAskAi?: (ctx: AskAiContext) => void;
+  /** 「在时间线中定位」（M7 加按钮）：App 关掉查看器、去时间线这一刻 */
+  onLocate?: (frame: FrameRow) => void;
+  /** 「打开那一段动态」（M7 加按钮；M7 自己找出这一帧所在的动态段）：App 去动态页定位。查看器点了之后自己关掉 */
+  onOpenSegment?: (day: string, segmentId: number) => void;
+  /** 「问 AI」上下文卡写「来自哪里」：不给时按有没有高亮词猜（有 = 搜索结果，没有 = 时间线）。
+   *  App 按打开查看器的页面传（动态页 → "dynamics"、搜索结果 → "search"、其余 → "timeline"） */
+  askSource?: DraftOrigin;
 };
 
 type Size = { w: number; h: number };
@@ -107,7 +198,12 @@ type Size = { w: number; h: number };
 type Natural = Size & { id: number };
 
 const WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-const pad = (n: number) => String(n).padStart(2, "0");
+const pad = pad2;
+/** 「2026年11月15日 周日」/ 英文界面「Sun, Nov 15, 2026」 */
+const longDate = (d: Date) =>
+  currentLang() === "en"
+    ? d.toLocaleDateString("en-US", { weekday: "short", year: "numeric", month: "short", day: "numeric" })
+    : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${WD[d.getDay()]}`;
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 4;
 /** 缩放按 25% 一档取整，显示的百分比始终是整档 */
@@ -123,12 +219,10 @@ const isTextTarget = (t: EventTarget | null) => {
   return !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
 };
 
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-/** OCR 文本里把搜索词标出来 */
-function markHits(text: string, q: string): { nodes: ReactNode; hits: number } {
-  if (!q) return { nodes: text, hits: 0 };
-  const parts = text.split(new RegExp(`(${escapeRe(q)})`, "gi"));
+/** OCR 文本里把高亮词标出来（re = termsRegex 的结果，带捕获组） */
+function markHits(text: string, re: RegExp | null): { nodes: ReactNode; hits: number } {
+  if (!re) return { nodes: text, hits: 0 };
+  const parts = text.split(re);
   if (parts.length === 1) return { nodes: text, hits: 0 };
   return {
     nodes: parts.map((p, i) => (i % 2 ? <mark key={i} className="vw-mark">{p}</mark> : p)),
@@ -147,11 +241,18 @@ export default function Viewer({
   onClose,
   onToggleStar,
   onSaveNote,
+  onAskAi,
+  onLocate,
+  onOpenSegment,
+  askSource,
 }: ViewerProps) {
+  useT();
   const name = appName(frame.appId);
   const windowTitle = frame.windowTitle?.trim() ?? "";
   const ocr = frame.ocrText?.trim() ? frame.ocrText : "";
   const query = highlight.trim();
+  // 「打开那一段动态」：只在接了 onOpenSegment 时去查这一帧落在哪一段
+  const segHit = useFrameSegment(frame.capturedAt, !!onOpenSegment);
   // 「信息」里「窗口」下面的「网页」：显示规则和动态抽屉一样（Unicode 主机 + 路径，查询串折叠，提示框里是完整地址）
   const page = useFramePage(frame);
   const pageView = useMemo(() => (page?.url ? webLinkView(page.url) : null), [page?.url]);
@@ -186,7 +287,7 @@ export default function Viewer({
   const nsfwMatch = protection.nsfwProtection && isNsfwFrame(frame);
   const protectedFrame = privateMatch || nsfwMatch;
   const concealed = protectedFrame && !revealed;
-  const protectedLabel = privateMatch && nsfwMatch ? "隐私与 NSFW 保护" : privateMatch ? "隐私模式" : "NSFW 保护";
+  const protectedLabel = t(privateMatch && nsfwMatch ? "隐私与 NSFW 保护" : privateMatch ? "隐私模式" : "NSFW 保护");
   /** 当前这张图自己的原图尺寸（null = 还没加载完 / 加载失败） */
   const ownSize = natural && natural.id === frame.id && !loadFailed ? natural : null;
 
@@ -256,12 +357,16 @@ export default function Viewer({
   const drag = useRef<{ x: number; y: number; l: number; t: number; id: number } | null>(null);
   const [panning, setPanning] = useState(false);
 
+  /* 高亮词：整句在这张图的文字里出现过就只标整句（时间线搜索），否则标出现了的词（AI 页的检索词） */
+  const regions = useMemo(() => (query ? parseRegions(frame.ocrRegions) : []), [frame.ocrRegions, query]);
+  const terms = useMemo(() => {
+    if (!query) return [];
+    return termsIn(highlightTerms(query), [ocr, ...regions.map((r) => String(r[4] ?? ""))]);
+  }, [query, ocr, regions]);
+  const termsRe = useMemo(() => termsRegex(terms), [terms]);
+
   /* OCR 命中框（原图像素坐标 → 百分比，铺在与图片同尺寸的容器上） */
-  const boxes = useMemo(() => {
-    const q = query.toLowerCase();
-    if (!q) return [];
-    return parseRegions(frame.ocrRegions).filter(([, , , , text]) => String(text).toLowerCase().includes(q));
-  }, [frame.ocrRegions, query]);
+  const boxes = useMemo(() => regions.filter(([, , , , text]) => hasAnyTerm(String(text), terms)), [regions, terms]);
 
   /* 新 src 已在内存缓存里时浏览器可能同步就绪：直接量，不等 load（两帧同一路径时也不会卡在 pending） */
   const imgRef = useRef<HTMLImageElement>(null);
@@ -364,6 +469,34 @@ export default function Viewer({
     return () => clearTimeout(t);
   }, [revealFailed]);
 
+  /* 「问 AI」：App 关掉查看器、切到 AI 页开新对话，这一帧进输入框的上下文卡（只带 id 和显示用的字段；
+     真正发给模型的内容由 AI 页按守卫规则现取）。被模糊的帧：画面和窗口标题同样敏感，显示原图之前不给问 */
+  const source: DraftOrigin = askSource ?? (query ? "search" : "timeline");
+  const askAi = () => {
+    if (!onAskAi || concealed) return;
+    commitNote();
+    onAskAi({
+      source,
+      kind: "frame",
+      frames: [frame],
+      at: frame.capturedAt,
+      appId: frame.appId,
+      title: windowTitle || undefined,
+      query: source === "search" && query ? query : undefined,
+    });
+  };
+  const locate = () => {
+    if (!onLocate) return;
+    commitNote();
+    onLocate(frame);
+  };
+  const openSegment = () => {
+    if (!segHit || !onOpenSegment) return;
+    commitNote();
+    onOpenSegment(segHit.day, segHit.seg.id);
+    onClose();
+  };
+
   /* ---------- 文案 ---------- */
   const d = new Date(frame.capturedAt);
   const clock = fmtClock(frame.capturedAt);
@@ -372,12 +505,15 @@ export default function Viewer({
   const deviceLabel = device
     ? [device.name, PLATFORM_LABEL[device.platform] ?? device.platform].filter(Boolean).join(" · ")
     : frame.deviceId;
-  const ocrView = useMemo(() => (ocr ? markHits(ocr, query) : null), [ocr, query]);
+  const ocrView = useMemo(() => (ocr ? markHits(ocr, termsRe) : null), [ocr, termsRe]);
   const ocrLines = useMemo(() => (ocr ? ocr.split(/\r?\n/).filter((l) => l.trim()).length : 0), [ocr]);
   const ai = frame.aiDescription?.trim() ?? "";
   // 描述末尾的「关键词：…」单独一行；描述覆盖几张图时标出范围（动态页的截图列不再放描述，只在这里看）
   const aiText = useMemo(() => splitKeywords(ai), [ai]);
   const aiRange = (frame as ViewerFrame).aiRange;
+  // 列表跨了几天（搜索结果、AI 回答引用的截图）：底栏的时段前面带上日期
+  const frameDay = localDay(frame.capturedAt);
+  const multiDay = useMemo(() => list.some((f) => localDay(f.capturedAt) !== frameDay), [list, frameDay]);
 
   return (
     <div
@@ -386,7 +522,14 @@ export default function Viewer({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="vw-dialog" role="dialog" aria-modal="true" aria-label={`帧详情 · ${name} ${clock}`} ref={dialogRef} tabIndex={-1}>
+      <div
+        className="vw-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={tf("帧详情 · {app} {time}", { app: name, time: clock })}
+        ref={dialogRef}
+        tabIndex={-1}
+      >
         {/* ---------------- 左：舞台 ---------------- */}
         <div className="vw-viewer">
           <div className="vw-stage-wrap" ref={wrapRef}>
@@ -449,18 +592,15 @@ export default function Viewer({
                     />
                   ))}
               </span>
-              {loadFailed && <div className="vw-stage-msg">无法加载这张截图（文件可能已被清理）</div>}
+              {loadFailed && <div className="vw-stage-msg">{t("无法加载这张截图（文件可能已被清理）")}</div>}
             </div>
 
             {protectedFrame && (
               <div className={`vw-guard${concealed ? " on" : ""}`}>
                 {concealed ? <EyeOff aria-hidden /> : <Eye aria-hidden />}
-                <span>
-                  {protectedLabel}
-                  {concealed ? "已模糊" : "已显示"}
-                </span>
+                <span>{tf(concealed ? "{label}已模糊" : "{label}已显示", { label: protectedLabel })}</span>
                 <button type="button" onClick={() => setRevealed((v) => !v)}>
-                  {concealed ? "显示原图" : "重新模糊"}
+                  {concealed ? t("显示原图") : t("重新模糊")}
                 </button>
               </div>
             )}
@@ -468,8 +608,8 @@ export default function Viewer({
             <button
               type="button"
               className="vw-nav prev"
-              title="上一帧  ←"
-              aria-label="上一帧"
+              title={`${t("上一帧")}  ←`}
+              aria-label={t("上一帧")}
               disabled={!prev}
               onClick={() => prev && onNavigate(prev)}
             >
@@ -478,8 +618,8 @@ export default function Viewer({
             <button
               type="button"
               className="vw-nav next"
-              title="下一帧  →"
-              aria-label="下一帧"
+              title={`${t("下一帧")}  →`}
+              aria-label={t("下一帧")}
               disabled={!next}
               onClick={() => next && onNavigate(next)}
             >
@@ -495,31 +635,46 @@ export default function Viewer({
                 </span>
               )}
               <span className="vw-foot-meta">
+                {multiDay && `${d.getMonth() + 1}/${d.getDate()} `}
                 {pad(hour)}:00 – {pad(hour + 1)}:00 · {name}
               </span>
             </div>
-            <div className="vw-zoom" role="group" aria-label="图片缩放">
-              <button type="button" className="square" title="缩小  −" aria-label="缩小" disabled={zoom <= ZOOM_MIN} onClick={() => changeZoom(zoom - 0.25)}>
+            <div className="vw-zoom" role="group" aria-label={t("图片缩放")}>
+              <button
+                type="button"
+                className="square"
+                title={`${t("缩小")}  −`}
+                aria-label={t("缩小")}
+                disabled={zoom <= ZOOM_MIN}
+                onClick={() => changeZoom(zoom - 0.25)}
+              >
                 <Minus aria-hidden />
               </button>
-              <button type="button" className="vw-zoom-val" title="恢复 100%  0" onClick={() => changeZoom(1)}>
+              <button type="button" className="vw-zoom-val" title={`${t("恢复 100%")}  0`} onClick={() => changeZoom(1)}>
                 {Math.round(zoom * 100)}%
               </button>
-              <button type="button" className="square" title="放大  +" aria-label="放大" disabled={zoom >= ZOOM_MAX} onClick={() => changeZoom(zoom + 0.25)}>
+              <button
+                type="button"
+                className="square"
+                title={`${t("放大")}  +`}
+                aria-label={t("放大")}
+                disabled={zoom >= ZOOM_MAX}
+                onClick={() => changeZoom(zoom + 0.25)}
+              >
                 <Plus aria-hidden />
               </button>
-              <button type="button" title="适应窗口" onClick={() => changeZoom(1)}>
+              <button type="button" title={t("适应窗口")} onClick={() => changeZoom(1)}>
                 <Scan aria-hidden />
-                适应
+                {t("适应")}
               </button>
             </div>
             <div className="vw-foot-r">
               <kbd>←</kbd>
               <kbd>→</kbd>
-              <span>切换</span>
+              <span>{t("切换")}</span>
               <span className="gap" />
               <kbd>Esc</kbd>
-              <span>关闭</span>
+              <span>{t("关闭")}</span>
             </div>
           </div>
         </div>
@@ -535,7 +690,7 @@ export default function Viewer({
               {/* 被模糊的帧：窗口标题也是画面内容（网页标题、文件名），显示原图后才给看 */}
               {windowTitle && !concealed && <div className="vw-wtitle">{windowTitle}</div>}
             </div>
-            <button type="button" className="vw-close" title="关闭  Esc" aria-label="关闭" onClick={onClose}>
+            <button type="button" className="vw-close" title={`${t("关闭")}  Esc`} aria-label={t("关闭")} onClick={onClose}>
               <X aria-hidden />
             </button>
           </div>
@@ -543,13 +698,48 @@ export default function Viewer({
           <div className="vw-time">
             <Clock aria-hidden />
             <span>
-              {d.getFullYear()}年{d.getMonth() + 1}月{d.getDate()}日 {WD[d.getDay()]}
+              {longDate(d)}
               <span className="dot">·</span>
               {clock}
             </span>
           </div>
 
-          <div className="vw-actions">
+          {/* 去别处看这一刻：时间线（这一天、这一刻）/ 这一帧所在的那段动态（找到了才出现）。安静的文字按钮，不抢「问 AI」 */}
+          {(onLocate || segHit) && (
+            <div className="vw-goto">
+              {onLocate && (
+                <button type="button" className="vw-goto-btn" title={t("关掉查看器，在时间线里找到这一刻")} onClick={locate}>
+                  <LocateFixed aria-hidden />
+                  {t("在时间线中定位")}
+                </button>
+              )}
+              {segHit && (
+                <button
+                  type="button"
+                  className="vw-goto-btn vw-goto-seg"
+                  title={`${segHit.seg.title}\n${fmtClock(segHit.seg.startTime)} – ${fmtClock(segHit.seg.endTime)}`}
+                  onClick={openSegment}
+                >
+                  <Activity aria-hidden />
+                  {t("打开那一段动态")}
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className={`vw-actions${onAskAi ? " has-ask" : ""}`}>
+            {onAskAi && (
+              <button
+                type="button"
+                className="vw-btn vw-ask"
+                disabled={concealed}
+                title={concealed ? t("显示原图后才能问 AI") : t("开一个新对话，带上这张截图")}
+                onClick={askAi}
+              >
+                <AiAssistantIcon aria-hidden />
+                {t("问 AI")}
+              </button>
+            )}
             <button
               type="button"
               className={`vw-btn${frame.starred ? " starred" : ""}`}
@@ -557,31 +747,31 @@ export default function Viewer({
               onClick={() => onToggleStar(frame)}
             >
               <Star aria-hidden />
-              {frame.starred ? "已收藏" : "收藏"}
+              {frame.starred ? t("已收藏") : t("收藏")}
             </button>
             <button
               type="button"
               className="vw-btn"
               disabled={!ocr || concealed}
-              title={!ocr ? "这一帧没有识别到文字" : concealed ? "显示原图后才能复制识别文字" : "复制识别出的文字"}
+              title={!ocr ? t("这一帧没有识别到文字") : concealed ? t("显示原图后才能复制识别文字") : t("复制识别出的文字")}
               onClick={copyText}
             >
               {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-              {copied ? "已复制" : "复制文字"}
+              {copied ? t("已复制") : t("复制文字")}
             </button>
-            <button type="button" className="vw-btn grow" title="在文件管理器中显示这张截图" onClick={revealInFolder}>
+            <button type="button" className="vw-btn is-grow" title={t("在文件管理器中显示这张截图")} onClick={revealInFolder}>
               <FolderOpen aria-hidden />
-              {revealFailed ? "无法打开" : "打开所在文件夹"}
+              {revealFailed ? t("无法打开") : t("打开所在文件夹")}
             </button>
           </div>
 
           <div className="vw-tabs-wrap">
-            <div className="vw-tabs" role="tablist" aria-label="帧信息">
+            <div className="vw-tabs" role="tablist" aria-label={t("帧信息")}>
               <button type="button" role="tab" aria-selected={tab === "info"} className={`vw-tab${tab === "info" ? " active" : ""}`} onClick={() => setTab("info")}>
-                详情
+                {t("详情")}
               </button>
               <button type="button" role="tab" aria-selected={tab === "ocr"} className={`vw-tab${tab === "ocr" ? " active" : ""}`} onClick={() => setTab("ocr")}>
-                OCR 文本
+                {t("OCR 文本")}
               </button>
             </div>
           </div>
@@ -619,16 +809,16 @@ export default function Viewer({
                   <label className="vw-field-label" htmlFor="vw-note">
                     <span className="l">
                       <FileText aria-hidden />
-                      备注
+                      {t("备注")}
                     </span>
-                    <span className="hint">会进入全文检索</span>
+                    <span className="hint">{t("会进入全文检索")}</span>
                   </label>
                   <textarea
                     id="vw-note"
                     key={frame.id}
                     className="vw-textarea"
                     defaultValue={frame.note ?? ""}
-                    placeholder="给这一帧写点什么，方便以后搜到它…"
+                    placeholder={t("给这一帧写点什么，方便以后搜到它…")}
                     spellCheck={false}
                     onChange={(e) => {
                       pendingNote.current = { frame, value: e.target.value };
@@ -639,18 +829,20 @@ export default function Viewer({
 
                 <div className="vw-field">
                   <div className="vw-field-label">
-                    <span className="l">信息</span>
+                    <span className="l">{t("信息")}</span>
                   </div>
                   <dl className="vw-kv">
-                    <dt>应用</dt>
+                    <dt>{t("应用")}</dt>
                     <dd title={frame.appId ?? undefined}>{name}</dd>
                     {windowTitle && (
                       <>
-                        <dt>窗口</dt>
+                        <dt>{t("窗口")}</dt>
                         {concealed ? (
-                          <dd className="concealed">显示原图后可见</dd>
+                          <dd className="concealed">{t("显示原图后可见")}</dd>
                         ) : (
-                          <dd title={windowTitle}>{windowTitle}</dd>
+                          <dd className="vw-kv-window" title={windowTitle}>
+                            {windowTitle}
+                          </dd>
                         )}
                       </>
                     )}
@@ -661,21 +853,25 @@ export default function Viewer({
                         {concealed ? (
                           <dd className="concealed">{t("显示原图后可见")}</dd>
                         ) : pageView ? (
-                          <dd title={webLinkTip(pageView)}>
+                          <dd className="vw-kv-page" title={webLinkTip(pageView)}>
                             <WebLink view={pageView} className="dy-weblink" />
                           </dd>
                         ) : (
-                          <dd title={page.domain ?? undefined}>{page.domain}</dd>
+                          <dd className="vw-kv-page" title={page.domain ?? undefined}>
+                            {page.domain}
+                          </dd>
                         )}
                       </>
                     )}
-                    <dt>时间</dt>
+                    <dt>{t("时间")}</dt>
                     <dd>
                       {d.getFullYear()}-{pad(d.getMonth() + 1)}-{pad(d.getDate())} {clock}
                     </dd>
-                    <dt>设备</dt>
-                    <dd title={deviceLabel}>{deviceLabel}</dd>
-                    <dt>帧 ID</dt>
+                    <dt>{t("设备")}</dt>
+                    <dd className="vw-kv-device" title={deviceLabel}>
+                      {deviceLabel}
+                    </dd>
+                    <dt>{t("帧 ID")}</dt>
                     <dd className="id">
                       #{frame.id} · {fmtSize(frame.fileSize)}
                     </dd>
@@ -685,32 +881,41 @@ export default function Viewer({
             ) : (
               <div className="vw-field">
                 <div className="vw-field-label">
-                  <span className="l">识别文本</span>
+                  <span className="l">{t("识别文本")}</span>
                   {ocr && !concealed && (
                     <button type="button" className="vw-btn-ghost" onClick={copyText}>
                       {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-                      {copied ? "已复制" : "复制"}
+                      {copied ? t("已复制") : t("复制")}
                     </button>
                   )}
                 </div>
                 {ocr && concealed ? (
                   <div className="vw-ocr-empty vw-ocr-concealed">
                     <EyeOff aria-hidden />
-                    <span>显示原图后可查看识别文字</span>
+                    <span>{t("显示原图后可查看识别文字")}</span>
                     <button type="button" className="vw-btn" onClick={() => setRevealed(true)}>
-                      显示原图
+                      {t("显示原图")}
                     </button>
                   </div>
                 ) : ocrView ? (
                   <>
                     <pre className="vw-ocr">{ocrView.nodes}</pre>
                     <div className="vw-help">
-                      {ocrLines} 行 · 已建立全文索引
-                      {query && ocrView.hits > 0 ? ` · 命中「${query}」${ocrView.hits} 处` : ""}
+                      {tf("{n} 行 · 已建立全文索引", { n: ocrLines })}
+                      {ocrView.hits > 0 &&
+                        (terms.length === 1 ? (
+                          <>
+                            {" · "}
+                            {/* 带着搜索词：隐私遮挡要糊这一截（privacy.css .vw-help-q） */}
+                            <span className="vw-help-q">{tf("命中「{q}」{n} 处", { q: terms[0], n: ocrView.hits })}</span>
+                          </>
+                        ) : (
+                          ` · ${tf("命中 {n} 处", { n: ocrView.hits })}`
+                        ))}
                     </div>
                   </>
                 ) : (
-                  <div className="vw-ocr-empty">这一帧没有识别到文字</div>
+                  <div className="vw-ocr-empty">{t("这一帧没有识别到文字")}</div>
                 )}
               </div>
             )}

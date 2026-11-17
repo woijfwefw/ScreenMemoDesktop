@@ -409,6 +409,7 @@ export default function Settings({
       node: (
         <Row id="lang" title={currentLang() === "en" ? "Language" : "语言 / Language"} desc={t("界面显示语言")}>
           <Select
+            ariaLabel={t("语言")}
             value={lang}
             onChange={(v) => {
               setLang(v as LangPref);
@@ -567,6 +568,7 @@ export default function Settings({
       node: (
         <Row id="interval" title={t("截屏间隔")} desc={t("每隔多久截取一帧；修改即时生效，无需重启引擎")}>
           <Select
+            ariaLabel={t("截屏间隔")}
             value={String(settings?.captureIntervalMs ?? 5000)}
             onChange={(v) => settings && saveSettings({ ...settings, captureIntervalMs: Number(v) })}
             options={[
@@ -595,6 +597,7 @@ export default function Settings({
           }
         >
           <Select
+            ariaLabel={t("画面去重")}
             value={String(settings?.phashThreshold ?? 12)}
             onChange={(v) => settings && saveSettings({ ...settings, phashThreshold: Number(v) })}
             options={[
@@ -667,6 +670,7 @@ export default function Settings({
       node: (
         <Row id="format" title={t("图片格式")} desc={t("默认 WebP 无损：原图画质，体积约为 PNG 的一半；JPEG 更小但有损")}>
           <Select
+            ariaLabel={t("图片格式")}
             value={fmt}
             onChange={(v) => saveQuality({ imageFormat: v })}
             options={[
@@ -690,6 +694,7 @@ export default function Settings({
       node: (
         <Row id="jpegQuality" title={t("JPEG 质量")} desc={t("默认 82：清晰度与体积的平衡点")}>
           <Select
+            ariaLabel={t("JPEG 质量")}
             value={String(quality?.imageQuality ?? 82)}
             onChange={(v) => saveQuality({ imageQuality: Number(v) })}
             options={[60, 70, 82, 90, 100].map((q) => ({ value: String(q), label: String(q) }))}
@@ -842,6 +847,7 @@ export default function Settings({
           }
         >
           <Select
+            ariaLabel={t("识别档位")}
             value={ocrModel}
             onChange={(v) => {
               setOcrModel(v);

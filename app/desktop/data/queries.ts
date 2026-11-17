@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { normalizeDomainRule } from "../shared/browser-url.js";
+import { readBrowserPolicy } from "../shared/browser-policy.js";
+import { domainMatches, normalizeDomainRule } from "../shared/browser-url.js";
+import { readConfig } from "../shared/config.js";
 import { openDatabase, searchIds } from "../shared/db.js";
 import { dataDir } from "../shared/paths.js";
 
@@ -38,10 +40,12 @@ function storedMessage(row: any) {
 function conversationRow(row: any) {
   return {
     id: Number(row.id),
-    title: row.title,
+    title: String(row.title ?? ""),
     model: row.model ?? null,
     updatedAt: Number(row.updated_at),
     messageCount: Number(row.message_count),
+    pinned: Number(row.pinned ?? 0) !== 0,
+    source: (row.source as string | null | undefined) ?? null,
   };
 }
 
@@ -468,6 +472,632 @@ function browserEventsStats(db: DatabaseSync, args: any) {
   return { count, earliest, latest, byKind };
 }
 
+/* ---------------- AI 助手页的会话栏：列表、按内容搜索、置顶、软删除、整段导出 ---------------- */
+
+/**
+ * 会话栏一行要的列。c 的列都在 idx_ai_conv_list（只收没删除的对话的覆盖索引，shared/db.ts）里：列表不回表，
+ * 不用顺着 context_json（整段模型上下文）的溢出页去读排在它后面的 pinned / source。消息数走 idx_ai_msg_conv。
+ */
+const CONVERSATION_COLUMNS = `c.id, c.title, c.model, c.updated_at, c.pinned, c.source,
+  (SELECT count(*) FROM ai_messages m WHERE m.conversation_id = c.id) AS message_count`;
+/** 没有软删除的对话（和 idx_ai_conv_list 的 WHERE 一字不差，查询才用得上那个部分索引） */
+const LIVE_CONVERSATION = "c.deleted_at IS NULL";
+const DEFAULT_PAGE = 30;
+const MAX_PAGE = 200;
+/** 第一页另带的置顶对话最多几个（正常人置顶不会到这个数，只防异常数据把一次返回撑大） */
+const MAX_PINNED = 500;
+
+type Where = { sql: string[]; params: SQLInputValue[] };
+
+const pageLimit = (value: unknown) => {
+  const n = Math.trunc(Number(value));
+  return Number.isFinite(n) && n > 0 ? Math.min(n, MAX_PAGE) : DEFAULT_PAGE;
+};
+
+/** 渲染进程传来的对话 id：正整数，否则当作不存在 */
+function conversationId(value: unknown): number {
+  const id = Number(value);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error("会话不存在");
+  return id;
+}
+
+/** 翻页游标（上一页最后一行的 updated_at、id）：按 (updated_at, id) 倒序，行值比较走 idx_ai_conv_list 的范围 */
+function addCursor(where: Where, args: any): void {
+  if (args?.beforeUpdatedAt == null || args?.beforeId == null) return;
+  const updatedAt = Number(args.beforeUpdatedAt);
+  const id = Number(args.beforeId);
+  if (!Number.isFinite(updatedAt) || !Number.isFinite(id)) return;
+  where.sql.push("(c.updated_at, c.id) < (?, ?)");
+  where.params.push(updatedAt, id);
+}
+
+function conversationPage(db: DatabaseSync, where: Where, limit: number) {
+  const rows = db.prepare(`
+    SELECT ${CONVERSATION_COLUMNS} FROM ai_conversations c
+    WHERE ${[LIVE_CONVERSATION, ...where.sql].join(" AND ")}
+    ORDER BY c.updated_at DESC, c.id DESC LIMIT ?
+  `).all(...where.params, limit + 1);
+  const items = rows.slice(0, limit).map(conversationRow);
+  const hasMore = rows.length > limit;
+  const last = items.at(-1);
+  return { items, hasMore, nextCursor: hasMore && last ? { updatedAt: last.updatedAt, id: last.id } : null };
+}
+
+const escapeLike = (text: string) => text.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+
+/**
+ * 「文字里含这个词」的 SQL 条件（不分大小写）。SQLite 的 LIKE 只折叠 ASCII 字母：词里有西里尔、希腊、带重音的拉丁字母这类
+ * 分大小写的非 ASCII 字符时，改用这个连接上注册的 sm_fold（JS 的 toLowerCase）两边都转小写再比；中文、日文没有大小写，照旧用 LIKE。
+ */
+function textContains(db: DatabaseSync, query: string): { sql: (column: string) => string; params: (count: number) => string[] } {
+  const unicodeCase = [...query].some((ch) => ch > "\u007f" && ch.toLowerCase() !== ch.toUpperCase());
+  if (unicodeCase) {
+    db.function("sm_fold", { deterministic: true }, (value) => (typeof value === "string" ? value.toLowerCase() : null));
+    const folded = query.toLowerCase();
+    return { sql: (column) => `instr(sm_fold(${column}), ?) > 0`, params: (count) => Array(count).fill(folded) };
+  }
+  const pattern = `%${escapeLike(query)}%`;
+  return { sql: (column) => `${column} LIKE ? ESCAPE '\\'`, params: (count) => Array(count).fill(pattern) };
+}
+
+/**
+ * search_conversations：标题或消息正文里有这个词的对话（正文 = 用户写的话和 AI 的回答文字，即 ai_messages.content；
+ * 工具调用和结果在 parts_json 里，不搜）。P0 用 LIKE，按 updated_at 倒序翻页，游标同 list_conversations；软删除的不返回。
+ */
+function searchConversations(db: DatabaseSync, args: any) {
+  const query = String(args?.query ?? "").trim().slice(0, 200);
+  const limit = pageLimit(args?.limit);
+  if (!query) return conversationPage(db, { sql: [], params: [] }, limit);
+  const match = textContains(db, query);
+  const where: Where = {
+    sql: [`(${match.sql("c.title")} OR EXISTS (SELECT 1 FROM ai_messages m
+      WHERE m.conversation_id = c.id AND ${match.sql("m.content")}))`],
+    params: match.params(2),
+  };
+  addCursor(where, args);
+  return conversationPage(db, where, limit);
+}
+
+/** list_conversations 的旧参数 query：只按标题筛（不分 ASCII 大小写）。按内容搜走 search_conversations */
+function listConversations(db: DatabaseSync, args: any) {
+  if (args?.conversationId != null) {
+    const id = Number(args.conversationId);
+    const row = Number.isSafeInteger(id)
+      ? db.prepare(`SELECT ${CONVERSATION_COLUMNS} FROM ai_conversations c WHERE c.id = ? AND ${LIVE_CONVERSATION}`).get(id)
+      : undefined;
+    return { items: row ? [conversationRow(row)] : [], hasMore: false, nextCursor: null };
+  }
+  const limit = pageLimit(args?.limit);
+  const query = String(args?.query ?? "").trim().toLowerCase();
+  const where: Where = { sql: [], params: [] };
+  if (query) {
+    where.sql.push("instr(lower(c.title), ?) > 0");
+    where.params.push(query);
+  }
+  const first = args?.beforeUpdatedAt == null && !query;
+  addCursor(where, args);
+  const page = conversationPage(db, where, limit);
+  if (!first) return page;
+  // 第一页另带全部置顶的（会话栏「置顶」组；它们也可能出现在 items 里，调用方按 id 去重）
+  const pinned = db.prepare(`
+    SELECT ${CONVERSATION_COLUMNS} FROM ai_conversations c
+    WHERE ${LIVE_CONVERSATION} AND c.pinned <> 0
+    ORDER BY c.updated_at DESC, c.id DESC LIMIT ?
+  `).all(MAX_PINNED).map(conversationRow);
+  return { ...page, pinned };
+}
+
+/** 对话来源只收短的标记（"ask:timeline"、以后的 "automation:12"），别的都当手动开的 */
+function conversationSource(value: unknown): string | null {
+  return typeof value === "string" && /^[a-z][a-z0-9_-]{0,31}(:[a-z0-9_-]{1,64})?$/i.test(value) ? value : null;
+}
+
+/**
+ * 真正删掉对话（连消息和工具调用留痕一起：ai_tool_calls 的参数里有检索词，不能留孤儿行）。在调用方的事务里跑。
+ * 返回删掉的对话数。
+ */
+function deleteConversations(db: DatabaseSync, ids: readonly number[]): number {
+  if (ids.length === 0) return 0;
+  const messages = db.prepare("DELETE FROM ai_messages WHERE conversation_id = ?");
+  const calls = db.prepare("DELETE FROM ai_tool_calls WHERE conversation_id = ?");
+  const conversation = db.prepare("DELETE FROM ai_conversations WHERE id = ?");
+  let removed = 0;
+  for (const id of ids) {
+    messages.run(id);
+    calls.run(id);
+    removed += Number(conversation.run(id).changes);
+  }
+  return removed;
+}
+
+/**
+ * purge_deleted_conversations：真正删掉软删除的对话。
+ *   { ids }           只删这几个（还没撤销的；撤销了、本来就没删的不动）
+ *   { deletedBefore } 只删在这个时刻之前软删除的（启动时清上次没删完的，不碰这次刚删、还在 10 秒撤销期里的）
+ *   都不给            全部软删除的
+ * 走部分索引 idx_ai_conv_deleted，不整表找。
+ */
+function purgeDeletedConversations(db: DatabaseSync, args: any): { purged: number } {
+  const conditions = ["deleted_at IS NOT NULL"];
+  const params: SQLInputValue[] = [];
+  if (Array.isArray(args?.ids)) {
+    const ids = [...new Set(args.ids.map(Number).filter((id: number) => Number.isSafeInteger(id) && id > 0))] as number[];
+    if (ids.length === 0) return { purged: 0 };
+    conditions.push("id IN (SELECT value FROM json_each(?))");
+    params.push(JSON.stringify(ids));
+  }
+  const before = Number(args?.deletedBefore);
+  if (args?.deletedBefore != null && Number.isFinite(before)) {
+    conditions.push("deleted_at < ?");
+    params.push(before);
+  }
+  return transaction(db, () => {
+    const ids = db.prepare(`SELECT id FROM ai_conversations INDEXED BY idx_ai_conv_deleted WHERE ${conditions.join(" AND ")}`)
+      .all(...params).map((row) => Number(row.id));
+    return { purged: deleteConversations(db, ids) };
+  });
+}
+
+/* ----- 整段导出成 Markdown（主进程 export_conversation 弹保存对话框，内容由这里拼） ----- */
+
+export type ExportLabels = { user: string; assistant: string; untitled: string };
+const DEFAULT_LABELS: ExportLabels = { user: "你", assistant: "AI", untitled: "新对话" };
+
+/** 渲染进程传来的标题文字（已按界面语言翻译）：单行、不超过 40 字，坏的用默认 */
+function exportLabels(raw: any): ExportLabels {
+  const pick = (value: unknown, fallback: string) => {
+    if (typeof value !== "string") return fallback;
+    const clean = value.replace(/\s+/g, " ").trim();
+    return clean && clean.length <= 40 ? clean : fallback;
+  };
+  return {
+    user: pick(raw?.user, DEFAULT_LABELS.user),
+    assistant: pick(raw?.assistant, DEFAULT_LABELS.assistant),
+    untitled: pick(raw?.untitled, DEFAULT_LABELS.untitled),
+  };
+}
+
+/** 文件名：去掉 Windows / macOS 不允许的字符和结尾的点、空格，最多 80 字；避开 CON、NUL 这类保留名 */
+export function exportFileName(title: string, fallback = "chat"): string {
+  let name = title.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim();
+  name = [...name].slice(0, 80).join("").replace(/[. ]+$/, "").trim();
+  if (!name) name = fallback;
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(name)) name = `_${name}`;
+  return `${name}.md`;
+}
+
+/** 本地时间 YYYY-MM-DD HH:mm（数字写法，不随界面语言变；导出文件给谁看都读得懂） */
+const localStamp = (ms: number) => {
+  const d = new Date(ms);
+  return `${localDay(ms)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+const localClock = (ms: number) => {
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+
+/** 围栏代码块（``` 或 ~~~ 开头，同样的围栏结束；没结束的到文末） */
+const FENCE = /^[ \t]*(`{3,}|~{3,})([^\n]*)\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|(?![\s\S]))/gm;
+
+/**
+ * 一条消息的正文 → 导出用的 Markdown：
+ * - 去掉末尾给界面用的 followups-v1 跟进建议代码块；
+ * - 行内应用标记 [app: 名称] / [app: 名称|包名] 只留名称（代码块里的不动）；
+ * - 截图 / 动态 / 网页的引用标记 [frame:id] 等原样保留（导出文件里点不开，但能对回应用里的记录）。
+ */
+export function exportMessageText(text: string): string {
+  const out: string[] = [];
+  let last = 0;
+  for (const block of text.matchAll(FENCE)) {
+    out.push(text.slice(last, block.index).replace(/\[app:\s*([^\]|\n]+?)\s*(?:\|[^\]\n]*)?\]/g, "$1"));
+    if (!/^followups-v1\b/i.test(block[2].trim())) out.push(block[0]);
+    last = block.index! + block[0].length;
+  }
+  out.push(text.slice(last).replace(/\[app:\s*([^\]|\n]+?)\s*(?:\|[^\]\n]*)?\]/g, "$1"));
+  return out.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export type ExportMessage = { role: string; content: string; createdAt: number };
+
+/**
+ * 整段对话 → Markdown：标题、起止时间和模型，然后每条消息一节（「你 · 15:41」「AI · 15:42」，换了一天写完整日期）。
+ * 只导出用户写的话和 AI 的回答文字，不导出工具调用、推理和截图（parts_json）。
+ */
+export function conversationMarkdown(
+  conversation: { title: string; model: string | null; createdAt: number },
+  messages: readonly ExportMessage[],
+  labels: ExportLabels = DEFAULT_LABELS,
+): string {
+  const title = conversation.title.trim() || labels.untitled;
+  const lines = [`# ${title.replace(/\s+/g, " ")}`, ""];
+  const kept = messages
+    .filter((message) => message.role === "user" || message.role === "assistant")
+    .map((message) => ({ ...message, text: exportMessageText(message.content) }))
+    .filter((message) => message.text);
+  const first = kept[0]?.createdAt ?? conversation.createdAt;
+  const lastAt = kept.at(-1)?.createdAt ?? first;
+  const span = localDay(first) === localDay(lastAt) ? `${localStamp(first)}–${localClock(lastAt)}` : `${localStamp(first)} – ${localStamp(lastAt)}`;
+  lines.push([span, conversation.model].filter(Boolean).join(" · "), "");
+  let day = localDay(first);
+  for (const message of kept) {
+    const sameDay = localDay(message.createdAt) === day;
+    day = localDay(message.createdAt);
+    const when = sameDay ? localClock(message.createdAt) : localStamp(message.createdAt);
+    lines.push(`## ${message.role === "user" ? labels.user : labels.assistant} · ${when}`, "", message.text, "");
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function conversationExport(db: DatabaseSync, args: any) {
+  const id = conversationId(args?.conversationId);
+  const row = db.prepare("SELECT title, model, created_at FROM ai_conversations WHERE id = ? AND deleted_at IS NULL").get(id);
+  if (!row) throw new Error("会话不存在");
+  const labels = exportLabels(args?.labels);
+  const messages = db.prepare("SELECT role, content, created_at FROM ai_messages WHERE conversation_id = ? ORDER BY id ASC")
+    .all(id).map((m) => ({ role: String(m.role), content: String(m.content ?? ""), createdAt: Number(m.created_at) }));
+  const title = String(row.title ?? "").trim();
+  return {
+    title: title || labels.untitled,
+    fileName: exportFileName(title || labels.untitled),
+    markdown: conversationMarkdown({ title, model: (row.model as string | null) ?? null, createdAt: Number(row.created_at) }, messages, labels),
+  };
+}
+
+/* ---------------- AI 助手页：本机数据概况（S1 数据卡、右栏「AI 能看到」「这个范围里有什么」） ---------------- */
+
+const DAY_MS = 86_400_000;
+/** 浏览器扩展判活：最近一行不超过约 7 分钟（checkpoint 每 5 分钟一次）且不是 disconnect，同设置页（src/settings/browserModel.ts） */
+const BROWSER_LIVE_MS = 7 * 60_000;
+/** 范围里的帧超过这么多就不估时长（只给张数）：时长要把这段时间的帧按设备排一遍 */
+const DURATION_FRAME_CAP = 200_000;
+/** 每个应用一行，最多这么多行 */
+const MAX_SCOPE_APPS = 100;
+
+/** 排除的应用（config.json excluded_apps）：统计里不单列它们，名字不出现在 AI 页上。比较不分大小写——拿不准就当排除 */
+export function excludedAppSet(config: Record<string, any>): Set<string> {
+  const apps = Array.isArray(config.excluded_apps) ? config.excluded_apps : [];
+  return new Set(apps.filter((app: unknown): app is string => typeof app === "string" && app.trim() !== "").map((app: string) => app.toLowerCase()));
+}
+
+/** 下一个本地零点（逐日构造 Date，跨夏令时也对） */
+const nextLocalMidnight = (ms: number) => {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+};
+
+const deviceList = (db: DatabaseSync) => db.prepare("SELECT id FROM devices").all().map((row) => String(row.id));
+
+/**
+ * 有截图的本地日数和最早一帧：每台设备在 idx_screenshots_time (device_id, captured_at) 上「这一刻之后的第一帧」一跳一天，
+ * 查找次数 = 有数据的天数，不按天 GROUP BY 整表（home_stats 那样每行算一次 date()）。
+ */
+function screenshotDays(db: DatabaseSync, devices: readonly string[]): { days: number; earliest: number | null; latest: number | null } {
+  const next = db.prepare("SELECT captured_at FROM screenshots WHERE device_id = ? AND captured_at >= ? ORDER BY captured_at LIMIT 1");
+  const last = db.prepare("SELECT captured_at FROM screenshots WHERE device_id = ? ORDER BY captured_at DESC LIMIT 1");
+  const days = new Set<string>();
+  let earliest: number | null = null;
+  let latest: number | null = null;
+  for (const device of devices) {
+    let cursor = Number.MIN_SAFE_INTEGER;
+    // 一天至少跳一次；上限只防坏数据（例如截图时间是乱的）把这里拖成死循环
+    for (let hops = 0; hops < 100_000; hops++) {
+      const row = next.get(device, cursor);
+      if (!row) break;
+      const at = Number(row.captured_at);
+      if (earliest === null || at < earliest) earliest = at;
+      days.add(localDay(at));
+      const following = nextLocalMidnight(at);
+      if (!(following > cursor)) break;
+      cursor = following;
+    }
+    const top = last.get(device);
+    if (top && (latest === null || Number(top.captured_at) > latest)) latest = Number(top.captured_at);
+  }
+  return { days: days.size, earliest, latest };
+}
+
+type AppSpan = { appId: string | null; frames: number; ms: number; ids?: number[] };
+
+/**
+ * [start, end) 里每个应用的帧数（可选带帧 id，算时长用）。在 idx_screenshots_app_time (app_id, captured_at) 上
+ * 先跳着列出出现过的应用（每个应用一次查找），再按应用数这段时间的帧：都是覆盖索引，不回表、不读 OCR。
+ */
+function appFramesInRange(db: DatabaseSync, start: number, end: number, withIds: boolean): AppSpan[] {
+  const first = db.prepare("SELECT app_id FROM screenshots WHERE app_id IS NOT NULL ORDER BY app_id LIMIT 1");
+  const after = db.prepare("SELECT app_id FROM screenshots WHERE app_id > ? ORDER BY app_id LIMIT 1");
+  const count = db.prepare("SELECT count(*) AS n FROM screenshots WHERE app_id = ? AND captured_at >= ? AND captured_at < ?");
+  const ids = db.prepare("SELECT id FROM screenshots WHERE app_id = ? AND captured_at >= ? AND captured_at < ?");
+  const out: AppSpan[] = [];
+  const collect = (appId: string | null, frames: number, list?: number[]) => {
+    if (frames > 0) out.push({ appId, frames, ms: 0, ...(list ? { ids: list } : {}) });
+  };
+  for (let row = first.get(), guard = 0; row && guard < 100_000; row = after.get(String(row.app_id)), guard++) {
+    const appId = String(row.app_id);
+    if (withIds) {
+      const list = ids.all(appId, start, end).map((r) => Number(r.id));
+      collect(appId, list.length, list);
+    } else {
+      collect(appId, Number(count.get(appId, start, end)?.n ?? 0));
+    }
+  }
+  if (withIds) {
+    const list = db.prepare("SELECT id FROM screenshots WHERE app_id IS NULL AND captured_at >= ? AND captured_at < ?").all(start, end).map((r) => Number(r.id));
+    collect(null, list.length, list);
+  } else {
+    collect(null, Number(db.prepare("SELECT count(*) AS n FROM screenshots WHERE app_id IS NULL AND captured_at >= ? AND captured_at < ?").get(start, end)?.n ?? 0));
+  }
+  return out;
+}
+
+/**
+ * 给 appFramesInRange 的每个应用估使用时长（同 app_detail：每一帧算到同一设备的下一帧为止，单次封顶 USAGE_GAP_CAP_MS，
+ * 这里另外不超过范围的结束）。按设备在 idx_screenshots_time 上把这段时间的帧顺序过一遍（覆盖索引），帧 → 应用用上一步的 id。
+ */
+function fillDurations(db: DatabaseSync, spans: AppSpan[], devices: readonly string[], start: number, end: number, now: number): void {
+  const owner = new Map<number, AppSpan>();
+  for (const span of spans) for (const id of span.ids ?? []) owner.set(id, span);
+  const frames = db.prepare("SELECT id, captured_at FROM screenshots WHERE device_id = ? AND captured_at >= ? AND captured_at < ? ORDER BY captured_at, id");
+  const after = db.prepare("SELECT captured_at FROM screenshots WHERE device_id = ? AND captured_at >= ? ORDER BY captured_at LIMIT 1");
+  const stop = Math.min(end, Math.max(start, now));
+  for (const device of devices) {
+    let prev: { at: number; span: AppSpan | undefined } | null = null;
+    const credit = (next: number) => {
+      if (!prev?.span) return;
+      prev.span.ms += Math.min(USAGE_GAP_CAP_MS, Math.max(0, Math.min(next, stop) - prev.at));
+    };
+    for (const row of frames.iterate(device, start, end)) {
+      const at = Number(row.captured_at);
+      credit(at);
+      prev = { at, span: owner.get(Number(row.id)) };
+    }
+    if (prev) {
+      const next = after.get(device, end);
+      credit(next ? Number(next.captured_at) : now);
+    }
+  }
+}
+
+/** [start, end) 里已归纳、能给 AI 看的动态（没被合并掉的根段、有能显示的结果），按开始时间往前多看 7 天找跨进来的长段（同 day_segments） */
+function summarizedSegmentIds(db: DatabaseSync, start: number, end: number): number[] {
+  return db.prepare(`
+    SELECT s.id FROM segments s JOIN segment_results r ON r.segment_id = s.id
+    WHERE s.start_time >= ? AND s.start_time < ? AND s.end_time > ?
+      AND s.status = 'completed' AND ${ROOT_SEGMENT} AND ${USABLE_RESULT}
+  `).all(start - 7 * DAY_MS, end, start).map((row) => Number(row.id));
+}
+
+/** 每段动态现在的样本帧出自哪些应用（样本删光了的段没有应用） */
+function segmentApps(db: DatabaseSync, segmentIds: readonly number[]): Map<number, Set<string | null>> {
+  const out = new Map<number, Set<string | null>>();
+  const CHUNK = 500;
+  for (let i = 0; i < segmentIds.length; i += CHUNK) {
+    const chunk = segmentIds.slice(i, i + CHUNK);
+    for (const row of db.prepare(`
+      SELECT DISTINCT ss.segment_id AS seg, sc.app_id AS app FROM segment_samples ss
+      JOIN screenshots sc ON sc.id = ss.screenshot_id
+      WHERE ss.segment_id IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(chunk))) {
+      const seg = Number(row.seg);
+      let apps = out.get(seg);
+      if (!apps) out.set(seg, (apps = new Set()));
+      apps.add((row.app as string | null) ?? null);
+    }
+  }
+  return out;
+}
+
+/** 已归纳的动态最后整理到的时刻：从最新开始的段里往回找（idx_segments_start），取最近 50 段的最晚结束时间 */
+function lastSummarizedAt(db: DatabaseSync): number | null {
+  const value = db.prepare(`
+    SELECT max(end_time) AS v FROM (
+      SELECT s.end_time FROM segments s JOIN segment_results r ON r.segment_id = s.id
+      WHERE s.status = 'completed' AND ${ROOT_SEGMENT} AND ${USABLE_RESULT}
+      ORDER BY s.start_time DESC LIMIT 50)
+  `).get()?.v;
+  return value == null ? null : Number(value);
+}
+
+/**
+ * 浏览器扩展：连着没有（有在记网页的来源判活，同设置页：不算 anon- 和不知道品牌的来源、不算只写守卫要用的行的来源），
+ * 和 [start, end) 里能给 AI 看的网页记录条数：前台的导航（有网址），按现在的规则去掉排除的网站、跳过无痕时的无痕页面
+ * （同 visiblePage）。关了「接收浏览器扩展的网页记录」时什么都不给（连着也不算）。
+ */
+function browserExtensionStatus(db: DatabaseSync, config: Record<string, any>, start: number, end: number, now: number) {
+  const policy = readBrowserPolicy(config);
+  if (!policy.enabled) return { connected: false, todayRecords: 0 };
+  const connected = browserSources(db).some((source) =>
+    !source.source.startsWith("anon-") && !!source.browser && !source.guardOnly && source.lastKind !== "disconnect"
+    && now - source.lastReceivedAt <= BROWSER_LIVE_MS);
+  let records = 0;
+  for (const row of db.prepare(`
+    SELECT domain, count(*) AS n FROM browser_events
+    WHERE ts >= ? AND ts < ? AND kind = 'navigation' AND url IS NOT NULL AND excluded = 0${policy.skipIncognito ? " AND incognito = 0" : ""}
+    GROUP BY domain
+  `).all(start, end)) {
+    if (!domainMatches(row.domain as string | null, policy.excludedDomains)) records += Number(row.n);
+  }
+  return { connected, todayRecords: records };
+}
+
+/**
+ * ai_local_stats：S1「AI 能看到的数据」卡和右栏用的本机概况。只有数字和时刻，没有标题、网址、文字。
+ * - earliestDay / daysWithData：有截图的最早一天、有截图的天数；lastCapturedAt：最近一帧（「今天仍在录制」）；
+ * - todayScreenshots：今天的截图（不算排除的应用——排除前录下的帧不当作 AI 能用的数据报给用户）；
+ * - todaySegments：今天已归纳的动态段；lastSummarizedAt：动态最后整理到哪一刻；
+ * - autoSummaries：数据层不知道（看的是对话设置里动态有没有配好模型），给 null，渲染进程补；
+ * - browserExtension：扩展连着没有 + 今天能给 AI 看的网页记录条数；
+ * - excludedApps / excludedSites：排除清单的条数（只给数量）。
+ */
+function aiLocalStats(db: DatabaseSync, args: any) {
+  const now = Number.isFinite(Number(args?.now)) && args?.now != null ? Number(args.now) : Date.now();
+  const config = readConfig();
+  const excluded = excludedAppSet(config);
+  const todayStart = localMidnight(now);
+  const todayEnd = nextLocalMidnight(now);
+  db.exec("BEGIN");
+  try {
+    const devices = deviceList(db);
+    const days = screenshotDays(db, devices);
+    const today = appFramesInRange(db, todayStart, todayEnd, false)
+      .filter((span) => span.appId === null || !excluded.has(span.appId.toLowerCase()))
+      .reduce((sum, span) => sum + span.frames, 0);
+    return {
+      earliestDay: days.earliest === null ? null : localDay(days.earliest),
+      daysWithData: days.days,
+      todayScreenshots: today,
+      todaySegments: summarizedSegmentIds(db, todayStart, todayEnd).length,
+      lastSummarizedAt: lastSummarizedAt(db),
+      autoSummaries: null,
+      browserExtension: browserExtensionStatus(db, config, todayStart, todayEnd, now),
+      excludedApps: excluded.size,
+      excludedSites: readBrowserPolicy(config).excludedDomains.length,
+      lastCapturedAt: days.latest,
+    };
+  } finally {
+    db.exec("COMMIT");
+  }
+}
+
+/**
+ * ai_scope_stats：一个时间范围（本地毫秒 [start, end)）里有什么——截图张数、已归纳的动态段数，按应用细分（带估算的使用时长）。
+ * apps：只看这些应用（范围 chip 选了应用时）；动态按「样本帧里有这个应用」算。
+ * 排除的应用不单列、也不算进总数（名字不出现在 AI 页上）；删掉的帧本来就不在库里。范围里的帧太多（超过 DURATION_FRAME_CAP）时不估时长。
+ */
+function aiScopeStats(db: DatabaseSync, args: any) {
+  const start = Number(args?.start);
+  const end = Number(args?.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) throw new Error("时间范围不对");
+  const now = Number.isFinite(Number(args?.now)) && args?.now != null ? Number(args.now) : Date.now();
+  const excluded = excludedAppSet(readConfig());
+  const wanted = Array.isArray(args?.apps)
+    ? new Set((args.apps as unknown[]).filter((app): app is string => typeof app === "string" && app !== ""))
+    : null;
+  const keep = (appId: string | null) =>
+    (appId === null || !excluded.has(appId.toLowerCase())) && (wanted === null || (appId !== null && wanted.has(appId)));
+  db.exec("BEGIN");
+  try {
+    const devices = deviceList(db);
+    const counted = appFramesInRange(db, start, end, false);
+    const total = counted.reduce((sum, span) => sum + span.frames, 0);
+    const timed = total <= DURATION_FRAME_CAP;
+    const spans = timed ? appFramesInRange(db, start, end, true) : counted;
+    if (timed) fillDurations(db, spans, devices, start, end, now);
+    const kept = spans.filter((span) => keep(span.appId));
+
+    const segmentIds = summarizedSegmentIds(db, start, end);
+    const segApps = segmentApps(db, segmentIds);
+    const segmentsPerApp = new Map<string, number>();
+    let segments = 0;
+    for (const id of segmentIds) {
+      const apps = segApps.get(id) ?? new Set<string | null>();
+      if (wanted === null || [...apps].some((app) => app !== null && keep(app))) segments += 1;
+      for (const app of apps) if (app !== null) segmentsPerApp.set(app, (segmentsPerApp.get(app) ?? 0) + 1);
+    }
+
+    const perApp = kept
+      .filter((span): span is AppSpan & { appId: string } => span.appId !== null && span.appId !== "")
+      .map((span) => ({
+        appId: span.appId,
+        screenshots: span.frames,
+        segments: segmentsPerApp.get(span.appId) ?? 0,
+        ...(timed ? { durationMs: span.ms } : {}),
+      }))
+      .sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0) || b.screenshots - a.screenshots || a.appId.localeCompare(b.appId))
+      .slice(0, MAX_SCOPE_APPS);
+    return {
+      start,
+      end,
+      screenshots: kept.reduce((sum, span) => sum + span.frames, 0),
+      segments,
+      perApp,
+    };
+  } finally {
+    db.exec("COMMIT");
+  }
+}
+
+/* ---------------- AI 对话 search_screenshots_ocr 的一页 ---------------- */
+
+/** 一页最多几帧（同渲染进程 src/ai/toolArgs.ts PAGE_MAX） */
+const AI_FRAMES_PAGE_MAX = 50;
+const AI_FRAMES_OFFSET_MAX = 1_000_000;
+
+const finiteMs = (value: unknown): number | null => {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+};
+
+const pageInt = (value: unknown, lo: number, hi: number, fallback: number) => {
+  const n = Math.trunc(Number(value));
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+};
+
+/**
+ * ai_search_frames：{ query?, startMs?, endMs?, appIds?, limit?, offset? } → { totalCount, hasMore, items }（按拍摄时间从新到旧）。
+ * - query 非空：在 OCR 文字、窗口标题、备注里找这一段文字（3 个字及以上走 FTS5 trigram，更短的走 LIKE，同 searchIds）；
+ *   query 为空：不按文字筛，按时间列出截图（「看看那段时间有哪些截图」）；
+ * - 时间范围 [startMs, endMs)、应用（appIds，精确的 app_id；空数组 = 一个应用都没对上，什么都不返回）都在 SQL 里筛，
+ *   totalCount 是筛完的真实条数。原来渲染进程先取范围里最早的 5000 帧再在内存里找：一周上万帧时后几天的截图根本没搜到，
+ *   条数也不对（对话里「使用概况」上周实有 3 处、报 0 处），每次还要把几千行 OCR 全文搬过 IPC（3–5 秒）；
+ * - 只按时间列（或短词 LIKE）时，范围先走 idx_screenshots_time（每台设备一段），不扫整表。
+ * 只读。
+ */
+function aiSearchFrames(db: DatabaseSync, args: any) {
+  const query = typeof args?.query === "string" ? args.query.trim() : "";
+  const startMs = finiteMs(args?.startMs);
+  const endMs = finiteMs(args?.endMs);
+  const appIds = Array.isArray(args?.appIds)
+    ? [...new Set((args.appIds as unknown[]).filter((id): id is string => typeof id === "string" && id !== ""))]
+    : null;
+  const limit = pageInt(args?.limit ?? 20, 1, AI_FRAMES_PAGE_MAX, 20);
+  const offset = pageInt(args?.offset ?? 0, 0, AI_FRAMES_OFFSET_MAX, 0);
+  if (appIds !== null && appIds.length === 0) return { totalCount: 0, hasMore: false, items: [] };
+
+  const fts = [...query].length >= 3;
+  const where: string[] = [];
+  const params: SQLInputValue[] = [];
+  if (fts) {
+    where.push("screenshots_fts MATCH ?");
+    params.push(`"${query.replaceAll('"', '""')}"`);
+  } else if (startMs !== null || endMs !== null) {
+    // 按时间范围：每台设备在 idx_screenshots_time 上一段（screenshots.device_id 引用 devices）
+    where.push("s.device_id IN (SELECT id FROM devices)");
+  }
+  if (startMs !== null) {
+    where.push("s.captured_at >= ?");
+    params.push(startMs);
+  }
+  if (endMs !== null) {
+    where.push("s.captured_at < ?");
+    params.push(endMs);
+  }
+  if (appIds !== null) {
+    where.push(`s.app_id IN (${appIds.map(() => "?").join(",")})`);
+    params.push(...appIds);
+  }
+  if (query && !fts) {
+    const pattern = `%${query.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
+    where.push("(s.ocr_text LIKE ? ESCAPE '\\' OR s.window_title LIKE ? ESCAPE '\\' OR s.note LIKE ? ESCAPE '\\')");
+    params.push(pattern, pattern, pattern);
+  }
+  const from = fts ? "screenshots_fts f JOIN screenshots s ON s.id = f.rowid" : "screenshots s";
+  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  db.exec("BEGIN");
+  try {
+    const totalCount = Number(db.prepare(`SELECT count(*) AS n FROM ${from} ${whereSql}`).get(...params)?.n ?? 0);
+    const ids = db.prepare(`SELECT s.id FROM ${from} ${whereSql} ORDER BY s.captured_at DESC, s.id DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset).map((row) => Number(row.id));
+    const items = ids.length === 0 ? [] : db.prepare(`
+      SELECT ${FRAME_COLUMNS} FROM screenshots WHERE id IN (${ids.map(() => "?").join(",")})
+      ORDER BY captured_at DESC, id DESC
+    `).all(...ids).map(frameRow);
+    return { totalCount, hasMore: offset + items.length < totalCount, items };
+  } finally {
+    db.exec("COMMIT");
+  }
+}
+
 export const queryCommands: Record<string, (args: any) => any> = {
   home_stats: () => withDatabase((db) => {
     const today = new Date();
@@ -534,6 +1164,9 @@ export const queryCommands: Record<string, (args: any) => any> = {
       ORDER BY captured_at DESC, id DESC
     `).all(...ids).map(frameRow);
   }),
+
+  // AI 对话 search_screenshots_ocr：按文字找 / 按时间列，时间、应用都在 SQL 里筛，带真实总数（见 aiSearchFrames）
+  ai_search_frames: (args = {}) => withDatabase((db) => aiSearchFrames(db, args)),
 
   // titleKey（可选，见 titleKey()）：只要这个窗口的帧
   frames_in_range: (args) => withDatabase((db) => {
@@ -652,50 +1285,56 @@ export const queryCommands: Record<string, (args: any) => any> = {
     WHERE starred = 1 ORDER BY captured_at DESC, id DESC LIMIT ? OFFSET ?
   `).all(args.limit ?? 2000, args.offset ?? 0).map(frameRow)),
 
-  list_conversations: (args = {}) => withDatabase((db) => {
-    const select = `
-      SELECT c.id, c.title, c.model, c.updated_at,
-             (SELECT count(*) FROM ai_messages m WHERE m.conversation_id = c.id) AS message_count
-      FROM ai_conversations c
-    `;
-    if (args.conversationId != null) {
-      const row = db.prepare(`${select} WHERE c.id = ?`).get(args.conversationId);
-      return { items: row ? [conversationRow(row)] : [], hasMore: false, nextCursor: null };
-    }
-    const limit = args.limit ?? 30;
-    const query = String(args.query ?? "").trim().toLowerCase();
-    const conditions: string[] = [];
-    const params: any[] = [];
-    if (query) {
-      conditions.push("instr(lower(c.title), ?) > 0");
-      params.push(query);
-    }
-    if (args.beforeUpdatedAt != null && args.beforeId != null) {
-      conditions.push("(c.updated_at < ? OR (c.updated_at = ? AND c.id < ?))");
-      params.push(args.beforeUpdatedAt, args.beforeUpdatedAt, args.beforeId);
-    }
-    params.push(limit + 1);
-    const rows = db.prepare(`
-      ${select}
-      ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
-      ORDER BY c.updated_at DESC, c.id DESC LIMIT ?
-    `).all(...params);
-    const items = rows.slice(0, limit).map(conversationRow);
-    const hasMore = rows.length > limit;
-    const last = items.at(-1);
-    return {
-      items,
-      hasMore,
-      nextCursor: hasMore && last ? { updatedAt: last.updatedAt, id: last.id } : null,
-    };
+  // 会话栏：按 updated_at 倒序翻页（游标 beforeUpdatedAt + beforeId）。行带 pinned / source；软删除的不返回。
+  // 第一页（没有游标、没有 query、没有 conversationId）另带 pinned：全部置顶的对话。
+  // conversationId：只取这一条（恢复上次打开的对话）；query（旧参数）：只按标题筛，按内容搜用 search_conversations
+  list_conversations: (args = {}) => withDatabase((db) => listConversations(db, args)),
+
+  // { query, beforeUpdatedAt?, beforeId?, limit? } → 同 list_conversations 的一页：标题或消息正文里有这个词的对话
+  search_conversations: (args = {}) => withDatabase((db) => searchConversations(db, args)),
+
+  // { conversationId, pinned }：置顶 / 取消置顶（不改 updated_at，不打乱「今天 / 昨天」分组）
+  set_conversation_pinned: (args = {}) => withDatabase((db) => {
+    const result = db.prepare(`UPDATE ai_conversations SET pinned = ? WHERE id = ? AND deleted_at IS NULL`)
+      .run(args.pinned ? 1 : 0, conversationId(args.conversationId));
+    if (Number(result.changes) !== 1) throw new Error("会话不存在");
   }),
 
+  // { conversationId }：软删除（标 deleted_at，列表 / 搜索 / 导出不再给）。删过的再删一次不报错
+  soft_delete_conversation: (args = {}) => withDatabase((db) => {
+    const id = conversationId(args.conversationId);
+    const result = db.prepare("UPDATE ai_conversations SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL").run(Date.now(), id);
+    if (Number(result.changes) !== 1 && !db.prepare("SELECT 1 AS x FROM ai_conversations WHERE id = ?").get(id)) {
+      throw new Error("会话不存在");
+    }
+  }),
+
+  // { conversationId } → { restored }：撤销软删除；已经真正删掉了（或本来就没删）时 restored = false
+  undo_delete_conversation: (args = {}) => withDatabase((db) => {
+    const result = db.prepare("UPDATE ai_conversations SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL")
+      .run(conversationId(args.conversationId));
+    return { restored: Number(result.changes) === 1 };
+  }),
+
+  // { ids?, deletedBefore? } → { purged }：真正删掉软删除的对话（见 purgeDeletedConversations）
+  purge_deleted_conversations: (args = {}) => withDatabase((db) => purgeDeletedConversations(db, args)),
+
+  // { conversationId, labels? } → { title, fileName, markdown }：整段导出的内容（主进程 export_conversation 弹框、写文件）
+  conversation_export: (args = {}) => withDatabase((db) => conversationExport(db, args)),
+
+  // AI 助手页：本机数据概况（只有数字和时刻）
+  ai_local_stats: (args = {}) => withDatabase((db) => aiLocalStats(db, args)),
+
+  // { start, end, apps? } → 这段时间的截图数、已归纳的动态数，按应用细分（排除的应用不列）
+  ai_scope_stats: (args = {}) => withDatabase((db) => aiScopeStats(db, args)),
+
+  // source（可选）：对话从哪来，"ask:timeline" 这类短标记；别的写法当手动开的
   create_conversation: (args = {}) => withDatabase((db) => {
     const now = Date.now();
     return Number(db.prepare(`
-      INSERT INTO ai_conversations (title, model, created_at, updated_at)
-      VALUES (?, ?, ?, ?)
-    `).run(args.title ?? "", args.model ?? null, now, now).lastInsertRowid);
+      INSERT INTO ai_conversations (title, model, source, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(args.title ?? "", args.model ?? null, conversationSource(args.source), now, now).lastInsertRowid);
   }),
 
   load_messages: (args) => withDatabase((db) => {
@@ -792,8 +1431,8 @@ export const queryCommands: Record<string, (args: any) => any> = {
       .run(args.title, Date.now(), args.conversationId);
   }),
 
+  // 立即删掉（不经软删除）：连工具调用留痕一起删
   delete_conversation: (args) => withDatabase((db) => transaction(db, () => {
-    db.prepare("DELETE FROM ai_messages WHERE conversation_id = ?").run(args.conversationId);
-    db.prepare("DELETE FROM ai_conversations WHERE id = ?").run(args.conversationId);
+    deleteConversations(db, [conversationId(args.conversationId)]);
   })),
 };

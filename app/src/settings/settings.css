@@ -284,13 +284,8 @@
 }
 .set-group-box > .set-row-error:last-child { border-radius: 0 0 calc(var(--r-4, 12px) - 1px) calc(var(--r-4, 12px) - 1px); }
 
-/* 控件：下拉统一 32 高、13px；数字框定宽 + 单位槽定宽，同组的数字右缘对齐 */
-.set-page .set-row-ctl .cs { min-width: 148px; max-width: 100%; }
-.set-page .set-row-ctl .cs > button {
-  height: var(--ctl-lg, 32px);
-  padding-block: 0;
-  font-size: var(--text-sm, 13px);
-}
+/* 控件：下拉（ui/Select，套件默认就是 32 高、13px）至少 148 宽；数字框定宽 + 单位槽定宽，同组的数字右缘对齐 */
+.set-page .set-row-ctl .cs.ui-select { min-width: 148px; max-width: 100%; }
 .set-page .set-num { width: 124px; flex: none; }
 .set-page .set-num .num-field-suffix {
   width: 28px;
@@ -477,7 +472,7 @@
   white-space: nowrap;
 }
 .set-app-check { flex: none; margin-left: var(--sp-2, 8px); }
-.set-app-check [role="checkbox"] { width: 16px; height: 16px; border-width: 1.5px; }
+.set-app-check.ui-checkbox { --cb-size: 16px; }
 .set-apps-empty { padding: var(--sp-4, 16px); font-size: var(--text-xs, 12px); color: var(--text-muted); text-align: center; }
 
 /* ---------- 搜索结果 ---------- */
@@ -527,9 +522,6 @@
   box-shadow: none;
   overflow: visible;
 }
-/* 下拉展开时让这张卡盖过后面的卡（ui.css 那条 :has(listbox) 规则在下拉常驻挂载时会一直生效，这里收回来） */
-.set-ai .st-card:has(.cs [role="listbox"]) { z-index: 0; }
-.set-ai .st-card:has(.cs [aria-expanded="true"]) { z-index: 2; }
 .set-ai .st-card::before {
   content: "";
   position: absolute;
@@ -634,12 +626,10 @@
   white-space: nowrap;
 }
 
-/* 记录组：总开关关掉后下面各项置灰（控件本身另有 disabled / inert） */
+/* 记录组：总开关关掉后下面各项置灰（控件本身另有 disabled，不在 Tab 顺序里） */
 .set-bw-sub { min-width: 0; }
 .set-bw-sub > * + * { border-top: 1px solid var(--border); }
 .set-bw-sub[data-off] .set-row-title { color: var(--text-muted); }
-.set-bw-sub[data-off] .set-bw-ctl { opacity: .6; }
-.set-bw-ctl { display: inline-flex; min-width: 0; max-width: 100%; }
 
 /* 组里的一块自由内容（展开按钮、说明列表） */
 .set-bw-block { padding: var(--sp-3, 12px) var(--sp-4, 16px); min-width: 0; }
@@ -694,9 +684,9 @@
 }
 .set-bw-confirm-text { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
 .set-bw-confirm-actions { display: flex; gap: var(--sp-2, 8px); margin-left: auto; }
-.set-bw-check { gap: var(--sp-2, 8px); }
-.set-bw-check [role="checkbox"] { width: 16px; height: 16px; border-width: 1.5px; }
-.set-page .set-bw-check > span { font-size: var(--text-xs, 12px); color: var(--text-secondary); }
+.ui-check-row.set-bw-check { gap: var(--sp-2, 8px); }
+.set-bw-check .ui-checkbox { --cb-size: 16px; }
+.set-page .set-bw-check > .ui-check-text { font-size: var(--text-xs, 12px); color: var(--text-secondary); }
 .set-bw-note,
 .set-bw-empty {
   margin: 0;
@@ -862,10 +852,9 @@
    目标块自己会闪一下，不再画焦点环 */
 [data-set-focus-target]:focus { outline: none; }
 
-/* 开关和侧栏的录制开关同一档：32×18、旋钮 14（beUI 默认 48×28，全站其他页面是 38×22）。
-   只在设置页里收小，AI 分类里 Skills / MCP 的开关一起生效 */
-.set-page .sw-native > button { width: 32px; height: 18px; padding-inline: 2px; }
-.set-page .sw-native > button > div { width: 14px; height: 14px; }
+/* 开关和侧栏的录制开关同一档：32×18、旋钮 14（全站其他页面是 38×22）。
+   只在设置页里收小，AI 分类里 Skills / MCP 的开关一起生效；尺寸变量由 ui/Switch 的 .ui-switch 读取 */
+.set-page .sw { --sw-w: 32px; --sw-h: 18px; --sw-knob: 14px; }
 
 /* ---------- 窄内容区：二级导航收成顶部吸顶条（搜索 + 横向分类条） ----------
    960 宽窗口 + 展开的主侧栏时内容区只有 ~700px，两栏会把内容挤成一条；这里换成单栏。

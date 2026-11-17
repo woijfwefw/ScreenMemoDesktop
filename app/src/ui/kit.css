@@ -1,0 +1,542 @@
+/*
+ * ScreenMemo 自己的控件套件（app/src/ui/*.tsx）的样式。只用 theme.css 的 token。
+ *
+ * 加载顺序：main.tsx 里排在 theme.css 之后、ui.css 之前；而组件各自 import 的页面 CSS 在 theme.css 之前就加载了。
+ * 所以：
+ *   - 这里的选择器一律单类（0,1,0），状态用属性选择器或 :where()；
+ *   - 页面要改套件的样式：页面 CSS（比 kit.css 早）至少写两个类，比如 `.set-row-ctl .ui-select-trigger`；
+ *     ui.css / shell.css（比 kit.css 晚）同优先级就能赢。
+ * 旧类名留作布局钩子（各页面的定位规则靠它们命中，这里不给皮肤）：
+ *   .btn（Button）· .sw（Switch 外层）· .cs（Select 外层）· .num-field / .num-field-suffix（NumField）
+ *
+ * 规矩：字不放进带 transform 的层；不用 filter / backdrop-filter；滚动层自带不透明底（ClearType）；
+ * 焦点环只写 :focus-visible；所有动效走 --dur-* / --ease，reduce motion 由 theme.css 全局收掉。
+ */
+
+/* ---------------- 按钮 ---------------- */
+.ui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  height: var(--ctl-lg);
+  margin: 0;
+  padding: 0 var(--sp-4);
+  border: 1px solid transparent;
+  border-radius: var(--r-3);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-tight);
+  letter-spacing: inherit;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.ui-btn:has(> svg) { padding-inline: var(--sp-3); }
+.ui-btn > svg { flex: none; }
+.ui-btn[data-size="sm"] { height: var(--ctl-md); padding-inline: var(--sp-3); font-size: var(--fs-3); }
+.ui-btn[data-size="icon"] { width: var(--ctl-lg); padding: 0; }
+.ui-btn:disabled { opacity: .45; cursor: default; }
+
+.ui-btn[data-variant="primary"] { background: var(--accent-solid); color: var(--on-accent); }
+.ui-btn[data-variant="primary"]:hover:not(:disabled) { background: var(--accent-solid-hover); }
+.ui-btn[data-variant="primary"]:active:not(:disabled) { background: var(--accent-solid-press); }
+
+.ui-btn[data-variant="secondary"] { border-color: var(--border); background: var(--bg-surface); }
+.ui-btn[data-variant="secondary"]:hover:not(:disabled) { border-color: var(--border-strong); }
+.ui-btn[data-variant="secondary"]:active:not(:disabled) { background: color-mix(in srgb, rgb(var(--ink)) 6%, var(--bg-surface)); }
+
+.ui-btn[data-variant="ghost"] { color: var(--text-muted); }
+.ui-btn[data-variant="ghost"]:hover:not(:disabled) { color: var(--text-primary); background: color-mix(in srgb, var(--accent-solid) 5%, transparent); }
+
+.ui-btn[data-variant="outline"] { border-color: var(--border); }
+.ui-btn[data-variant="outline"]:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-solid) 5%, transparent); }
+
+/* 危险操作走描边而不是实心：删除类按钮在设置行里成片出现，实心红太吵 */
+.ui-btn[data-variant="danger"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+.ui-btn[data-variant="danger"]:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 8%, transparent); }
+.ui-btn[data-variant="danger"]:focus-visible { outline-color: var(--ring-danger); }
+
+/* ---------------- 图标按钮 ---------------- */
+.ui-iconbtn {
+  --_s: var(--ctl-md);
+  --_i: var(--icon-md);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--_s);
+  height: var(--_s);
+  margin: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.ui-iconbtn[data-size="sm"] { --_s: var(--ctl-sm); --_i: var(--icon-sm); }
+.ui-iconbtn[data-size="lg"] { --_s: var(--ctl-lg); }
+.ui-iconbtn[data-round] { border-radius: var(--r-full); }
+.ui-iconbtn > svg { width: var(--_i); height: var(--_i); }
+.ui-iconbtn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+.ui-iconbtn:active:not(:disabled), .ui-iconbtn[aria-pressed="true"] { background: var(--bg-active); color: var(--text-primary); }
+/* 描边款：底色不透明（可以压在图片上，比如附件的移除按钮） */
+.ui-iconbtn[data-variant="outline"] { border-color: var(--border-strong); background: var(--bg-surface); color: var(--text-secondary); }
+.ui-iconbtn[data-variant="outline"]:hover:not(:disabled) { background: color-mix(in srgb, rgb(var(--ink)) 6%, var(--bg-surface)); color: var(--text-primary); }
+.ui-iconbtn[data-variant="solid"] { background: var(--accent-solid); color: var(--on-accent); box-shadow: var(--hilite-top); }
+.ui-iconbtn[data-variant="solid"]:hover:not(:disabled) { background: var(--accent-solid-hover); color: var(--on-accent); }
+.ui-iconbtn[data-variant="solid"]:active:not(:disabled) { background: var(--accent-solid-press); color: var(--on-accent); }
+.ui-iconbtn:disabled { opacity: .45; cursor: default; }
+
+/* ---------------- 下拉（select-only combobox） ---------------- */
+.cs.ui-select {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.ui-select-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+  height: var(--ctl-lg);
+  margin: 0;
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-4);
+  background: var(--bg-window);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-tight);
+  letter-spacing: inherit;
+  text-align: start;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease);
+}
+.ui-select-trigger[data-size="sm"] { height: var(--ctl-md); padding-inline: var(--sp-2) 6px; font-size: var(--fs-3); border-radius: var(--r-3); }
+.ui-select-trigger:hover:not(:disabled) { border-color: var(--border-strong); }
+.ui-select-trigger[aria-expanded="true"] { border-color: var(--border-control); }
+.ui-select-trigger:disabled { opacity: .5; cursor: default; }
+.ui-select-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ui-select-value[data-placeholder] { color: var(--text-muted); }
+.ui-select-chevron {
+  flex: none;
+  width: var(--icon-md);
+  height: var(--icon-md);
+  color: var(--text-muted);
+  transition: rotate var(--dur-2) var(--ease);
+}
+.ui-select-trigger[aria-expanded="true"] .ui-select-chevron { rotate: 180deg; }
+
+/* ---------------- 浮层面板（popover="manual"，进顶层） ----------------
+   先把浏览器给 [popover] 的默认样式（inset / margin / 粗边框 / Canvas 底色）全部改掉。
+   不要在 .ui-pop 上写 display：会盖掉 UA 的 [popover]:not(:popover-open){display:none}。
+   字体显式写死：面板传送进 .sai-dlg 这类对话框时，不跟着那里的字号走。 */
+.ui-pop {
+  position: fixed;
+  inset: auto;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-pop);
+  max-width: calc(100vw - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-family: var(--font-body);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-ui);
+  letter-spacing: var(--tr-0);
+  text-align: start;
+  cursor: default;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  transition: opacity var(--dur-2) var(--ease);
+}
+@starting-style {
+  .ui-pop:popover-open { opacity: 0; }
+}
+/* 对话框式弹层（PopoverContent）沿用原来的 12px 圆角 */
+.ui-pop[role="dialog"] { border-radius: var(--r-4); }
+/* ClearType：字压在一块直角的不透明底上（圆角面板自己的底色不算「已知不透明」） */
+.ui-pop-body { background: var(--bg-surface); }
+
+/* 下拉列表：面板不滚，列表自己滚；列表自带不透明底（随内容滚动），左右各收 1px 不碰圆角 */
+.ui-select-pop:popover-open { display: flex; flex-direction: column; }
+.ui-select-pop { width: max-content; overflow: visible; }
+.ui-select-list {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0 1px;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-surface) local;
+}
+.ui-select-opt {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 32px;
+  margin: 0;
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-1);
+  color: var(--text-primary);
+  font-size: var(--fs-4);
+  line-height: var(--lh-tight);
+  white-space: nowrap;
+  cursor: default;
+}
+.ui-select-opt[data-active] { background: var(--bg-accent); }
+.ui-select-opt[aria-disabled="true"] { color: var(--text-faint); }
+.ui-select-opt[aria-disabled="true"][data-active] { background: transparent; }
+.ui-select-label { flex: 1 1 auto; min-width: 0; }
+.ui-check { flex: none; width: var(--icon-sm); height: var(--icon-sm); color: var(--text-primary); visibility: hidden; }
+.ui-select-opt[aria-selected="true"] .ui-check { visibility: visible; }
+
+/* ---------------- 开关 ----------------
+   尺寸读 --sw-w / --sw-h / --sw-knob（页面在外层 .sw 上改，比如设置页统一 32×18），
+   没给就用 theme.css 的 --switch-*。.ui-switch 自己绝不声明 --sw-*，否则外层的覆盖传不进来。 */
+.sw { display: inline-flex; align-items: center; vertical-align: middle; }
+.ui-switch {
+  --_w: var(--sw-w, var(--switch-w));
+  --_h: var(--sw-h, var(--switch-h));
+  --_k: var(--sw-knob, var(--switch-knob));
+  position: relative;
+  flex: none;
+  box-sizing: border-box;
+  width: var(--_w);
+  height: var(--_h);
+  margin: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-full);
+  /* 关 = 轨道 --text-muted 60%：--border-strong 在奶油卡片上只有 1.3:1，几乎看不见 */
+  background: color-mix(in srgb, var(--text-muted) 60%, transparent);
+  cursor: pointer;
+}
+.ui-switch[data-size="sm"] {
+  --_w: var(--sw-w, var(--switch-w-sm));
+  --_h: var(--sw-h, var(--switch-h-sm));
+  --_k: var(--sw-knob, var(--switch-knob-sm));
+}
+.ui-switch-knob {
+  position: absolute;
+  top: calc((var(--_h) - 2px - var(--_k)) / 2);
+  left: calc((var(--_h) - 2px - var(--_k)) / 2);
+  width: var(--_k);
+  height: var(--_k);
+  border-radius: 50%;
+  background: var(--bg-window);
+  box-shadow: 0 1px 2px rgb(var(--shadow-rgb) / .14);
+  pointer-events: none;
+}
+/* 只改「关」的旋钮：带上 :not 才不会压过「开」的 --on-accent（否则暗色下白钮落在白轨上看不见） */
+:root[data-theme="dark"] .ui-switch:not([aria-checked="true"]) .ui-switch-knob { background: var(--text-primary); }
+.ui-switch[aria-checked="true"] { background: var(--accent-solid); }
+.ui-switch[aria-checked="true"] .ui-switch-knob { transform: translateX(calc(var(--_w) - var(--_h))); background: var(--on-accent); }
+/* 挂载后一帧才带 data-ready：首屏 / key 重挂不播滑动动画 */
+.ui-switch[data-ready] { transition: background-color var(--dur-2) var(--ease), border-color var(--dur-1) var(--ease); }
+.ui-switch[data-ready] .ui-switch-knob { transition: transform var(--dur-2) var(--ease), background-color var(--dur-2) var(--ease); }
+.ui-switch:disabled { opacity: .5; cursor: default; }
+/* 焦点环画在轨道外面、隔 2px：「开」的轨道是实心强调色，环要是画在轨道上（描边 / 贴边光晕）就和轨道同色、看不出来。
+   同一条 outline-offset 也盖过 theme.css 高对比模式下的 -2px（那条只有颜色和粗细带 !important）：Highlight 环落在 Highlight 轨道外面 */
+.ui-switch:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 2px; }
+
+/* ---------------- 复选框（原生 input，appearance:none） ----------------
+   --cb-size / --cb-border 由页面按需改（原来各处都是 14–16px、1.5px 描边） */
+.ui-checkbox {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  width: var(--cb-size, 14px);
+  height: var(--cb-size, 14px);
+  vertical-align: middle;
+}
+.ui-checkbox-input {
+  grid-area: 1 / 1;
+  appearance: none;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: var(--cb-border, 1.5px) solid var(--border-control);
+  border-radius: var(--r-1);
+  background: var(--bg-window);
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.ui-checkbox-input:not(:checked, :indeterminate, :disabled):hover { border-color: var(--text-muted); }
+.ui-checkbox-input:is(:checked, :indeterminate) { border-color: var(--accent-solid); background: var(--accent-solid); }
+.ui-checkbox-input:disabled { opacity: .6; cursor: default; }
+/* 盖过 theme.css 的 input:focus-visible { outline: none }（那条只给文本框用） */
+.ui-checkbox-input:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: var(--ring-offset); }
+.ui-checkbox-mark {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: var(--on-accent);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.ui-checkbox-mark > path { visibility: hidden; }
+.ui-checkbox-input:checked:not(:indeterminate) + .ui-checkbox-mark > .ck,
+.ui-checkbox-input:indeterminate + .ui-checkbox-mark > .mx { visibility: visible; }
+.ui-check-row { display: inline-flex; align-items: center; gap: var(--sp-2); cursor: pointer; }
+.ui-check-row:has(:disabled) { cursor: default; }
+.ui-check-row:has(:disabled) > .ui-check-text { color: var(--text-faint); }
+.ui-check-text { min-width: 0; }
+
+/* ---------------- 单选（原生 radio：一个 Tab 停靠点，方向键移动并选中） ---------------- */
+.ui-radiogroup { display: block; }
+.ui-radio {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  width: var(--radio-size, 14px);
+  height: var(--radio-size, 14px);
+  vertical-align: middle;
+}
+.ui-radio-input {
+  grid-area: 1 / 1;
+  appearance: none;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: var(--radio-border, 1.5px) solid var(--border-control);
+  border-radius: 50%;
+  background: var(--bg-window);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease);
+}
+.ui-radio-input:not(:checked, :disabled):hover { border-color: var(--text-muted); }
+.ui-radio-input:checked { border-color: var(--accent-solid); }
+.ui-radio-input:disabled { opacity: .6; cursor: default; }
+.ui-radio-input:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: var(--ring-offset); }
+.ui-radio-dot {
+  grid-area: 1 / 1;
+  place-self: center;
+  width: calc(var(--radio-size, 14px) - 2 * var(--radio-border, 1.5px) - 6px);
+  height: calc(var(--radio-size, 14px) - 2 * var(--radio-border, 1.5px) - 6px);
+  border-radius: 50%;
+  background: var(--accent-solid);
+  visibility: hidden;
+  pointer-events: none;
+}
+.ui-radio-input:checked + .ui-radio-dot { visibility: visible; }
+
+/* ---------------- 输入框 / 数字框 ----------------
+   描边画在 <input> 上（--border-control，表单控件 ≥3:1）；单位后缀在描边外面，隔 4px。 */
+.ui-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  vertical-align: middle;
+}
+.ui-field-input {
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--ctl-lg);
+  margin: 0;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-3);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--fs-4);
+  line-height: var(--lh-tight);
+  font-variant-numeric: tabular-nums;
+  outline: none;
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
+}
+.ui-field[data-size="sm"] > .ui-field-input { height: var(--ctl-md); }
+.ui-field[data-align="end"] > .ui-field-input { text-align: end; }
+.ui-field-input::placeholder { color: var(--text-muted); }
+.ui-field-input:disabled { opacity: .5; cursor: default; }
+.ui-field-input:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+.ui-field-input[aria-invalid="true"] { border-color: var(--ring-danger); }
+/* type=number 的原生步进器会叠在右对齐的数字上：一律隐藏（方向键仍可步进） */
+.ui-field-input::-webkit-inner-spin-button,
+.ui-field-input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.ui-field-suffix { flex: none; color: var(--text-muted); font-size: var(--fs-3); white-space: nowrap; }
+
+/* ---------------- 对话框 / 看大图 ----------------
+   <dialog> 本身铺满视口当遮罩（::backdrop 透明）：遮罩盖住 48px 标题栏并且 no-drag（点遮罩是关闭，不是拖窗口），
+   上内边距让出标题栏，面板永远不会伸到右上角原生按钮底下。 */
+dialog.ui-dlg[open] {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: var(--titlebar-h) var(--sp-4) var(--sp-4);
+  border: 0;
+  background: var(--scrim);
+  color: var(--text-primary);
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-family: var(--font-body);
+  font-size: var(--fs-4);
+  line-height: var(--lh-ui);
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  transition: opacity var(--dur-3) var(--ease);
+}
+@starting-style {
+  dialog.ui-dlg[open] { opacity: 0; }
+}
+dialog.ui-dlg::backdrop { background: transparent; }
+.ui-dlg-panel {
+  position: relative;
+  box-sizing: border-box;
+  max-width: 100%;
+  /* 默认留 4px：.ui-dlg-body 是直角实色块，面板不留内边距它就盖住 12px 圆角（至少 0.3 × 圆角才碰不到） */
+  padding: var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-4);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-dialog);
+}
+/* ClearType：遮罩半透明，字下面要有同一画层里的直角实色块（圆角面板底色不算）。
+   颜色跟面板走（inherit），面板改了底色这里也不露馅；面板留内边距（默认 4px，页面的 panelClassName 可以给更多，
+   但不能收到 0），直角块就碰不到圆角。 */
+.ui-dlg-body { background-color: inherit; }
+
+.ui-lightbox-panel {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  line-height: 0;
+}
+.ui-lightbox-img {
+  display: block;
+  max-width: calc(100vw - 2 * var(--sp-4));
+  max-height: calc(100vh - var(--titlebar-h) - var(--sp-4));
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: var(--r-4);
+  box-shadow: var(--shadow-dialog);
+}
+.ui-lightbox-close { position: absolute; top: var(--sp-2); inset-inline-end: var(--sp-2); }
+
+/* ---------------- 提示（tooltip） ----------------
+   字全放在 .ui-tip-in 这块直角的不透明底上，四周离 6px 圆角 2px（同 timeline.css 的 .sc-tip-in） */
+.ui-tip {
+  position: fixed;
+  inset: auto;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-pop);
+  max-width: min(320px, calc(100vw - 16px));
+  overflow: visible;
+  pointer-events: none;
+  font-family: var(--font-body);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  line-height: 16px;
+  text-align: start;
+  transition: opacity var(--dur-2) var(--ease);
+}
+@starting-style {
+  .ui-tip:popover-open { opacity: 0; }
+}
+.ui-tip-in {
+  margin: 2px;
+  padding: 3px 6px 4px;
+  background: var(--bg-surface);
+  overflow-wrap: anywhere;
+}
+
+/* ---------------- 转圈 ---------------- */
+.ui-spin {
+  display: inline-block;
+  flex: none;
+  box-sizing: border-box;
+  width: var(--spin-size, 14px);
+  height: var(--spin-size, 14px);
+  border: var(--spin-w, 2px) solid var(--border-strong);
+  border-top-color: var(--text-primary);
+  border-radius: 50%;
+  vertical-align: middle;
+  animation: ui-spin .7s linear infinite;
+}
+@keyframes ui-spin { to { transform: rotate(360deg); } }
+
+/* ---------------- 只给读屏的文字 ---------------- */
+.ui-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------------- Windows 高对比 ----------------
+   appearance:none 的原生控件和自绘开关在强制配色下会丢掉状态，这里显式换成系统色 */
+@media (forced-colors: active) {
+  .ui-checkbox-input, .ui-radio-input, .ui-switch, .ui-switch-knob, .ui-radio-dot, .ui-checkbox-mark {
+    forced-color-adjust: none;
+  }
+  .ui-checkbox-input, .ui-radio-input { border-color: ButtonText; background: Canvas; }
+  .ui-checkbox-input:is(:checked, :indeterminate) { border-color: Highlight; background: Highlight; }
+  .ui-checkbox-mark { stroke: HighlightText; }
+  .ui-radio-input:checked { border-color: Highlight; }
+  .ui-radio-dot { background: Highlight; }
+  .ui-switch { border-color: ButtonText; background: Canvas; }
+  /* !important：压过暗色主题那条高优先级的旋钮颜色 */
+  .ui-switch-knob { background: ButtonText !important; box-shadow: none; }
+  .ui-switch[aria-checked="true"] { border-color: Highlight; background: Highlight; }
+  .ui-switch[aria-checked="true"] .ui-switch-knob { background: HighlightText !important; }
+  .ui-select-opt[data-active] { outline: 1px solid Highlight; outline-offset: -1px; }
+  .ui-select-opt[aria-selected="true"] .ui-check { color: CanvasText; }
+  /* 禁用的选项：强制配色会把 --text-faint 抹成和可用项一样的 CanvasText，换成系统的 GrayText */
+  .ui-select-opt[aria-disabled="true"] { color: GrayText; }
+  /* 转圈：四条边都被抹成 CanvasText 就成了一个不动的整圈，弧和转动都看不出来。自己指定系统色：底圈 GrayText、弧 CanvasText。
+     !important：压过页面里跟着文字色走的覆盖（动态页 :is(.dy-spin, .dy-tag, .dy-why) .ui-spin），高对比下一律系统色 */
+  .ui-spin { forced-color-adjust: none; border-color: GrayText !important; border-top-color: CanvasText !important; }
+}

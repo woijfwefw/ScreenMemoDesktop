@@ -3,6 +3,7 @@
  * 工具卡片上工具报错（带编号的「动态事件 #N 不存在」、筛查读不到、数据层经 IPC 带前缀抛回来的）和「无法确认」说明
  * ——CLI 自己的原话原样保留。
  */
+import { readFileSync } from "node:fs";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 const BROWSER_CHECK_FAILED =
@@ -33,6 +34,20 @@ afterAll(() => {
 });
 
 describe("chatErrorText（英文界面）", () => {
+  it("Codex 的锁定做不到 / 漏了时主进程的报错（desktop/cliEvents.ts 的常量原文）都有英文", async () => {
+    const { chatErrorText } = await load("en");
+    const source = readFileSync(new URL("../../desktop/cliEvents.ts", import.meta.url), "utf8");
+    const texts = ["CODEX_LOCKDOWN_TEXT", "CODEX_CONFIG_TEXT", "CODEX_LEAK_TEXT"].map(
+      (name) => new RegExp(`export const ${name} = "([^"]+)";`).exec(source)?.[1] ?? "",
+    );
+    for (const text of texts) {
+      expect(text).toMatch(CJK);
+      const en = chatErrorText(text);
+      expect(en, text).not.toMatch(CJK);
+      expect(en).toMatch(/Codex/);
+    }
+  });
+
   it("本机 CLI 的报错：提前退出带原话、没有返回内容、看门狗、Claude Code 的失败结果", async () => {
     const { chatErrorText } = await load("en");
     expect(chatErrorText("Codex app-server 提前退出（退出码 1）：Error: boom")).toBe("Codex app-server exited early (exit code 1): Error: boom");
@@ -101,6 +116,41 @@ describe("chatErrorText（英文界面）", () => {
       expect(chatErrorText(zh), zh).not.toMatch(CJK);
     }
     expect(chatErrorText("My Proxy 不支持图片生成接口")).toBe("My Proxy has no image generation API");
+  });
+
+  it("工具参数的报错（toolArgs.ts 的原句）：时间写错、开始不早于结束、范围是空的、参数没通过校验都有英文", async () => {
+    const { chatErrorText } = await load("en");
+    const { localRange } = await import("./toolArgs");
+    const thrown = (fn: () => unknown) => {
+      try {
+        fn();
+      } catch (error) {
+        return (error as Error).message;
+      }
+      throw new Error("没有报错");
+    };
+    expect(chatErrorText(thrown(() => localRange("上周一", null)))).toBe(
+      "Couldn't read start_local “上周一”: use local time YYYY-MM-DD or YYYY-MM-DD HH:mm, e.g. 2026-11-16 or 2026-11-16 09:30",
+    );
+    expect(chatErrorText(thrown(() => localRange(null, "yesterday")))).toMatch(/^Couldn't read end_local “yesterday”/);
+    expect(chatErrorText(thrown(() => localRange("2026-11-16", "2026-11-15")))).toBe(
+      "start_local (2026-11-16) must be earlier than end_local (2026-11-15); a date-only end_local includes that whole day",
+    );
+    for (const zh of [
+      "时间范围是空的：end_local 要晚于 start_local（不填 end_local 时算到现在，start_local 不能是将来）",
+      "这个 ScreenMemo 进程还不能按应用统计用时（需要重启 ScreenMemo）。请告诉用户重启后再问；现在可以先用 search_segments 看这段时间的动态",
+    ]) {
+      expect(chatErrorText(zh), zh).not.toMatch(CJK);
+    }
+    // 本机 CLI 和 AI SDK 两种写法：卡片上只说哪个工具（细节是写给模型照着改的）
+    expect(chatErrorText("Invalid input for get_segment_result: 缺少 segment_id（数字）。按工具说明改好参数后再调用")).toBe(
+      "get_segment_result got invalid input; the AI will fix it and call again",
+    );
+    expect(chatErrorText('Invalid input for tool search_segments: Type validation failed: Value: {}.\nError message: x')).toBe(
+      "search_segments got invalid input; the AI will fix it and call again",
+    );
+    const zh = await load("zh");
+    expect(zh.chatErrorText("Invalid input for get_images: ids 至少要 1 项。按工具说明改好参数后再调用")).toBe("get_images 的参数不对，AI 会按说明改好再调用");
   });
 
   it("toolResultForDisplay：unverified_note 是截图删了 / 段不在了的说明，几条按换行拼起来的逐行翻译", async () => {

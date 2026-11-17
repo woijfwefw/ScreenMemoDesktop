@@ -26,8 +26,9 @@ import {
   type RefObject,
 } from "react";
 import { ChevronDown, ChevronLeft, Info, PanelRightClose, PanelRightOpen, Settings2 } from "lucide-react";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/motion/popover";
+import { Popover, PopoverContent, PopoverTrigger } from "../../ui/Popover";
 import { Button } from "../../ui/Button";
+import { IconButton } from "../../ui/IconButton";
 import { Select } from "../../ui/Select";
 import { Switch } from "../../ui/Switch";
 import { NumField } from "../../ui/NumField";
@@ -73,8 +74,11 @@ const WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const FOLD_KEY = "sm_apps_fold";
 const ASIDE_KEY = "sm_apps_aside";
-/** 本页内容宽度低于这个（CSS px）时右栏改成浮层：再窄网格就只剩一列 */
-const NARROW_PX = 800;
+/**
+ * 详情页整块（主列滚动区 + 右栏，= 原来的画布宽）低于这个（CSS px）时右栏改成浮层：
+ * 主列左右各有 24 的内边距，相当于内容宽 < 800，再窄网格就只剩一列
+ */
+const NARROW_PX = 848;
 /** 一天最多拉多少帧（取最新的这么多帧） */
 const DAY_LIMIT = 2000;
 /** 工具行上直接列出的窗口数（其余收进「更多窗口」） */
@@ -597,14 +601,14 @@ function WindowTabs({
         {tabs.map((w) => tab(w.key, nameOf(w.key), undefined, w.key || t("无窗口标题")))}
       </div>
       {more && (
-        <Popover open={open} onOpenChange={setOpen} side="bottom" align="end" panelRadius={12}>
+        <Popover open={open} onOpenChange={setOpen} side="bottom" align="end">
           <PopoverTrigger>
-            <button type="button" className="ap-winmore" aria-expanded={open}>
+            <button type="button" className="ap-winmore">
               {tf("{n} 个窗口", { n: total })}
               <ChevronDown aria-hidden />
             </button>
           </PopoverTrigger>
-          <PopoverContent className="ap-win-pop">
+          <PopoverContent className="ap-win-pop" ariaLabel={t("常用窗口")}>
             <div className="ap-win-pop-head">
               <span>{t("常用窗口")}</span>
               <span className="ap-win-pop-s">{t("近 30 天")}</span>
@@ -771,16 +775,8 @@ function DaySection({
 
 /* ======================= 按应用设置面板 ======================= */
 
-const INTERVALS: [number | null, string][] = [
-  [null, "跟随全局"],
-  [1000, "1 秒"],
-  [2000, "2 秒"],
-  [3000, "3 秒"],
-  [5000, "5 秒"],
-  [10000, "10 秒"],
-  [30000, "30 秒"],
-  [60000, "60 秒"],
-];
+/** null = 跟随全局 */
+const INTERVALS: (number | null)[] = [null, 1000, 2000, 3000, 5000, 10000, 30000, 60000];
 
 function AppSettingsPanel({
   appId,
@@ -793,6 +789,7 @@ function AppSettingsPanel({
   onChange: (s: AppSettings) => void;
   onDeleted: () => void;
 }) {
+  const t = useT();
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const save = (patch: Partial<AppSettings>) => {
@@ -800,56 +797,65 @@ function AppSettingsPanel({
     onChange(next);
     invoke("save_app_settings", { appId, settings: next }).catch(() => {});
   };
+  // 关着「自定义」时下面几项是原生 disabled：既点不动，也不在 Tab 顺序里（光靠 .off 的 pointer-events 挡不住键盘）
   const disabled = !value.useCustom;
+  const secs = (ms: number) => tf("{n} 秒", { n: ms / 1000 });
 
   return (
     <section className="card st-card ap-panel">
       <div className="st-row">
         <div className="st-row-main">
-          <div className="st-row-title">对这个应用使用自定义设置</div>
+          <div className="st-row-title">{t("对这个应用使用自定义设置")}</div>
           <div className="st-row-desc">
-            {value.useCustom ? "已自定义——下方未设置的项仍跟随全局" : "跟随全局设置；打开后可单独定制"}
+            {value.useCustom ? t("已自定义——下方未设置的项仍跟随全局") : t("跟随全局设置；打开后可单独定制")}
           </div>
         </div>
-        <Switch checked={value.useCustom} onChange={(next) => save({ useCustom: next })} ariaLabel="按应用自定义" />
+        <Switch checked={value.useCustom} onChange={(next) => save({ useCustom: next })} ariaLabel={t("按应用自定义")} />
       </div>
 
       <div className={`ap-panel-body${disabled ? " off" : ""}`}>
         <div className="st-row">
           <div className="st-row-main">
-            <div className="st-row-title">截屏间隔</div>
-            <div className="st-row-desc">该应用在前台时的最小采集间隔</div>
+            <div className="st-row-title">{t("截屏间隔")}</div>
+            <div className="st-row-desc">{t("该应用在前台时的最小采集间隔")}</div>
           </div>
           <Select
+            ariaLabel={t("截屏间隔")}
+            disabled={disabled}
             value={String(value.captureIntervalMs ?? "")}
             onChange={(v) => save({ captureIntervalMs: v ? Number(v) : null })}
-            options={INTERVALS.map(([ms, label]) => ({ value: ms == null ? "" : String(ms), label }))}
+            options={INTERVALS.map((ms) => ({ value: ms == null ? "" : String(ms), label: ms == null ? t("跟随全局") : secs(ms) }))}
+            // 不在列表里的旧值（比如 15 秒）照样读成「N 秒」，不露出毫秒数
+            placeholder={value.captureIntervalMs != null ? secs(value.captureIntervalMs) : undefined}
           />
         </div>
         <div className="st-row">
           <div className="st-row-main">
-            <div className="st-row-title">目标大小</div>
-            <div className="st-row-desc">限制该应用每帧文件大小（自动质量二分，强制 JPEG）</div>
+            <div className="st-row-title">{t("目标大小")}</div>
+            <div className="st-row-desc">{t("限制该应用每帧文件大小（自动质量二分，强制 JPEG）")}</div>
           </div>
           <Select
+            ariaLabel={t("目标大小")}
+            disabled={disabled}
             value={value.useTargetSize == null ? "" : value.useTargetSize ? "1" : "0"}
             onChange={(v) => save({ useTargetSize: v === "" ? null : v === "1" })}
             options={[
-              { value: "", label: "跟随全局" },
-              { value: "1", label: "开启" },
-              { value: "0", label: "关闭" },
+              { value: "", label: t("跟随全局") },
+              { value: "1", label: t("始终开启") },
+              { value: "0", label: t("始终关闭") },
             ]}
           />
         </div>
         {value.useTargetSize === true && (
           <div className="st-row">
             <div className="st-row-main">
-              <div className="st-row-title">目标大小（KB）</div>
-              <div className="st-row-desc">最低 50 KB</div>
+              <div className="st-row-title">{t("目标大小（KB）")}</div>
+              <div className="st-row-desc">{t("最低 50 KB")}</div>
             </div>
             <NumField
               className="ap-kb"
-              ariaLabel="目标大小（KB）"
+              ariaLabel={t("目标大小（KB）")}
+              disabled={disabled}
               min={50}
               value={value.targetSizeKb ?? 200}
               clamp={(raw) => Math.max(50, raw || 200)}
@@ -861,20 +867,19 @@ function AppSettingsPanel({
 
       <div className="st-row ap-danger">
         <div className="st-row-main">
-          <div className="st-row-title">删除该应用的全部截图</div>
+          <div className="st-row-title">{t("删除该应用的全部截图")}</div>
           <div className="st-row-desc">
             {/* 浏览器：delete_app_frames 连这个浏览器的网页记录一起删（desktop/data/media.ts） */}
             {browserFamily(appId) !== null
               ? t("不可恢复；同时删除这个浏览器的全部网页记录；不会把应用从记录范围移除")
-              : "不可恢复；不会把应用从记录范围移除"}
+              : t("不可恢复；不会把应用从记录范围移除")}
           </div>
         </div>
         {confirming ? (
           <span style={{ display: "inline-flex", gap: 8 }}>
-            <Button onClick={() => setConfirming(false)}>取消</Button>
+            <Button onClick={() => setConfirming(false)}>{t("取消")}</Button>
             <Button
               variant="danger"
-              className="ap-btn-danger"
               disabled={deleting}
               onClick={async () => {
                 setDeleting(true);
@@ -887,12 +892,12 @@ function AppSettingsPanel({
                 }
               }}
             >
-              {deleting ? "删除中…" : "确认删除"}
+              {deleting ? t("删除中…") : t("确认删除")}
             </Button>
           </span>
         ) : (
-          <Button variant="danger" className="ap-btn-danger" onClick={() => setConfirming(true)}>
-            删除全部
+          <Button variant="danger" onClick={() => setConfirming(true)}>
+            {t("删除全部")}
           </Button>
         )}
       </div>
@@ -993,7 +998,10 @@ export function AppDetail({
     };
   }, [appId, filter, reloadTick]);
 
-  const rootRef = useRef<HTMLDivElement>(null);
+  /** 外壳：主列滚动区 | 右栏（贴边整高，同时间线右栏）。窄 / 宽、--ap-head-h 都量它 */
+  const shellRef = useRef<HTMLDivElement>(null);
+  /** 主列的滚动容器（应用头、日期标题吸在它顶上） */
+  const scrollRef = useRef<HTMLDivElement>(null);
   const headRef = useRef<HTMLElement>(null);
   const mainRef = useRef<HTMLDivElement>(null);
 
@@ -1002,7 +1010,8 @@ export function AppDetail({
     setVisibleDays(5);
     // 已经往下翻过：回到网格开头（工具行留在视野里）
     const main = mainRef.current;
-    if (main && main.getBoundingClientRect().top < 0) main.scrollIntoView({ block: "start" });
+    const top = scrollRef.current?.getBoundingClientRect().top ?? 0;
+    if (main && main.getBoundingClientRect().top < top) main.scrollIntoView({ block: "start" });
   }, []);
   const changeFold = (next: boolean) => {
     setFold(next);
@@ -1014,12 +1023,12 @@ export function AppDetail({
   const [narrow, setNarrow] = useState(false);
   const [overlay, setOverlay] = useState(false);
   useLayoutEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    const read = () => setNarrow(root.clientWidth < NARROW_PX);
+    const shell = shellRef.current;
+    if (!shell) return;
+    const read = () => setNarrow(shell.clientWidth < NARROW_PX);
     read();
     const ro = new ResizeObserver(read);
-    ro.observe(root);
+    ro.observe(shell);
     return () => ro.disconnect();
   }, []);
   useEffect(() => {
@@ -1084,10 +1093,10 @@ export function AppDetail({
     document.getElementById(`ap-day-${day}`)?.scrollIntoView({ block: "start" });
   }, [days, visibleDays, jumpTick]);
 
-  // 应用头吸顶：把它的实际高度写成 --ap-head-h，日期标题和右栏吸在它下面
+  // 应用头吸顶：把它的实际高度写成 --ap-head-h（写在外壳上）：日期标题吸在它下面，右栏第一节的标题分隔线和它的下沿对齐
   useLayoutEffect(() => {
     const head = headRef.current;
-    const root = rootRef.current;
+    const root = shellRef.current;
     if (!head || !root) return;
     const sync = () => root.style.setProperty("--ap-head-h", `${head.offsetHeight}px`);
     sync();
@@ -1113,12 +1122,19 @@ export function AppDetail({
   const empty = days !== null && days.length === 0;
   const hasAside = !!detail && detail.total.frames > 0;
 
+  const asideOn = hasAside && asideShown;
   return (
-    <div className="ap-page ap-detail" ref={rootRef}>
+    <div className={`ap-dshell${asideOn ? " has-aside" : ""}${narrow ? " narrow" : ""}`} ref={shellRef}>
+    <div className="ap-dscroll" ref={scrollRef}>
+    <div className="ap-page ap-detail">
       <header className="ap-dh" ref={headRef}>
-        <Button size="icon" variant="ghost" className="hm-nav-btn ap-dh-back" onClick={onBack} aria-label={t("返回")} title={t("返回")}>
-          <ChevronLeft aria-hidden />
-        </Button>
+        <IconButton
+          className="hm-nav-btn ap-dh-back"
+          label={t("返回")}
+          icon={<ChevronLeft aria-hidden />}
+          tooltip="bottom"
+          onClick={onBack}
+        />
         <AppIcon icon={icons[appId]} name={name} size={36} className="ap-dh-icon" />
         <div className="ap-dh-main">
           <div className="ap-dh-name">
@@ -1175,7 +1191,7 @@ export function AppDetail({
 
       {showPanel && <AppSettingsPanel appId={appId} value={settings} onChange={onSettingsChange} onDeleted={onDeleted} />}
 
-      <div className={`ap-body${hasAside && asideShown ? " has-aside" : ""}${narrow ? " narrow" : ""}`}>
+      <div className="ap-body">
         <div className="ap-main" ref={mainRef}>
           <div className="ap-tools">
             {detail && windowTabs(detail.windows, detail.month.ms, WINDOW_TABS).row && (
@@ -1232,16 +1248,17 @@ export function AppDetail({
             </div>
           )}
         </div>
-
-        {hasAside && asideShown && (
-          <div className="ap-aside-wrap">
-            <aside className="ap-aside" ref={asideRef} aria-label={t("概况")}>
-              <OverviewCard data={detail} totals={totals} color={color} note={note} onPickDay={pickDay} />
-              <RelatedCard items={detail.related} color={color} now={now} onOpen={onOpenDynamics} />
-            </aside>
-          </div>
-        )}
       </div>
+    </div>
+    </div>
+
+      {/* 右栏：宽时是贴边的整高一列（同时间线右栏），窄时是贴在右边、从应用头下沿到底的浮层；自己滚 */}
+      {asideOn && (
+        <aside className="ap-aside" ref={asideRef} aria-label={t("概况")}>
+          <OverviewCard data={detail} totals={totals} color={color} note={note} onPickDay={pickDay} />
+          <RelatedCard items={detail.related} color={color} now={now} onOpen={onOpenDynamics} />
+        </aside>
+      )}
     </div>
   );
 }

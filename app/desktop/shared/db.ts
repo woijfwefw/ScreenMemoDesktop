@@ -3,7 +3,11 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { dataDir } from "./paths.js";
 
-const SCHEMA_VERSION = 16;
+/**
+ * 17：ai_conversations 加 pinned / source / deleted_at（AI 助手页的会话栏：置顶、对话从哪来、软删除 + 10 秒撤销）
+ * 和两个只收这张小表的部分索引。加列不改写已有行，建索引只读这张表本行的前几列（不碰 context_json 的溢出页），不扫大表。
+ */
+const SCHEMA_VERSION = 17;
 
 /** 平时等别的连接（引擎、宿主、数据 worker）放开写锁的上限 */
 const BUSY_TIMEOUT_MS = 5000;
@@ -311,6 +315,7 @@ function migrate(db: DatabaseSync, path: string): void {
     if (!hasColumn(db, "ai_conversations", "context_json")) {
       db.exec("ALTER TABLE ai_conversations ADD COLUMN context_json TEXT");
     }
+    migrateConversationList(db);
 
     // 可选的浏览器扩展经 Native Messaging 宿主写入（desktop/browser/host.ts）；没装扩展时一直是空表。
     // 和截图按时间 + 前台窗口标题对齐（desktop/shared/browser-align.ts），不和 screenshots 建外键。
@@ -481,6 +486,32 @@ function migrateDeletedFrames(db: DatabaseSync): void {
     db.exec("DROP TABLE deleted_nonbrowser_frames");
   }
   if (neverHadBrowserRecords(db)) addCleanFrameRanges(db, screenshotIdGaps(db));
+}
+
+/**
+ * 升到 17：AI 助手页的会话栏。幂等（按列 / 索引在不在判断），每次开库都可以重跑：版本更旧的进程（更新期间还在跑的老引擎）
+ * 后开库把版本写回 16 时，下次照样空转。
+ * - pinned：置顶（0 / 1）；source：对话从哪来（null = 手动；"ask:timeline" 这类 = 从别的页面「问 AI」开的；以后 "automation:<id>"）；
+ *   deleted_at：软删除的时刻（毫秒）。删除后 10 秒内可撤销，之后（或下次启动时）purge_deleted_conversations 真正删掉。
+ * - 新列排在 context_json（整段模型上下文，常有几百 KB，存在溢出页里）后面：列表直接读这些列，每一行都要顺着溢出页读过去。
+ *   所以会话栏要的列全放进只收没删除的对话的覆盖索引 idx_ai_conv_list（按 updated_at, id 排，列表 / 置顶 / 搜索的游标都走它），
+ *   列表不回表。deleted_at 在这个索引里永远是 NULL，也得列进去：查询条件里提到的列不在索引里，SQLite 就不把部分索引当覆盖索引用。
+ *   软删除的另有一个只收它们的部分索引，清理时不用整表找。
+ * - 加列不改写已有行（ALTER TABLE ADD COLUMN 只改表定义）；建索引读一遍这张小表每行的前几列（title、model 在 context_json 前面，
+ *   老行里还没有新列），不碰 screenshots 等大表。
+ */
+function migrateConversationList(db: DatabaseSync): void {
+  if (!hasColumn(db, "ai_conversations", "pinned")) {
+    db.exec("ALTER TABLE ai_conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!hasColumn(db, "ai_conversations", "source")) db.exec("ALTER TABLE ai_conversations ADD COLUMN source TEXT");
+  if (!hasColumn(db, "ai_conversations", "deleted_at")) db.exec("ALTER TABLE ai_conversations ADD COLUMN deleted_at INTEGER");
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_ai_conv_list
+      ON ai_conversations(updated_at, id, pinned, title, model, source, deleted_at) WHERE deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_ai_conv_deleted
+      ON ai_conversations(deleted_at) WHERE deleted_at IS NOT NULL;
+  `);
 }
 
 /** 库里从没有过网页记录，也没有删记录时留下的记号（这两张表还没建时也算没有） */

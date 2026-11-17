@@ -1,38 +1,10 @@
 /* 共享 UI 组件样式，全部基于 theme.css 的语义 token */
 
-/* 按钮族：统一使用轻描边与平面底色；按下态只保留极浅内阴影。 */
 /*
- * 按钮外观已交给 beUI 的 Button（见 ui/Button.tsx）：按压缩放、涟漪、focus ring
- * 都归它。这里只做两件事：
- *
- *   .btn         —— 保留成**纯布局钩子**，不带任何皮肤。各页面有
- *                   `.st-row > .btn { margin-left: auto }` 这类规则靠它命中。
- *   .btn-native  —— 把几何尺度压回 AppKit 档位。beUI 的 size 全是 rounded-full
- *                   胶囊（sm/md/lg = h-8/h-10/h-12），而本应用是 --r-3 圆角 +
- *                   --ctl-lg 高，这是 theme.css 里定死的控件档位，不跟组件走。
- *
- * ui.css 无层级，压得住 beUI 的 @layer utilities，所以下面这几条一定生效。
+ * 按钮的皮肤与几何在 ui/kit.css 的 .ui-btn（组件 ui/Button.tsx）。
+ * .btn 只是**纯布局钩子**，不带任何样式：各页面有 `.st-row > .btn { margin-left: auto }`、
+ * `.dy-toolbar .btn { white-space: nowrap }` 这类规则靠它命中，所以 Button 的根元素一直带着它。
  */
-.btn-native {
-  height: var(--ctl-lg);
-  padding-inline: var(--sp-4);
-  gap: var(--sp-2);
-  border-radius: var(--r-3);
-  font-size: var(--fs-4);
-  line-height: var(--lh-tight);
-  font-weight: var(--fw-medium);
-  white-space: nowrap;
-}
-.btn-native:has(> svg) { padding-inline: var(--sp-3); }
-.btn-native-sm { height: var(--ctl-md); padding-inline: var(--sp-3); font-size: var(--fs-3); }
-.btn-native:disabled { opacity: 0.45; filter: saturate(0.6); cursor: default; pointer-events: none; }
-/* 危险操作走描边而不是实心：删除类按钮在设置行里成片出现，实心红太吵 */
-.btn-native-danger {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
-}
-.btn-native-danger:hover { background: color-mix(in srgb, var(--danger) 8%, transparent); }
-.btn-native-danger:focus-visible { outline-color: var(--ring-danger); }
 
 /* 原先的边框是硬编码的 rgba(255,255,255,.45)，暗色下会发白 */
 .kbd {
@@ -524,9 +496,8 @@ body.ob-noselect, body.ob-noselect * {
 }
 .ob-app-row:last-child { border-bottom: none; }
 .ob-app-row:hover { background: var(--bg-raised); }
-/* 现在是 beUI Checkbox（button[role=checkbox]，默认 20px）。
-   本应用照 theme.css 的固定尺寸豁免用 14–15px，只压尺寸不动配色。 */
-.ob-app-row [role="checkbox"] { width: 15px; height: 15px; flex: none; border-width: 1.5px; }
+/* 复选框 15px（套件默认 14，描边 1.5px 是套件默认） */
+.ob-app-row .ui-checkbox { --cb-size: 15px; }
 .ob-app-name { font-size: var(--fs-4); font-weight: 500; }
 .ob-app-id {
   margin-left: auto;
@@ -728,12 +699,6 @@ body.ob-noselect, body.ob-noselect * {
   padding: 0;
   overflow: hidden;
 }
-/* 下拉只在打开时越过卡片裁剪，并让当前卡片浮到后续卡片上方。 */
-.st-card:has(.cs [role="listbox"]) {
-  position: relative;
-  z-index: var(--z-popover);
-  overflow: visible;
-}
 .st-card-head {
   font-size: var(--fs-3);
   font-weight: var(--fw-semibold);
@@ -795,17 +760,8 @@ body.ob-noselect, body.ob-noselect * {
   padding-inline: var(--st-card-gutter);
 }
 .st-card .ai-mcp-tools { margin-right: var(--st-card-gutter); }
-/* 开关 */
-/*
- * 开关皮肤已交给 beUI 的 Switch（见 ui/Switch.tsx）。这里只覆盖尺寸：
- * beUI 默认 48×28 / 旋钮 20，本应用照 AppKit 用 38×22 / 16 ——
- * 这是 theme.css 里明写的「原生固定尺寸豁免」，不跟着组件走。
- * ui.css 无层级，压得住 beUI 的工具类，所以这几条一定生效。
- */
-.sw-native > button { width: 38px; height: 22px; padding-inline: 3px; }
-.sw-native > button > div { width: 16px; height: 16px; }
-.sw-native-sm > button { width: 32px; height: 19px; }
-.sw-native-sm > button > div { width: 13px; height: 13px; }
+/* 开关：皮肤与尺寸在 ui/kit.css 的 .ui-switch（38×22 / 小号 32×18，theme.css 的 --switch-*）。
+   页面要统一改尺寸，在外层 .sw 上设 --sw-w / --sw-h / --sw-knob。 */
 
 /* 规划中占位页 */
 .ph-page { align-items: flex-start; padding-top: 64px; }
@@ -942,7 +898,9 @@ body.ob-noselect, body.ob-noselect * {
   padding: 13px 0 10px;
   border-bottom: 1px solid var(--border);
 }
-.ai-integration-editor > label {
+/* 一行 = 标签 + 控件。下拉那一行不用 <label> 包（下拉的名字走 labelledBy 指向标签文字），
+   改用 .ai-integration-row 包着「<span id> + Select」，和 <label> 行排得一样 */
+.ai-integration-editor > :is(label, .ai-integration-row) {
   display: grid;
   grid-template-columns: 105px minmax(0, 1fr);
   align-items: start;
@@ -962,6 +920,14 @@ body.ob-noselect, body.ob-noselect * {
   font: inherit;
   font-size: var(--fs-3);
   padding: 8px 10px;
+}
+/* 「传输」下拉和同一表单里的输入框一样高、一样的字号（套件触发器默认 32px / 13px，比这里的输入框矮一截）：
+   上下内边距、字号、行高同输入框，左右沿用触发器的 12px（和原来一样） */
+.ai-integration-editor .ui-select-trigger {
+  height: auto;
+  padding-block: 8px;
+  font-size: var(--fs-3);
+  line-height: inherit;
 }
 .ai-integration-editor textarea {
   min-height: 250px;
@@ -993,8 +959,10 @@ body.ob-noselect, body.ob-noselect * {
   background: color-mix(in srgb, var(--bg-raised) 58%, transparent);
 }
 .ai-mcp-tools label { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
-.ai-mcp-tools [role="checkbox"] { margin-top: 2px; width: 14px; height: 14px; flex: none; border-width: 1.5px; }
-.ai-mcp-tools span { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+/* 复选框和第一行字对齐（margin-top）、不被挤窄 */
+.ai-mcp-tools .ui-checkbox { --cb-size: 14px; margin-top: 2px; flex: none; }
+/* 名称 + 说明两行。:not(.ui-checkbox)：别把复选框自己的外层 span 也排成竖向 flex */
+.ai-mcp-tools span:not(.ui-checkbox) { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .ai-mcp-tools strong { color: var(--text-primary); font-weight: 500; }
 .ai-mcp-tools small { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-mcp-editor textarea.ai-mcp-headers { min-height: 100px; }
@@ -1007,53 +975,8 @@ body.ob-noselect, body.ob-noselect * {
   font-size: var(--fs-3);
 }
 
-/* 正文栏宽度、composer 圆角与内距照抄 assistant-ui base demo 的 ThreadRoot 内联变量。
-   横向留白交给滚动容器（viewport 自己 px-4），壳这一层不再限宽 ——
-   限宽落在每一行上，欢迎语 / 消息 / 输入框才会对齐到同一条 704px measure。 */
-/* 正文栏宽度、composer 圆角与内距照抄 assistant-ui base demo 的 ThreadRoot 内联变量。
-   横向留白交给滚动容器（viewport 自己 px-4），壳这一层不限宽也不留边距 ——
-   限宽落在每一行上，欢迎语 / 消息 / 输入框才会对齐到同一条 704px measure。 */
-.ai-chat {
-  height: 100%;
-  min-height: 0;
-  display: flex;          /* 两栏：左会话栏 + 右对话列 */
-  width: 100%;
-  box-sizing: border-box;
-  overflow: hidden;
-  background: var(--bg-window);
-}
-/* 左侧会话栏（base demo 的 thread rail） */
-.ai-threads {
-  flex: none;
-  width: 208px;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
-  padding: var(--sp-2);
-  border-right: 1px solid var(--border);
-}
-.ai-thread-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-/* assistant-ui thread-list 元素填满会话栏并自行滚动 */
-.ai-threads > [data-slot="aui_thread-list-root"] { flex: 1; min-height: 0; overflow-y: auto; }
-.ai-head-title {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-primary);
-  font-size: var(--fs-4);
-  font-weight: var(--fw-medium);
-}
-/* 48px 顶栏、无分隔线：base demo 的 header 是 h-12 px-4，靠留白分层而不是描边 */
-.ai-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  min-height: var(--row-lg);
-  padding: 0 var(--sp-4);
-}
+/* AI 助手页的骨架（会话栏 | 中间区 | 右栏）、正文栏宽度、输入框外框在 pages/ai/ai.css；这里只剩旧的正文 / 证据 / 日志样式，
+   等各模块换成自己的 css 后再删。 */
 .ai-md { font-size: var(--fs-4); line-height: 1.75; color: var(--text-primary); word-break: break-word; }
 .ai-md > *:first-child { margin-top: 0; }
 .ai-md > *:last-child { margin-bottom: 0; }
@@ -1080,55 +1003,10 @@ body.ob-noselect, body.ob-noselect * {
 .ai-md th, .ai-md td { border: 1px solid var(--border); padding: 5px 10px; }
 .ai-md blockquote { border-left: 3px solid var(--border-strong); margin: 6px 0; padding: 2px 0 2px 12px; color: var(--text-secondary); }
 
-/* 截图出处：一行尽量多放几张，放不下再换行。相邻的多个 [frame:] 标记会渲染成
-   多个相邻的 .ai-evidence，它们是 inline-flex，天然排在同一行里继续流。 */
-.ai-evidence {
-  display: inline-flex;
-  gap: var(--sp-2);
-  vertical-align: middle;
-  margin: var(--sp-1) var(--sp-1) var(--sp-1) 0;
-  flex-wrap: wrap;
-}
-.ai-evidence-chip {
-  border: 1px solid var(--border);
-  border-radius: var(--r-2);
-  padding: 0;
-  overflow: hidden;
-  cursor: zoom-in;
-  width: 132px;
-  height: 82px;
-  background: var(--bg-raised);
-  transition: transform 0.12s ease, border-color 0.12s ease;
-}
-.ai-evidence-chip:hover { border-color: var(--accent-fill); }
-.ai-evidence-chip img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; }
+/* AI 生成图片的预览是套件 Lightbox（挂 ai-generated-preview 类）：图片尺寸归 kit.css 的 .ui-lightbox-img，这里不再写 */
 
-/* 思考时间线（ThinkingShimmer + ToolResult）、任务清单（TodoList）、
-   生成图（ImageGeneration）现在都是 beUI 组件，自带 Tailwind 类，这里不再写样式。
-   只留下没有 beUI 对位物的两块：子代理列表和转圈指示器。 */
-.ai-msg-stats {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 20px;
-  margin-top: 2px;
-  color: var(--text-muted);
-  font-size: var(--fs-2);
-  font-variant-numeric: tabular-nums;
-  flex-wrap: wrap;
-}
-.ai-msg-model { color: var(--text-secondary); font-weight: 500; }
-/* 遮罩与居中由 beUI MorphingModal 提供；这里只管图片本身。 */
-.ai-generated-preview {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  box-shadow: none;
-}
-.ai-generated-preview img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--r-4); }
 @media (max-width: 720px) {
-  .ai-integration-editor > label { grid-template-columns: 1fr; gap: 5px; }
+  .ai-integration-editor > :is(label, .ai-integration-row) { grid-template-columns: 1fr; gap: 5px; }
 }
 
 /* ---------------- 动态：设置入口 / 流水条 / 进度条 / 弹窗 ----------------
@@ -1189,17 +1067,11 @@ body.ob-noselect, body.ob-noselect * {
 .ap-panel { margin-bottom: 18px; }
 .ap-panel-body { transition: opacity 0.15s ease; }
 .ap-panel-body.off { opacity: 0.5; pointer-events: none; }
-/* .ap-kb 现在挂在 NumField 的外层 span 上（里面是 beUI Input），只管宽度与定位；
-   高度、圆角、描边、右对齐由 NumField 通过 beUI 的 classNames 插槽给。 */
+/* .ap-kb 挂在 NumField 的外层 span（.ui-field）上，只管宽度与定位；框本身的高度、圆角、描边、右对齐、
+   隐藏步进器都在 ui/kit.css 的 .ui-field-input。 */
 .ap-kb { width: 90px; flex: none; }
 .num-field-suffix { flex: none; color: var(--text-muted); font-size: var(--fs-3); }
-/* type=number 的原生步进器会叠在右对齐的数字上，全站数字框一律隐藏（与
-   .history-size-field 的既有约定一致，箭头键仍可步进） */
-.num-field input::-webkit-inner-spin-button,
-.num-field input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 .ap-danger { border-top: 1px dashed var(--border); margin-top: 6px; padding-top: 12px; }
-.ap-btn-danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
-.ap-btn-danger:hover { background: color-mix(in srgb, var(--danger) 8%, transparent); }
 
 /* 真实图标不加底色（字母兜底才需要色块） */
 .hm-appicon:has(img) { background: transparent; color: transparent; }
@@ -1242,12 +1114,9 @@ body.ob-noselect, body.ob-noselect * {
 }
 .dy-settings-trigger svg { flex: none; color: var(--text-muted); }
 
-/* 发丝描边画在内容层上（goo 底色层会被滤镜糊掉描边）；圆角对齐 panelRadius=12 */
-.dy-settings-popover,
-.ai-context-popover {
-  border: 1px solid var(--border);
-  border-radius: 12px;
-}
+/* 归纳设置弹层（第 1 页）。单类就够：ui.css 排在 kit.css 后面，同优先级压得住 .ui-pop 的内边距；
+   第 2 页的 .dy-settings-popover.dy-settings-popover-wide（ai-settings.css，两个类）照旧压得住这条。
+   描边和 12px 圆角由套件的 .ui-pop / .ui-pop[role="dialog"] 画。 */
 .dy-settings-popover {
   width: 320px;
   padding: 14px;
@@ -1293,40 +1162,18 @@ body.ob-noselect, body.ob-noselect * {
 .sv-day-label { font-size: var(--fs-1); color: var(--text-muted); }
 
 /* 历史维护：沿用设置行层级，执行区单独收口，避免把破坏性操作混进普通开关。 */
-.history-maintenance .history-select .cs > button {
-  min-width: 112px;
-  justify-content: space-between;
-}
+.history-maintenance .history-select .ui-select-trigger { min-width: 112px; }
+/* 数字框本身是套件的 .ui-field-input（描边框、圆角、聚焦光晕，和设置页其它数字框一样），这里只定宽、右对齐数字 */
 .history-size-field {
-  height: var(--ctl-md);
   flex: none;
-  display: inline-flex;
-  align-items: center;
   gap: var(--sp-2);
   color: var(--text-muted);
   font-size: var(--fs-3);
 }
-.history-size-field input {
-  width: 68px;
-  height: 100%;
-  padding: 0 var(--sp-1);
-  border: 0;
-  border-bottom: var(--hairline-w) solid var(--border-strong);
-  border-radius: 0;
-  outline: none;
-  background: transparent;
-  color: var(--text-primary);
-  font-size: var(--fs-4);
+.history-size-field .ui-field-input {
+  flex: none;
+  width: 70px;
   text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-.history-size-field input:focus-visible {
-  border-bottom-color: var(--accent);
-}
-.history-size-field input::-webkit-inner-spin-button,
-.history-size-field input::-webkit-outer-spin-button {
-  appearance: none;
-  margin: 0;
 }
 .history-size-field:focus-within { color: var(--text-secondary); }
 .history-subrow { background: color-mix(in srgb, var(--bg-raised) 34%, transparent); }
@@ -1361,19 +1208,7 @@ body.ob-noselect, body.ob-noselect * {
 
 .dy-batch-label { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
 
-/* 补全/重建弹窗 */
-.dy-modal-mask {
-  position: fixed;
-  inset: 0;
-  background: rgba(20, 20, 19, 0.45);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  /* 要盖住 48px 标题栏（--z-header）；拖动区也不能透过遮罩 */
-  z-index: var(--z-overlay);
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-}
+/* 补全/重建弹窗：套件 Dialog（遮罩、盖住标题栏、不可拖动都由 .ui-dlg 负责），.dy-modal 是它的面板 */
 .dy-modal {
   width: 380px;
   background: var(--bg-page);
@@ -1396,8 +1231,10 @@ body.ob-noselect, body.ob-noselect * {
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 .dy-modal-opt.on { border-color: var(--accent-fill); background: var(--accent-soft); }
-.dy-modal-opt [role="radio"] { width: 15px; height: 15px; flex: none; border-width: 1.5px; }
-.dy-modal-opt span { display: flex; flex-direction: column; gap: 1px; }
+/* 单选 15px、1.5px 描边（套件默认描边就是 1.5px） */
+.dy-modal-opt .ui-radio { --radio-size: 15px; }
+/* 标题 + 说明两行。:not()：别把单选自己的外层 / 圆点 span 也排成竖向 flex */
+.dy-modal-opt span:not(.ui-radio, .ui-radio-dot) { display: flex; flex-direction: column; gap: 1px; }
 .dy-modal-opt strong { font-size: var(--fs-4); font-weight: 600; }
 .dy-modal-opt em { font-style: normal; font-size: var(--fs-3); color: var(--text-muted); }
 .dy-modal-model { font-size: var(--fs-3); color: var(--text-muted); margin: 12px 0 14px; }
@@ -1406,25 +1243,8 @@ body.ob-noselect, body.ob-noselect * {
 /* 多提供商：用途绑定选择器 + 动态工具栏归纳切换 */
 .ai-provider-form { padding: 10px 0; border-top: 1px dashed var(--border); }
 
-/* ---------------- 下拉 / 组合框（beUI Select · Combobox 的布局钩子） ---------------- */
-/*
- * 皮肤与交互整个搬给了 beUI（见 ui/Select.tsx）：原来那套 .cs-btn / .cs-menu /
- * .cs-item 的手写样式已删除，别再往回加 —— 加了会压住 beUI 的工具类
- * （ui.css 无层级，永远赢 @layer utilities）。
- *
- * 这里只留各页面用来定位与收窄的钩子，映射关系：
- *   .cs / .cs-combo        外层容器
- *   .cs > button           Select 的触发器（beUI 渲染成 <button aria-haspopup="listbox">）
- *   .cs-combo > div        Combobox 的触发器外框
- *   .cs [role="listbox"]   展开的列表
- */
-.cs { position: relative; min-width: 0; }
-/* 面板宽度默认跟随触发器（absolute left-0 right-0）：触发器一窄，CJK 选项就会
-   竖排折行（「本地」变成 本/地）。列表最少撑到自己的内容宽，选项一律单行。 */
-.cs [role="listbox"] { min-width: max-content; }
-.cs [role="option"] { white-space: nowrap; }
-.cs > button { white-space: nowrap; }
-.cs > button > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 下拉（ui/Select.tsx）的皮肤、列表宽度（至少和触发器一样宽、按内容撑开、选项单行）都在 ui/kit.css 的 .ui-select*；
+   外层 .cs 只是布局钩子（`.st-row > .cs { margin-left: auto }` 等）。 */
 
 /* 动态：进度条 */
 /* 进度：标签与进度条同一行，绝不换行 */
@@ -1451,81 +1271,7 @@ body.ob-noselect, body.ob-noselect * {
   transition: width 0.3s ease;
 }
 
-/* AI 会话列表 */
-
-/* AI：用量指示 / 消息操作 / 图表 / 应用名标记 */
-/* 定位、遮罩与出场动画归 beUI Popover 管；这里只剩尺寸与配色。 */
-.ai-context-popover {
-  width: 330px;
-  padding: 13px;
-  color: var(--text-secondary);
-  font-size: var(--fs-3);
-}
-.ai-context-usage {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px 9px;
-  margin-top: 11px;
-  padding-top: 9px;
-  border-top: 1px solid var(--border);
-}
-.ai-context-usage span { flex: 1 0 100%; color: var(--text-muted); }
-.ai-context-usage strong { color: var(--text-secondary); font-size: var(--fs-2); font-weight: 500; }
-.ai-context-popover > p { margin: 9px 0 0; color: var(--text-muted); line-height: 1.5; }
-.ai-context-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 10px; }
-.ai-context-actions .btn { min-height: 28px; padding: 4px 9px; font-size: var(--fs-3); }
-
-/* 当前会话的结构化请求日志，展示真实流完成元数据和工具调用，而不是拼一份总 token。 */
-/* 遮罩、滑入、Esc 与滚动锁都由 beUI Drawer 提供；这里只定面板本身的量。 */
-.ai-log-panel {
-  width: min(720px, 78vw);
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-page);
-  border-left: 1px solid var(--border);
-}
-.ai-log-panel > header {
-  flex: none;
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-  padding: 19px 20px 15px;
-  border-bottom: 1px solid var(--border);
-}
-.ai-log-panel > header > div { flex: 1; min-width: 0; }
-.ai-log-panel h2 { margin: 0; color: var(--text-primary); font-size: var(--fs-6); font-family: var(--font-display); }
-.ai-log-panel header p { margin: 4px 0 0; color: var(--text-muted); font-size: var(--fs-3); }
-.ai-log-panel header > button {
-  width: 30px;
-  height: 30px;
-  border: 0;
-  border-radius: 50%;
-  background: var(--bg-raised);
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--fs-7);
-  cursor: pointer;
-}
-.ai-log-list { flex: 1; min-height: 0; overflow: auto; padding: 14px 18px 28px; display: grid; align-content: start; gap: 11px; }
-.ai-log-turn { padding: 12px; border: 1px solid var(--border); border-radius: var(--r-4); background: var(--bg-surface); }
-.ai-log-turn-head { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: var(--fs-3); }
-.ai-log-turn-head strong { color: var(--text-primary); font-weight: 600; }
-.ai-log-turn-head > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
-.ai-log-turn-head time { margin-left: auto; flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-.ai-log-metrics { display: flex; flex-wrap: wrap; gap: 5px 11px; margin-top: 9px; color: var(--text-muted); font-size: var(--fs-2); font-variant-numeric: tabular-nums; }
-.ai-log-answer { margin: 9px 0 0; color: var(--text-secondary); font-size: var(--fs-3); line-height: 1.55; }
-.ai-log-tools { display: grid; gap: 5px; margin-top: 9px; }
-.ai-log-tools details { border: 1px solid var(--border); border-radius: var(--r-3); overflow: hidden; background: var(--bg-raised); }
-.ai-log-tools summary { display: flex; align-items: center; gap: 7px; padding: 7px 8px; list-style: none; cursor: pointer; font-size: var(--fs-2); }
-.ai-log-tools summary::-webkit-details-marker { display: none; }
-.ai-log-tools summary > span { width: 12px; text-align: center; color: var(--accent-fill); }
-.ai-log-tools summary > span.failed { color: var(--danger); font-weight: 700; }
-.ai-log-tools summary strong { color: var(--text-primary); font-weight: 600; }
-.ai-log-tools summary em { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-style: normal; }
-.ai-log-json { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; padding: 0 8px 8px 27px; }
-.ai-log-json label { color: var(--text-muted); font-size: var(--fs-1); }
-.ai-log-json pre { max-height: 220px; overflow: auto; margin: 3px 0 0; padding: 7px; border: 1px solid var(--border); border-radius: var(--r-2); background: var(--bg-surface); color: var(--text-secondary); font-size: var(--fs-1); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
-
+/* AI：图表（ai/render.tsx 的 chart-v1） */
 .cv { margin: 10px 0; }
 .cv-title { font-size: var(--fs-3); font-weight: 600; margin-bottom: 8px; }
 .cv-bars { display: grid; gap: 6px; align-items: end; height: 140px; }
@@ -1552,15 +1298,6 @@ body.ob-noselect, body.ob-noselect * {
 .cv-grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 4; }
 .cv-axis { stroke: var(--border-strong); stroke-width: 1; }
 .cv-axis-label, .cv-x-axis-label, .cv-y-title { fill: var(--text-muted); font-size: var(--fs-1); font-family: var(--font-body); }
-
-.ai-appmark { display: inline-flex; align-items: center; gap: 4px; vertical-align: text-bottom; }
-.ai-appmark img { width: 14px; height: 14px; border-radius: var(--r-1); }
-.ai-appmark-letter {
-  width: 14px; height: 14px; border-radius: var(--r-1);
-  background: var(--accent-soft); color: var(--accent-text-on-soft);
-  font-size: var(--fs-1); font-weight: 600;
-  display: inline-flex; align-items: center; justify-content: center;
-}
 
 .frame-thumbnail {
   --media-brightness: 1;
@@ -1666,9 +1403,7 @@ button, input, textarea, select { font: inherit; }
 
 /* 所有可缩的文字容器都允许真正收窄，超长名称与路径留在自己的行盒内。 */
 .ap-head,
-.st-row, .st-row-main,
-.ai-head, .ai-head-title { min-width: 0; }
-.ai-head > * { max-width: 100%; }
+.st-row, .st-row-main { min-width: 0; }
 .st-row-title, .st-row-desc, .st-row-value, .ob-path,
 .ai-md, .dy-banner > span { overflow-wrap: anywhere; }
 
@@ -1696,7 +1431,6 @@ button, input, textarea, select { font: inherit; }
 
 @media (max-width: 760px) {
   .st-page { padding-inline: 16px; }
-  .ai-log-json { grid-template-columns: 1fr; padding-left: 8px; }
   .dy-settings-model { display: none; }
   .dy-settings-meta { border-left: 0; padding-left: 0; }
   .history-maintenance-footer { align-items: flex-start; flex-direction: column; }

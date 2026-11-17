@@ -36,6 +36,7 @@ import { PresetPicker } from "./PresetPicker";
 import { ModelsGroup, type RowTest } from "./ModelsGroup";
 import { ProviderMark } from "./ProviderMark";
 import { autoFetchHold, bindingsToClear, canBindNow, providerChanged, renameOnChange } from "./dialogLogic";
+import { Select } from "../../ui/Select";
 import {
   PURPOSE_LABEL,
   Spinner,
@@ -751,28 +752,25 @@ export function ServiceDialog({
                       <>
                         {preset.regions && (
                           <div className="sai-field">
-                            <label className="sai-label" htmlFor="sai-f-region">
+                            <label className="sai-label" id="sai-f-region-label" htmlFor="sai-f-region">
                               {t("地区")}
                             </label>
-                            <select
+                            <Select
                               id="sai-f-region"
-                              className="sai-select"
+                              labelledBy="sai-f-region-label"
                               value={regionOf(draft)?.id ?? ""}
-                              onChange={(e) => {
-                                const r = preset.regions!.find((x) => x.id === e.target.value);
+                              onChange={(v) => {
+                                const r = preset.regions!.find((x) => x.id === v);
                                 if (!r) return;
                                 const next = { ...draft, baseUrl: r.baseUrl, noList: undefined };
                                 setDraft(next);
                                 maybeFetch(next);
                               }}
-                            >
-                              {!regionOf(draft) && <option value="">{t("自定义地址")}</option>}
-                              {preset.regions.map((r) => (
-                                <option key={r.id} value={r.id}>
-                                  {t(r.name)}
-                                </option>
-                              ))}
-                            </select>
+                              options={[
+                                ...(regionOf(draft) ? [] : [{ value: "", label: t("自定义地址") }]),
+                                ...preset.regions.map((r) => ({ value: r.id, label: t(r.name) })),
+                              ]}
+                            />
                           </div>
                         )}
                         {draft.provider === "custom" && (
@@ -1238,18 +1236,18 @@ function CliFields({
         </div>
       </div>
       <div className="sai-field">
-        <label className="sai-label" htmlFor="sai-f-effort">
+        <label className="sai-label" id="sai-f-effort-label" htmlFor="sai-f-effort">
           {t("推理档位")}
         </label>
         <div className="sai-control">
-          <select id="sai-f-effort" className="sai-select" value={current} onChange={(e) => onPatch({ effort: e.target.value })} aria-describedby="sai-f-effort-hint">
-            <option value="">{effortLabel("", draft)}</option>
-            {choices.map((v) => (
-              <option key={v} value={v}>
-                {optionText(v)}
-              </option>
-            ))}
-          </select>
+          <Select
+            id="sai-f-effort"
+            labelledBy="sai-f-effort-label"
+            describedBy="sai-f-effort-hint"
+            value={current}
+            onChange={(v) => onPatch({ effort: v })}
+            options={[{ value: "", label: effortLabel("", draft) }, ...choices.map((v) => ({ value: v, label: optionText(v) }))]}
+          />
           <span className="sai-hint" id="sai-f-effort-hint">
             {declared.length
               ? tf("可选的档位是 {cli} 自己报告的；档位越高回答越慢、越仔细", { cli: cliBrand(draft) })

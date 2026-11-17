@@ -297,7 +297,7 @@ export function ConfirmPill({
   return (
     <div
       ref={ref}
-      className={`dy-confirm${inline ? " inline" : ""}`}
+      className={`dy-confirm${inline ? " is-inline" : ""}`}
       role="alertdialog"
       aria-label={t("删除确认")}
       onClick={(e) => e.stopPropagation()}

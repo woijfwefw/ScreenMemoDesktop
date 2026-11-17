@@ -1,6 +1,7 @@
-import { app, BrowserWindow, ipcMain, net, protocol, shell, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell, type SaveDialogOptions, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { arch, homedir, release } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8,6 +9,7 @@ import { engineStopsOnQuit, getBrowserSettings, settingsCommands } from "./setti
 import { bundledLauncherName, createBrowserIntegration, findOnPath, nodeFs, regExeRegistry } from "./browser-integration.js";
 import { engineCommands, configureEngine, stopEngineForQuit } from "./engine-control.js";
 import { cliCommands, disposeCli } from "./cli.js";
+import { configureCliBridge } from "./cli-bridge/host.js";
 import { mcpCommands } from "./mcp.js";
 import { skillCommands, skillsDir } from "./skills.js";
 import { invokeData, stopDataWorker } from "./data-client.js";
@@ -18,6 +20,8 @@ import { migrateLegacyPreferences } from "./legacy-preferences.js";
 
 const desktopDir = dirname(fileURLToPath(import.meta.url));
 const applicationDir = resolve(desktopDir, "..");
+/** 这次启动的时刻：启动后清理上次软删除、没来得及真正删掉的对话时，不碰这次启动后才删、还在撤销期里的 */
+const launchedAt = Date.now();
 app.setName("ScreenMemoDesktop");
 app.setPath("userData", join(dataDir(), "desktop-profile"));
 // 同一个数据目录只开一个 ScreenMemo（锁按 userData 区分）：再次打开时把已有窗口叫到前面。
@@ -44,6 +48,14 @@ function devNodePath(): string | null {
   if (configured && (isAbsolute(configured) || /[\\/]/.test(configured))) return resolve(configured);
   return findOnPath(configured || "node", process.platform, process.env, integrationFs);
 }
+// CLI 工具桥（Claude Code / Codex 经 MCP 调用 ScreenMemo 的工具）：CLI 用随包的 node 拉起 server.js。
+// 紧跟在 configureEngine 之后要用到 devNodePath，而它读的 integrationFs 在上面才定义，所以放在这里
+configureCliBridge({
+  nodePath: app.isPackaged ? join(resources, "engine", process.platform === "win32" ? "node.exe" : "node") : devNodePath(),
+  scriptPath: app.isPackaged
+    ? join(resources, "engine", "desktop", "cli-bridge", "server.js")
+    : join(desktopDir, "cli-bridge", "server.js"),
+});
 const browserIntegration = createBrowserIntegration({
   platform: process.platform,
   dataDir,
@@ -101,7 +113,35 @@ const commands: CommandMap = {
   reveal_frame: (args) => revealInDataDir(String(args.path ?? "")),
   open_generated_images_dir: () => openDirectory(join(dataDir(), "generated-images")),
   open_ai_skills_dir: () => openDirectory(skillsDir()),
+  export_conversation: (args) => exportConversation(args),
 };
+
+/**
+ * AI 助手页「导出整段对话…」：数据层拼好 Markdown（conversation_export），这里弹系统的保存对话框、写文件。
+ * 返回 { path }；用户取消返回 null。labels 是渲染进程按界面语言翻好的「你 / AI / 新对话」。
+ * 只写用户在对话框里选的位置；选了已有的文件时，覆盖前由系统对话框确认。
+ */
+async function exportConversation(args: Record<string, any>): Promise<{ path: string } | null> {
+  const conversationId = Number(args.conversationId);
+  if (!Number.isSafeInteger(conversationId) || conversationId <= 0) throw new Error("会话不存在");
+  const doc = await invokeData("conversation_export", { conversationId, labels: args.labels }) as { fileName: string; markdown: string };
+  let defaultPath = doc.fileName;
+  try {
+    defaultPath = join(app.getPath("documents"), doc.fileName);
+  } catch {
+    // 系统没有「文档」文件夹：对话框从默认位置开始
+  }
+  const options: SaveDialogOptions = {
+    defaultPath,
+    filters: [{ name: "Markdown", extensions: ["md"] }],
+    properties: ["createDirectory", "showOverwriteConfirmation"],
+  };
+  const owner = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+  const result = owner ? await dialog.showSaveDialog(owner, options) : await dialog.showSaveDialog(options);
+  if (result.canceled || !result.filePath) return null;
+  await writeFile(result.filePath, doc.markdown, "utf8");
+  return { path: result.filePath };
+}
 
 async function openDirectory(path: string): Promise<void> {
   mkdirSync(path, { recursive: true });
@@ -153,11 +193,39 @@ function registerCommands(): void {
     if (event.senderFrame !== event.sender.mainFrame) throw new Error("命令必须由应用窗口发起");
     if (Object.hasOwn(commands, command)) {
       const requestId = args.args?.requestId ?? args.requestId;
+      const sender = event.sender;
       return commands[command](args, {
         emit: (value) => {
-          if (!event.sender.isDestroyed()) {
-            event.sender.send("screenmemo:cli-event", { requestId, event: value });
+          if (!sender.isDestroyed()) {
+            sender.send("screenmemo:cli-event", { requestId, event: value });
           }
+        },
+        senderId: sender.id,
+        // 窗口关了、渲染进程崩了、重新加载（含 Vite 整页刷新）：这个渲染进程发起的 CLI 轮次没人收结果了，cli.ts 据此取消
+        onSenderGone: (cb) => {
+          let fired = false;
+          const off = () => {
+            sender.off("destroyed", fire);
+            sender.off("render-process-gone", fire);
+            sender.off("did-start-navigation", navigated);
+          };
+          function fire(): void {
+            if (fired) return;
+            fired = true;
+            off();
+            cb();
+          }
+          function navigated(details: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>): void {
+            if (details.isMainFrame && !details.isSameDocument) fire();
+          }
+          if (sender.isDestroyed()) {
+            queueMicrotask(fire);
+            return off;
+          }
+          sender.on("destroyed", fire);
+          sender.on("render-process-gone", fire);
+          sender.on("did-start-navigation", navigated);
+          return off;
         },
       });
     }
@@ -329,6 +397,11 @@ void app.whenReady().then(async () => {
   registerHttp();
   registerMedia();
   createWindow();
+  // AI 助手页删对话是软删除，10 秒后才真正删掉；那之前关了应用（或崩了）的，这次启动后清掉。只清这次启动之前删的
+  setTimeout(() => {
+    void invokeData("purge_deleted_conversations", { deletedBefore: launchedAt })
+      .catch((error) => console.error("清理已删除的对话失败", error));
+  }, 3_000);
   // 已经注册过浏览器扩展、但应用换了位置或更新后路径变了：静默重写清单和启动器（不新增注册）。
   // 等窗口出来再做，读注册表要起几个 reg.exe
   setTimeout(() => {

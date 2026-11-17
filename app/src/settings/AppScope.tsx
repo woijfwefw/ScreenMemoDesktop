@@ -1,12 +1,13 @@
 /**
  * 记录范围：应用列表（搜索 + 全部记录 / 反选 + 逐个勾选）。
  * 纯展示：过滤词、排除集合与保存都由 Settings 持有（图标预取依赖过滤结果，见 Settings.tsx）。
- * memo：设置页每 5 秒会因引擎 / OCR 轮询重渲染，列表有上百行（每行一个动效复选框），props 没变就跳过。
+ * memo：设置页每 5 秒会因引擎 / OCR 轮询重渲染，列表有上百行（每行一个复选框），props 没变就跳过。
  * 所以 Settings 传进来的 onSave / onToggle 必须是稳定引用。
+ * 每行是一整个 <label>：点行上任何地方都勾选（复选框本身不带 label，不会嵌套）。
  */
 import { memo } from "react";
 import { Search, X } from "lucide-react";
-import { Checkbox } from "@/components/motion/checkbox";
+import { Checkbox } from "../ui/Checkbox";
 import { Button } from "../ui/Button";
 import { tf, useT } from "../i18n";
 

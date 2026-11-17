@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { AskAiContext } from "../pages/ai/types";
 import { History, Monitor, Search, SearchX, X } from "lucide-react";
 import { AiAssistantIcon } from "../shell/AiIcon";
 import type { FrameRow, HomeStats } from "../types";
@@ -13,8 +14,10 @@ import { TodayAside } from "./TodayAside";
 import { useDaySegments } from "./useDaySegments";
 import { segmentForHour } from "./segmentsView";
 import type { AppPalette } from "./appColor";
-import { dayStartMs } from "./bins";
+import { dayStartMs, hourStartMs } from "./bins";
+import { middleFrame } from "./spanPick";
 import { AppIcon, FrameCard, fmtClock } from "./FrameCard";
+import "./aiEntry.css";
 
 /* 时间线页（E · 融合版）：
      中间列 = 24h 活动条（搜索时换成同高的结果条）+ 滚动容器
@@ -52,6 +55,10 @@ export type TimelinePageProps = {
   onOpenFrame: (frame: FrameRow, list: FrameRow[]) => void;
   onToggleStar: (f: FrameRow) => void;
   onOpenPage: (p: Page) => void;
+  /** 「问 AI」（M7 加按钮：选中的一帧 / 一段、搜索结果）：App 切到 AI 页并把上下文放进输入框 */
+  onAskAi?: (ctx: AskAiContext) => void;
+  /** 从 AI 页「在时间线中定位」过来：滚到这个时刻（M7 实现；seq 只增，同一个时刻也能再跳） */
+  focusTime?: { time: number; seq: number } | null;
 };
 
 type Tab = "all" | "starred" | "noted";
@@ -82,6 +89,8 @@ const EMPTY_IDS: ReadonlySet<number> = new Set();
 const HEAD_H = 52;
 /** 滚动联动的「吸顶线」：段顶进入这条线以内就算正在看它 */
 const SPY_LINE = 60;
+/** 搜索结果「问 AI」带上最前面几条结果 */
+const ASK_RESULTS = 12;
 
 /** 搜索态的天分组标题：「今天 11月10日 周二」/「11月3日 周一」/「2025年12月31日 周三」 */
 function dayTitle(ms: number): { main: string; sub: string } {
@@ -119,7 +128,10 @@ export default function TimelinePage({
   onOpenFrame,
   onToggleStar,
   onOpenPage,
+  onAskAi,
+  focusTime = null,
 }: TimelinePageProps) {
+  const t = useT();
   const searching = results !== null;
   const q = query.trim();
   const [tab, setTab] = useState<Tab>("all");
@@ -395,6 +407,38 @@ export default function TimelinePage({
     setPendingJump(null);
   }, [pendingJump, searching, sectionByHour, count, renderThrough, scrollToTarget]);
 
+  /* ---------- 从别处「在时间线中定位」过来（AI 页、查看器）：滚到那一刻并让那 10 分钟的卡片闪一下 ----------
+     App 已经切好日期、设好 / 清掉应用筛选；这里等这一天的帧到了再跳（帧在 App 里异步加载，切天后的头一刻还是前一天的）。
+     那个小时在当前筛选下没有帧时跳到最近的有帧的小时；等了 5 秒这一天还是没有帧就作罢。seq 只增：同一刻也能再跳一次。 */
+  const focusDone = useRef(0);
+  const focusSince = useRef<{ seq: number; at: number } | null>(null);
+  const [focusRetry, setFocusRetry] = useState(0);
+  useEffect(() => {
+    if (!focusTime || focusDone.current === focusTime.seq) return;
+    const target = new Date(focusTime.time);
+    if (dateKey(target) !== day) return; // App 的日期还没切过来
+    if (focusSince.current?.seq !== focusTime.seq) focusSince.current = { seq: focusTime.seq, at: Date.now() };
+    const loaded = frames.length > 0 && dateKey(new Date(frames[0].capturedAt)) === day;
+    if (!loaded) {
+      if (Date.now() - focusSince.current.at > 5000) {
+        focusDone.current = focusTime.seq;
+        return;
+      }
+      // 帧还没到：过一会儿再看（帧一到 frames 变了也会重跑）
+      const h = window.setTimeout(() => setFocusRetry((x) => x + 1), 500);
+      return () => window.clearTimeout(h);
+    }
+    focusDone.current = focusTime.seq;
+    const want = target.getHours();
+    // 搜索态的分组是按天的：按当天的帧找小时（jump 会先退出搜索再跳）
+    const hours = searching
+      ? [...new Set(frames.map((f) => new Date(f.capturedAt).getHours()))]
+      : [...sectionByHour.keys()];
+    if (!hours.length) return;
+    const hour = hours.includes(want) ? want : hours.reduce((a, b) => (Math.abs(b - want) < Math.abs(a - want) ? b : a));
+    jump(hour, hour === want ? Math.floor(target.getMinutes() / 10) * 10 : undefined);
+  }, [focusTime, day, frames, sectionByHour, searching, jump, focusRetry]);
+
   /* ---------- 右栏：首帧之后才开列宽过渡（加载时按偏好收起不会看到滑动） ---------- */
   const [ready, setReady] = useState(false);
   useEffect(() => {
@@ -410,6 +454,41 @@ export default function TimelinePage({
   shownRef.current = shown;
   const openCard = useCallback((f: FrameRow) => onOpenFrame(f, shownRef.current), [onOpenFrame]);
   const openDynamics = useCallback(() => onOpenPage("dynamics"), [onOpenPage]);
+
+  /* ---------- 「问 AI」：App 切到 AI 页、开新对话，把上下文放进输入框（只带 id、时间和显示用的字段；
+     真正发给模型的内容由 AI 页按守卫规则现取） ---------- */
+  /** 一个小时段（时间线的「一段」）：有应用筛选时带上这个应用 */
+  const askHour = (s: Section) => {
+    if (!onAskAi || s.hour === null) return;
+    const start = hourStartMs(dayStart, s.hour);
+    const full = hourStartMs(dayStart, s.hour + 1);
+    const end = isToday ? Math.max(start + 1, Math.min(full, now)) : full;
+    const seg = segmentForHour(segments, s.hour, dayStart);
+    const rep = middleFrame(s.frames, start, end);
+    onAskAi({
+      source: "timeline",
+      kind: "span",
+      start,
+      end,
+      appId: appFilter ?? null,
+      at: start,
+      title: appFilter ? appName(appFilter) : seg?.title ?? (s.apps.slice(0, 3).map((id) => appName(id)).join(t("、")) || undefined),
+      frames: rep ? [rep] : undefined,
+    });
+  };
+  /** 搜索结果：搜索词 + 最前面的 ASK_RESULTS 条结果（缩略图 / 让 AI 先看它们） */
+  const askSearch = () => {
+    if (!onAskAi || !q || !shown.length) return;
+    onAskAi({
+      source: "search",
+      kind: "frame",
+      frames: shown.slice(0, ASK_RESULTS),
+      at: shown[0].capturedAt,
+      appId: appFilter ?? undefined,
+      title: q,
+      query: q,
+    });
+  };
 
   /* ---------- 渲染 ---------- */
   const rendered = sections.filter((s) => s.first < count);
@@ -440,6 +519,17 @@ export default function TimelinePage({
             <button type="button" className="tp-link" onClick={onClearQuery}>
               清除
             </button>
+            {onAskAi && shown.length > 0 && (
+              <button
+                type="button"
+                className="tp-ask tp-ask-search"
+                title={tf("开一个新对话，带上「{q}」和最前面的 {n} 条结果", { q, n: Math.min(ASK_RESULTS, shown.length) })}
+                onClick={askSearch}
+              >
+                <AiAssistantIcon aria-hidden />
+                {t("问 AI")}
+              </button>
+            )}
           </div>
         ) : (
           <Scrubber
@@ -470,16 +560,16 @@ export default function TimelinePage({
             <div className="tp-bar">
               <div className="tp-bar-left">
                 <div className="tp-tabs" role="tablist" aria-label="时间线分段">
-                  {tabs.map((t) => (
+                  {tabs.map((tb) => (
                     <button
-                      key={t.key}
+                      key={tb.key}
                       type="button"
                       role="tab"
-                      aria-selected={tab === t.key}
-                      className={`tp-tab${tab === t.key ? " active" : ""}`}
-                      onClick={() => setTab(t.key)}
+                      aria-selected={tab === tb.key}
+                      className={`tp-tab${tab === tb.key ? " active" : ""}`}
+                      onClick={() => setTab(tb.key)}
                     >
-                      {t.label} <span className="n">{t.n}</span>
+                      {tb.label} <span className="n">{tb.n}</span>
                     </button>
                   ))}
                 </div>
@@ -495,7 +585,7 @@ export default function TimelinePage({
                       </span>
                     )}
                     {deviceFilter && (
-                      <span className="tp-chip">
+                      <span className="tp-chip tp-chip-device">
                         <Monitor aria-hidden className="lead" />
                         <span className="label">{deviceName}</span>
                         <button type="button" title="清除设备筛选" aria-label="清除设备筛选" onClick={() => onDeviceFilter(null)}>
@@ -561,16 +651,34 @@ export default function TimelinePage({
                         )}
                         {s.apps.length > 5 && <span className="tp-more-apps">+{s.apps.length - 5}</span>}
                       </div>
-                      {seg && (
-                        <div className="tp-hour-event" title={seg.summary ? `${seg.title}\n${seg.summary}` : seg.title}>
-                          <AiAssistantIcon aria-hidden />
-                          <span className="t">{seg.title}</span>
-                          <span className="sep" />
-                          <time>
-                            {hm(seg.startTime)} – {hm(seg.endTime)}
-                          </time>
-                        </div>
-                      )}
+                      {(() => {
+                        const event = seg && (
+                          <div className="tp-hour-event" title={seg.summary ? `${seg.title}\n${seg.summary}` : seg.title}>
+                            <AiAssistantIcon aria-hidden />
+                            <span className="t">{seg.title}</span>
+                            <span className="sep" />
+                            <time>
+                              {hm(seg.startTime)} – {hm(seg.endTime)}
+                            </time>
+                          </div>
+                        );
+                        // 「问 AI」只给小时段（搜索态按天分组，那里用结果条上的「问 AI」）；悬停这一段或键盘聚焦时出现
+                        if (!onAskAi || s.hour === null) return event;
+                        return (
+                          <div className="tp-hour-side">
+                            {event}
+                            <button
+                              type="button"
+                              className="tp-ask tp-ask-hour"
+                              title={tf("就 {from}–{to} 这一段问 AI", { from: `${pad(s.hour)}:00`, to: `${pad(s.hour + 1)}:00` })}
+                              onClick={() => askHour(s)}
+                            >
+                              <AiAssistantIcon aria-hidden />
+                              {t("问 AI")}
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </header>
                     <div className="tp-grid">
                       {s.frames.slice(0, count - s.first).map((f) => (
@@ -619,6 +727,7 @@ export default function TimelinePage({
           onJump={jump}
           onOpenDynamics={openDynamics}
           requestIcons={requestIcons}
+          onAskAi={onAskAi}
         />
       </div>
     </div>
@@ -735,16 +844,28 @@ function EmptyState({
   onClearQuery: () => void;
   onOpenSettings: () => void;
 }) {
-  const where = searching ? "搜索结果里" : isToday ? "今天" : "这一天";
-  // 分段 tab 挡住了（有帧，但没有收藏 / 备注）
+  const t = useT();
+  // 分段 tab 挡住了（有帧，但没有收藏 / 备注）。「在哪」× 哪个 tab 各写成一整句，译文才通顺
   if (filteredCount > 0 && tab !== "all") {
+    const starred = tab === "starred";
+    const title = searching
+      ? starred
+        ? t("搜索结果里没有收藏的帧")
+        : t("搜索结果里没有写过备注的帧")
+      : isToday
+        ? starred
+          ? t("今天没有收藏的帧")
+          : t("今天没有写过备注的帧")
+        : starred
+          ? t("这一天没有收藏的帧")
+          : t("这一天没有写过备注的帧");
     return (
       <div className="tp-empty">
         <SearchX aria-hidden />
-        <b>{tab === "starred" ? `${where}没有收藏的帧` : `${where}没有写过备注的帧`}</b>
-        <span>{tab === "starred" ? "在卡片右上角点星标，或在查看器里收藏。" : "在查看器里给某一帧写句备注，它会进入全文检索。"}</span>
+        <b>{title}</b>
+        <span>{starred ? t("在卡片右上角点星标，或在查看器里收藏。") : t("在查看器里给某一帧写句备注，它会进入全文检索。")}</span>
         <Button variant="outline" size="sm" onClick={onShowAll}>
-          查看全部
+          {t("查看全部")}
         </Button>
       </div>
     );
@@ -754,10 +875,10 @@ function EmptyState({
     return (
       <div className="tp-empty">
         <SearchX aria-hidden />
-        <b>当前筛选条件下没有帧</b>
-        <span>{searching ? "搜索有结果，只是被应用 / 设备筛选挡住了。" : "这一天有记录，只是被应用 / 设备筛选挡住了。"}</span>
+        <b>{t("当前筛选条件下没有帧")}</b>
+        <span>{searching ? t("搜索有结果，只是被应用 / 设备筛选挡住了。") : t("这一天有记录，只是被应用 / 设备筛选挡住了。")}</span>
         <Button variant="outline" size="sm" onClick={onClearFilters}>
-          清除筛选
+          {t("清除筛选")}
         </Button>
       </div>
     );
@@ -766,10 +887,10 @@ function EmptyState({
     return (
       <div className="tp-empty">
         <SearchX aria-hidden />
-        <b>没有找到匹配的画面</b>
-        <span>换个词试试——OCR 已索引画面里的所有文字。</span>
+        <b>{t("没有找到匹配的画面")}</b>
+        <span>{t("换个词试试——OCR 已索引画面里的所有文字。")}</span>
         <Button variant="outline" size="sm" onClick={onClearQuery}>
-          清除搜索
+          {t("清除搜索")}
         </Button>
       </div>
     );
@@ -777,13 +898,13 @@ function EmptyState({
   return (
     <div className="tp-empty">
       <History aria-hidden />
-      <b>这一天还没有记录</b>
+      <b>{t("这一天还没有记录")}</b>
       <span>
-        {recording ? "引擎正在记录，稍等片刻就会出现新的帧。" : "到「设置」里开始录制，这里会持续出现你的屏幕记忆。"}
+        {recording ? t("引擎正在记录，稍等片刻就会出现新的帧。") : t("到「设置」里开始录制，这里会持续出现你的屏幕记忆。")}
       </span>
       {!recording && (
         <Button variant="primary" size="sm" onClick={onOpenSettings}>
-          去开始录制
+          {t("去开始录制")}
         </Button>
       )}
     </div>

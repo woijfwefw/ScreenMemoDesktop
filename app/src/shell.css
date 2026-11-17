@@ -288,7 +288,7 @@
 .sh-rec-mini:disabled { opacity: .6; }
 
 /* shadcn 式开关：32×18，开 = 主实心 --accent-solid（珊瑚，和旧版开关轨一致）；
-   关 = 旧版 / 设置页 beUI 开关的轨道色（bg-muted-foreground/60）：--border-strong 在奶油卡片上只有 1.3:1，几乎看不见 */
+   关 = 和套件开关（ui/Switch 的 .ui-switch）同一种轨道色（--text-muted 60%）：--border-strong 在奶油卡片上只有 1.3:1，几乎看不见 */
 .sh-switch {
   position: relative;
   flex: none;
@@ -307,7 +307,7 @@
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: var(--bg-window);   /* = beUI 开关旋钮的 bg-background */
+  background: var(--bg-window);   /* = 套件开关旋钮（.ui-switch-knob）的底色 */
   box-shadow: 0 1px 2px rgb(var(--shadow-rgb) / .14);
   transition: transform .15s, background-color .15s;
 }
@@ -320,6 +320,10 @@
 
 .sh-sb-row { display: flex; align-items: center; gap: 4px; }
 .sh-sb-row .sh-item { flex: 1; min-width: 0; }
+/* 隐私遮挡开着：浅珊瑚底 + 深珊瑚图标（--accent-on-soft 在 soft 上 ≥7.8:1），一眼能看出「还开着」。
+   悬停也保持这套颜色，只是底色加深一档 —— 不能被 .sh-btn-icon:hover 的灰底盖掉 */
+.sh-btn-icon.sh-privacy-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-on-soft); }
+.sh-btn-icon.sh-privacy-btn[aria-pressed="true"]:hover { background: var(--accent-soft-strong); color: var(--accent-on-soft); }
 
 /* 图标栏（56px）：只留图标，文字 / 计数 / 徽标藏起来，分组标题变成一道细线 */
 .sh-sidebar.collapsed .sh-team-text,
@@ -330,6 +334,12 @@
 .sh-sidebar.collapsed .sh-theme-btn { display: none; }
 .sh-sidebar.collapsed .sh-team { justify-content: center; padding: 0; }
 .sh-sidebar.collapsed .sh-item { justify-content: center; padding: 0; }
+/* 图标栏放不下一行两个按钮：设置与隐私遮挡竖着叠。隐私遮挡在上、设置仍是最底下一格 ——
+   这个先后由 Sidebar.tsx 的 DOM 顺序决定（不用 order：Tab 顺序要跟画面一致） */
+.sh-sidebar.collapsed .sh-sb-row { flex-direction: column; align-items: stretch; gap: 2px; }
+/* 竖排时 flex:1 的基准 0 会把设置压成图标高：改回固定 32px */
+.sh-sidebar.collapsed .sh-sb-row .sh-item { flex: none; }
+.sh-sidebar.collapsed .sh-privacy-btn { width: auto; height: 32px; }
 .sh-sidebar.collapsed .sh-sb-label {
   display: block;
   height: 1px;
@@ -437,7 +447,7 @@
 }
 .sh-btn-icon:hover { background: var(--bg-accent); color: var(--text-primary); }
 .sh-btn-icon.sm { width: 28px; height: 28px; }
-/* 不叫 .outline：那是 Tailwind 的工具类名（outline-style: solid），会给按钮常驻画一圈深色线框 */
+/* 带前缀、不叫 .outline：这种通用词容易和别的样式撞名（以前就撞过同名工具类，给按钮常驻画了一圈深色线框） */
 .sh-btn-icon.sh-outline { border-color: var(--border); background: var(--bg-window); }
 .sh-btn-icon:disabled { opacity: .45; pointer-events: none; }
 
@@ -682,7 +692,7 @@
   text-align: left;
   color: var(--text-primary);
 }
-/* 菜单高亮项（键盘 / 指针所在行）= 一层暖墨（E 的 --bg-accent，也就是旧版 beUI 下拉的 bg-muted 悬停），
+/* 菜单高亮项（键盘 / 指针所在行）= 一层暖墨（E 的 --bg-accent，和套件下拉 .ui-select-opt 的高亮同色），
    不用珊瑚实底：珊瑚 = 「选中」（侧栏胶囊），选中行由对勾标出。
    应用筛选的指针移动会改写 .hl，所以那里只认 .hl，避免同时亮两行 */
 .sh-cmd-item.hl, .sh-pop-device .sh-cmd-item:hover { background: var(--bg-accent); }

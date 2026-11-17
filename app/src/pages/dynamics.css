@@ -667,7 +667,7 @@ a.dy-weblink:focus-visible { outline: var(--ring-w) solid var(--ring); outline-o
   white-space: nowrap;
   cursor: default;
 }
-.dy-confirm.inline { position: static; box-shadow: none; }
+.dy-confirm.is-inline { position: static; box-shadow: none; }
 .dy-confirm .q { margin-right: 6px; color: var(--text-primary); }
 .dy-confirm .q .k { margin-left: 6px; color: var(--text-muted); }
 .dy-link:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
@@ -917,6 +917,11 @@ a.dy-weblink:focus-visible { outline: var(--ring-w) solid var(--ring); outline-o
 .dy-open.on { color: var(--accent); }
 .dy-del:hover, .dy-del.on { color: var(--danger); }
 .dy-spin { display: inline-flex; flex: none; color: var(--info); }
+/* 卡片 / 抽屉标签 / 合并判定里的转圈（ui/Spinner）跟着所在处的文字色：淡圈 + 实色弧。两个类才压得过后加载的 .ui-spin */
+:is(.dy-spin, .dy-tag, .dy-why) .ui-spin {
+  border-color: color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
+}
 
 /* 一行（收起的已归纳段 / 待归纳 / 排队中 / 失败 / 空摘要 / 连续待归纳的折叠） */
 .dy-card.is-row { grid-template-columns: var(--g-w) minmax(0, 1fr) auto auto; align-items: center; min-height: 62px; padding: 10px 0; }

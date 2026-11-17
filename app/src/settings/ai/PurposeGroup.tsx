@@ -2,11 +2,12 @@
  * 用途模型：对话 / 动态归纳 / 图片生成三行，各自绑定「哪个服务的哪个模型」。
  * 绑定坏了（服务密钥失效、服务不再列出这个模型、归纳模型不能看图、图片绑在不支持的协议上）在行说明下面直接说，并给出动作。
  */
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AiAssistantIcon } from "../../shell/AiIcon";
 import { t, tf, useT } from "../../i18n";
 import { Group, Row } from "../parts";
-import { Input } from "@/components/motion/input";
+import { Input } from "../../ui/Input";
+import { createPriceEditor, priceDraftText } from "./priceDraft";
 import { ModelPicker, currentBinding } from "../../ai/ModelPicker";
 import { effectiveModels } from "../../ai/choices";
 import { refresh, useHealth } from "../../ai/modelStore";
@@ -189,7 +190,7 @@ function PurposeRow({
 
 /**
  * 单价输入：可以留空。留空 = 按 models.dev 的价格估算（占位符里写着那个价格；不知道就是「—」），
- * 不再把「不知道」显示成 $0。Enter / 失焦提交，Esc 还原。
+ * 不再把「不知道」显示成 $0。Enter / 失焦提交，Esc 还原（草稿逻辑见 priceDraft.ts）。
  */
 function PriceInput({
   value,
@@ -204,49 +205,41 @@ function PriceInput({
   autoFocus?: boolean;
   onCommit: (v: number | undefined) => void;
 }) {
-  const text = (v?: number) => (v == null ? "" : String(v));
-  const [draft, setDraft] = useState(text(value));
+  const [draft, setDraft] = useState(priceDraftText(value));
   const ref = useRef<HTMLInputElement>(null);
-  useEffect(() => setDraft(text(value)), [value]);
+  useEffect(() => setDraft(priceDraftText(value)), [value]);
   useEffect(() => {
-    if (autoFocus) requestAnimationFrame(() => ref.current?.focus());
+    if (!autoFocus) return;
+    const raf = requestAnimationFrame(() => ref.current?.focus());
+    return () => cancelAnimationFrame(raf);
   }, [autoFocus]);
-  const commit = () => {
-    const raw = draft.trim();
-    const n = raw === "" ? undefined : Number(raw);
-    const next = n == null || !Number.isFinite(n) || n < 0 ? undefined : Math.round(n * 10000) / 10000;
-    setDraft(text(next));
-    if (next !== value) onCommit(next);
-  };
+  const latest = useRef({ value, onCommit });
+  useLayoutEffect(() => {
+    latest.current = { value, onCommit };
+  });
+  const editor = useMemo(() => createPriceEditor({ get: () => latest.current, setDraft }), []);
   return (
-    <span className="beui-scope num-field inline-flex items-center gap-1 set-num sai-price-num">
-      <Input
-        ref={ref}
-        type="number"
-        inputMode="decimal"
-        min={0}
-        step={0.01}
-        aria-label={ariaLabel}
-        placeholder={placeholder != null ? String(placeholder) : "—"}
-        classNames={{
-          root: "min-w-0 flex-1 gap-0",
-          field: "h-8 rounded-lg border-border bg-transparent",
-          input: "px-2 text-right text-[13px] leading-none",
-        }}
-        value={draft}
-        onChange={setDraft}
-        onBlur={commit}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") event.currentTarget.blur();
-          if (event.key === "Escape") {
-            // 只还原输入，不让 Esc 冒泡去关别的东西
-            event.stopPropagation();
-            setDraft(text(value));
-            event.currentTarget.blur();
-          }
-        }}
-      />
-    </span>
+    <Input
+      ref={ref}
+      className="set-num sai-price-num"
+      type="number"
+      inputMode="decimal"
+      min={0}
+      step={0.01}
+      align="end"
+      aria-label={ariaLabel}
+      placeholder={placeholder != null ? String(placeholder) : "—"}
+      value={draft}
+      onChange={(e) => setDraft(e.currentTarget.value)}
+      onBlur={(e) => editor.blur(e.currentTarget.value)}
+      onKeyDown={(e) => {
+        // Esc 只还原输入，不冒泡去关别的东西（设置页搜索、外层弹层）
+        if (editor.keyDown(e.key, e.currentTarget)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+    />
   );
 }
 

@@ -20,6 +20,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { addCleanFrameRanges, idRuns, openDatabase, screenshotIdGaps } from "./db.js";
 
+/** 现在的 SCHEMA_VERSION：从 15 升上来一次升到最新（16 之后 17 又给 ai_conversations 加了列，见 desktop/data/conversations.test.ts） */
+const CURRENT_VERSION = 17;
+
 beforeAll(() => {
   tmp.dir = mkdtempSync(join(tmpdir(), "sm-db-migrate-"));
 });
@@ -71,7 +74,7 @@ function inspect(path: string) {
 describe("升到 16", () => {
   it("从没有过网页记录：升级前删掉的帧（浏览器的、不是样本的、最后几帧）全记成干净的；老表并进来后删掉", () => {
     const path = oldDatabase("never");
-    expect(inspect(path)).toEqual({ version: 16, ranges: [[3, 4], [9, 10]], oldTable: false, sampleIndex: true });
+    expect(inspect(path)).toEqual({ version: CURRENT_VERSION, ranges: [[3, 4], [9, 10]], oldTable: false, sampleIndex: true });
     // 再打开一次不重复做
     expect(inspect(path).ranges).toEqual([[3, 4], [9, 10]]);
   });
@@ -81,7 +84,7 @@ describe("升到 16", () => {
       db.exec(`INSERT INTO browser_events (ts, received_at, source, session_id, kind) VALUES (1, 1, 's', 's', 'hello')`);
       db.exec("DELETE FROM browser_events");
     });
-    expect(inspect(path)).toEqual({ version: 16, ranges: [[4, 4]], oldTable: false, sampleIndex: true });
+    expect(inspect(path)).toEqual({ version: CURRENT_VERSION, ranges: [[4, 4]], oldTable: false, sampleIndex: true });
   });
 
   it("有删记录时留下的记号：同样不补", () => {
@@ -93,7 +96,7 @@ describe("升到 16", () => {
     const path = oldDatabase("older", (db) => db.exec(`
       DROP TABLE browser_events; DROP TABLE browser_frame_exclusions; DROP TABLE deleted_clean_frames;
       DROP TABLE browser_source_hello; DROP TABLE browser_events_cleared; DROP INDEX idx_screenshots_time;`));
-    expect(inspect(path)).toEqual({ version: 16, ranges: [[3, 4], [9, 10]], oldTable: false, sampleIndex: true });
+    expect(inspect(path)).toEqual({ version: CURRENT_VERSION, ranges: [[3, 4], [9, 10]], oldTable: false, sampleIndex: true });
   });
 
   it("别的连接正占着写锁做这次升级、超过 5 秒：开库等它做完，不等满 busy_timeout 就报 database is locked；之后忙等回到 5 秒", async () => {
@@ -117,7 +120,7 @@ describe("升到 16", () => {
       const db = openDatabase(path);
       try {
         expect(db.prepare("SELECT id FROM devices WHERE id = 'holder'").get()).toEqual({ id: "holder" });
-        expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(16);
+        expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(CURRENT_VERSION);
         expect(db.prepare("SELECT first_id, last_id FROM deleted_clean_frames ORDER BY first_id").all()
           .map((r) => [Number(r.first_id), Number(r.last_id)])).toEqual([[3, 4], [9, 10]]);
         // 只有升级的那一下等得久，拿到写锁后平时的读写照旧最多等 5 秒

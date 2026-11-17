@@ -1,0 +1,287 @@
+/* =====================================================================
+   隐私遮挡（侧栏底部的眼睛按钮，开关在 privacy.ts，<html data-privacy="on">）
+   用途：截图展示产品时，把截图和「从屏幕 / 活动里来的个人内容」糊掉。
+   糊：截图（缩略图、查看器大图、AI 图片 / 附件）、窗口标题、OCR、网页标题与网址、动态标题与正文、
+       备注、搜索词与结果、AI 对话标题与消息（提问、回答、过程、工具结果）、设备名、文件路径。
+   不糊：应用名和图标、时间日期、计数 / 时长 / 大小、图表、全部 UI 文案与控件 —— 演示时还看得懂产品怎么用。
+
+   约定：
+   - 每条规则都挂在 :root[data-privacy="on"] 下；不跟 :hover / :focus 变化，悬停、聚焦都不会露出来。
+   - 文字用 text-shadow 糊字（字本身透明，只剩一团同色的雾）：不改布局、不糊边框 / 背景 / 焦点环，
+     输入框光标照样看得见，而且会继承 —— 一段里要保留的应用名、时间再单独还原（见「还原」）。
+   - 每条糊字规则顺带设 --privacy-sel-color / --privacy-sel-shadow，选中的文字也照样糊（见「选中的文字」）。
+   - 截图走已有的 --media-blur 管线（ui.css .frame-thumbnail / page.css .vw-img）：只改变量、
+     照抄那条 filter，暗色压暗不会丢；clip-path 把模糊的虚边收在图自己的框里，不压到旁边的字。
+   - 和设置里的「隐私模式」（data-privacy-mode，只糊命中敏感词的帧）互不相干。
+   ===================================================================== */
+
+:root {
+  /* 文字：text-shadow 的模糊半径（≈ 高斯 σ .31em），跟着字号走，13px 正文与 20px 标题一样认不出 */
+  --privacy-blur-text: .62em;
+  /* 缩略图：一张 240px 宽的整屏缩略图，10px 已经一个字都认不出 */
+  --privacy-blur-img: 10px;
+  /* 大图：查看器原图、附件大图、生成图。不能低于 .vw-img.concealed 的 18px */
+  --privacy-blur-img-lg: 22px;
+}
+
+/* ---------- 截图：缩略图（FrameThumbnail，全应用共用） ----------
+   设置里「隐私模式 / NSFW 保护」命中的帧（0,4,0）会用它们自己的 14px，比这里重，所以不用跟它抢 */
+:root[data-privacy="on"] .frame-thumbnail {
+  --media-blur: var(--privacy-blur-img);
+  filter: brightness(var(--media-brightness)) saturate(var(--media-saturation)) blur(var(--media-blur));
+  clip-path: inset(0 round 3px);
+}
+
+/* ---------- 截图：查看器大图 ----------
+   优先级（0,3,0）压过 .vw-img.concealed（0,2,0）：点了「显示原图」也照样糊。
+   外层 .vw-imgwrap 裁边，放大 6% 把模糊的虚边推到框外 */
+:root[data-privacy="on"] .vw-img {
+  --media-blur: var(--privacy-blur-img-lg);
+  filter: brightness(var(--media-brightness)) saturate(var(--media-saturation)) blur(var(--media-blur));
+  transform: scale(1.06);
+}
+
+/* ---------- 截图：AI 回答正文里引用的截图（AnswerFigures，正文栏宽以内、单张高 ≤ 300） ----------
+   比缩略图大得多，和查看器大图同一档：22px。优先级（0,5,0）压过「隐私模式 / NSFW」命中帧那条（0,4,0）的 14px；
+   滤镜照抄上面 .frame-thumbnail 那条（只改变量），clip-path 按图框的圆角收边 */
+:root[data-privacy="on"] .aim-fig .frame-thumbnail.aim-fig-img {
+  --media-blur: var(--privacy-blur-img-lg);
+  clip-path: inset(0 round var(--r-3));
+}
+
+/* ---------- 其他图片：附件大图 / 生成图（缩略图和大图）/ 回答里的 markdown 图 ----------
+   不写裸 img：应用图标也是 <img>（.aim-appic / .aim-share-ic / .tw-icon / .hm-appicon img），必须看得清 */
+:root[data-privacy="on"] :is(
+  .aui-attachment-preview img,
+  .aip-gen-item img,
+  .ai-generated-preview img,
+  .aim-md img:not(.aim-appic, .aim-share-ic, .frame-thumbnail)
+) {
+  filter: blur(var(--privacy-blur-img-lg));
+  clip-path: inset(0);
+}
+:root[data-privacy="on"] .aui-attachment-tile-image {
+  filter: blur(var(--privacy-blur-img));
+  clip-path: inset(0);
+}
+
+/* ---------- 文字：时间线 / 收藏 / 应用详情的帧卡片、今日动态 ---------- */
+:root[data-privacy="on"] :is(
+  .fc-sub:not(.is-concealed) > span,          /* 窗口标题 / OCR 首行 / 收藏页的备注 */
+  .tp-hour-event .t,                          /* 小时标题右侧的动态标题 */
+  .tp-searchbar-q b,                          /* 搜索「词」 */
+  .tp-chip-device > .label,                   /* 设备筛选 chip 上的设备名（应用 chip 不糊） */
+  .ta-ev-title:not(.aia-ev-untitled),         /* 今日动态 / AI 右栏「来源」里的动态标题 */
+  .ta-ev-sum
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：查看器 ---------- */
+:root[data-privacy="on"] :is(
+  .vw-wtitle,                                 /* 应用名下面的窗口标题 */
+  .vw-ai-text,                                /* AI 图片描述 */
+  .vw-ai > div.vw-ai-src,                     /* 关键词行；span.vw-ai-src 是「提供商 · 模型」，不糊 */
+  .vw-kv-window,
+  .vw-kv-page,
+  .vw-kv-device,
+  .vw-textarea:not(:placeholder-shown),       /* 备注（空着时占位提示照常显示） */
+  .vw-ocr,                                    /* OCR 全文（命中词的黄底保留，只糊字） */
+  .vw-help-q                                  /* 「命中「词」n 处」 */
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：外壳（侧栏 / 标题栏）、存储页、引导页 ---------- */
+:root[data-privacy="on"] :is(
+  .sh-team-sub.is-device,                     /* 侧栏顶部「设备名 · 平台」（「全部设备」不糊） */
+  .sh-pop-device .sh-cmd-item:has(> .sh-cmd-ic) > .sh-cmd-name,  /* 设备菜单里的设备名 */
+  .sh-search input:not(:placeholder-shown),   /* 标题栏全局搜索框里的词 */
+  .sh-crumb-tail,                             /* AI 页面包屑第三级 = 对话标题 */
+  .ob-path,                                   /* 本地数据目录（路径里有系统用户名） */
+  .st-device-name                             /* 存储页「设备与记录」里的设备名 */
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：应用表 / 应用详情 ---------- */
+:root[data-privacy="on"] :is(
+  .ap-wtitle:not(.none),                      /* 最近一帧的窗口标题 */
+  .ap-pop-title:not(.none),                   /* 悬停预览里的窗口标题（.none 是应用名或「无窗口标题」） */
+  .ap-tab.win .ap-tab-l,                      /* 按窗口筛选的标签 */
+  .ap-win-pop .ap-win-name,                   /* 「N 个窗口」弹层 */
+  .ap-ev-title,                               /* 相关动态 */
+  .ap-ev-sum
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：动态 ---------- */
+:root[data-privacy="on"] :is(
+  .dy-ticker-text,                            /* 工具栏里模型流式输出的尾巴 */
+  .dy-locate > span,                          /* 「在列表中定位」胶囊里的标题（时间不糊） */
+  .dy-banner > span,                          /* 错误条（合并失败会带上模型的判断原因） */
+  .ev-tip .ev-tip-title,                      /* 事件条悬停提示的标题 */
+  .dy-ttl,                                    /* 卡片 / 收起行的标题 */
+  .dy-nar,                                    /* 卡片正文 */
+  .dy-cl1 .s:not(.err),                       /* 收起行的第一句（失败行的技术错误不糊） */
+  .dy-cl2 .w,                                 /* 「· 窗口：标题、标题…」 */
+  .dy-chip > .x,                              /* 步骤 chip 的文字（时间不糊） */
+  .dy-flags .fi,                              /* 敏感操作明细（时间在下面还原） */
+  .dy-dr-title,                               /* 抽屉标题 */
+  .dy-nar-full p:not(.dy-lang),               /* 抽屉正文 */
+  .dy-notes li,                               /* 记下的 */
+  .dy-ent .nm:not(.cc),                       /* 涉及 / 窗口 / 网页 的名字、标题、被遮挡时露出的域名 */
+  .dy-ent .nt,
+  .dy-ent .pg .url:not(.cc),                  /* 网址（链接自己的焦点环不受影响） */
+  .dy-keys .dt,                               /* 敏感操作列表的明细 */
+  .dy-st-b .lb,                               /* 经过：步骤（类型小标在下面还原） */
+  .dy-st-b > p,
+  .dy-og-p > b,                               /* 合并前原事件的标题（时间在下面还原） */
+  .dy-og-p > p,
+  .dy-og-p .dy-md,
+  .dy-why,                                    /* 合并原因 / 判断为不合并（小标在下面还原） */
+  .dy-raw .dy-md                              /* 老格式的原始归纳 */
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：设置 ---------- */
+:root[data-privacy="on"] :is(
+  .set-bw-site-name,                          /* 排除的网站 */
+  .set-bw-recent .set-bw-chip,                /* 最近访问的网站（浏览记录） */
+  .set-bw-undo > span,                        /* 「已移除 域名」 */
+  #set-b-browser-sites :is(.set-bw-note, .set-bw-confirm-text, .set-bw-field-error),
+  .set-bw-add-input input:not(:placeholder-shown),
+  .set-bw-code.is-path,                       /* 扩展所在文件夹路径（chrome://extensions 这类地址是操作说明，不糊） */
+  .sai-first-cli .sai-mono,                   /* 检测到的 CLI 路径 */
+  #sai-f-exe:not(:placeholder-shown)          /* CLI 服务弹窗「可执行文件」：完整路径，带系统用户名 */
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：AI 助手 · 消息 ---------- */
+:root[data-privacy="on"] :is(
+  .aim-md,                                    /* 回答 / 思考过程 / 压缩摘要的 markdown（行内 chip 在下面还原） */
+  .aim-ev.aim-web,                            /* 网页 chip：域名 / 网址 */
+  .aim-seg.is-inline,                         /* 行内动态引用 = 动态标题 */
+  [data-slot="file-name"],
+  .ai-user-bubble > p,                        /* 用户的提问 */
+  .ai-user-edit textarea,                     /* 原地编辑提问 */
+  .aic-att-tx,                                /* 提问带上的上下文：窗口 / 动态标题 / 搜索词 */
+  .aic-ctx-c,                                 /* 上下文卡片第二行 */
+  .aic-scope-line > span,                     /* 提问的范围（可能含动态标题） */
+  .aui-attachment-tooltip                     /* 附件文件名 */
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：AI 助手 · 输入区、菜单、会话栏、提示 ---------- */
+:root[data-privacy="on"] :is(
+  .aui-composer-input:not(:placeholder-shown),
+  .aic-chip:has(> .lucide-activity) .aic-chip-label,   /* 动态范围 chip = 动态标题；时间 / 应用 chip 不糊 */
+  .aui-thread-viewport-footer:has(.aic-chip > .lucide-activity) .aic-carry-tx b:last-of-type,
+  .aic-menu .aic-fav .sh-cmd-name,            /* 加号菜单：收藏的截图（备注 / 窗口标题） */
+  .aic-menu .sh-cmd-item[role="menuitemcheckbox"]:not([data-opt]) .sh-cmd-name,  /* 加号菜单：动态片段 */
+  .aic-tpl:has(.aic-tpl-del) .aic-tpl-text,   /* 斜杠菜单里用户自己存的模板 */
+  .aih-tpl-item .sh-cmd-name,                 /* 首页「我的模板」 */
+  .air-row-main:not([data-id="new"]) .air-row-t,  /* 会话栏的对话标题 */
+  .air-search input:not(:placeholder-shown),
+  .air-rename,
+  .air-rename-pop .air-field,
+  .air-toast-text,                            /* 「已删除「标题」」「已导出：路径」…（撤销按钮不糊） */
+  .ai-mcp-url,                                /* MCP 地址 / 请求头（可能带密钥）：列表行和编辑表单里的都糊 */
+  .ai-mcp-editor input[placeholder^="http"]:not(:placeholder-shown),
+  .ai-mcp-headers
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：AI 助手 · 过程、交给 AI 的内容 ---------- */
+:root[data-privacy="on"] :is(
+  .aip-line[data-live] .aip-line-text,        /* 运行中的一句话（带搜索词）；跑完只剩计数，不糊 */
+  .aip-tool .aip-step-label,                  /* 工具步骤的标签（带搜索词；合并组展开后的子步骤也是 .aip-tool） */
+  .aip-q,                                     /* 合并组那一行里的搜索词（在 .aip-tool 外面） */
+  .aip-step.is-todo .aip-step-label,          /* 计划条目 */
+  .aip-step-ds,                               /* 步骤下面的一句话（工具报错） */
+  .aip-note-text,
+  .aip-reasoning,
+  .aip-compact-body,
+  .aip-sub-name,
+  .aip-sub-err,
+  .aip-ctx-text,                              /* 每帧 OCR、动态正文、提示词文本 */
+  .aip-ctx-title,
+  .aip-ctx-private,                           /* 备注 / 关键词（StepContext 标了类，和遮挡说明等提示区分开） */
+  .aip-ctx-steps li,
+  .aip-appr-url
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 文字：AI 助手 · 回答下方与右栏 ---------- */
+:root[data-privacy="on"] :is(
+  .aim-src-seg-t,                             /* 来源块里的动态标题 */
+  .aim-src-web-t,                             /* 「域名 · 页面标题」 */
+  .aim-fu-t,                                  /* 追问建议 */
+  .aia-grp-q,                                 /* 来源：每轮的提问 */
+  .aia-web-t,
+  .aia-web-s
+) {
+  -webkit-text-fill-color: transparent;
+  text-shadow: 0 0 var(--privacy-blur-text) currentColor;
+  --privacy-sel-color: transparent;
+  --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
+}
+
+/* ---------- 还原：糊掉的段落里要保留的应用名、时间、计数、按钮 ----------
+   text-shadow、-webkit-text-fill-color 和两个选区变量都会继承，这里把它们原样放回 */
+:root[data-privacy="on"] :is(
+  .aim-md :is(.aim-app, .aim-tl-time, .aim-ev:not(.aim-web), .aim-seg.is-muted, .aim-chart, .aim-share, .cv, .aim-figs, .aim-table-more),
+  .dy-flags .fi time,
+  .dy-st-b .lb .fl,
+  .dy-og-p > b > span,
+  .dy-why > b
+) {
+  -webkit-text-fill-color: currentColor;
+  text-shadow: none;
+  --privacy-sel-color: initial;
+  --privacy-sel-shadow: initial;
+}
+
+/* ---------- 选中的文字 ----------
+   theme.css 的全局 ::selection 给选区定了自己的字色（--text-primary）。选中的字按选区的颜色画，
+   上面的透明字 + text-shadow 管不到 —— 一选中就清清楚楚。Ctrl+K / Ctrl+J、重命名对话都会自己 select()，
+   拖选、双击、Ctrl+A 更不用说。所以选区也糊：字透明，只留一团 --text-primary 的雾。
+   ::selection 里的 var() 取的是被选中元素自己的变量（高亮伪元素的自定义属性来自原元素），
+   所以只有上面糊字规则（及其子孙）里的选区会糊；「还原」的和其他界面文字选中后照常是 --text-primary */
+:root[data-privacy="on"] ::selection {
+  color: var(--privacy-sel-color, var(--text-primary));
+  text-shadow: var(--privacy-sel-shadow, none);
+}

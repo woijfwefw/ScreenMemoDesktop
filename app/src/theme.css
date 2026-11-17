@@ -16,7 +16,8 @@
  *
  * E 版新增的部件 token（--sidebar-* / --scrub-* / --bg-accent / --bg-segment-active /
  * --bg-stage / --bg-inset / --shadow-pop / --shadow-dialog）一律从暖墨 alpha 与旧投影公式派生，
- * 不出现冷灰（zinc）色值。--accent / --border / --ring 与 shadcn 裸名含义不同，见 beui.css。
+ * 不出现冷灰（zinc）色值。--accent / --border / --ring 与 shadcn 同名变量的含义不同
+ * （这里的 --accent 是承载文字的珊瑚橙，不是悬停底），照搬别处的组件样式时别按 shadcn 的意思套用。
  */
 
 /* ---------- A · 与主题无关的尺度 ---------- */
@@ -28,9 +29,7 @@
   --font-display: "MiSans", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 
-  /* 字号 · 新界面用这 6 档（12 / 13 / 14 / 16 / 20 / 24）。
-     ⚠️ 与 Tailwind 的 --text-* 同名：beui.css 用 @theme inline 把工具类钉回 Tailwind
-     原值，所以这里改值不会动到 beUI 组件的 text-sm / text-base。 */
+  /* 字号 · 新界面用这 6 档（12 / 13 / 14 / 16 / 20 / 24） */
   --text-xs: 12px;
   --text-sm: 13px;
   --text-base: 14px;
@@ -82,8 +81,12 @@
   --row-md: 40px; --row-lg: 48px;
   --icon-sm: 14px; --icon-md: 16px; --icon-lg: 20px;
   --icon-stroke: 1.6;
-  /* 原生固定尺寸豁免（不进栅格，照抄 AppKit）：开关 38×22 / 旋钮 18 ·
-     复选框 14 · 交通灯 12 */
+  /* 原生固定尺寸豁免（不进栅格，照抄 AppKit）：开关 38×22 / 旋钮 16（小号 32×18 / 14，
+     和侧栏录制开关同一档）· 复选框 / 单选 14 · 交通灯 12。
+     开关在页面里统一改尺寸用外层 .sw 上的 --sw-w / --sw-h / --sw-knob（见 ui/kit.css） */
+  --switch-w: 38px; --switch-h: 22px; --switch-knob: 16px;
+  --switch-w-sm: 32px; --switch-h-sm: 18px; --switch-knob-sm: 14px;
+  --cb-size: 14px; --radio-size: 14px;
 
   /* 外壳几何 */
   --titlebar-h: 48px;      /* 与 desktop/main.ts 的 titleBarOverlay.height 一致 */
@@ -264,16 +267,26 @@
   --shadow-pop: 0 8px 24px -6px rgb(var(--shadow-rgb) / var(--sh-pop)),
     0 2px 6px -2px rgb(var(--shadow-rgb) / var(--sh-a2));
   --shadow-dialog: 0 24px 64px -12px rgb(var(--shadow-rgb) / var(--sh-dialog));
-  /* 弹层浮起：给 beUI popover 的 portal 外层当 filter 用。必须是 drop-shadow
-     而不是 box-shadow —— 面板被 goo 变形的 clip-path 裁着，box-shadow 会被剪没；
-     祖先层的 drop-shadow 作用在裁剪后的形状上，跟着液态变形一起走。 */
-  --popover-elevation: drop-shadow(0 1px 3px rgb(var(--shadow-rgb) / var(--sh-a2)))
-    drop-shadow(0 14px 32px rgb(var(--shadow-rgb) / var(--sh-pop)));
 }
 
 /* ---------- D · 基线 ---------- */
 * { box-sizing: border-box; }
 html, body { height: 100%; }
+
+/* 裸 <button> 不带浏览器的灰底 / 立体边框；默认边框色是发丝线而不是 currentColor。
+   零优先级（:where），任何写了类名的按钮 / 边框规则都压得住它。
+   字体不在这里管：ui.css 的 `button, input, textarea, select { font: inherit }` 早就让表单控件继承字体
+   （连同行高 —— 沿用至今，没有变化）；套件控件（ui/kit.css）自己写死字号与行高，不受影响。
+   不放进级联层：全应用的 CSS 都不分层，靠优先级和加载顺序排先后。 */
+:where(button, [type="button"], [type="reset"], [type="submit"]) {
+  background-color: transparent;
+  background-image: none;
+  border: 0 solid var(--border);
+  color: inherit;
+  cursor: pointer;
+}
+:where(button, [type="button"], [type="reset"], [type="submit"]):disabled { cursor: default; }
+:where(*, ::before, ::after) { border-color: var(--border); }
 
 body {
   margin: 0;
@@ -298,8 +311,10 @@ p, li, .ai-md, .st-row-desc, .st-note, .ph-desc, .dy-modal-desc {
   line-height: var(--lh-text);
 }
 
-/* chrome 区不可选中；OCR 文本与 AI 回答必须可选，所以不在这条名单里 */
-.sh-titlebar, .sh-sidebar, .sh-pop, .cs-menu, .hm-datehead,
+/* chrome 区不可选中；OCR 文本与 AI 回答必须可选，所以不在这条名单里。
+   套件只把下拉列表、触发器、按钮、提示列进来：普通弹层（.ui-pop）里的模型 ID、窗口标题要能选中复制 */
+.sh-titlebar, .sh-sidebar, .sh-pop, .hm-datehead,
+.ui-select-pop, .ui-select-trigger, .ui-btn, .ui-iconbtn, .ui-tip,
 .sc, .tp-bar, .tp-hour-head, .fc-meta, .ta-head, .vw-foot {
   user-select: none;
   -webkit-user-select: none;
@@ -334,7 +349,7 @@ select:focus-visible {
      的容器才自绘。
    ⚠️ 容器上不要写 scrollbar-width / scrollbar-color：Chromium 121+ 只要见到这两个
       标准属性就整套忽略 ::-webkit-scrollbar，退回带 ▲▼ 箭头的系统滚动条。
-      要藏滚动条用 .scrollbar-hide（beui.css）。 */
+      某个容器要藏滚动条：给它写 `.x::-webkit-scrollbar { display: none }`，同样别用那两个标准属性。 */
 @supports not selector(::-webkit-scrollbar) {
   .scroll-slim { scrollbar-width: thin; scrollbar-color: rgb(var(--ink) / .22) transparent; }
 }
@@ -364,9 +379,13 @@ select:focus-visible {
 
 /* 无障碍降级 */
 @media (prefers-reduced-motion: reduce) {
+  /* 只缩时长不限次数的话，infinite 的转圈 / 骨架会以每帧随机的相位乱跳：只播一次，停在静止的样子
+     （转圈 = 一段静止的弧）；平滑滚动也一并关掉 */
   *, *::before, *::after {
     animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 @media (prefers-contrast: more) {
@@ -374,20 +393,17 @@ select:focus-visible {
 }
 @media (forced-colors: active) {
   /* Windows 高对比：alpha 线全部消失，退回系统色 */
-  .fc-card, .st-card, .sh-pop, .cs-menu, .dy-modal, .vw-dialog, .ta-card {
+  .fc-card, .st-card, .sh-pop, .ui-pop, .ui-dlg-panel, .ui-tip, .dy-modal, .vw-dialog {
     border: 1px solid CanvasText;
     box-shadow: none;
   }
+  /* 右栏是贴边面板：只有左边线和标题分隔线 */
+  .ta { border-left: 1px solid CanvasText; }
+  .ta-head { border-bottom: 1px solid CanvasText; }
   button:focus-visible, [tabindex]:focus-visible { outline: 2px solid Highlight; }
   /* 高对比模式下 box-shadow 被关掉：各处用内阴影 / 边框画的键盘焦点环会消失，统一补系统色外轮廓 */
   :is(button, a, summary, [tabindex], input, textarea, select):focus-visible {
     outline: 2px solid Highlight !important;
     outline-offset: -2px;
   }
-}
-:root[data-reduce-transparency] .cs-menu,
-:root[data-reduce-transparency] .ai-context-popover {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  background: var(--bg-surface);
 }

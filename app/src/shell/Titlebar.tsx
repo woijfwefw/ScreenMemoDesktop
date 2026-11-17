@@ -1,4 +1,4 @@
-import { useSyncExternalStore, type Ref } from "react";
+import { useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { ChevronRight, Search, Undo2 } from "lucide-react";
 import type { HomeStats } from "../types";
 import DatePicker from "../timeline/DatePicker";
@@ -13,6 +13,7 @@ import type { Page } from "./types";
  * 主列顶部的 48px 标题栏（整条可拖动窗口，控件自身 no-drag）：
  *   侧栏开关 · | · 面包屑（分组 › 页面） · ⟷ 拖动区 ·
  *   [时间线 / 动态] 回到今天 · 日期按钮组 · [时间线] 应用筛选 · 搜索框 · | · 右栏开关
+ *   （AI 页：页面插槽里的 ⋯ 本对话 · 右栏开关，不显示搜索框）
  * 时间线和动态看的是同一天（App 的 selectedDay）：两页的日期控件同一个位置、同一种用法，切页不换日子。
  * 右侧给 Windows 原生标题栏按钮（titleBarOverlay）留出 --caption-w；
  * 窄窗口逐级瘦身（见 shell.css 的媒体查询 + 容器查询），任何宽度都不进原生按钮区。
@@ -76,6 +77,10 @@ export type TitlebarProps = {
   query: string;
   onQuery: (q: string) => void;
   searchRef: Ref<HTMLInputElement>;
+  /** 页面自己的控件（拖动区之后、搜索框之前）。AI 页传 <AiTitlebarSlot />，页面用 portal 把控件渲染进去 */
+  pageControls?: ReactNode;
+  /** 面包屑第三级（AI 页：会话栏隐藏 / 浮层时是当前对话标题；用户内容，不翻译）。有值时第二级变成普通色 */
+  crumbTail?: string | null;
 };
 
 export default function Titlebar(props: TitlebarProps) {
@@ -94,11 +99,22 @@ export default function Titlebar(props: TitlebarProps) {
   const isTimeline = page === "timeline";
   /** 按日浏览的页：标题栏放日期控件（.tl：窄窗口时面包屑的分组名给它让位） */
   const hasDay = isTimeline || page === "dynamics";
+  const isAi = page === "ai";
+  /** 有整高右栏的页：时间线（今日动态）、AI 助手（来源 / AI 能看到）。开合按页面各记各的（App 传进来的 asideOpen 已经是这一页的） */
+  const hasAside = isTimeline || isAi;
+  /**
+   * AI 页标题栏只放面包屑、⋯ 本对话（页面插槽）和右栏开关：不显示全局搜索框（「新对话」在会话栏里，
+   * Ctrl K 照旧切到时间线并聚焦那里的搜索框）。控件少，面包屑的分组名不用让位。
+   */
+  const showSearch = !isAi;
+  /** 按日浏览的页控件多：窄窗口时面包屑的分组名让位 */
+  const yieldsCrumb = hasDay;
+  const crumbTail = props.crumbTail?.trim() || null;
   const isToday = props.day === props.today;
   const toggleMenu = (m: Exclude<ShellMenu, null>) => (open: boolean) => onMenu(open ? m : null);
 
   return (
-    <header className={`sh-titlebar${hasDay ? " tl" : ""}`} data-lang={currentLang()}>
+    <header className={`sh-titlebar${yieldsCrumb ? " tl" : ""}`} data-lang={currentLang()}>
       <button
         type="button"
         className="sh-btn-icon sm"
@@ -110,12 +126,22 @@ export default function Titlebar(props: TitlebarProps) {
         <PanelIcon side="left" on={!props.sidebarCollapsed} />
       </button>
       <span className="sh-sep-v" />
-      <nav className="sh-breadcrumb" aria-label="位置">
+      <nav className="sh-breadcrumb" aria-label={t("位置")}>
         <span className="sh-crumb sh-crumb-root">{t(crumbRoot)}</span>
         <ChevronRight size={14} strokeWidth={1.75} aria-hidden className="sh-crumb-chev" />
-        <span className="sh-crumb current" aria-current="page">
-          {t(crumbCurrent)}
-        </span>
+        {crumbTail ? (
+          <>
+            <span className="sh-crumb sh-crumb-mid">{t(crumbCurrent)}</span>
+            <ChevronRight size={14} strokeWidth={1.75} aria-hidden className="sh-crumb-chev" />
+            <span className="sh-crumb current sh-crumb-tail" aria-current="page" title={crumbTail}>
+              {crumbTail}
+            </span>
+          </>
+        ) : (
+          <span className="sh-crumb current" aria-current="page">
+            {t(crumbCurrent)}
+          </span>
+        )}
       </nav>
 
       {/* 空白处拖动窗口 */}
@@ -164,26 +190,32 @@ export default function Titlebar(props: TitlebarProps) {
         />
       )}
 
-      <label className="sh-input sh-search">
-        <Search {...ICON} />
-        <input
-          ref={props.searchRef}
-          value={props.query}
-          onChange={(e) => props.onQuery(e.target.value)}
-          placeholder={t("搜索屏幕记忆…")}
-          spellCheck={false}
-          autoComplete="off"
-          aria-label={t("搜索屏幕记忆…")}
-        />
-        <kbd className="sh-kbd">{IS_MAC ? "⌘K" : "Ctrl K"}</kbd>
-      </label>
+      {props.pageControls}
 
-      {isTimeline && (
+      {showSearch && (
+        <label className="sh-input sh-search">
+          <Search {...ICON} />
+          <input
+            ref={props.searchRef}
+            value={props.query}
+            onChange={(e) => props.onQuery(e.target.value)}
+            placeholder={t("搜索屏幕记忆…")}
+            spellCheck={false}
+            autoComplete="off"
+            aria-label={t("搜索屏幕记忆…")}
+          />
+          <kbd className="sh-kbd">{IS_MAC ? "⌘K" : "Ctrl K"}</kbd>
+        </label>
+      )}
+
+      {hasAside && (
         <>
-          <span className="sh-sep-v" />
+          {/* 分隔线隔开搜索框和右栏开关；AI 页没有搜索框，⋯ 和右栏开关挨着放 */}
+          {showSearch && <span className="sh-sep-v" />}
           <button
             type="button"
             className="sh-btn-icon sm"
+            data-aside-toggle=""
             onClick={props.onToggleAside}
             aria-pressed={props.asideOpen}
             aria-label={props.asideOpen ? t("收起右栏") : t("展开右栏")}

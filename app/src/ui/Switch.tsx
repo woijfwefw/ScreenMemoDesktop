@@ -1,45 +1,54 @@
 /**
- * 全站开关 —— 由 beUI（beui.dev）的 Switch 驱动。
+ * 全站开关：<button role="switch" aria-checked>（样式见 ui/kit.css 的 .ui-switch）。
  *
- * 原来是 `<label class="sw"><input type=checkbox><i/></label>` 的纯 CSS 开关：
- * 能用，但没有 role="switch"，屏幕阅读器读成普通复选框，也没有按压反馈。
- * 换过来后 role/aria-checked、键盘、旋钮弹簧、禁用态抖动都是 beUI 的。
- *
- * 尺寸仍按 theme.css 里那条「原生固定尺寸豁免」：开关 38×22、旋钮 16
- * （beUI 默认是 48×28 / 20）。这是本应用照抄 AppKit 的既定决定，
- * 不跟着组件走 —— 只覆盖尺寸，动效与 a11y 一律不动。见 ui.css 的 .sw-native。
+ * - 尺寸：md 38×22 / 旋钮 16，sm 32×18 / 旋钮 14（theme.css 的 --switch-*）；页面可在外层 .sw 上用
+ *   --sw-w / --sw-h / --sw-knob 统一改（设置页就这样收成 32×18）。
+ * - 配色同侧栏录制开关 .sh-switch：开 = --accent-solid，关 = 弱化字 60% 的轨道。
+ * - 首屏不播滑动动画：挂载一帧后才加 data-ready，过渡只挂在 [data-ready] 上（key 重挂也不会动）。
+ * - 禁用时是原生 disabled：不在 Tab 顺序里，点了没反应（不抖）。
+ * - 名字：ariaLabel，没有就用 title；或者 labelledBy 指向行标题。外层 .sw 保留成布局钩子。
  */
-import { Switch as BeSwitch } from "@/components/motion/switch";
-import { cn } from "@/lib/utils";
+import { useEffect, useState } from "react";
+import { cx } from "./cx";
 
-export function Switch({
-  checked,
-  onChange,
-  disabled,
-  ariaLabel,
-  title,
-  size = "md",
-  className,
-}: {
+export type SwitchProps = {
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
+  /** 没给就用 title */
   ariaLabel?: string;
+  labelledBy?: string;
+  /** 外层 span 的悬停提示 */
   title?: string;
   size?: "md" | "sm";
+  id?: string;
+  /** 挂在外层 .sw 上 */
   className?: string;
-}) {
+};
+
+export function Switch({ checked, onChange, disabled, ariaLabel, labelledBy, title, size = "md", id, className }: SwitchProps) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => setReady(true));
+    return () => cancelAnimationFrame(raf);
+  }, []);
   return (
-    // 外层保留 .sw 这个类名：它已经没有皮肤了，纯粹是布局钩子 ——
-    // ui.css 里 `.st-row > .sw { margin-left: auto }` 这类规则还靠它命中。
-    <span title={title} className={cn("sw beui-scope inline-flex", className)}>
-      <BeSwitch
-        checked={checked}
-        onCheckedChange={onChange}
+    <span className={cx("sw", className)} title={title}>
+      <button
+        type="button"
+        role="switch"
+        id={id}
+        className="ui-switch"
+        aria-checked={checked}
+        aria-label={labelledBy ? undefined : (ariaLabel ?? title)}
+        aria-labelledby={labelledBy}
         disabled={disabled}
-        ariaLabel={ariaLabel ?? title}
-        className={cn("sw-native", size === "sm" && "sw-native-sm")}
-      />
+        data-size={size}
+        data-ready={ready || undefined}
+        onClick={() => onChange(!checked)}
+      >
+        <span className="ui-switch-knob" aria-hidden="true" />
+      </button>
     </span>
   );
 }

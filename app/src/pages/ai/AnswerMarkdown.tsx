@@ -1,0 +1,264 @@
+/**
+ * M4 Answer：回答正文（规格 §5.4，替换旧的 TextWithEvidence）。
+ * - 整段只跑一次 ReactMarkdown（remark-gfm / math / rehype-katex 照旧），引用协议由 remarkEvidence 变成行内节点，
+ *   时间开头的列表由 remarkTimeList 变成时间槽 + 动态引用，列表、表格、引用块都不会被切断（规格 §15 #19、#21）。
+ * - 裸 #123 不再当成截图（§15 #18）；代码块里的标记不解析。
+ * - ```chart-v1：成品图表（含 app-share）；围栏还没闭合（流式中）显示同尺寸骨架，不露出原始 JSON（§15 #22）；
+ *   闭合了但 JSON 不对时退回普通代码块。
+ * - ```followups-v1（跟进建议）不显示：交给 FollowUps。
+ * - Markdown 结果按文字 memo：流式时只有这条回答重新解析；chip 等从 AnswerTurnContext 取这一轮的证据。
+ * - GFM 脚注那一节的标题只给读屏、文字走 t()（markdownOptions.ts）。
+ * - 正文（figures）：引用的截图在引用它的那一块（段落 / 列表 / 表格）后面出大图（remarkFigures → <sm-figs> → AnswerFigures），
+ *   行内引用写成「▣ 图 N」（编号按整轮正文第一次出现的顺序）；推理、压缩摘要里保持小图 + 时刻。
+ * - 表格：rehypeTableCols 认出数字列 / 时间列 / 证据列；卡片外框、只留横线、超过 12 行默认只显示前 10 行。
+ *
+ * 导出契约：
+ * - AnswerText：AiAssistantMessage 的正文（无 props，读当前 text part；figures 开）
+ * - AnswerMarkdown({ text, messageId, running?, figures? })：推理正文、摘要等复用（figures 默认关）
+ * - AI_MARKDOWN_COMPONENTS：代码块渲染（CodeBlock.tsx；围栏语言 → 着色语言见 codeHighlight.ts 的 toCodeLanguage）
+ */
+import { useMemo, useState, type FC, type ReactNode } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import "katex/dist/katex.min.css";
+import { useMessagePartText } from "@assistant-ui/react";
+import { currentLang, tf, useT } from "../../i18n";
+import { Chart, ChartSkeleton, parseChart, sniffChartType } from "../../ai/render";
+import { useAiPage } from "./context";
+import { APP_TAG, EVIDENCE_TAG, SEG_TAG, WEB_TAG, remarkEvidence, remarkFenceState } from "./remarkEvidence";
+import { TIME_TAG, remarkTimeList } from "./remarkTimeList";
+import { FIGS_TAG, remarkFigures } from "./remarkFigures";
+import { rehypeTableCols } from "./rehypeTableCols";
+import { FigureGroup } from "./AnswerFigures";
+import { AppMark, EvidenceChip, SegmentRef, TimeSlot, WebChip } from "./EvidenceChip";
+import { AnswerTurnContext, citedIds, useAnswerTurn, useFrameStatuses, useTurnEvidence } from "./useEvidence";
+import { CodeBlock } from "./CodeBlock";
+import { toCodeLanguage } from "./codeHighlight";
+import { answerRehypeOptions } from "./markdownOptions";
+import "./answer.css";
+
+/* ---------------- 正文预处理 ---------------- */
+
+const FOLLOWUPS_FENCE = /(^|\n)[ \t]*(`{3,}|~{3,})[ \t]*followups-v1[^\n]*(?:\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)|$)/gi;
+/** 流式输出到一半：结尾还没写完的围栏开头（「```follo」）和半截引用（「[frame:12」） */
+const PARTIAL_TAIL = /(?:\n[ \t]*`{3,}[a-z0-9-]{0,14}$|[[【][ \t]*(?:frame|seg|web|app)?[^\]】\n]{0,40}$)/i;
+
+const normalizeMath = (value: string) =>
+  value
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_, body: string) => `\n$$\n${body.trim()}\n$$\n`)
+    .replace(/\\\((.+?)\\\)/g, (_, body: string) => `$${body.trim()}$`);
+
+/** 去掉 followups-v1 块（闭合或流式中没闭合的都去掉）；流式中再去掉结尾半截的标记 */
+export function prepareAnswerText(text: string, running = false): string {
+  let out = text.replace(FOLLOWUPS_FENCE, "$1");
+  if (running) {
+    const tail = PARTIAL_TAIL.exec(out);
+    // 只去掉像标记开头的半截（「[frame」「[seg:8」）或像跟进块开头的围栏，普通的「[」照常显示
+    if (tail && (/[[【][ \t]*(frame|seg|web|app)/i.test(tail[0]) || /`{3,}f/i.test(tail[0]) || /^\n[ \t]*`{3,}$/.test(tail[0]))) {
+      out = out.slice(0, tail.index);
+    }
+  }
+  return normalizeMath(out.replace(/\s+$/, ""));
+}
+
+/* ---------------- 渲染组件 ---------------- */
+
+function ChartBlock({ code, open }: { code: string; open: boolean }) {
+  const page = useAiPage();
+  const spec = useMemo(() => parseChart(code), [code]);
+  if (spec) {
+    return (
+      <div className="aim-chart">
+        <Chart spec={spec} icons={page.icons} onPickApp={(appId, start) => page.nav.locateInTimeline(start, appId)} />
+      </div>
+    );
+  }
+  if (open) return <ChartSkeleton type={sniffChartType(code)} />;
+  return <CodeBlock code={code} language="json" filename="chart-v1" maxHeight={320} wrap />;
+}
+
+function CodeView({ className, children, node: _node, ...props }: any) {
+  const lang = /language-([\w-]+)/.exec(className || "")?.[1];
+  const code = String(children ?? "").replace(/\n$/, "");
+  if (lang?.toLowerCase() === "chart-v1") return <ChartBlock code={code} open={props["data-open"] === "true"} />;
+  if (lang?.toLowerCase() === "followups-v1") return null;
+  // 没写语言的围栏代码块（多行）照样按代码块画；行内代码原样
+  if (!lang && !code.includes("\n")) {
+    return (
+      <code className={className} {...props}>
+        {children}
+      </code>
+    );
+  }
+  return <CodeBlock code={code} language={toCodeLanguage(lang ?? "text")} filename={lang ?? undefined} maxHeight={320} wrap />;
+}
+
+const safeHref = (href: unknown): string | null => (typeof href === "string" && /^(https?:|mailto:)/i.test(href.trim()) ? href.trim() : null);
+
+function LinkView({ href, children, node: _node, ...props }: any) {
+  const url = safeHref(href);
+  if (!url) return <span className="aim-link-text">{children}</span>;
+  return (
+    <a {...props} href={url} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  );
+}
+
+const numberList = (value: unknown): number[] =>
+  String(value ?? "")
+    .split(",")
+    .map(Number)
+    .filter((n) => Number.isSafeInteger(n) && n > 0);
+
+function EvidenceNodeView(props: any) {
+  const turn = useAnswerTurn();
+  return <EvidenceChip messageId={turn?.turnId ?? ""} frameIds={numberList(props["data-ids"])} />;
+}
+function SegNodeView(props: any) {
+  const turn = useAnswerTurn();
+  const id = Number(props["data-id"]);
+  return Number.isSafeInteger(id) ? <SegmentRef messageId={turn?.turnId ?? ""} segmentId={id} /> : null;
+}
+function WebNodeView(props: any) {
+  const turn = useAnswerTurn();
+  const id = Number(props["data-id"]);
+  return Number.isSafeInteger(id) ? <WebChip messageId={turn?.turnId ?? ""} webId={id} /> : null;
+}
+function AppNodeView(props: any) {
+  const name = String(props["data-name"] ?? "");
+  return name ? <AppMark name={name} appId={props["data-app"] ? String(props["data-app"]) : undefined} /> : null;
+}
+function TimeNodeView(props: any) {
+  const seg = Number(props["data-seg"]);
+  return (
+    <TimeSlot
+      start={String(props["data-start"] ?? "")}
+      end={props["data-end"] ? String(props["data-end"]) : undefined}
+      date={props["data-date"] ? String(props["data-date"]) : undefined}
+      segmentId={props["data-seg"] != null && Number.isSafeInteger(seg) ? seg : undefined}
+    />
+  );
+}
+
+/** 表体超过 TABLE_CLAMP 行时默认只显示前 TABLE_SHOWN 行 */
+const TABLE_CLAMP = 12;
+const TABLE_SHOWN = 10;
+
+/** hast 表格的表体行数 */
+function bodyRows(node: any): number {
+  let n = 0;
+  for (const child of node?.children ?? []) {
+    if (child?.type !== "element") continue;
+    if (child.tagName === "tbody") n += (child.children ?? []).filter((r: any) => r?.type === "element" && r.tagName === "tr").length;
+  }
+  return n;
+}
+
+function TableView({ node, ...props }: any) {
+  useT();
+  const rows = bodyRows(node);
+  const clampable = rows > TABLE_CLAMP;
+  const [all, setAll] = useState(false);
+  return (
+    <div className="aim-table" data-clamped={clampable && !all ? "" : undefined}>
+      <div className="aim-table-scroll">
+        <table {...props} />
+      </div>
+      {clampable && (
+        <button type="button" className="aim-table-more" aria-expanded={all} onClick={() => setAll((v) => !v)}>
+          {all ? tf("只显示前 {n} 行", { n: TABLE_SHOWN }) : tf("显示全部 {n} 行", { n: rows })}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function FigsNodeView(props: any) {
+  const standalone = props["data-standalone"];
+  return <FigureGroup ids={numberList(props["data-ids"])} standalone={standalone === "1" || standalone === 1 || standalone === true} />;
+}
+
+export const AI_MARKDOWN_COMPONENTS = {
+  // CodeBlock 自带 <pre>，这里把 Markdown 默认的那层 <pre> 拆掉，否则会套两层滚动容器
+  pre: ({ children }: { children?: ReactNode }) => <>{children}</>,
+  code: CodeView,
+  a: LinkView,
+  table: TableView,
+  [EVIDENCE_TAG]: EvidenceNodeView,
+  [SEG_TAG]: SegNodeView,
+  [WEB_TAG]: WebNodeView,
+  [APP_TAG]: AppNodeView,
+  [TIME_TAG]: TimeNodeView,
+  [FIGS_TAG]: FigsNodeView,
+} as Record<string, any>;
+
+// 三组静态插件数组（引用稳定）：普通（推理、摘要）、正文出图（完成）、正文出图（流式中：最后一块先不插图组）
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkEvidence, remarkTimeList, remarkFenceState];
+const REMARK_PLUGINS_FIGS = [remarkGfm, remarkMath, remarkEvidence, remarkTimeList, [remarkFigures, { running: false }], remarkFenceState];
+const REMARK_PLUGINS_FIGS_RUNNING = [remarkGfm, remarkMath, remarkEvidence, remarkTimeList, [remarkFigures, { running: true }], remarkFenceState];
+const REHYPE_PLUGINS = [rehypeKatex, rehypeTableCols];
+
+/* ---------------- 导出 ---------------- */
+
+export type AnswerMarkdownProps = {
+  text: string;
+  /** 所在轮的 id（证据 key 前缀）；在 assistant 消息里可省（取当前消息） */
+  messageId?: string;
+  /** 这段正文还在流式输出（不给就看当前消息的状态） */
+  running?: boolean;
+  /** 正文：引用的截图在段后出大图、行内写「图 N」（推理、摘要不开） */
+  figures?: boolean;
+};
+
+/** 一段回答正文 */
+export function AnswerMarkdown({ text, messageId, running, figures = false }: AnswerMarkdownProps) {
+  const { evidence } = useAiPage();
+  const turn = useTurnEvidence(messageId);
+  const isRunning = running ?? turn.running;
+  // 这段文字自己引用的帧（推理、摘要这类不在本轮正文里的也要确认能不能显示）
+  const textFrames = useMemo(() => citedIds(text).frames, [text]);
+  const textStatus = useFrameStatuses(textFrames, evidence);
+  const value = useMemo(
+    () => ({
+      ...turn,
+      // 两个回调读同一个 store；换成后一个是为了这几帧有结论时 chip 跟着重渲染
+      status: (id: number) => turn.status(id) ?? textStatus(id),
+      linkEnabled: !isRunning,
+      numbered: figures,
+    }),
+    [turn, textStatus, isRunning, figures],
+  );
+  const display = useMemo(() => prepareAnswerText(text, isRunning), [text, isRunning]);
+  // 脚注那一节的读屏标题跟着界面语言走（answerRehypeOptions）：语言变了也要重新渲染
+  useT();
+  const lang = currentLang();
+  const remarkPlugins = figures ? (isRunning ? REMARK_PLUGINS_FIGS_RUNNING : REMARK_PLUGINS_FIGS) : REMARK_PLUGINS;
+  const body = useMemo(
+    () => (
+      <ReactMarkdown
+        remarkPlugins={remarkPlugins as any}
+        rehypePlugins={REHYPE_PLUGINS}
+        remarkRehypeOptions={answerRehypeOptions()}
+        components={AI_MARKDOWN_COMPONENTS}
+      >
+        {display}
+      </ReactMarkdown>
+    ),
+    [display, lang, remarkPlugins],
+  );
+  if (!display) return null;
+  return (
+    <AnswerTurnContext.Provider value={value}>
+      <div className="aim-md">{body}</div>
+    </AnswerTurnContext.Provider>
+  );
+}
+
+/** thread 的 Text 插槽：外层是普通块级流（不要 flex-col，否则时间槽、chip 会各占一行） */
+export const AnswerText: FC = () => {
+  const { text } = useMessagePartText();
+  return <AnswerMarkdown text={text} figures />;
+};

@@ -3,6 +3,8 @@ import {
   Activity,
   Check,
   ChevronsUpDown,
+  Eye,
+  EyeOff,
   HardDrive,
   History,
   LayoutGrid,
@@ -19,6 +21,7 @@ import type { HomeStats } from "../types";
 import type { BatchRuntime } from "../ai/segments";
 import { fmtSize } from "../format";
 import { applyTheme } from "../theme";
+import { togglePrivacy, usePrivacy } from "../privacy";
 import { currentLang, useT } from "../i18n";
 import type { Page } from "./types";
 import { AiAssistantIcon } from "./AiIcon";
@@ -27,7 +30,7 @@ import { AiAssistantIcon } from "./AiIcon";
  * 左侧栏（240px，--bg-sidebar 底 + 右侧细线；图标模式 56px）。
  * 顶部：logo + ScreenMemo + 当前设备（点开设备菜单 → deviceFilter）。
  * 中部：记忆 / 数据两组导航，带计数。
- * 底部：动态批量处理指示、录制卡（珊瑚脉冲点 + 开关）、设置 + 主题切换。
+ * 底部：动态批量处理指示、录制卡（珊瑚脉冲点 + 开关）、设置 + 隐私遮挡 + 主题切换。
  * 图标模式只留图标，文字与计数隐藏，靠 title 提示。
  */
 
@@ -135,6 +138,7 @@ export default function Sidebar({
 }: SidebarProps) {
   const t = useT();
   const theme = useSyncExternalStore(subscribeTheme, getTheme);
+  const privacy = usePrivacy();
   const devices = stats?.devices ?? [];
 
   const current = deviceFilter
@@ -172,12 +176,31 @@ export default function Sidebar({
   const recTitle = `${recLabel} · ${recMeta}\n${recording ? t("点击停止录制（屏幕截图和浏览器记录都会暂停）") : t("点击开始录制")}`;
 
   const batchLabel = batch
-    ? `${batch.cancelling ? "停止中" : batch.kind === "rebuild" ? "重建中" : "补全中"}${
+    ? `${batch.cancelling ? t("停止中") : batch.kind === "rebuild" ? t("重建中") : t("补全中")}${
         !batch.cancelling && batch.progress.segTotal > 0
           ? ` ${batch.progress.segDone + 1}/${batch.progress.segTotal}`
           : ""
       }`
     : "";
+
+  // 隐私遮挡：截图展示前一键糊掉截图和个人内容（privacy.ts / privacy.css）。
+  // 不带 .sh-theme-btn：图标栏里主题按钮会藏起来，这个必须留着
+  const privacyBtn = (
+    <button
+      type="button"
+      className="sh-btn-icon sm sh-privacy-btn"
+      aria-pressed={privacy}
+      aria-label={t("隐私遮挡")}
+      title={
+        privacy
+          ? t("隐私遮挡已开启：截图和个人内容都已模糊，点击关闭")
+          : t("开启隐私遮挡：模糊截图和个人内容，方便截图展示")
+      }
+      onClick={togglePrivacy}
+    >
+      {privacy ? <EyeOff {...ICON} /> : <Eye {...ICON} />}
+    </button>
+  );
 
   return (
     <aside className={`sh-sidebar${collapsed ? " collapsed" : ""}`} aria-label={t("主导航")} inert={inert}>
@@ -188,13 +211,16 @@ export default function Sidebar({
             className={`sh-team${menuOpen ? " open" : ""}`}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title={collapsed ? `ScreenMemo · ${deviceLine}` : t("切换设备")}
+            // 图标栏里文字都藏了，名字只能自己给；title 是那里唯一看得到的说明，隐私遮挡开着时不带设备名
+            aria-label={collapsed ? t("切换设备") : undefined}
+            title={collapsed ? `ScreenMemo · ${privacy && current ? t("切换设备") : deviceLine}` : t("切换设备")}
             onClick={() => onMenuOpen(!menuOpen)}
           >
             <img className="sh-logo" src={logoUrl} alt="" draggable={false} />
             <span className="sh-team-text">
               <span className="sh-team-name">ScreenMemo</span>
-              <span className="sh-team-sub">{deviceLine}</span>
+              {/* 真设备名才算个人内容（隐私遮挡要糊）；「全部设备 / 设备」是界面文案 */}
+              <span className={`sh-team-sub${current ? " is-device" : ""}`}>{deviceLine}</span>
             </span>
             <ChevronsUpDown {...ICON} className="sh-team-chev" />
           </button>
@@ -285,7 +311,9 @@ export default function Sidebar({
           <button
             type="button"
             className="sh-item sh-running"
-            title={batch.ticker || "正在处理动态"}
+            // 名字不靠 title（图标栏里 .sh-label 藏了）；流式尾巴是模型写的个人内容，隐私遮挡开着时只给进度
+            aria-label={batchLabel}
+            title={privacy ? batchLabel : batch.ticker || t("正在处理动态")}
             onClick={onOpenBatch}
           >
             <span className="sh-spin" aria-hidden />
@@ -325,7 +353,10 @@ export default function Sidebar({
           </div>
         )}
 
+        {/* 图标栏竖排：隐私遮挡在设置上面，设置仍是最底下一格。换位置靠 DOM 顺序而不是 CSS order，
+            Tab 的顺序才跟画面一致；展开时一行是 [设置][隐私遮挡][主题] */}
         <div className="sh-sb-row">
+          {collapsed && privacyBtn}
           <button
             type="button"
             className={`sh-item${page === "settings" ? " active" : ""}`}
@@ -337,6 +368,7 @@ export default function Sidebar({
             <SettingsIcon {...ICON} />
             <span className="sh-label">{t("设置")}</span>
           </button>
+          {!collapsed && privacyBtn}
           <button
             type="button"
             className="sh-btn-icon sm sh-theme-btn"

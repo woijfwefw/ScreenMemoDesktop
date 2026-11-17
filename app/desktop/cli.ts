@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmod, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, normalize } from "node:path";
 import { createInterface } from "node:readline";
@@ -23,12 +23,48 @@ import {
   type CodexConfig,
 } from "./cliModels.js";
 import { exitMessage, stderrReason } from "./cliStderr.js";
-
-type CliEvent =
-  | { type: "delta"; text: string }
-  | { type: "progress"; text: string }
-  | { type: "done"; ok: boolean }
-  | { type: "error"; message: string };
+import {
+  bridgeAbortOf,
+  bridgeCommand,
+  bridgeRuntimeProblem,
+  openBridge,
+  sanitizeToolResult,
+  type BridgeCall,
+  type BridgeEndpoint,
+  type BridgeToolResult,
+  type CliToolSpec,
+} from "./cli-bridge/host.js";
+import {
+  answerCodexRequest,
+  CLAUDE_SERVER_NAME,
+  ClaudeChatParser,
+  claudeChatArgv,
+  claudeMcpConfig,
+  claudeResultError,
+  claudeSpawnEnv,
+  claudeToolArgv,
+  claudeUsage,
+  CLAUDE_SETTINGS,
+  CLI_NEVER_TOOLS,
+  CODEX_READY_WAIT_MS,
+  CODEX_CONFIG_TEXT,
+  CODEX_LEAK_TEXT,
+  CODEX_LOCKDOWN_TEXT,
+  CodexChatParser,
+  codexConfigInfo,
+  codexDisableFlags,
+  codexSpawnEnv,
+  codexThreadConfig,
+  EMPTY_MCP_CONFIG,
+  MCP_STARTUP_TIMEOUT_SEC,
+  parseFeatureList,
+  pickServerName,
+  routeCodexLine,
+  type BridgeFailure,
+  type CliEvent,
+  type CliUsage,
+  type CodexFeatures,
+} from "./cliEvents.js";
 
 interface CliAgent {
   kind: string;
@@ -45,23 +81,16 @@ interface CliRunArgs {
   requestId: string;
   effort?: string;
   images?: string[];
+  /** 这一轮 CLI 能调用的工具（渲染进程按 API 工具的定义算出）；空 / 不给 = 不带工具（对话压缩等） */
+  tools?: CliToolSpec[];
+  /** 系统提示：Claude 写进这一轮的 system.md，Codex 走 developerInstructions；不给 = 已经在 prompt 里 */
+  system?: string;
 }
 
 interface CliJsonArgs extends CliRunArgs {
   schema: string;
   addDir: string;
   maxTurns: number;
-}
-
-interface CliUsage {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  reasoningTokens: number | null;
-  cacheReadTokens: number | null;
-  cacheWriteTokens: number | null;
-  totalTokens: number | null;
-  costUsd: number | null;
-  costKind: string | null;
 }
 
 interface CliJsonResult {
@@ -88,12 +117,69 @@ interface CliRequest {
   cancelled: boolean;
   child?: OwnedChild;
   operation?: Promise<unknown>;
+  /** 发起这一轮的渲染进程：cli_tool_result 只收它的（测试 / 进程内调用没有，不限） */
+  ownerId?: number;
+  /** 这一轮的工具桥端点（带工具时） */
+  bridge?: BridgeEndpoint;
+  /** 转给渲染进程、还在等结果的调用：callId → 交结果 */
+  calls: Map<string, (result: BridgeToolResult) => void>;
+  /** 这一轮的临时目录（Claude 的 mcp.json / system.md），结束时删掉 */
+  runDir?: string;
+  /** 已经有内容到了渲染进程（文字、推理或工具调用）：之后的失败都是普通错误，不再报「工具没能启动」 */
+  streamed: boolean;
+  /**
+   * CLI 输出里已经出现的工具调用块（Claude 的 tool_use.id、Codex 的 mcpToolCall item.id），和等着它们的桥接调用。
+   * 工具桥的调用走另一条管道，可能比 CLI 输出里它前面的文字先到：等对应的块出现（最多 TOOL_SYNC_MS）再交给界面
+   */
+  toolUses: { seen: Set<string>; held: Map<string, (() => void)[]> };
+}
+
+type Out = (event: CliEvent) => void;
+
+/** 带工具的一轮要交给 CLI 的东西 */
+interface RunBridge {
+  endpoint: BridgeEndpoint;
+  /** 拉起 server.js 的命令（绝对路径） */
+  command: string;
+  args: string[];
+  /** 这一轮最长的单次工具超时（CLI 一侧的超时在它上面再加 30 秒） */
+  toolTimeoutMs: number;
+  /** 这一轮有不是只读的工具（Codex 要给我们的服务放行这类调用） */
+  actionTools: boolean;
+}
+
+/** 工具没能启动（这一轮还没有任何输出时报给渲染进程：这一轮不回答，界面写原因和「重试」） */
+class BridgeUnavailable extends Error {
+  constructor(readonly detail: BridgeFailure, message: string) {
+    super(message);
+    this.name = "BridgeUnavailable";
+  }
+}
+
+/** 带代码的失败：界面按代码换说法（max_turns：已经写出的保留；not_logged_in：去终端登录） */
+class CodedCliError extends Error {
+  constructor(readonly code: "max_turns" | "not_logged_in", message: string) {
+    super(message);
+    this.name = "CodedCliError";
+  }
 }
 
 const requests = new Map<string, CliRequest>();
 const ownedChildren = new Set<OwnedChild>();
 let disposing = false;
 let attachmentSequence = 0;
+
+/** 主进程的生命周期日志（不带参数、结果和令牌）；测试可以换掉 */
+let cliLog: (line: string) => void = (line) => console.info(line);
+export function __setCliLog(log: ((line: string) => void) | null): void {
+  cliLog = log ?? ((line) => console.info(line));
+}
+
+/** 测试用：等 Codex 报我们的服务 ready 的上限（null 恢复 22 秒） */
+let codexReadyWaitMs = CODEX_READY_WAIT_MS;
+export function __setCodexReadyWait(ms: number | null): void {
+  codexReadyWaitMs = ms ?? CODEX_READY_WAIT_MS;
+}
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -105,6 +191,14 @@ function emit(context: CommandContext | undefined, event: CliEvent): void {
   } catch {
     // The request still owns its child after the receiving window closes.
   }
+}
+
+/** 这一轮的事件出口：记下有没有内容到过渲染进程 */
+function output(request: CliRequest, context: CommandContext | undefined): Out {
+  return (event) => {
+    if (event.type === "delta" || event.type === "reasoning" || event.type === "tool-call") request.streamed = true;
+    emit(context, event);
+  };
 }
 
 function parseLine(line: string): any | undefined {
@@ -320,6 +414,49 @@ async function cliSandboxDir(): Promise<string> {
   return dir;
 }
 
+/** 不带工具时给 claude 的空 MCP 配置文件（内容固定、没有秘密）：MCP 配置只走文件，不内联 */
+async function emptyMcpConfigPath(): Promise<string> {
+  const path = join(await cliSandboxDir(), "mcp-empty.json");
+  const current = await readText(path);
+  if (current !== EMPTY_MCP_CONFIG) await writeFile(path, EMPTY_MCP_CONFIG, "utf8");
+  return path;
+}
+
+/* ---------------- 每一轮的临时目录：cli-sandbox/runs/<requestId> ---------------- */
+
+/** 超过这么久的 runs/* 是上次没来得及删的（崩溃、强退），清掉 */
+const RUN_DIR_STALE_MS = 24 * 3600 * 1000;
+let runsSwept: Promise<void> | null = null;
+
+function sweepRunDirs(root: string): Promise<void> {
+  runsSwept ??= (async () => {
+    let names: string[] = [];
+    try { names = await readdir(root); } catch { return; }
+    const now = Date.now();
+    await Promise.all(names.map(async (name) => {
+      const path = join(root, name);
+      try {
+        if (now - (await stat(path)).mtimeMs > RUN_DIR_STALE_MS) await rm(path, { recursive: true, force: true });
+      } catch {
+        // 删不掉的下次启动再说
+      }
+    }));
+  })();
+  return runsSwept;
+}
+
+/** 这一轮的目录（mcp.json、system.md；没有秘密），结束时删掉 */
+async function createRunDir(request: CliRequest, requestId: string): Promise<string> {
+  const root = join(await cliSandboxDir(), "runs");
+  await mkdir(root, { recursive: true });
+  await sweepRunDirs(root);
+  const safe = /^[A-Za-z0-9_.-]{1,80}$/.test(requestId) && !/^\.+$/.test(requestId) ? requestId : `run_${Date.now().toString(36)}_${process.pid}`;
+  const dir = join(root, safe);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  request.runDir = dir;
+  return dir;
+}
+
 async function saveChatAttachment(base64Data: string, mediaType: string): Promise<string> {
   const raw = base64Data.includes(",") ? base64Data.slice(base64Data.indexOf(",") + 1) : base64Data;
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(raw)) {
@@ -339,7 +476,7 @@ async function saveChatAttachment(base64Data: string, mediaType: string): Promis
 function beginRequest(id: string): CliRequest {
   if (disposing) throw new Error("已取消");
   if (requests.has(id)) throw new Error("CLI 请求正在运行");
-  const request: CliRequest = { cancelled: false };
+  const request: CliRequest = { cancelled: false, calls: new Map(), streamed: false, toolUses: { seen: new Set(), held: new Map() } };
   requests.set(id, request);
   return request;
 }
@@ -370,6 +507,10 @@ async function releaseChild(request: CliRequest, owned: OwnedChild): Promise<voi
   if (request.child === owned) request.child = undefined;
 }
 
+/**
+ * 一个请求从开始到收尾。收尾顺序：先停进程树（桥接脚本在树里），再关这一轮的端点（还没回的调用回「已结束」、
+ * 不再接受连接），最后删这一轮的临时目录
+ */
 function runRequest<T>(id: string, run: (request: CliRequest) => Promise<T>): Promise<T> {
   const request = beginRequest(id);
   const operation = (async () => {
@@ -377,11 +518,22 @@ function runRequest<T>(id: string, run: (request: CliRequest) => Promise<T>): Pr
       return await run(request);
     } finally {
       if (request.child) await releaseChild(request, request.child);
+      if (request.bridge) await request.bridge.close().catch(() => {});
+      if (request.runDir) await rm(request.runDir, { recursive: true, force: true }).catch(() => {});
       if (requests.get(id) === request) requests.delete(id);
     }
   })();
   request.operation = operation;
   return operation;
+}
+
+/** 渲染进程没了（关窗、崩溃、重新加载）：这一轮没人收结果了，取消它（不然 CLI 一直等一个没人回的工具调用） */
+function cancelWhenSenderGone(context: CommandContext | undefined, requestId: string): () => void {
+  try {
+    return context?.onSenderGone?.(() => void cancelCli(requestId)) ?? (() => {});
+  } catch {
+    return () => {};
+  }
 }
 
 function writeJsonLine(child: ChildProcessWithoutNullStreams, value: unknown): Promise<void> {
@@ -401,115 +553,207 @@ function writePrompt(child: ChildProcessWithoutNullStreams, prompt: string): Pro
   });
 }
 
-function resultError(value: any): string | undefined {
-  const subtype = typeof value.subtype === "string" ? value.subtype : "";
-  const text = typeof value.result === "string" ? value.result : "";
-  if (subtype === "error_max_turns") return "CLI 轮次用尽（图片较多时可调大轮次上限）";
-  if (value.is_error !== true && subtype === "success") return undefined;
-  if (text.includes("Not logged in") || text.includes("/login")) {
-    return "该 CLI 尚未登录：请在终端运行一次 `claude`，输入 /login 完成登录后重试";
-  }
-  return text ? `CLI 返回失败：${text}` : `CLI 返回失败（${subtype}）`;
-}
-
-class LineParser {
-  private sawDelta = false;
-  private sawAny = false;
-  error?: string;
-  /** 收到过 Claude Code 的 result 行（回答正常结束）；没收到就退出的是半路死掉的 */
-  sawResult = false;
-
-  constructor(private readonly kind: string) {}
-
-  push(line: string): string | undefined {
-    const output = this.extract(line);
-    if (output !== undefined) this.sawAny = true;
-    return output;
-  }
-
-  private extract(line: string): string | undefined {
-    const trimmed = line.trim();
-    if (!trimmed) return undefined;
-    let value: any;
-    try { value = JSON.parse(trimmed); } catch { return `${trimmed}\n`; }
-    if (!value || typeof value !== "object") return undefined;
-    if (this.kind === "claude") {
-      if (value.type === "stream_event") {
-        const event = value.event;
-        if (event?.type === "content_block_delta" && event.delta?.type === "text_delta" && typeof event.delta.text === "string") {
-          this.sawDelta = true;
-          return event.delta.text;
-        }
-      } else if (value.type === "assistant" && !this.sawDelta) {
-        const parts = Array.isArray(value.message?.content) ? value.message.content : [];
-        const text = parts.filter((part: any) => part.type === "text" && typeof part.text === "string").map((part: any) => part.text).join("");
-        return text || undefined;
-      } else if (value.type === "result") {
-        this.sawResult = true;
-        const error = resultError(value);
-        if (error) this.error = error;
-        else if (!this.sawAny && typeof value.result === "string") return value.result;
-      }
-    } else {
-      if (["item.completed", "item.updated"].includes(value.type) && value.item?.type === "agent_message") {
-        if (typeof value.item.text !== "string") return undefined;
-        if (value.type === "item.updated") {
-          this.sawDelta = true;
-          return value.item.text;
-        }
-        if (!this.sawDelta) return value.item.text;
-      }
-      if (value.type === "turn.failed" && typeof value.error?.message === "string") return `\n[失败] ${value.error.message}`;
-    }
-    return undefined;
-  }
-}
-
-function buildChatArgs(args: CliRunArgs, minimal: boolean): string[] {
-  const model = args.model?.trim();
-  const effort = args.effort ?? "";
-  if (args.kind === "claude") {
-    const argv = ["-p", "--output-format", "stream-json", "--verbose"];
-    if (!minimal) argv.push("--include-partial-messages");
-    argv.push("--tools", args.images?.length ? "Read" : "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}');
-    if (!minimal) argv.push("--max-turns", String((args.images?.length ?? 0) + 2));
-    if (model) argv.push("--model", model);
-    if (effort) argv.push("--effort", effort);
-    return argv;
-  }
-  // Codex 的对话走 app-server（runCodexOnce），不走这里
-  throw new Error("buildChatArgs 只用于 Claude Code CLI");
-}
-
 function looksLikeBadFlag(error: string): boolean {
   const lower = error.toLowerCase();
   return ["unknown option", "unknown argument", "unrecognized", "unexpected argument", "invalid option"].some((value) => lower.includes(value));
 }
 
+/** 失败事件：取消的写「已取消」；还没输出过就没能启动工具的报 bridge_unavailable；max_turns / 未登录带代码 */
+function errorEvent(request: CliRequest, error: unknown): CliEvent {
+  if (request.cancelled) return { type: "error", message: "已取消" };
+  if (error instanceof BridgeUnavailable && !request.streamed) {
+    return { type: "error", message: error.message, code: "bridge_unavailable", detail: error.detail };
+  }
+  if (error instanceof CodedCliError) return { type: "error", message: error.message, code: error.code };
+  return { type: "error", message: message(error) };
+}
+
+/* ---------------- 工具桥：端点、调用转给渲染进程、cli_tool_result ---------------- */
+
+/** cli_run 带来的工具说明：形状不对的丢掉、同名的只留第一个、永远不给 CLI 的去掉（渲染进程已经筛过，这里再挡一次） */
+function toolSpecs(raw: unknown): CliToolSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const specs: CliToolSpec[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const { name, description, inputSchema, readOnly, timeoutMs } = item as Record<string, unknown>;
+    if (typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name) || seen.has(name) || CLI_NEVER_TOOLS.has(name)) continue;
+    if (!inputSchema || typeof inputSchema !== "object" || Array.isArray(inputSchema)) continue;
+    seen.add(name);
+    specs.push({
+      name,
+      description: typeof description === "string" ? description : "",
+      inputSchema: inputSchema as Record<string, unknown>,
+      readOnly: readOnly === true,
+      timeoutMs: typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Math.min(600_000, Math.max(1_000, Math.round(timeoutMs))) : 120_000,
+    });
+  }
+  return specs;
+}
+
+/** 桥接调用最多等多久 CLI 输出里对应的调用块（正常是几毫秒；等不到也照样交给界面） */
+const TOOL_SYNC_MS = 1_000;
+
+/** CLI 输出里出现了这些调用块：放行等着它们的桥接调用 */
+function markToolUses(request: CliRequest, ids: readonly string[] | undefined): void {
+  for (const id of ids ?? []) {
+    request.toolUses.seen.add(id);
+    const held = request.toolUses.held.get(id);
+    if (!held) continue;
+    request.toolUses.held.delete(id);
+    for (const release of held) release();
+  }
+}
+
+/**
+ * 交给界面之前，等 CLI 输出里出现这次调用的块（调用之前的文字都在它前面，已经发出去了）。
+ * 端点自己编的 id（b<序号>-<随机后缀>，CLI 没带 _meta）对不上任何块，不等；重复 id 的「#2」后缀按原 id 等
+ */
+function whenToolUseSeen(request: CliRequest, callId: string, then: () => void): () => void {
+  const id = callId.replace(/#\d+$/, "");
+  if (/^b\d+-[0-9a-f]+$/.test(callId) || request.toolUses.seen.has(id)) {
+    then();
+    return () => {};
+  }
+  let done = false;
+  const release = (): void => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    then();
+  };
+  const timer = setTimeout(release, TOOL_SYNC_MS);
+  request.toolUses.held.set(id, [...(request.toolUses.held.get(id) ?? []), release]);
+  return () => {
+    done = true;
+    clearTimeout(timer);
+  };
+}
+
+/**
+ * 一次桥接来的调用 → 渲染进程：发 tool-call，等 cli_tool_result。被中止（超时、CLI 取消、这一轮结束）时发 tool-cancel，
+ * 端点那边已经答复了脚本，这里的返回值不再用
+ */
+function relayCall(request: CliRequest, call: BridgeCall, out: Out): Promise<BridgeToolResult> {
+  return new Promise<BridgeToolResult>((resolve) => {
+    let shown = false;
+    let stopWaiting = (): void => {};
+    const settle = (result: BridgeToolResult): void => {
+      if (request.calls.get(call.callId) !== settle) return;
+      request.calls.delete(call.callId);
+      call.signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    const onAbort = (): void => {
+      if (request.calls.get(call.callId) !== settle) return;
+      request.calls.delete(call.callId);
+      stopWaiting();
+      const why = bridgeAbortOf(call.signal);
+      // 还没交给界面就被中止：界面不知道这次调用，什么都不用说
+      if (shown) out({ type: "tool-cancel", callId: call.callId, reason: why?.kind ?? "run-ended", ...(why?.detail ? { message: why.detail } : {}) });
+      resolve({ content: [{ type: "text", text: "cancelled" }], isError: true });
+    };
+    request.calls.set(call.callId, settle);
+    if (call.signal.aborted) {
+      onAbort();
+      return;
+    }
+    call.signal.addEventListener("abort", onAbort, { once: true });
+    stopWaiting = whenToolUseSeen(request, call.callId, () => {
+      if (request.calls.get(call.callId) !== settle) return;
+      shown = true;
+      out({ type: "tool-call", callId: call.callId, name: call.name, input: call.args });
+    });
+  });
+}
+
+/** 开这一轮的端点。node / server.js 缺了、监听失败：工具没能启动 */
+async function prepareBridge(request: CliRequest, tools: CliToolSpec[], out: Out): Promise<RunBridge> {
+  if (bridgeRuntimeProblem()) {
+    throw new BridgeUnavailable("runtime_missing", "ScreenMemo 的工具组件不完整（找不到 node 或 cli-bridge/server.js）");
+  }
+  let endpoint: BridgeEndpoint;
+  try {
+    endpoint = await openBridge({
+      tools,
+      serverName: CLAUDE_SERVER_NAME,
+      appVersion: process.env.npm_package_version ?? "0.1.0",
+      onCall: (call) => relayCall(request, call, out),
+      log: (line) => cliLog(line),
+    });
+  } catch (error) {
+    throw new BridgeUnavailable("endpoint_failed", message(error));
+  }
+  request.bridge = endpoint;
+  assertActive(request);
+  const { command, args } = bridgeCommand();
+  return {
+    endpoint,
+    command,
+    args,
+    toolTimeoutMs: Math.max(...tools.map((tool) => tool.timeoutMs)),
+    actionTools: tools.some((tool) => !tool.readOnly),
+  };
+}
+
+/**
+ * cli_tool_result：渲染进程执行完一次调用，结果交回端点（按 §2.5 的上限清洗）。只收发起这一轮的那个渲染进程的；
+ * 调用已经超时 / 被取消 / 这一轮已经结束的不收
+ */
+function cliToolResult(args: Record<string, any> | undefined, context?: CommandContext): { accepted: boolean } {
+  const request = requests.get(String(args?.requestId ?? ""));
+  if (!request) return { accepted: false };
+  if (request.ownerId !== undefined && context?.senderId !== request.ownerId) return { accepted: false };
+  const settle = request.calls.get(String(args?.callId ?? ""));
+  if (!settle) return { accepted: false };
+  settle(sanitizeToolResult(args?.result));
+  return { accepted: true };
+}
+
+/* ---------------- cli_run：对话 ---------------- */
+
 async function runCliChat(args: CliRunArgs, context?: CommandContext): Promise<void> {
   return runRequest(args.requestId, async (request) => {
+    request.ownerId = context?.senderId;
+    const offGone = cancelWhenSenderGone(context, args.requestId);
+    const out = output(request, context);
     try {
+      const tools = toolSpecs(args.tools);
+      const bridge = tools.length > 0 ? await prepareBridge(request, tools, out) : null;
       if (args.kind === "codex") {
-        await runCodexWithEffort(args, request, context, false);
+        await runCodexWithEffort(args, request, out, false, bridge);
       } else {
         await loadMemo();
-        await runClaudeChat({ ...args, effort: claudeRunEffort(args.path, args.model, args.effort) }, request, context);
+        const run = { ...args, effort: claudeRunEffort(args.path, args.model, args.effort) };
+        if (bridge) await runClaudeTools(run, request, out, bridge);
+        else await runClaudeChat(run, request, out);
       }
       assertActive(request);
-      emit(context, { type: "done", ok: true });
+      out({ type: "done", ok: true });
     } catch (error) {
-      emit(context, { type: "error", message: request.cancelled ? "已取消" : message(error) });
+      out(errorEvent(request, error));
+    } finally {
+      offGone();
     }
   });
 }
 
-async function runClaudeChat(args: CliRunArgs, request: CliRequest, context?: CommandContext): Promise<void> {
+function parserError(parser: ClaudeChatParser): Error {
+  return parser.errorCode ? new CodedCliError(parser.errorCode, parser.error ?? "") : new Error(parser.error);
+}
+
+/** 不带工具的 Claude 对话（对话压缩等）：旧版 CLI 不认某个参数时用最少的参数再试一次 */
+async function runClaudeChat(args: CliRunArgs, request: CliRequest, out: Out): Promise<void> {
   const path = await loginShellPath();
   const cwd = await cliSandboxDir();
+  const mcpConfigPath = await emptyMcpConfigPath();
+  const env = claudeSpawnEnv(process.env, { path });
   for (const minimal of [false, true]) {
     assertActive(request);
-    const owned = startProcess(args.path, buildChatArgs(args, minimal), { cwd, env: path ? { ...process.env, PATH: path } : undefined });
-    const parser = new LineParser(args.kind);
+    const argv = claudeChatArgv({ minimal, images: args.images?.length ?? 0, mcpConfigPath, model: args.model, effort: args.effort });
+    const owned = startProcess(args.path, argv, { cwd, env });
+    const parser = new ClaudeChatParser({ tools: false });
     let emitted = false;
     const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
     const reader = lines[Symbol.asyncIterator]();
@@ -518,19 +762,19 @@ async function runClaudeChat(args: CliRunArgs, request: CliRequest, context?: Co
       await writePrompt(owned.child, args.prompt);
       for await (const line of reader) {
         assertActive(request);
-        const text = parser.push(line);
-        if (text !== undefined) {
-          emitted = true;
-          emit(context, { type: "delta", text });
+        for (const event of parser.push(line).events) {
+          if (event.type === "delta") emitted = true;
+          out(event);
         }
       }
       const result = await owned.closed;
       assertActive(request);
       if (result.error) throw result.error;
-      if (parser.error) throw new Error(parser.error);
+      if (parser.error) throw parserError(parser);
       if (emitted) {
         // 回答写到一半进程就死了（崩溃、被杀）：没有 result 行、退出码不是 0。已经输出的留着，但要报错，不能当成正常写完
         if (!parser.sawResult && (result.code !== 0 || result.signal)) throw new Error(exitMessage("Claude Code CLI", owned.stderr, result));
+        if (parser.usage) out({ type: "usage", usage: parser.usage });
         return;
       }
       // stderr 里的警告（哪怕带 unrecognized 字样）不是「旧版 CLI 不认识参数」，只看去掉警告后的原因
@@ -545,46 +789,71 @@ async function runClaudeChat(args: CliRunArgs, request: CliRequest, context?: Co
   }
 }
 
-function integer(value: any, key: string): number | null {
-  const raw = value?.[key];
-  const number = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : NaN;
-  return Number.isFinite(number) && Number.isInteger(number) && number >= 0 ? number : null;
-}
-
-function claudeUsage(value: any): CliUsage | null {
-  const raw = value.usage;
-  if (!raw || typeof raw !== "object") return null;
-  const cacheRead = integer(raw, "cache_read_input_tokens") ?? 0;
-  const cacheWrite = integer(raw, "cache_creation_input_tokens") ?? 0;
-  const input = (integer(raw, "input_tokens") ?? 0) + cacheRead + cacheWrite;
-  const output = integer(raw, "output_tokens");
-  const cost = typeof value.total_cost_usd === "number" && Number.isFinite(value.total_cost_usd) && value.total_cost_usd >= 0 ? value.total_cost_usd : null;
-  const hasTokens = input > 0 || output !== null;
-  if (!hasTokens && cost === null) return null;
-  return {
-    inputTokens: hasTokens ? input : null,
-    outputTokens: output,
-    reasoningTokens: null,
-    cacheReadTokens: cacheRead > 0 ? cacheRead : null,
-    cacheWriteTokens: cacheWrite > 0 ? cacheWrite : null,
-    totalTokens: output === null ? null : input + output,
-    costUsd: cost,
-    costKind: cost === null ? null : "reported",
-  };
-}
-
-function codexUsage(value: any): CliUsage | null {
-  const usage: CliUsage = {
-    inputTokens: integer(value, "inputTokens"),
-    outputTokens: integer(value, "outputTokens"),
-    reasoningTokens: integer(value, "reasoningOutputTokens"),
-    cacheReadTokens: integer(value, "cachedInputTokens"),
-    cacheWriteTokens: integer(value, "cacheWriteInputTokens"),
-    totalTokens: integer(value, "totalTokens"),
-    costUsd: null,
-    costKind: null,
-  };
-  return usage.totalTokens !== null || usage.inputTokens !== null || usage.outputTokens !== null ? usage : null;
+/**
+ * 带工具的 Claude 对话：这一轮的 mcp.json（只有 ScreenMemo）和 system.md 写进 runs/<id>；端点地址和令牌只在 claude 的环境里。
+ * init 行没报我们的服务 connected（或工具清单里没有）：停掉进程，这一轮报「工具没能启动」。
+ * 参数被拒：--system-prompt-file 不认就去掉它、把系统提示放回 stdin 开头再跑一次；别的参数不认 = CLI 太旧，工具没能启动
+ */
+async function runClaudeTools(args: CliRunArgs, request: CliRequest, out: Out, bridge: RunBridge): Promise<void> {
+  const path = await loginShellPath();
+  const cwd = await cliSandboxDir();
+  const runDir = await createRunDir(request, args.requestId);
+  const mcpConfigPath = join(runDir, "mcp.json");
+  await writeFile(mcpConfigPath, claudeMcpConfig(bridge.command, bridge.args), { encoding: "utf8", mode: 0o600 });
+  const system = args.system?.trim() ? args.system : "";
+  const systemFile = system ? join(runDir, "system.md") : null;
+  if (systemFile) await writeFile(systemFile, system, { encoding: "utf8", mode: 0o600 });
+  const env = claudeSpawnEnv(process.env, { path, bridgeEnv: bridge.endpoint.env, toolTimeoutMs: bridge.toolTimeoutMs });
+  const images = args.images?.length ?? 0;
+  for (const useSystemFile of systemFile ? [true, false] : [false]) {
+    assertActive(request);
+    const argv = claudeToolArgv({ mcpConfigPath, systemPromptFile: useSystemFile ? systemFile : null, images, model: args.model, effort: args.effort });
+    const prompt = system && !useSystemFile ? `${system}\n\n${args.prompt}` : args.prompt;
+    const owned = startProcess(args.path, argv, { cwd, env });
+    const parser = new ClaudeChatParser({ tools: true, serverName: CLAUDE_SERVER_NAME });
+    let failure: BridgeUnavailable | null = null;
+    const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
+    const reader = lines[Symbol.asyncIterator]();
+    try {
+      await attachChild(request, owned);
+      await writePrompt(owned.child, prompt);
+      for await (const line of reader) {
+        assertActive(request);
+        const step = parser.push(line);
+        if (step.init && !step.init.ok) {
+          failure = new BridgeUnavailable(step.init.reason, step.init.message);
+          break;
+        }
+        for (const event of step.events) out(event);
+        // 先发这一行的文字，再放行等着这个调用块的桥接调用
+        markToolUses(request, step.toolUses);
+      }
+      // 工具没起来：不等它去调模型，finally 里停掉整棵进程树
+      if (failure) throw failure;
+      const result = await owned.closed;
+      assertActive(request);
+      if (result.error) throw result.error;
+      if (parser.deniedCalls > 0) cliLog(`cli: Claude Code denied ${parser.deniedCalls} ScreenMemo tool call(s) (the user's permission rules)`);
+      if (parser.error) throw parserError(parser);
+      if (request.streamed) {
+        if (!parser.sawResult && (result.code !== 0 || result.signal)) throw new Error(exitMessage("Claude Code CLI", owned.stderr, result));
+        if (parser.usage) out({ type: "usage", usage: parser.usage });
+        return;
+      }
+      if (!parser.sawInit) {
+        const reason = stderrReason(owned.stderr);
+        if (looksLikeBadFlag(reason)) {
+          if (useSystemFile && /system-prompt/i.test(reason)) continue;
+          throw new BridgeUnavailable("flags_rejected", reason);
+        }
+      }
+      if (result.code !== 0 || result.signal) throw new Error(exitMessage("Claude Code CLI", owned.stderr, result));
+      throw new Error(stderrReason(owned.stderr) || "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）");
+    } finally {
+      lines.close();
+      await releaseChild(request, owned);
+    }
+  }
 }
 
 function extractJsonBlock(text: string): string | undefined {
@@ -612,55 +881,170 @@ function firstChars(primary: string, fallback: string): string {
   return Array.from((primary.trim() ? primary : fallback).trim()).slice(0, 300).join("");
 }
 
-async function runClaudeJson(args: CliJsonArgs, request: CliRequest, context?: CommandContext): Promise<CliJsonResult> {
+/** 结构化调用（动态归纳、合并总结）也锁定：不留会话记录、不跑 hooks、权限模式固定、只认空的 MCP 配置文件 */
+function claudeJsonArgv(args: CliJsonArgs, mcpConfigPath: string, minimal: boolean): string[] {
   // 纯文字的结构化调用（合并总结）没有图：不放开 Read，也不 --add-dir 一个空目录
   const readImages = !!args.addDir;
-  const argv = ["-p", "--output-format", "stream-json", "--verbose", "--json-schema", args.schema, "--tools", readImages ? "Read" : "", ...(readImages ? ["--add-dir", args.addDir] : []), "--max-turns", String(args.maxTurns), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'];
+  const argv = ["-p", "--output-format", "stream-json", "--verbose"];
+  if (!minimal) argv.push("--no-session-persistence", "--permission-mode", "default", "--settings", CLAUDE_SETTINGS);
+  argv.push("--json-schema", args.schema, "--tools", readImages ? "Read" : "", ...(readImages ? ["--add-dir", args.addDir] : []), "--max-turns", String(args.maxTurns), "--strict-mcp-config", "--mcp-config", mcpConfigPath);
   if (args.model?.trim()) argv.push("--model", args.model.trim());
   if (args.effort) argv.push("--effort", args.effort);
+  return argv;
+}
+
+async function runClaudeJson(args: CliJsonArgs, request: CliRequest, out: Out): Promise<CliJsonResult> {
   const path = await loginShellPath();
   const cwd = await cliSandboxDir();
-  assertActive(request);
-  const owned = startProcess(args.path, argv, { cwd, env: path ? { ...process.env, PATH: path } : undefined });
-  const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
-  const reader = lines[Symbol.asyncIterator]();
-  let raw = "";
-  let result: any;
-  try {
-    await attachChild(request, owned);
-    await writePrompt(owned.child, args.prompt);
-    for await (const line of reader) {
-      assertActive(request);
-      raw += `${line}\n`;
-      const value = parseLine(line);
-      if (!value) continue;
-      // 只认 result 行：--verbose 的第一行是 {type:"system",subtype:"init"}，别的 system 行也带 subtype
-      if (value.type === "result") result = value;
-      if (value.type === "assistant" && Array.isArray(value.message?.content)) {
-        for (const part of value.message.content) {
-          if (part.type === "tool_use") emit(context, { type: "progress", text: "正在读取截图…" });
-          else if (typeof part.text === "string") emit(context, { type: "delta", text: part.text });
+  const mcpConfigPath = await emptyMcpConfigPath();
+  const env = claudeSpawnEnv(process.env, { path });
+  for (const minimal of [false, true]) {
+    assertActive(request);
+    const owned = startProcess(args.path, claudeJsonArgv(args, mcpConfigPath, minimal), { cwd, env });
+    const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
+    const reader = lines[Symbol.asyncIterator]();
+    let raw = "";
+    let result: any;
+    let sawAny = false;
+    try {
+      await attachChild(request, owned);
+      await writePrompt(owned.child, args.prompt);
+      for await (const line of reader) {
+        assertActive(request);
+        raw += `${line}\n`;
+        const value = parseLine(line);
+        if (!value) continue;
+        sawAny = true;
+        // 只认 result 行：--verbose 的第一行是 {type:"system",subtype:"init"}，别的 system 行也带 subtype
+        if (value.type === "result") result = value;
+        if (value.type === "assistant" && Array.isArray(value.message?.content)) {
+          for (const part of value.message.content) {
+            if (part.type === "tool_use") out({ type: "progress", text: "正在读取截图…" });
+            else if (typeof part.text === "string") out({ type: "delta", text: part.text });
+          }
         }
       }
+      const closed = await owned.closed;
+      assertActive(request);
+      if (closed.error) throw closed.error;
+      if (!result) {
+        // 旧版 CLI 不认识新加的锁定参数：一行 JSON 都没出就退出了，用最少的参数再试一次
+        if (!minimal && !sawAny && looksLikeBadFlag(stderrReason(owned.stderr))) continue;
+        // 没出 result 行就退出了：退出码不是 0 就是进程提前退出（哪怕已经输出过 init 等行），报退出码和 stderr 里的原因
+        if (closed.code !== 0 || closed.signal) throw new Error(exitMessage("Claude Code CLI", owned.stderr, closed));
+        throw new Error(`CLI 输出不是 JSON：${firstChars(raw, stderrReason(owned.stderr))}`);
+      }
+      const error = claudeResultError(result);
+      if (error) throw new Error(error.message);
+      const output = result.structured_output !== undefined && result.structured_output !== null
+        ? JSON.stringify(result.structured_output)
+        : extractJsonBlock(typeof result.result === "string" ? result.result : "");
+      if (!output) throw new Error(`CLI 未产出结构化结果：${firstChars(typeof result.result === "string" ? result.result : "", stderrReason(owned.stderr))}`);
+      return { output, usage: claudeUsage(result) };
+    } finally {
+      lines.close();
+      await releaseChild(request, owned);
     }
-    const closed = await owned.closed;
-    assertActive(request);
-    if (closed.error) throw closed.error;
-    if (!result) {
-      // 没出 result 行就退出了：退出码不是 0 就是进程提前退出（哪怕已经输出过 init 等行），报退出码和 stderr 里的原因
-      if (closed.code !== 0 || closed.signal) throw new Error(exitMessage("Claude Code CLI", owned.stderr, closed));
-      throw new Error(`CLI 输出不是 JSON：${firstChars(raw, stderrReason(owned.stderr))}`);
+  }
+  throw new Error("CLI 没有返回任何内容");
+}
+
+/* ---------------- Codex app-server ---------------- */
+
+/**
+ * `codex features list`（一次进程启动、不调模型）。只记住读到了的清单，按可执行文件的大小和修改时间认（原地换了文件就重读）；
+ * 读不到（超时、退出码不是 0、一行都认不出）不记：冷启动时一次超时不能让之后每一轮都少了 shell / exec / view_image 的锁定
+ */
+const featureMemo = new Map<string, { stamp: string; features: Promise<CodexFeatures | null> }>();
+const FEATURE_LIST_TIMEOUT_MS = 15_000;
+
+async function fileStamp(path: string): Promise<string> {
+  try {
+    const info = await stat(path);
+    return `${info.size}:${info.mtimeMs}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * `codex features list` 起不来（spawn 失败：可执行文件被卸载 / 挪走）或自己报错退出（退出码不是 0：config.toml 坏了之类）：
+ * 和 app-server 起不来是同一回事，照实报原因（界面按「启动 … 失败：」「… 提前退出（退出码 …）：…」认），不说成「清单读不到」
+ */
+class CodexLaunchError extends Error {
+  constructor(message: string, readonly spawn: boolean) {
+    super(message);
+    this.name = "CodexLaunchError";
+  }
+}
+
+async function codexFeatures(path: string, opts: { fresh?: boolean } = {}): Promise<CodexFeatures | null> {
+  const key = pathKey("codex", path);
+  const stamp = await fileStamp(path);
+  const cached = featureMemo.get(key);
+  if (cached && cached.stamp === stamp && !opts.fresh) return cached.features;
+  // 起不来 / 报错退出的照实往外抛；别的意外（读输出出错之类）当读不到
+  const entry = { stamp, features: readCodexFeatures(path).catch((error) => (error instanceof CodexLaunchError ? Promise.reject(error) : null)) };
+  featureMemo.set(key, entry);
+  try {
+    const features = await entry.features;
+    if (!features && featureMemo.get(key) === entry) featureMemo.delete(key);
+    return features;
+  } catch (error) {
+    if (featureMemo.get(key) === entry) featureMemo.delete(key);
+    throw error;
+  }
+}
+
+/**
+ * 这一轮要传的功能清单：读不到（超时、认不出）或报错退出就马上重读一次；还是读不到 = 没法锁定，返回 null（调用方不跑）；
+ * 还是报错退出 / 根本起不来（不重读）：抛出原因
+ */
+async function codexLockdownFeatures(path: string, opts: { fresh?: boolean } = {}): Promise<CodexFeatures | null> {
+  try {
+    const features = await codexFeatures(path, opts);
+    if (features) return features;
+  } catch (error) {
+    if (!(error instanceof CodexLaunchError) || error.spawn) throw error;
+  }
+  cliLog("cli: codex features list unavailable; reading it once more");
+  return codexFeatures(path, { fresh: true });
+}
+
+/** 记住的功能清单里有这个 Codex 不认的名字（原地升级过 Codex，app-server 一启动就以「Unknown feature flag」退出）：重读清单再跑一次 */
+class StaleFeatureList extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StaleFeatureList";
+  }
+}
+
+async function readCodexFeatures(path: string): Promise<CodexFeatures | null> {
+  const shell = await loginShellPath();
+  const cwd = await cliSandboxDir();
+  const owned = startProcess(path, ["features", "list"], { cwd, env: codexSpawnEnv(process.env, { path: shell }) });
+  let text = "";
+  owned.child.stdout.on("data", (chunk: string) => { text += chunk; });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    try {
+      await owned.started;
+    } catch (error) {
+      // 和 app-server 起不来同一句（全角冒号：界面按它认，settings/ai/util.tsx cliReasonText）
+      throw new CodexLaunchError(`启动 Codex app-server 失败：${message(error)}`, true);
     }
-    const error = resultError(result);
-    if (error) throw new Error(error);
-    const output = result.structured_output !== undefined && result.structured_output !== null
-      ? JSON.stringify(result.structured_output)
-      : extractJsonBlock(typeof result.result === "string" ? result.result : "");
-    if (!output) throw new Error(`CLI 未产出结构化结果：${firstChars(typeof result.result === "string" ? result.result : "", stderrReason(owned.stderr))}`);
-    return { output, usage: claudeUsage(result) };
+    owned.child.stdin.end();
+    const result = await Promise.race([
+      owned.closed,
+      new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), FEATURE_LIST_TIMEOUT_MS))),
+    ]);
+    if (!result) return null;
+    if (result.code !== 0) throw new CodexLaunchError(exitMessage("Codex", owned.stderr, result), false);
+    const features = parseFeatureList(text);
+    return features.size > 0 ? features : null;
   } finally {
-    lines.close();
-    await releaseChild(request, owned);
+    if (timer) clearTimeout(timer);
+    await stopChild(owned);
   }
 }
 
@@ -669,13 +1053,22 @@ function rpcError(value: any): string | undefined {
   return typeof value.error.message === "string" ? value.error.message : typeof value.error === "string" ? value.error : "Codex app-server 返回错误";
 }
 
+/** 我们发给 app-server 的请求 id */
+const RPC = { initialize: 1, configRead: 2, threadStart: 3, turnStart: 4 } as const;
 
+/**
+ * 跑一轮 Codex（对话或结构化）。顺序：initialize → initialized → config/read → thread/start（关掉用户配的每台 MCP 服务、
+ * 带工具时加上我们的）→ 带工具时等我们的服务 ready（最多 22 秒）→ turn/start。
+ * stdout 的每一行先按 method 分：服务端的请求马上答（不然这一轮卡住），答复只认我们的 1–4 号，其余是通知
+ */
 async function runCodexOnce(
   args: CliRunArgs | CliJsonArgs,
   request: CliRequest,
-  context: CommandContext | undefined,
+  out: Out,
   structured: boolean,
   effort: string,
+  bridge: RunBridge | null,
+  opts: { freshFeatures?: boolean } = {},
 ): Promise<CliJsonResult> {
   const path = await loginShellPath();
   const cwd = await cliSandboxDir();
@@ -684,23 +1077,48 @@ async function runCodexOnce(
     try { schema = JSON.parse((args as CliJsonArgs).schema); }
     catch (error) { throw new Error(`JSON Schema 无效: ${message(error)}`); }
   }
-  // 档位只在选了的时候按轮次传（turn/start.effort）；没选就不覆盖，用 Codex 自己的 config.toml
-  const argv = ["app-server", "--stdio", ...CODEX_DISABLE_FLAGS];
+  // 锁定（关 shell / exec / view_image / memories …）靠功能清单：读不到就不跑，不能只带那六个基本的 --disable 去跑
+  // （read-only 沙箱照样能读 cwd 旁边的 screenmemo.db 和截图，绕过排除规则）
+  const features = await codexLockdownFeatures(args.path, { fresh: opts.freshFeatures });
   assertActive(request);
-  const owned = startProcess(args.path, argv, { cwd, env: path ? { ...process.env, PATH: path } : undefined });
+  if (!features) {
+    cliLog("cli: codex features list unavailable; the run is refused (no lockdown)");
+    if (bridge) throw new BridgeUnavailable("lockdown_unavailable", CODEX_LOCKDOWN_TEXT);
+    throw new Error(CODEX_LOCKDOWN_TEXT);
+  }
+  // 档位只在选了的时候按轮次传（turn/start.effort）；没选就不覆盖，用 Codex 自己的 config.toml
+  const argv = ["app-server", "--stdio", ...codexDisableFlags(features)];
+  assertActive(request);
+  const owned = startProcess(args.path, argv, { cwd, env: codexSpawnEnv(process.env, { path, bridgeEnv: bridge?.endpoint.env }) });
   const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
   const reader = lines[Symbol.asyncIterator]();
-  let streamed = "";
-  let answer = "";
-  let sawDelta = false;
+  const parser = new CodexChatParser({ structured });
   let completed = false;
-  let lastError = "";
-  let usage: CliUsage | null = null;
+  let threadId: string | null = null;
+  let ready = !bridge;
+  let turnStarted = false;
+  let readyTimer: NodeJS.Timeout | undefined;
+  /** 等 ready 超时（计时器里写，循环里读） */
+  const startup: { failure: BridgeUnavailable | null } = { failure: null };
+  const startTurn = async (): Promise<void> => {
+    if (turnStarted || !threadId || !ready) return;
+    turnStarted = true;
+    if (readyTimer) clearTimeout(readyTimer);
+    const input = [
+      { type: "text", text: args.prompt, ...(structured ? { text_elements: [] } : {}) },
+      ...(args.images ?? []).map((image) => ({ type: "localImage", path: image })),
+    ];
+    await writeJsonLine(owned.child, {
+      method: "turn/start",
+      id: RPC.turnStart,
+      params: { threadId, input, summary: "none", ...(effort ? { effort } : {}), ...(structured ? { outputSchema: schema } : {}) },
+    });
+  };
   try {
     await attachChild(request, owned, "启动 Codex app-server 失败");
     await writeJsonLine(owned.child, {
       method: "initialize",
-      id: 1,
+      id: RPC.initialize,
       params: {
         clientInfo: { name: "screenmemo", title: "ScreenMemo", version: process.env.npm_package_version ?? "0.1.0" },
         capabilities: { experimentalApi: true, requestAttestation: false },
@@ -708,100 +1126,148 @@ async function runCodexOnce(
     });
     events: for await (const line of reader) {
       assertActive(request);
+      if (startup.failure) break;
       const value = parseLine(line);
       if (!value) continue;
-      if (value.id !== undefined) {
-        const error = rpcError(value);
-        if (error) throw new Error(error);
-        if (value.id === 1) {
-          await writeJsonLine(owned.child, { method: "initialized" });
-          await writeJsonLine(owned.child, {
-            method: "thread/start",
-            id: 2,
-            params: {
-              model: args.model?.trim() || null,
-              cwd,
-              approvalPolicy: "never",
-              sandbox: "read-only",
-              ephemeral: true,
-              ...(structured ? {
-                // 语言中立：输出语言由提示词决定（用户来自世界各地，界面语言不一定是中文）
-                baseInstructions: "You are ScreenMemo's local summarisation executor. Complete only the current structured task; do not call tools.",
-                developerInstructions: "Follow the outputSchema exactly. Use only the input text and any attached images. Do not call tools or read other files. Write in the language the task asks for.",
-              } : {}),
-            },
-          });
-        } else if (value.id === 2) {
-          const threadId = value.result?.thread?.id;
-          if (typeof threadId !== "string" || !threadId) throw new Error("Codex app-server 未返回 thread id");
-          if (!structured) emit(context, { type: "progress", text: "正在连接模型" });
-          const input = [
-            { type: "text", text: args.prompt, ...(structured ? { text_elements: [] } : {}) },
-            ...(args.images ?? []).map((image) => ({ type: "localImage", path: image })),
-          ];
-          await writeJsonLine(owned.child, {
-            method: "turn/start",
-            id: 3,
-            params: { threadId, input, summary: "none", ...(effort ? { effort } : {}), ...(structured ? { outputSchema: schema } : {}) },
-          });
+      const route = routeCodexLine(value);
+      if (route.kind === "request") {
+        await writeJsonLine(owned.child, { id: route.id, ...answerCodexRequest(route.method) });
+        continue;
+      }
+      if (route.kind === "response") {
+        switch (route.id) {
+          case RPC.initialize: {
+            if (route.error) throw new Error(route.error);
+            await writeJsonLine(owned.child, { method: "initialized" });
+            await writeJsonLine(owned.child, { method: "config/read", id: RPC.configRead, params: { includeLayers: false, cwd } });
+            break;
+          }
+          case RPC.configRead: {
+            // 读不到配置 = 没法关掉用户配的 MCP 服务和联网搜索（approvalPolicy 是 never，只读的工具直接就能调）：
+            // 带工具时报工具没能启动（CLI 太旧）；不带工具的一轮、结构化调用（动态归纳带着截图）也不跑
+            if (route.error) {
+              if (bridge) throw new BridgeUnavailable("protocol_unsupported", route.error);
+              throw new Error(CODEX_CONFIG_TEXT);
+            }
+            const info = codexConfigInfo(route.result);
+            parser.serverName = bridge ? pickServerName(info.servers) : null;
+            const config = codexThreadConfig({
+              userServers: info.servers,
+              ours: bridge && parser.serverName
+                ? { name: parser.serverName, command: bridge.command, args: bridge.args, toolTimeoutMs: bridge.toolTimeoutMs, actionTools: bridge.actionTools }
+                : null,
+              knownKeys: info.keys,
+            });
+            await writeJsonLine(owned.child, {
+              method: "thread/start",
+              id: RPC.threadStart,
+              params: {
+                model: args.model?.trim() || null,
+                cwd,
+                approvalPolicy: "never",
+                sandbox: "read-only",
+                ephemeral: true,
+                ...(Object.keys(config).length > 0 ? { config } : {}),
+                ...(structured ? {
+                  // 语言中立：输出语言由提示词决定（用户来自世界各地，界面语言不一定是中文）
+                  baseInstructions: "You are ScreenMemo's local summarisation executor. Complete only the current structured task; do not call tools.",
+                  developerInstructions: "Follow the outputSchema exactly. Use only the input text and any attached images. Do not call tools or read other files. Write in the language the task asks for.",
+                } : bridge && args.system?.trim() ? { developerInstructions: args.system } : {}),
+              },
+            });
+            break;
+          }
+          case RPC.threadStart: {
+            if (route.error) {
+              // 带工具时线程配置被拒（多半是 CLI 太旧、不认这些配置）：工具没能启动
+              if (bridge && /config|mcp_servers|web_search|tool_output/i.test(route.error)) throw new BridgeUnavailable("protocol_unsupported", route.error);
+              throw new Error(route.error);
+            }
+            const id = (route.result as { thread?: { id?: unknown } } | undefined)?.thread?.id;
+            if (typeof id !== "string" || !id) throw new Error("Codex app-server 未返回 thread id");
+            threadId = id;
+            if (!structured) out({ type: "progress", text: "正在连接模型" });
+            if (!ready && !readyTimer) {
+              readyTimer = setTimeout(() => {
+                startup.failure = new BridgeUnavailable("mcp_start_timeout", `no ready status within ${MCP_STARTUP_TIMEOUT_SEC} s`);
+                void stopChild(owned);
+              }, codexReadyWaitMs);
+            }
+            await startTurn();
+            break;
+          }
+          case RPC.turnStart: {
+            if (route.error) throw new Error(route.error);
+            break;
+          }
+          default:
+            // 不是我们发的请求的答复：不管
+            break;
         }
         continue;
       }
-      const params = value.params;
-      switch (value.method) {
-        case "thread/tokenUsage/updated": {
-          usage = codexUsage(params?.tokenUsage?.last) ?? usage;
-          break;
-        }
-        case "item/agentMessage/delta": {
-          if (typeof params?.delta === "string") {
-            sawDelta = true;
-            streamed += params.delta;
-            emit(context, { type: "delta", text: params.delta });
-          }
-          break;
-        }
-        case "item/completed": {
-          if (params?.item?.type === "agentMessage" && typeof params.item.text === "string") answer = params.item.text;
-          break;
-        }
-        case "error": {
-          lastError = typeof params?.error?.message === "string" ? params.error.message : "Codex 生成失败";
-          if (params?.willRetry !== true) throw new Error(lastError);
-          break;
-        }
-        case "turn/failed":
-          throw new Error(typeof params?.error?.message === "string" ? params.error.message : "Codex 生成失败");
-        case "turn/completed": {
-          const status = params?.turn?.status;
-          if (status === "interrupted") throw new Error("已取消");
-          if (status === "failed" || (structured && status !== "completed")) {
-            throw new Error(typeof params?.turn?.error?.message === "string" ? params.turn.error.message : "Codex 生成失败");
-          }
-          completed = true;
-          break events;
+      if (route.kind !== "notification") continue;
+      const step = parser.notification(route.method, route.params);
+      if (step.startup) {
+        if (step.startup.status === "ready" && !ready) {
+          ready = true;
+          out({ type: "tools", state: "ready" });
+          await startTurn();
+        } else if (step.startup.status === "failed" || step.startup.status === "cancelled") {
+          throw new BridgeUnavailable("mcp_start_failed", step.startup.message || step.startup.status);
         }
       }
+      if (step.leak) {
+        // 锁定漏了（读文件、跑命令、联网、别的 MCP 服务、看图）：马上停掉整棵进程树（finally 里），这一轮报错，
+        // 已经拿到的回答一律不用——不能把排除规则没筛过的内容当回答交出去
+        cliLog(`cli: Codex produced a ${step.leak} item despite the lockdown; the run is stopped`);
+        throw new Error(CODEX_LEAK_TEXT);
+      }
+      for (const event of step.events) out(event);
+      markToolUses(request, step.toolUses);
+      if (step.fail) throw new Error(step.fail);
+      if (step.completed) {
+        completed = true;
+        break events;
+      }
     }
+    if (startup.failure) throw startup.failure;
     // stdout 在 turn/completed 之前就断了 = 进程真的退出了。先等它自己退出拿到退出码（杀掉的话退出码就不是它的了）。
     // 原因只从 stderr 里挑：Codex 每次启动都会在那儿打日志 / 配置提示，开头那段不是退出的原因。
     if (!completed) await waitClosed(owned, STOP_WAIT_MS);
     await releaseChild(request, owned);
     assertActive(request);
-    const earlyExit = async () => lastError || exitMessage("Codex app-server", owned.stderr, await owned.closed);
+    const earlyExit = async () => parser.lastError || exitMessage("Codex app-server", owned.stderr, await owned.closed);
     if (structured) {
       if (!completed) throw new Error(await earlyExit());
-      const raw = answer.trim() ? answer : streamed;
+      const raw = parser.answer.trim() ? parser.answer : parser.streamed;
       const output = extractJsonBlock(raw);
       if (!output) throw new Error(`Codex 未产出 JSON：${firstChars(raw, stderrReason(owned.stderr))}`);
-      return { output, usage };
+      return { output, usage: parser.usageLast };
     }
-    if (!sawDelta && answer) emit(context, { type: "delta", text: answer });
+    if (!parser.sawAnswerDelta && parser.answer) {
+      out(parser.answerId ? { type: "delta", id: parser.answerId, text: parser.answer } : { type: "delta", text: parser.answer });
+    }
     // 回答写到一半进程就退出了（崩溃、被杀）：已经输出的留着，但要报错，不能当成正常写完
-    if (!completed) throw new Error(await earlyExit());
-    if (!sawDelta && !answer) throw new Error("Codex 没有返回内容");
-    return { output: answer || streamed, usage };
+    if (!completed) {
+      // 工具在等 ready 时进程就退出了（脚本没起来、Codex 自己崩了）：还没有任何输出，算工具没能启动
+      if (bridge && threadId && !ready && !request.streamed) throw new BridgeUnavailable("mcp_start_failed", await earlyExit());
+      throw new Error(await earlyExit());
+    }
+    if (!parser.sawAnswerDelta && !parser.answer) throw new Error("Codex 没有返回内容");
+    const usage = parser.usageTotal ?? parser.usageLast;
+    if (usage) out({ type: "usage", usage });
+    return { output: parser.answer || parser.streamed, usage };
+  } catch (error) {
+    // 线程还没开起来 app-server 就退出了：看是不是记住的功能清单过时了（原地升级过 Codex，新版不认里面的某个名字）。
+    // 进程还活着（config/read 报错之类）就不是这种情况，只等一小会儿让退出码和 stderr 收齐
+    if (!threadId && !request.streamed && !request.cancelled && !(error instanceof BridgeUnavailable)) {
+      if (!owned.isClosed) await waitClosed(owned, 500);
+      if (owned.isClosed && /unknown feature flag/i.test(owned.stderr)) throw new StaleFeatureList(message(error));
+    }
+    throw error;
   } finally {
+    if (readyTimer) clearTimeout(readyTimer);
     lines.close();
     await releaseChild(request, owned);
   }
@@ -809,11 +1275,18 @@ async function runCodexOnce(
 
 async function generateCliJson(args: CliJsonArgs, context?: CommandContext): Promise<CliJsonResult> {
   return runRequest(args.requestId, async (request) => {
-    if (args.kind !== "codex") {
-      await loadMemo();
-      return runClaudeJson({ ...args, effort: claudeRunEffort(args.path, args.model, args.effort) }, request, context);
+    request.ownerId = context?.senderId;
+    const offGone = cancelWhenSenderGone(context, args.requestId);
+    const out = output(request, context);
+    try {
+      if (args.kind !== "codex") {
+        await loadMemo();
+        return await runClaudeJson({ ...args, effort: claudeRunEffort(args.path, args.model, args.effort) }, request, out);
+      }
+      return await runCodexWithEffort(args, request, out, true, null);
+    } finally {
+      offGone();
     }
-    return runCodexWithEffort(args, request, context, true);
   });
 }
 
@@ -824,29 +1297,34 @@ async function generateCliJson(args: CliJsonArgs, context?: CommandContext): Pro
 async function runCodexWithEffort(
   args: CliRunArgs | CliJsonArgs,
   request: CliRequest,
-  context: CommandContext | undefined,
+  out: Out,
   structured: boolean,
+  bridge: RunBridge | null,
 ): Promise<CliJsonResult> {
   const known = await codexKnownModels(args.path);
   const model = args.model?.trim() || known.config.model || "";
   const info = known.models.find((m) => m.id === model);
   const requested = args.effort?.trim() ?? "";
   const effort = effortForRun(info, requested, known.config.effort);
-  let emitted = false;
-  const tracked: CommandContext | undefined = context && {
-    emit(event: unknown) {
-      if ((event as CliEvent)?.type === "delta") emitted = true;
-      context.emit(event);
-    },
+  // 记住的功能清单过时了（app-server 不认里面的某个名字，一启动就退出）：重读清单再跑一次，只一次
+  const once = async (runEffort: string): Promise<CliJsonResult> => {
+    try {
+      return await runCodexOnce(args, request, out, structured, runEffort, bridge);
+    } catch (error) {
+      if (!(error instanceof StaleFeatureList)) throw error;
+      assertActive(request);
+      cliLog("cli: codex rejected a remembered feature name; reading the feature list again");
+      return runCodexOnce(args, request, out, structured, runEffort, bridge, { freshFeatures: true });
+    }
   };
   try {
-    return await runCodexOnce(args, request, tracked, structured, effort);
+    return await once(effort);
   } catch (error) {
     assertActive(request);
-    if (emitted || !isUnsupportedEffortError(message(error))) throw error;
+    if (request.streamed || !isUnsupportedEffortError(message(error))) throw error;
     const fallback = info?.defaultEffort && info.defaultEffort !== effort ? info.defaultEffort : effort ? "" : undefined;
     if (fallback === undefined) throw error;
-    return runCodexOnce(args, request, context, structured, fallback);
+    return once(fallback);
   }
 }
 
@@ -855,7 +1333,8 @@ async function runCodexWithEffort(
    「拉取模型」直接问 app-server。Claude Code 用 stream-json 控制协议的 initialize（不发用户消息，不调用模型）。
    每个可执行文件同一时间只有一个列表请求；子进程有总超时，任何出口都会被杀掉。 */
 
-const CODEX_DISABLE_FLAGS = ["--disable", "plugins", "--disable", "apps", "--disable", "browser_use", "--disable", "computer_use", "--disable", "hooks", "--disable", "multi_agent"];
+/** 拉取模型列表的 app-server：只关一直都有的那六个（列表请求不开线程，不会起任何 MCP 服务） */
+const CODEX_DISABLE_FLAGS = codexDisableFlags(null);
 const MODEL_LIST_PAGES = 10;
 /** 列表子进程超时后等它退出的上限 */
 const STOP_WAIT_MS = 3_000;
@@ -916,6 +1395,7 @@ export async function __resetCliModels(opts: { disk?: boolean } = {}): Promise<v
   autoTried.clear();
   listInflight.clear();
   helpEfforts.clear();
+  featureMemo.clear();
   if (opts.disk !== false) await writeFile(memoFile(), "", "utf8").catch(() => {});
 }
 
@@ -972,10 +1452,11 @@ async function withListChild<T>(
   label: string,
   start: (owned: OwnedChild) => Promise<void>,
   onLine: (value: any, owned: OwnedChild) => Promise<T | undefined>,
+  makeEnv: (path: string | undefined) => NodeJS.ProcessEnv = (path) => (path ? { ...process.env, PATH: path } : process.env),
 ): Promise<T> {
   const shell = await loginShellPath();
   const cwd = await cliSandboxDir();
-  const owned = startProcess(file, argv, { cwd, env: shell ? { ...process.env, PATH: shell } : undefined });
+  const owned = startProcess(file, argv, { cwd, env: makeEnv(shell) });
   const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -1093,15 +1574,16 @@ async function codexModels(path: string, refresh: boolean, offline: boolean): Pr
   }
 }
 
-const CLAUDE_LIST_ARGS = [
+/** 列表请求的参数：MCP 配置只走（空的）文件，不内联 JSON */
+const claudeListArgs = (mcpConfigPath: string) => [
   "-p",
   "--input-format", "stream-json",
   "--output-format", "stream-json",
   "--verbose",
   "--no-session-persistence",
-  "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+  "--strict-mcp-config", "--mcp-config", mcpConfigPath,
   "--tools", "",
-  "--settings", '{"disableAllHooks":true}',
+  "--settings", CLAUDE_SETTINGS,
 ];
 const CLAUDE_LIST_ARGS_MINIMAL = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
 
@@ -1125,6 +1607,7 @@ async function claudeInitialize(path: string, argv: string[]): Promise<unknown> 
       // 只留需要的两项（account 等账号信息不往外带）
       return { models: body.models, current_model: body.current_model };
     },
+    (shell) => claudeSpawnEnv(process.env, { path: shell }),
   );
 }
 
@@ -1143,6 +1626,7 @@ async function claudeHelpEfforts(path: string): Promise<string[] | undefined> {
       owned.child.stdin.end();
     },
     async () => undefined,
+    (shell) => claudeSpawnEnv(process.env, { path: shell }),
   ).catch(() => undefined);
   const found = parseClaudeHelpEfforts(output);
   helpEfforts.set(key, found ?? null);
@@ -1169,7 +1653,7 @@ async function claudeModels(path: string, refresh: boolean, offline: boolean): P
   try {
     let raw: unknown;
     try {
-      raw = await claudeInitialize(path, CLAUDE_LIST_ARGS);
+      raw = await claudeInitialize(path, claudeListArgs(await emptyMcpConfigPath()));
     } catch (error) {
       // 旧版 CLI 不认识某个参数：用最少的参数再试一次
       if (!looksLikeBadFlag(message(error))) throw error;
@@ -1221,11 +1705,14 @@ async function cliModels(args: { provider?: string; kind?: string; path?: string
   return promise;
 }
 
+/** 停止一轮：先关端点（还在等的工具调用马上回「已结束」，不再接受连接），再停整棵进程树 */
 async function cancelCli(requestId: string): Promise<void> {
   const request = requests.get(requestId);
   if (!request) return;
   request.cancelled = true;
+  const closing = request.bridge?.close().catch(() => {});
   if (request.child) await stopChild(request.child);
+  await closing;
 }
 
 export const cliCommands: Record<string, (args: any, context?: CommandContext) => any> = {
@@ -1234,6 +1721,7 @@ export const cliCommands: Record<string, (args: any, context?: CommandContext) =
   cli_run: (args, context) => runCliChat(args.args, context),
   cli_generate_json: (args, context) => generateCliJson(args.args, context),
   cli_cancel: (args) => cancelCli(args.requestId),
+  cli_tool_result: (args, context) => cliToolResult(args, context),
   cli_models: (args) => cliModels(args ?? {}),
   save_chat_attachment: (args) => saveChatAttachment(args.base64Data, args.mediaType),
 };

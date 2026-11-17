@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { everHadBrowserEvents, openDatabase } from '../shared/db.js';
 import { readConfig } from '../shared/config.js';
-import { frameRow, invalidateBrowserSourcesCache, latestHelloIds } from './queries.js';
+import { excludedAppSet, frameRow, invalidateBrowserSourcesCache, latestHelloIds } from './queries.js';
 import {
   alignFrames, alignFramesGuarded, BROWSER_EVENT_COLS, browserEventFromRow, browserFamilyOf, LOOKAHEAD_MS, LOOKBACK_MS, normalizeTitle,
   type AlignFrame, type BrowserEvent, type BrowserMatch, type GuardedMatch,
@@ -1440,6 +1440,37 @@ function segmentSummaryForTool(output: string | null, structured: string | null)
   };
 }
 
+/**
+ * 一页动态各自样本帧出自哪些应用（app_id，按样本张数从多到少；排除的应用不列）。还没归纳 / 归纳失败的段没有 AI 写的应用名，
+ * AI 对话拿它告诉模型这段时间在用什么，不必再一段段去翻样本
+ */
+function sampleAppsOf(db: DatabaseSync, segmentIds: readonly number[]): Map<number, string[]> {
+  const out = new Map<number, string[]>();
+  if (segmentIds.length === 0) return out;
+  let excluded: Set<string>;
+  try {
+    excluded = excludedAppSet(readConfig());
+  } catch {
+    excluded = new Set();
+  }
+  for (const row of all(db, `SELECT sm.segment_id AS seg, sc.app_id AS app, count(*) AS n
+    FROM segment_samples sm JOIN screenshots sc ON sc.id = sm.screenshot_id
+    WHERE sm.segment_id IN (SELECT value FROM json_each(?1)) AND sc.app_id IS NOT NULL AND sc.app_id <> ''
+    GROUP BY sm.segment_id, sc.app_id ORDER BY sm.segment_id, n DESC, sc.app_id`, [JSON.stringify(segmentIds)])) {
+    const app = String(row.app);
+    if (excluded.has(app.toLowerCase())) continue;
+    const seg = Number(row.seg);
+    const list = out.get(seg);
+    if (list) list.push(app);
+    else out.set(seg, [app]);
+  }
+  return out;
+}
+
+/**
+ * AI 对话 search_segments 的一页。summarizedOnly：只要有 AI 摘要的段（翻一大段时间时跳过还没归纳 / 归纳失败的空行）；
+ * 每段带 sampleApps（样本帧的 app_id，见 sampleAppsOf）
+ */
 function aiSearchSegments(args: any = {}) {
   const db = openDatabase();
   const query = (args.query ?? '').trim().toLowerCase();
@@ -1450,24 +1481,28 @@ function aiSearchSegments(args: any = {}) {
     AND (?1 IS NULL OR s.end_time > ?1)
     AND (?2 IS NULL OR s.start_time < ?2)
     AND (?3 = '' OR instr(lower(coalesce(r.output_text,'') || ' ' || coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?3) > 0)
-    AND (?4 = '' OR instr(lower(coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?4) > 0)`;
-  const params: SQLInputValue[] = [args.startMs ?? null, args.endMs ?? null, query, app];
+    AND (?4 = '' OR instr(lower(coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?4) > 0)
+    AND (?5 = 0 OR (s.status = 'completed' AND ${HAS_USABLE_RESULT}))`;
+  const params: SQLInputValue[] = [args.startMs ?? null, args.endMs ?? null, query, app, args.summarizedOnly ? 1 : 0];
   const totalCount = required(get(db, `SELECT count(*) AS total_count
     FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id WHERE ${whereSql}`, params)).total_count;
-  const items = all(db, `SELECT s.id, s.start_time, s.end_time, s.status, s.merged_flag,
+  const rows = all(db, `SELECT s.id, s.start_time, s.end_time, s.status, s.merged_flag,
     r.output_text, r.structured_json,
     (SELECT count(*) FROM segment_samples sm WHERE sm.segment_id=s.id) AS sample_count
     FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id
     WHERE ${whereSql}
-    ORDER BY s.start_time DESC, s.id DESC LIMIT ?5 OFFSET ?6`, [...params, limit, offset]).map((row) => ({
-      id: row.id,
-      startTime: row.start_time,
-      endTime: row.end_time,
-      status: row.status,
-      merged: (row.merged_flag ?? 0) !== 0,
-      ...segmentSummaryForTool(row.output_text ?? null, row.structured_json ?? null),
-      sampleCount: row.sample_count,
-    }));
+    ORDER BY s.start_time DESC, s.id DESC LIMIT ?6 OFFSET ?7`, [...params, limit, offset]);
+  const sampleApps = sampleAppsOf(db, rows.map((row) => Number(row.id)));
+  const items = rows.map((row) => ({
+    id: row.id,
+    startTime: row.start_time,
+    endTime: row.end_time,
+    status: row.status,
+    merged: (row.merged_flag ?? 0) !== 0,
+    ...segmentSummaryForTool(row.output_text ?? null, row.structured_json ?? null),
+    sampleCount: row.sample_count,
+    sampleApps: sampleApps.get(Number(row.id)) ?? [],
+  }));
   return { totalCount, hasMore: offset + items.length < totalCount, items };
 }
 

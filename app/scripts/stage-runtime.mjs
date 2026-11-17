@@ -114,6 +114,8 @@ export async function stageRuntime() {
   // 浏览器扩展的 Native Messaging 启动器：和 node、desktop/ 放在一起，只用相对路径（"%~dp0node.exe" …），
   // 不受安装路径里的非 ASCII 字符和控制台代码页影响。内容和主进程注册时检查的是同一份（desktop/browser-integration.ts）。
   await access(join(desktop, "browser", "host.js"));
+  // CLI 工具桥：Claude Code / Codex 用旁边的 node 拉起 engine/desktop/cli-bridge/server.js（desktop/cli-bridge/host.ts），缺了就别打包
+  await access(join(desktop, "cli-bridge", "server.js"));
   const integration = await import(pathToFileURL(join(desktop, "browser-integration.js")).href);
   const launcher = join(engine, integration.bundledLauncherName(process.platform));
   await writeFile(launcher, integration.bundledLauncherScript(process.platform));

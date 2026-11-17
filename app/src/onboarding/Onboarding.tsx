@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Checkbox } from "@/components/motion/checkbox";
+import { Checkbox } from "../ui/Checkbox";
 import { Button } from "../ui/Button";
 import { invoke } from "../platform";
+import { tf, useT } from "../i18n";
 import logoUrl from "../assets/logo.png";
 
 const IS_MAC = navigator.userAgent.includes("Mac");
@@ -376,6 +377,7 @@ const STEP_MODES: StripMode[] = [
 ];
 
 export default function Onboarding({ onDone }: { onDone: () => void }) {
+  const t = useT();
   const [step, setStep] = useState(0);
   const [query, setQuery] = useState("");
   const [pct, setPct] = useState(0);
@@ -621,7 +623,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                   </div>
                   {permGranted !== true && (
                     <Button onClick={openScreenPermission}>
-                      前往授权
+                      {t("前往授权")}
                     </Button>
                   )}
                 </div>
@@ -666,7 +668,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                         <Checkbox
                           checked={!excluded.has(a.id)}
                           onCheckedChange={() => toggleApp(a.id)}
-                          aria-label={`记录 ${a.name}`}
+                          aria-label={tf("记录 {name}", { name: a.name })}
                         />
                         <span className="ob-app-icon">
                           {icons[a.id] ? (
@@ -740,7 +742,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
           </button>
         )}
         <Button variant="primary" onClick={next} autoFocus>
-          {step === 0 ? "开始设置" : step === TOTAL - 1 ? "进入 ScreenMemo" : "继续"}{" "}
+          {step === 0 ? t("开始设置") : step === TOTAL - 1 ? t("进入 ScreenMemo") : t("继续")}{" "}
           <span className="kbd">↩</span>
         </Button>
       </div>

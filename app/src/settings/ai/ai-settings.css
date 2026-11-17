@@ -166,8 +166,7 @@
   outline-offset: 1px;
 }
 
-.sai-input,
-.sai-select {
+.sai-input {
   width: 100%;
   min-width: 0;
   height: var(--ctl-lg, 32px);
@@ -184,19 +183,26 @@
 }
 .sai-input.sai-mono { font-family: var(--font-mono); font-size: 12.5px; }
 .sai-input::placeholder, .sai-key input::placeholder, .sai-manual input::placeholder { color: var(--text-muted); font-family: var(--font-body); font-size: var(--text-sm, 13px); }
-.sai-input:focus-visible, .sai-select:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
-.sai .sai-input:focus-visible, .sai .sai-select:focus-visible { outline: none; }
+.sai-input:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+/* 套件的输入框（ui/Input，比如用途行的单价框）自己画「描边 + 柔光」，不再叠上面那条 2px 描边 */
+.sai .sai-input:focus-visible, .sai .ui-field-input:focus-visible { outline: none; }
 .sai-input[aria-invalid="true"] { border-color: var(--ring-danger); }
 .sai-input[aria-invalid="true"]:focus-visible { box-shadow: 0 0 0 3px var(--sai-danger-soft); }
-.sai-select {
-  appearance: none;
-  padding-right: 28px;
-  cursor: pointer;
-  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%), linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
-  background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%;
-  background-size: 5px 5px;
-  background-repeat: no-repeat;
+
+/* 套件下拉（ui/Select）放在服务编辑框、选择器的「手动输入模型 ID」行里：和旁边的 .sai-input 同一套外形
+   （6px 圆角、--border-control 描边、卡片底、13px），悬停 / 展开不再改描边。焦点只用上面 .sai 那条 2px 描边，不另加柔光。
+   kit.css 比这份文件晚加载：选择器要比套件的 [data-size] / :hover 规则多一个类才压得住。 */
+.sai-dlg .cs .ui-select-trigger,
+.sai-pick-manual .cs .ui-select-trigger {
+  padding-inline: 10px 8px;
+  border-color: var(--border-control);
+  border-radius: var(--r-2, 6px);
+  background: var(--bg-surface);
+  font-size: var(--text-sm, 13px);
 }
+.sai-dlg .cs .ui-select-trigger:is(:hover, [aria-expanded="true"]):not(:disabled),
+.sai-pick-manual .cs .ui-select-trigger:is(:hover, [aria-expanded="true"]):not(:disabled) { border-color: var(--border-control); }
+.sai-field > .cs.ui-select, .sai-control > .cs.ui-select { width: 100%; }
 
 .sai-seg {
   display: inline-flex;
@@ -495,7 +501,7 @@
 }
 
 /* ---------- 模型选择器（弹层 / 内嵌） ---------- */
-.sai-pick-pop.sai-pick-pop {
+.ui-pop.sai-pick-pop {
   width: auto;
   max-width: none;
   padding: 0;
@@ -646,7 +652,8 @@
   padding: 8px;
   border-top: 1px solid var(--border);
 }
-.sai-pick-manual .sai-select { width: 132px; flex: none; height: 28px; font-size: var(--text-xs, 12px); }
+.sai-pick-manual .cs.ui-select { width: 132px; flex: none; }
+.sai-pick-manual .cs .ui-select-trigger { height: 28px; font-size: var(--text-xs, 12px); }
 .sai-pick-manual .sai-input { height: 28px; flex: 1; }
 .sai-pick-manual .sai-btn { height: 28px; padding: 0 10px; font-size: var(--text-xs, 12px); }
 .sai-pick-foot {
@@ -662,7 +669,7 @@
 .sai-pick-size[data-variant="composer"] .sai-pick-keys { display: none; }
 .sai-pick-size[data-variant="composer"] .sai-pick-foot > :last-child { margin-left: auto; }
 
-/* 对话输入框左下的触发器（幽灵样式，和迁移前的 BeSelect 一致） */
+/* 对话输入框左下的触发器（幽灵样式） */
 .sai-comp-trigger {
   appearance: none;
   display: inline-flex;
@@ -761,7 +768,6 @@
 .sai-field { display: grid; grid-template-columns: 88px minmax(0, 1fr); column-gap: 14px; align-items: start; min-width: 0; }
 .sai-label { line-height: 32px; font-size: var(--text-sm, 13px); color: var(--text-secondary); }
 .sai-control { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.sai-control > .sai-select { width: 100%; }
 .sai-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: var(--text-xs, 12px); line-height: 1.5; color: var(--text-muted); }
 .sai-hint-col { flex-direction: column; align-items: flex-start; gap: 4px; }
 .sai-hint-danger, .sai-hint-ok, .sai-hint-warn { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
@@ -1220,8 +1226,10 @@
 }
 
 /* ---------- 动态页 · 归纳设置弹层（第 1 页的模型入口、第 2 页的选择器） ----------
-   弹层本身的样式在 ui.css（.dy-settings-popover）；这里只加新部件，避免改动那份大文件。 */
-.dy-settings-popover.dy-settings-popover-wide { width: min(420px, calc(100vw - 32px)); max-width: none; padding: 0; }
+   弹层本身的样式在 ui.css（.dy-settings-popover）；这里只加新部件，避免改动那份大文件。
+   第 2 页加宽：ui.css 比这里晚加载，那边的第 1 页规则写成 .ui-pop.dy-settings-popover（两个类）也压不过第二个选择器（三个类）。 */
+.dy-settings-popover.dy-settings-popover-wide,
+.ui-pop.dy-settings-popover.dy-settings-popover-wide { width: min(420px, calc(100vw - 32px)); max-width: none; padding: 0; }
 .sai-pick-inline .sai-pick-keys { display: none; }
 .sai-pick-inline .sai-pick-foot > :last-child { margin-left: auto; }
 .dy-pop-modelbtn {

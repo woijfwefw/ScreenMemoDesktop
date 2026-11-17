@@ -11,7 +11,7 @@
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Check, ChevronRight, Copy, Globe, Plus, TriangleAlert, Undo2, X } from "lucide-react";
-import { Checkbox } from "@/components/motion/checkbox";
+import { Checkbox } from "../ui/Checkbox";
 import { Button } from "../ui/Button";
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
@@ -214,8 +214,11 @@ function Disclosure({ open, onToggle, controls, children }: { open: boolean; onT
   );
 }
 
-/** 地址 / 路径 + 复制按钮（chrome://extensions 这类地址只能让用户自己粘到地址栏） */
-function CopyText({ text, label }: { text: string; label: string }) {
+/**
+ * 地址 / 路径 + 复制按钮（chrome://extensions 这类地址只能让用户自己粘到地址栏）。
+ * path：本机文件路径（带系统用户名），隐私遮挡要糊（privacy.css .set-bw-code.is-path）；地址是操作说明，不糊
+ */
+function CopyText({ text, label, path = false }: { text: string; label: string; path?: boolean }) {
   const t = useT();
   const [done, setDone] = useState(false);
   useEffect(() => {
@@ -225,7 +228,7 @@ function CopyText({ text, label }: { text: string; label: string }) {
   }, [done]);
   return (
     <span className="set-bw-copy">
-      <code className="set-bw-code">{text}</code>
+      <code className={`set-bw-code${path ? " is-path" : ""}`}>{text}</code>
       <button
         type="button"
         className="set-bw-icon-btn set-bw-icon-btn-sm"
@@ -1149,7 +1152,7 @@ function ExtensionHelp({ targets, devMode, extensionDir }: { targets: BrowserId[
             {extensionDir && (
               <>
                 {" "}
-                <CopyText text={extensionDir} label={t("复制文件夹路径")} />
+                <CopyText text={extensionDir} label={t("复制文件夹路径")} path />
               </>
             )}
           </span>
@@ -1332,16 +1335,16 @@ const RecordGroup = memo(function RecordGroup({
               : t("记下完整网址（已去掉登录令牌、会话 id 等敏感参数）；更在意隐私可以改成只记域名。")
           }
         >
-          <span className="set-bw-ctl" inert={off}>
-            <Select
-              value={s.urlDetail}
-              onChange={(v) => void put({ urlDetail: v as UrlDetail })}
-              options={[
-                { value: "full", label: t("完整网址") },
-                { value: "domain", label: t("只记域名") },
-              ]}
-            />
-          </span>
+          <Select
+            ariaLabel={t("网址精细度")}
+            disabled={off}
+            value={s.urlDetail}
+            onChange={(v) => void put({ urlDetail: v as UrlDetail })}
+            options={[
+              { value: "full", label: t("完整网址") },
+              { value: "domain", label: t("只记域名") },
+            ]}
+          />
         </Row>
       </div>
       <div className="set-bw-block" id="set-row-browserWhat">
@@ -1839,6 +1842,7 @@ const DataGroup = memo(function DataGroup() {
     >
       <Row id="browserData" title={t("网页记录")} desc={desc}>
         <Select
+          ariaLabel={t("要清除的时间范围")}
           value={range}
           onChange={(v) => {
             setRange(v as ClearRange);

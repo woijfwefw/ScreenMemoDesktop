@@ -2,7 +2,7 @@
  * 删应用、历史过期跑着时（dispatch.ts：两批之间先跑排着的命令），AI 一侧「先读帧 / 段 / 样本，再问 segment_browser_context」
  * 两条命令之间必然隔着一批删除。夹在中间删掉、删的时候又没确认干净的排除网站帧，按「删了、无法确认」处理：
  * 文字、图片都不发，相关摘要扣下，也不记成「不是排除网站」。删的时候确认干净的（不是浏览器的帧）照旧算干净。
- * 真实的工具 execute / toModelOutput、segmentTextBlocks、本地 CLI 的记忆上下文、runSegment，
+ * 真实的工具 execute / toModelOutput、本地 CLI 经工具桥拿到的结果（cliTools.ts executeTool）、segmentTextBlocks、runSegment，
  * 加上真实的 createDispatcher + setTurnYielder 和真实的数据层命令（临时库）；渲染端的 invoke 直接接到调度器，不调任何模型。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -84,7 +84,7 @@ import { queryCommands } from "../../desktop/data/queries.js";
 import { aiFrameCommands } from "../../desktop/data/aiFrames.js";
 import { buildChatAgent } from "./agent";
 import { clearScreeningCache } from "./browserExclusion";
-import { buildMemoryContext } from "./cliModel";
+import { cliToolNames, executeTool, toBridgeResult } from "./cliTools";
 import { clearSegmentSampleCache, segmentTextBlocks } from "./segmentExclusion";
 import { runSegment, type SegmentRow } from "./segments";
 import type { AiSettings } from "./provider";
@@ -228,7 +228,7 @@ describe("删 Chrome 的截图跑着时，读帧和问排除之间删掉了网�
   // 读帧在第一批（1..200）删完后跑，问排除要等第二批（201..400）删完：网银帧 201 正好夹在中间
   it.each([
     ["get_frame_text", { ids: [201] }, "frames_by_ids"],
-    ["search_screenshots_ocr", { query: "6222" }, "search_frames"],
+    ["search_screenshots_ocr", { query: "6222" }, "ai_search_frames"],
     ["get_segment_samples", { segment_id: 1 }, "ai_segment_samples"],
   ])("%s：OCR、窗口标题不发，写明截图已删除；数据层也没把它记成干净", async (name, input, read) => {
     seed(201);
@@ -286,13 +286,21 @@ describe("删 Chrome 的截图跑着时，读帧和问排除之间删掉了网�
     expect(blocks.get(1)).toEqual(new Set([201]));
   });
 
-  it("本地 CLI 对话的记忆上下文：网银帧的 OCR 不进上下文", async () => {
+  it("本地 CLI 对话经工具桥拿到的结果：网银帧的 OCR、窗口标题不发给 CLI，写明截图已删除", async () => {
     seed(201);
     const del = deleteApp();
-    const context = await buildMemoryContext("6222", (id) => id ?? "?");
+    const all = tools();
+    const allowed = new Set(cliToolNames(all, { canSee: undefined, actionTools: true }));
+    const r = await executeTool(all, "search_screenshots_ocr", { query: "6222" }, { toolCallId: "t", allowed });
     expect(await del).toBe(N);
-    expect(bridge.sent.filter((c) => c !== "delete_app_frames")).toEqual(["search_frames", "segment_browser_context"]);
-    expect(context).not.toContain("6222");
+    expect(bridge.sent.filter((c) => c !== "delete_app_frames")).toEqual(["ai_search_frames", "segment_browser_context"]);
+    expect(deletedClean(201)).toEqual([]);
+    expect(r.ok && (r.output as any).skipped_deleted).toBe(1);
+    // 结果里有用户自己的检索词（6222），只看 OCR 里别的部分和窗口标题
+    const sent = JSON.stringify(toBridgeResult(r));
+    expect(sent).not.toContain("98,765.43");
+    expect(sent).not.toContain("Bank");
+    expect(sent).not.toContain("exclusion_key");
   });
 
   it("历史重放（指纹变了）：中途问的那一次不发；删完以后再重放，记下的结论也不是「干净」", async () => {

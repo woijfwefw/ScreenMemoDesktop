@@ -135,9 +135,10 @@ vi.mock("./provider", async (importOriginal) => {
 import { IMAGES_NO_VISION, ScreenMemoChatTransport, buildChatAgent, imagesHistoryNote, markImageHistory } from "./agent";
 import { ToolLoopAgent } from "ai";
 import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
-import { buildMemoryContext } from "./cliModel";
+import { cliToolNames, executeTool, toBridgeResult } from "./cliTools";
 import { BROWSER_CHECK_FAILED, clearScreeningCache, exclusionKey } from "./browserExclusion";
 import { SEGMENT_FRAMES_DELETED_NOTE, SEGMENT_UNVERIFIED_NOTE, clearSegmentSampleCache } from "./segmentExclusion";
+import { imagesModelText, imagesSentFor, modelVisibleOutput } from "./toolPayload";
 import type { AiSettings } from "./provider";
 import type { FrameRow } from "../types";
 
@@ -381,6 +382,115 @@ describe("get_images 的图只在调用它的这一轮发", () => {
     // 说不准（没声明）：照常给
     host.chatModels = undefined;
     expect((agent() as any).settings.activeTools).toBeUndefined();
+  });
+});
+
+/*
+ * 忠实：调用的那一轮（排除规则没变）发给模型的 JSON = 存下的 output 去掉只给重放用的字段。界面上「交给 AI 的内容」
+ * （pages/ai/toolContext.ts）和原始调用读的是同一个函数 modelVisibleOutput，这里守住模型那一边。
+ */
+describe("这一轮发给模型的 JSON = modelVisibleOutput(存下的 output)", () => {
+  const at = (h: number, m: number) => T(h, m);
+  const clean = JSON.stringify({
+    v: 2,
+    title: "看网课",
+    overall_summary: "看线性代数网课。",
+    steps: [{ from_frame: "1", to_frame: "3", start_ms: at(14, 0), end_ms: at(14, 2), label: "看视频", detail: "第 3 周" }],
+    frames: [{ frame: "1" }],
+    image_descriptions: [{ from_file: "1", to_file: "3", description: "lecture slides" }],
+    seen_frames: ["1", "3"],
+  });
+  const touched = JSON.stringify({ v: 2, title: "网银", overall_summary: "查看余额", steps: [], frames: [], image_descriptions: [], seen_frames: ["1", "2"] });
+  const item = (id: number, summary: string) => ({ id, startTime: at(14, 0), endTime: at(14, 5), status: "completed", merged: false, apps: ["Chrome"], categories: ["study"], summary, sampleCount: 3 });
+
+  beforeEach(() => {
+    host.segments = {
+      7: { outputText: "看网课\n看线性代数网课。", structuredJson: clean, samples: [1, 2, 3] },
+      9: { outputText: "网银\n查看余额", structuredJson: touched, samples: [1, 2] },
+    };
+    host.segmentItems = [item(7, "看网课\n看线性代数网课。"), item(9, "网银\n查看余额")];
+    host.imageMeta = {
+      totalCount: 3,
+      hasMore: false,
+      items: [{ segmentId: 7, frameIds: [1], description: "lecture slides", fromFile: "1", toFile: "1", startTime: at(14, 0), endTime: at(14, 5), apps: ["Chrome"] }],
+    };
+  });
+
+  it.each([
+    ["get_frame_text", { ids: [1, 2, 3] }],
+    ["search_screenshots_ocr", { query: "e" }],
+    ["get_segment_samples", { segment_id: 7 }],
+    ["search_segments", {}],
+    ["get_segment_result", { segment_id: 7 }],
+    ["get_segment_result", { segment_id: 9 }],
+    ["search_ai_image_meta", { query: "lecture" }],
+  ] as const)("%s %j", async (name, input) => {
+    const out = await run(name, input);
+    expect(out.error).toBeUndefined();
+    expect(out).toHaveProperty("exclusion_key");
+    const model = await toModel(name, out);
+    expect(model).toEqual({ type: "json", value: modelVisibleOutput(out) });
+    expect(JSON.stringify(model.value)).not.toContain("exclusion_");
+  });
+});
+
+/*
+ * 界面上「交给 AI 的内容」要写这一轮真正发出去的是哪几张截图：toModelOutput 读图时按 toolCallId 记在内存里（toolPayload.ts）。
+ * 发给模型的文字和记下的是同一份（imagesModelText），历史重放不记。
+ */
+describe("get_images 记下这一轮真正发出去的截图", () => {
+  const toModelAs = (toolCallId: string, output: unknown) => tools().get_images.toModelOutput({ toolCallId, input: {}, output });
+
+  it("这一轮的调用：记下发出去的 id；发给模型的文字就是按记下的这份写的", async () => {
+    const out = await run("get_images", { ids: [1, 2, 3] });
+    const model = await toModelAs("rec-current", out);
+    const sent = imagesSentFor("rec-current", out);
+    expect(sent).toEqual({ ids: [1, 3], skipped: 1, gone: 0, unchecked: false, unsure: false });
+    expect(model.value[0].text).toBe(imagesModelText(sent!));
+  });
+
+  it("调用之后删了一张：记下的只有还读得出来的那张，gone = 1", async () => {
+    const out = await run("get_images", { ids: [1, 3] });
+    host.frames = [FRAMES[0], FRAMES[1]];
+    await toModelAs("rec-deleted", out);
+    expect(imagesSentFor("rec-deleted", out)).toMatchObject({ ids: [1], gone: 1 });
+  });
+
+  it("先写的为准：同一个调用再跑一次 toModelOutput（CLI 的 SDK 会再跑一次）不改记下的", async () => {
+    const out = await run("get_images", { ids: [1, 3] });
+    await toModelAs("rec-first", out);
+    host.frames = [FRAMES[0], FRAMES[1]];
+    await toModelAs("rec-first", out);
+    expect(imagesSentFor("rec-first", out)?.ids).toEqual([1, 3]);
+  });
+
+  it("同一个 id 在别的轮次又用了一次（没带 _meta 的 CLI、个别服务商）：按这次调用的结果对得上的为准", async () => {
+    const first = await run("get_images", { ids: [1, 3] });
+    await toModelAs("rec-reused", first);
+    const second = { ...(await run("get_images", { ids: [3] })), duration_ms: Number(first.duration_ms) + 1 };
+    await toModelAs("rec-reused", second);
+    expect(imagesSentFor("rec-reused", second)?.ids).toEqual([3]);
+    // 上一轮那次的结果对不上这条记录：宁可退回「请求发送的」说法，也不写成别的轮次发的
+    expect(imagesSentFor("rec-reused", first)).toBeUndefined();
+  });
+
+  it("历史重放：只给一句说明，什么都不记", async () => {
+    const out = await run("get_images", { ids: [1, 3] });
+    await toModelAs("rec-history", { ...out, history_replay: true });
+    expect(imagesSentFor("rec-history", { ...out, history_replay: true })).toBeUndefined();
+    expect(imagesSentFor("rec-history", out)).toBeUndefined();
+  });
+
+  it("报错的结果不记", async () => {
+    await toModelAs("rec-error", { error: "boom", duration_ms: 1 });
+    expect(imagesSentFor("rec-error", { error: "boom", duration_ms: 1 })).toBeUndefined();
+  });
+
+  it("模型明确不能看图：记成 noVision，一张都没发", async () => {
+    host.chatModels = [{ id: "fake-model", caps: { vision: false } }];
+    const out = await run("get_images", { ids: [1, 3] });
+    expect(await toModelAs("rec-novision", out)).toEqual({ type: "text", value: IMAGES_NO_VISION });
+    expect(imagesSentFor("rec-novision", out)).toEqual({ ids: [], skipped: 0, gone: 0, unchecked: false, unsure: false, noVision: true });
   });
 });
 
@@ -965,32 +1075,57 @@ describe("历史重放不必每轮问数据层（同一规则下重筛过一次�
   });
 });
 
-describe("本地 CLI 对话的检索上下文", () => {
-  it("排除网站的帧不进上下文，写明跳过；UI 缓存只拿到能发的帧", async () => {
-    const context = await buildMemoryContext("eigenvalues balance", (id) => id ?? "?", (frames) => cached.push(...frames));
-    expect(context).toContain("[frame: 1]");
-    expect(context).toContain("[frame: 3]");
-    expect(context).not.toContain("[frame: 2]");
-    expect(context).not.toContain("4,812.33");
-    expect(context).toContain("有 1 帧来自「设置 › 浏览器」里排除的网站，已跳过");
+describe("本地 CLI 对话经工具桥拿到的工具结果（cliTools.ts executeTool → toBridgeResult）", () => {
+  /** 和 cliModel 一样按名字执行：白名单是这一轮给 CLI 的工具 */
+  const viaBridge = async (name: string, input: unknown) => {
+    const all = tools();
+    const r = await executeTool(all, name, input, { toolCallId: "t", allowed: new Set(cliToolNames(all, { canSee: undefined, actionTools: true })) });
+    return { r, sent: JSON.stringify(toBridgeResult(r)) };
+  };
+  /** CLI 拿到的 JSON 结果里的帧 id */
+  const sentIds = (r: Awaited<ReturnType<typeof viaBridge>>["r"]) => {
+    const text = toBridgeResult(r).content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
+    return (JSON.parse(text).frames as { id: number }[]).map((f) => f.id);
+  };
+
+  it("排除网站的帧的 OCR 不发给 CLI，写明跳过；UI 缓存只拿到能发的帧；界面的原始结果留着筛查指纹", async () => {
+    const { r, sent } = await viaBridge("search_screenshots_ocr", { query: "e" });
+    expect(r.ok).toBe(true);
+    expect(sentIds(r)).toEqual([1, 3]);
+    expect(sent).not.toContain("4,812.33");
+    expect(sent).toContain("有 1 帧来自「设置 › 浏览器」里排除的网站，已跳过");
+    // exclusion_key 只给重放用：CLI 拿到的没有，界面的 tool part（原始结果）有
+    expect(sent).not.toContain("exclusion_key");
+    expect(r.ok && (r.output as any).exclusion_key).toBe(exclusionKey(POLICY));
     expect(cached.map((f) => f.id).sort()).toEqual([1, 3]);
   });
 
-  it("没检索到、补最近的帧时同样筛", async () => {
-    const { invoke } = await import("../platform");
-    vi.mocked(invoke).mockImplementationOnce(async () => []); // 唯一的关键词 search_frames 没结果
-    const context = await buildMemoryContext("最近", (id) => id ?? "?");
+  it("按时间范围找（frames_in_range）时同样筛", async () => {
+    const { r, sent } = await viaBridge("search_screenshots_ocr", { query: "e", start_local: "2026-11-12", end_local: "2026-11-12" });
     expect(host.invoke.some((c) => c.cmd === "frames_in_range")).toBe(true);
-    expect(context).toContain("[frame: 1]");
-    expect(context).not.toContain("4,812.33");
+    expect(sentIds(r)).toEqual([1, 3]);
+    expect(sent).not.toContain("4,812.33");
   });
 
-  it("判断读不到：一个片段都不带，说明原因", async () => {
+  it("判断读不到：一个片段都不发给 CLI，说明原因；UI 缓存什么都没拿到", async () => {
     host.ctxFails = true;
-    const context = await buildMemoryContext("eigenvalues", (id) => id ?? "?", (frames) => cached.push(...frames));
-    expect(context).toBe(`（${BROWSER_CHECK_FAILED}）`);
-    expect(context).not.toContain("eigenvalues lecture");
+    const { r, sent } = await viaBridge("search_screenshots_ocr", { query: "e" });
+    expect(sent).toContain(BROWSER_CHECK_FAILED);
+    expect(sent).not.toContain("eigenvalues lecture");
+    expect(sent).not.toContain("4,812.33");
+    expect(r.ok && (r.output as any).error).toBe(BROWSER_CHECK_FAILED);
     expect(cached).toEqual([]);
+  });
+
+  it("get_images：排除网站的截图不读、不发给 CLI，能发的截图成为图片项", async () => {
+    const { r, sent } = await viaBridge("get_images", { ids: [1, 2, 3] });
+    expect(sentImages()).not.toContain(2);
+    const content = toBridgeResult(r).content;
+    expect(content.filter((c) => c.type === "image")).toEqual([
+      { type: "image", data: "img-1", mimeType: "image/jpeg" },
+      { type: "image", data: "img-3", mimeType: "image/jpeg" },
+    ]);
+    expect(sent).not.toContain("img-2");
   });
 });
 

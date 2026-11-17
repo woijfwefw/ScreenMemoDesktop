@@ -1,0 +1,315 @@
+/* =====================================================================
+   M1 Rail：会话栏（ConversationRail，含顶部「新对话」和收起时的「对话列表」按钮）、标题栏 ⋯（TitlebarControls）、
+   菜单 / 重命名弹层、toast（UndoToast）。
+   前缀 .air-；容器（.ai-rail-dock / .ai-rail-overlay）和宽度归 F（ai.css）。
+   字号 / 字重 / 间距 / 圆角只用 theme.css 的 token；选中用中性 --bg-active，菜单高亮 --bg-accent，不用珊瑚描边；
+   焦点环只写 :focus-visible / :has(:focus-visible)（focusPolicy.ts 的约定）。亮 / 暗色都靠 token。
+   ===================================================================== */
+
+/* ---------------- 会话栏（§4） ---------------- */
+.air-rail {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-window);
+}
+/* 顶部一行：搜索框（吃掉剩下的宽）+「新对话」图标按钮（同高 32） */
+.air-top {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-3) var(--sp-1);
+}
+
+/* 搜索框：32 高、--r-2；聚焦只把边框加深到 --border-control（没有焦点环） */
+.air-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: var(--ctl-lg);
+  padding: 0 var(--sp-1) 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-window);
+  color: var(--text-muted);
+  cursor: text;
+  transition: border-color .12s;
+}
+.air-search:hover { border-color: var(--border-strong); }
+.air-search:has(input:focus-visible) { border-color: var(--border-control); }
+.air-search > svg { flex: none; }
+.air-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  font-size: var(--fs-4);
+  color: var(--text-primary);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.air-search input::placeholder { color: var(--text-muted); }
+.air-search-x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  border-radius: var(--r-1);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.air-search-x:hover { background: var(--bg-hover); color: var(--text-primary); }
+.air-search-x:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+
+/* 「新对话」和「对话列表」（会话栏收起时中间区左上角）：32 方的中性描边图标按钮（不是珊瑚），
+   悬停 --bg-hover；焦点环只在 :focus-visible（边框换成 --ring，和 shell 的按钮一样） */
+.air-new,
+.air-reopen {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--bg-window);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color .12s, border-color .12s, color .12s;
+}
+.air-new:hover,
+.air-reopen:hover { border-color: var(--border-strong); background: var(--bg-hover); color: var(--text-primary); }
+.air-new:focus-visible,
+.air-reopen:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--accent-soft); }
+/* 中间区左上角，和会话栏搜索那一行同高；浮在线程上面（有底色），在会话栏 / 右栏浮层（z 55 / 60）下面 */
+.air-reopen {
+  position: absolute;
+  z-index: 30;
+  top: var(--sp-3);
+  left: var(--sp-3);
+}
+
+.air-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 0 var(--sp-2) var(--sp-2);
+}
+
+/* 分组标题：32 高、--fs-3、muted */
+.air-grp {
+  display: flex;
+  align-items: center;
+  height: var(--ctl-lg);
+  margin: var(--sp-h) 0 0;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-tight);
+  color: var(--text-muted);
+}
+.air-rows { margin: 0; padding: 0; list-style: none; }
+
+/* 行：32 高、--r-2；当前对话 --bg-active；第二行（草稿标记）--fs-3 muted */
+.air-row { position: relative; border-radius: var(--r-2); }
+.air-row:hover { background: var(--bg-hover); }
+.air-row.on { background: var(--bg-active); }
+.air-row-main {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: var(--ctl-lg);
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-2);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-ui);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+.air-row.on > .air-row-main { font-weight: var(--fw-medium); }
+.air-row-main:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.air-row-ic { flex: none; align-self: flex-start; margin-top: var(--sp-h); color: var(--text-muted); }
+.air-row-tx { flex: 1 1 auto; min-width: 0; display: grid; }
+.air-row-t,
+.air-row-s { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.air-row-s { font-size: var(--fs-3); font-weight: var(--fw-regular); color: var(--text-muted); }
+
+/* 悬停 / 键盘聚焦 / 菜单开着时才出现：置顶、⋯；标题给它们让出位置 */
+.air-row-acts {
+  position: absolute;
+  top: var(--sp-1);
+  right: var(--sp-1);
+  display: none;
+  align-items: center;
+}
+.air-row:hover > .air-row-acts,
+.air-row:has(:focus-visible) > .air-row-acts,
+.air-row.menu-open > .air-row-acts { display: flex; }
+.air-row:hover > .air-row-main,
+.air-row:has(:focus-visible) > .air-row-main,
+.air-row.menu-open > .air-row-main { padding-right: calc(2 * var(--ctl-sm) + var(--sp-2)); }
+.air-act {
+  display: grid;
+  place-items: center;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  border-radius: var(--r-1);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.air-act:hover,
+.air-act.open { background: var(--bg-hover); color: var(--text-primary); }
+.air-act:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+
+/* 行内重命名 */
+.air-row.is-renaming { background: none; }
+.air-rename {
+  display: block;
+  width: 100%;
+  height: var(--ctl-lg);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-2);
+  outline: 0;
+  background: var(--bg-surface);
+  font: inherit;
+  font-size: var(--fs-4);
+  color: var(--text-primary);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.air-empty,
+.air-loading {
+  margin: 0;
+  padding: var(--sp-2);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+}
+
+/* ---------------- 菜单（.sh-pop + .sh-cmd-*；标题栏 ⋯ 和会话栏行 ⋯ 共用） ---------------- */
+.air-menu { width: 220px; }
+.air-menu .sh-cmd-list { max-height: none; }
+.air-menu .sh-cmd-item:hover:not([aria-disabled="true"]) { background: var(--bg-accent); }
+.air-menu .sh-cmd-item[aria-disabled="true"] { opacity: .45; cursor: default; }
+.air-menu .sh-cmd-item.air-danger,
+.air-menu .sh-cmd-item.air-danger .sh-cmd-ic { color: var(--danger); }
+/* 会话栏里：portal 到 body，按触发按钮的位置摆（TS 写 top / left） */
+.air-menu.air-menu-fixed { position: fixed; top: 0; right: auto; width: 200px; }
+
+/* ---------------- 标题栏控件（§3.1；AI 页标题栏只剩 ⋯ 本对话） ---------------- */
+.sh-titlebar .air-more.open { background: var(--bg-accent); color: var(--text-primary); }
+
+/* ⋯ → 重命名 */
+.air-rename-pop {
+  width: 280px;
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+}
+.air-field {
+  width: 100%;
+  height: var(--ctl-lg);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2);
+  outline: 0;
+  background: var(--bg-window);
+  font: inherit;
+  font-size: var(--fs-4);
+  color: var(--text-primary);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.air-field:focus-visible { border-color: var(--border-control); }
+.air-rename-acts { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+/* 和 shell.css 的 .sh-btn（32 高、内边距 12）在同一元素上：复合选择器靠特异度赢，不靠 css 先后 */
+.sh-btn.air-btn-sm { height: var(--ctl-md); padding: 0 var(--sp-3); }
+.air-btn-sm:disabled { opacity: .45; }
+
+/* ---------------- toast（UndoToast） ---------------- */
+/* 位置由 UndoToast.tsx 写进三个变量：中间区水平中线、输入框上方、最宽 = 中间区宽 − 32 */
+.air-toasts {
+  position: absolute;
+  z-index: 70;
+  left: var(--air-toast-x, 50%);
+  bottom: var(--air-toast-bottom, calc(var(--sp-12) * 3));
+  width: max-content;
+  max-width: var(--air-toast-max, calc(100% - 2 * var(--sp-4)));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.air-toast {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+  min-height: var(--row-md);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--fs-4);
+  line-height: var(--lh-tight);
+  color: var(--text-primary);
+  pointer-events: auto;
+  animation: air-toast-in .16s ease-out;
+}
+.air-toast-ic { flex: none; color: var(--danger); }
+.air-toast-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.air-toast-sep { flex: none; color: var(--text-muted); }
+.air-toast-act {
+  flex: none;
+  height: var(--ctl-md);
+  margin-left: calc(-1 * var(--sp-1));
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-2);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.air-toast-act:hover { background: var(--bg-hover); }
+.air-toast-x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  border-radius: var(--r-2);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.air-toast-x:hover { background: var(--bg-hover); color: var(--text-primary); }
+.air-toast-act:focus-visible,
+.air-toast-x:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+@keyframes air-toast-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .air-toast { animation: none; }
+}

@@ -4,17 +4,19 @@
  * 「应用分布」并进了标题栏应用筛选弹层（AppFilter）；全局统计（记录天数 / 累计帧数）
  * 在日期弹层底部，累计应用数在侧栏「应用」的计数里，这里不再重复。
  *
- * 卡片撑满右栏高度：标题行固定，动态列表在卡片里自己滚（overscroll-behavior: contain，
- * 滚到头不带动页面）。卡片的标题分隔线和活动条底边线落在同一像素行：
- * 顶部留白 16 + 卡片上边框 1 + 标题 43 = 60 = --scrub-h。
+ * 右栏是贴边的整高面板（同左侧应用侧栏：没有外边距和卡框，只有左边线）：标题行固定，动态列表在下面自己滚
+ * （overscroll-behavior: contain，滚到头不带动页面）。标题行高 = --scrub-h，它的分隔线和活动条底边线落在同一像素行。
  */
 import { useEffect, useMemo, useRef } from "react";
 import { ChevronRight } from "lucide-react";
 import { AiAssistantIcon } from "../shell/AiIcon";
 import { tf, useT } from "../i18n";
 import type { FrameRow } from "../types";
+import type { AskAiContext } from "../pages/ai/types";
 import { dayStartMs } from "./bins";
 import { liveSegmentId, segmentForHour, type DaySegment } from "./segmentsView";
+import { middleFrame } from "./spanPick";
+import "./aiEntry.css";
 
 export type TodayAsideProps = {
   day: string;
@@ -30,6 +32,8 @@ export type TodayAsideProps = {
   onOpenDynamics: () => void;
   /** 可选：动态里出现、但还没加载的应用图标交给上层去取 */
   requestIcons?: (ids: string[]) => void;
+  /** 可选「问 AI」：每条动态悬停 / 键盘聚焦时出现的小按钮，App 切到 AI 页并把这一段放进输入框 */
+  onAskAi?: (ctx: AskAiContext) => void;
 };
 
 /* ---------------- 应用图标（右栏与活动条提示共用） ---------------- */
@@ -80,6 +84,7 @@ export function TodayAside({
   onJump,
   onOpenDynamics,
   requestIcons,
+  onAskAi,
 }: TodayAsideProps) {
   /** 动态列表 = 右栏里唯一的滚动容器 */
   const listRef = useRef<HTMLOListElement>(null);
@@ -126,6 +131,23 @@ export function TodayAside({
     onJump(d.getHours(), Math.floor(d.getMinutes() / 10) * 10);
   };
 
+  /** 「问 AI」：这一段动态（只带 id、时间和标题；真正发给模型的内容由 AI 页按守卫规则现取） */
+  const askAbout = (seg: DaySegment) => {
+    if (!onAskAi) return;
+    const end = isToday ? Math.min(seg.endTime, now) : seg.endTime;
+    const rep = middleFrame(frames, Math.max(seg.startTime, dayStart), end);
+    onAskAi({
+      source: "timeline",
+      kind: "segment",
+      segment: { day, id: seg.id, title: seg.title },
+      start: seg.startTime,
+      end,
+      at: seg.startTime,
+      title: seg.title,
+      frames: rep ? [rep] : undefined,
+    });
+  };
+
   return (
     <div className="ta-wrap">
       <aside className="ta" aria-label={t(`${prefix}动态`)}>
@@ -144,7 +166,7 @@ export function TodayAside({
                 const end = isToday ? Math.min(s.endTime, now) : s.endTime;
                 const active = s.id === activeId;
                 return (
-                  <li key={s.id}>
+                  <li key={s.id} className={onAskAi ? "ta-ev-li has-ask" : undefined}>
                     <button
                       type="button"
                       className={`ta-ev${active ? " active" : ""}`}
@@ -170,6 +192,18 @@ export function TodayAside({
                       <span className="ta-ev-title">{s.title}</span>
                       {s.summary && <span className="ta-ev-sum">{s.summary}</span>}
                     </button>
+                    {/* 不能放进上面的按钮里（按钮不能套按钮）：绝对定位压在第一行右端预留的位置上 */}
+                    {onAskAi && (
+                      <button
+                        type="button"
+                        className="ta-ask"
+                        title={t("就这段动态问 AI")}
+                        aria-label={tf("问 AI：{title}", { title: s.title })}
+                        onClick={() => askAbout(s)}
+                      >
+                        <AiAssistantIcon size={14} strokeWidth={1.75} aria-hidden />
+                      </button>
+                    )}
                   </li>
                 );
               })}

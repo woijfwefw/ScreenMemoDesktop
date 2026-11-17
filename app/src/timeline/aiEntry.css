@@ -1,0 +1,158 @@
+/*
+ * M7（AI 助手页设计 R · P0）在时间线 / 查看器 / 动态页里加的东西：
+ *   - 只读活动条（AI 页 S1 数据卡）：选段预览、外部底带、提示框里的操作提示（.sc-pick / .sc-span / .sc-tip-hint）；
+ *   - 查看器：问 AI、在时间线中定位、打开那一段动态（.vw-actions.has-ask / .vw-goto）；
+ *   - 「问 AI」入口：时间线小时段标题、搜索结果条、今日动态右栏、动态卡片和详情抽屉（.tp-ask / .ta-ask / .dy-ask）。
+ * 只用 theme.css 的 token；选中 / 预览用中性底（--scrub-band / --bg-active / --bg-accent），不画珊瑚描边；
+ * 焦点环只写 :focus-visible / :has(:focus-visible)。
+ */
+
+/* ---------------- 只读活动条 ---------------- */
+
+/* 选段预览、外部底带：跟着指针 / 数据走，不要 .sc-band 那条给 scroll-spy 用的平移过渡 */
+.sc-band.sc-pick,
+.sc-seg.sc-pick,
+.sc-band.sc-span { transition: none; }
+/* 外部底带（回答涉及的时段 / 已选范围）压在选段预览下面，颜色同一档中性底 */
+.sc-band.sc-span { z-index: 0; }
+/* 只读、能选段时：拖选中不选中文字 */
+.sc.sc-ro .sc-hit { touch-action: none; }
+.sc-tip-hint {
+  margin-top: var(--sp-1);
+  padding-top: var(--sp-1);
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-muted);
+}
+
+/* ---------------- 查看器 ---------------- */
+
+/* 去别处看这一刻：安静的文字按钮（次级字色，悬停加下划线；不用珊瑚，免得一屏里珊瑚文字链接超过 3 处） */
+.vw-goto {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-3);
+  padding: var(--sp-2) var(--sp-5) 0 calc(var(--sp-5) - var(--sp-1));
+}
+.vw-goto-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-sm);
+  margin: 0;
+  padding: 0 var(--sp-1);
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  font: inherit;
+  font-size: var(--fs-4);
+  line-height: var(--lh-tight);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-1) var(--ease);
+}
+.vw-goto-btn svg { width: 14px; height: 14px; color: var(--text-muted); }
+.vw-goto-btn:hover { color: var(--text-primary); text-decoration: underline; text-underline-offset: 3px; }
+.vw-goto-btn:hover svg { color: var(--text-primary); }
+.vw-goto-btn:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+
+/* 有「问 AI」时四个动作排成 2 × 2（一行放不下四个；「打开所在文件夹」单独折到第二行整宽会很怪） */
+.vw-actions.has-ask {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.vw-actions.has-ask .vw-btn { min-width: 0; padding: 0 var(--sp-2); }
+
+/* ---------------- 今日动态右栏：每条动态的「问 AI」 ----------------
+   按钮不能套在 .ta-ev 按钮里：绝对定位在第一行右端，第一行给它预留位置（应用图标左移，不重叠、悬停时不跳）。
+   平时隐身，悬停这一条或键盘聚焦到这一条里才出现；悬停按钮时这一条保持高亮。 */
+.ta-ev-li { position: relative; }
+.ta-ev-li.has-ask .ta-ev-row { padding-right: calc(var(--ctl-sm) - var(--sp-1)); }
+.ta .ta-ask {
+  /* 22 见方，竖直中心对齐第一行（.ta-ev 上内边距 8 + 行高 18 的中线）；右边离这一条的底色边 6 */
+  position: absolute;
+  top: calc(var(--sp-1) + var(--sp-h));
+  right: calc(var(--sp-1) + var(--sp-h));
+  width: calc(var(--ctl-sm) - var(--sp-h));
+  height: calc(var(--ctl-sm) - var(--sp-h));
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-1);
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.ta-ev-li:is(:hover, :has(:focus-visible)) .ta-ask { opacity: 1; }
+.ta .ta-ev-li:hover > .ta-ev { background: var(--ta-hl); }
+.ta .ta-ask:hover { background: var(--bg-active); color: var(--text-primary); }
+@media (hover: none) { .ta .ta-ask { opacity: 1; } }
+
+/* ---------------- 时间线：小时段标题、搜索结果条上的「问 AI」 ---------------- */
+.tp-ask {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-md);
+  margin: 0;
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  font: inherit;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-tight);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease), opacity var(--dur-1) var(--ease);
+}
+.tp-ask svg { width: 16px; height: 16px; flex: none; color: var(--text-muted); }
+.tp-ask:hover { background: var(--bg-accent); color: var(--text-primary); }
+.tp-ask:hover svg { color: var(--text-primary); }
+.tp-ask:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+/* 搜索结果条：推到最右边 */
+.tp-searchbar .tp-ask-search { margin-left: auto; }
+/* 小时段标题右侧：AI 动态 +「问 AI」（悬停这一段或键盘聚焦到它时才出现，位置常驻不跳） */
+.tp-hour-side { flex: 0 1 auto; display: flex; align-items: center; gap: var(--sp-2); min-width: 0; margin-left: auto; }
+.tp-ask-hour { opacity: 0; margin-right: calc(-1 * var(--sp-2)); }
+.tp-hour:is(:hover, :has(:focus-visible)) .tp-ask-hour { opacity: 1; }
+@media (hover: none) { .tp-ask-hour { opacity: 1; } }
+
+/* ---------------- 动态页：卡片 / 详情抽屉的「问 AI」 ---------------- */
+/* 卡片控件列里的图标按钮（.dy-ib）：和「详情」一样，悬停 / 键盘聚焦这张卡片时才出现，位置常驻 */
+.dy-ctl .dy-ask { opacity: 0; }
+.dy-card:is(:hover, :has(:focus-visible)) .dy-ctl .dy-ask { opacity: 1; }
+@media (hover: none) { .dy-ctl .dy-ask { opacity: 1; } }
+/* 抽屉头部：图标 + 「问 AI」的安静按钮，和上一条 / 下一条 / 关闭同高 */
+.dy-dr-ask {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: calc(var(--ctl-sm) + var(--sp-h));
+  margin: 0 var(--sp-1) 0 0;
+  padding: 0 var(--sp-2) 0 calc(var(--sp-1) + var(--sp-h));
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  font: inherit;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-tight);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.dy-dr-ask svg { flex: none; color: var(--text-muted); }
+.dy-dr-ask:hover { background: var(--bg-active); color: var(--text-primary); }
+.dy-dr-ask:hover svg { color: var(--text-primary); }
+.dy-dr-ask:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }

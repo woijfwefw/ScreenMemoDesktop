@@ -1,0 +1,478 @@
+/* =====================================================================
+   AI 助手页（设计 R · P0）的页面骨架 —— F（Foundation）维护，Ai.tsx 引入一次。
+   内容区 = 会话栏 | 中间区 | 右栏（规格 §2.1 / §2.2 / §11）；各模块的样式在各自的 css（前缀 .air- / .aia- / .aip- / .aim- / .aic- / .aih-）。
+   这里放 .ai- 前缀的布局、宽度 token、元素基线、线程（Thread.tsx）、输入框外框、附件缩略图（Attachments.tsx）、用户消息，
+   以及标题栏 AI 页插槽 / 第三级面包屑。
+   字号 / 间距 / 圆角只用 theme.css 的 token；焦点环只写 :focus-visible。
+   ===================================================================== */
+
+:root {
+  /* §2.2：1280 → 224 / 320，1536 → 240 / 361，1920 → 280 / 400（Ai.tsx 用同一组公式算停靠 / 覆盖） */
+  --ai-rail-w: clamp(224px, 15.6vw, 280px);
+  --ai-aside-w: clamp(320px, 23.5vw, 400px);
+  --ai-measure: 704px;      /* 正文栏（= 原来的 44rem） */
+  --ai-page-max: 880px;     /* 整页（P1 记得的事 / P2 定时任务） */
+  --ai-bubble: var(--bg-hover);
+  /* S1 首页（问候 · 输入框 · 快捷任务）在中间区里垂直居中；这是内容比可见高度还高、从顶上开始滚时的最小上边距 */
+  --ai-empty-top: var(--sp-6);
+  /* 会话栏收起时中间区左上角「对话列表」按钮（rail.css 的 .air-reopen）占掉的高度：线程从它下面开始 */
+  --ai-reopen-clear: calc(var(--sp-3) + var(--ctl-lg) + var(--sp-2));
+}
+
+/* ---------------- 元素基线（零优先级，只在 AI 页里） ----------------
+   AI 页里的按钮 / 输入框 / 标题 / 段落 / 列表 / 图片不带浏览器的默认外观和外边距，图标和图片是块级。
+   全部包在 :where() 里：任何写了类名的规则都压得住这几条（各模块 css 不用和它比优先级）。
+   Markdown 回答需要的列表符号、标题字重由 answer.css 的 .aim-md 规则自己给。 */
+:where(.ai-page) :where(*, ::before, ::after) { box-sizing: border-box; border: 0 solid var(--border); }
+:where(.ai-page) :where(button, input, optgroup, select, textarea) {
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+}
+:where(.ai-page) :where(h1, h2, h3, h4, h5, h6) { margin: 0; font-size: inherit; font-weight: inherit; }
+:where(.ai-page) :where(p, pre, figure, blockquote, dl, dd) { margin: 0; }
+:where(.ai-page) :where(ol, ul, menu) { margin: 0; padding: 0; list-style: none; }
+:where(.ai-page) :where(img, svg, video, canvas) { display: block; vertical-align: middle; }
+:where(.ai-page) :where(img, video) { max-width: 100%; height: auto; }
+:where(.ai-page) :where(table) { border-collapse: collapse; border-color: inherit; text-indent: 0; }
+:where(.ai-page) :where(hr) { height: 0; color: inherit; border-top-width: 1px; }
+
+/* AI 页自己管滚动（对话区 / 会话栏 / 右栏各自滚），外层 .page-canvas 不滚 */
+.page-canvas:has(> .ai-page) { overflow: hidden; }
+
+/* ---------------- 骨架：三列 grid，列宽随 data-rail / data-aside 变（浮层不占列） ---------------- */
+.ai-page {
+  --_rail: 0px;
+  --_aside: 0px;
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: var(--_rail) minmax(0, 1fr) var(--_aside);
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--bg-window);
+}
+.ai-page[data-rail="docked"] { --_rail: var(--ai-rail-w); }
+.ai-page[data-aside="docked"] { --_aside: var(--ai-aside-w); }
+
+.ai-rail-dock {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: var(--bg-window);
+}
+.ai-main {
+  container: ai-main / inline-size;
+  grid-column: 2;
+  grid-row: 1;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.ai-main > .aui-thread-root { flex: 1 1 auto; min-height: 0; height: auto; }
+.ai-aside-dock {
+  grid-column: 3;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 浮层：会话栏盖在中间区左侧，右栏盖在中间区右侧（中间列 < 560 时），点外面或 Esc 关 */
+.ai-rail-overlay {
+  position: absolute;
+  z-index: 60;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--ai-rail-w);
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: var(--bg-window);
+  box-shadow: var(--shadow-pop);
+}
+.ai-aside-overlay {
+  position: absolute;
+  z-index: 55;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: var(--ai-aside-w);
+  border-left: 1px solid var(--border);
+  background: var(--bg-window);   /* 右栏是贴边面板（aside.css），底色同会话栏 / 应用侧栏 */
+  box-shadow: var(--shadow-pop);
+}
+.ai-aside-dock > .ta-wrap,
+.ai-aside-overlay > .ta-wrap { height: 100%; }
+
+.ai-loading { padding: var(--sp-4); color: var(--text-muted); font-size: var(--fs-4); }
+
+/* ---------------- 线程（Thread.tsx）：根 → 视口（自己滚）→ 正文栏 → 消息组 + 输入框区 ---------------- */
+.aui-thread-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg-window);
+}
+/* 视口：纵向滚动条常驻（overflow-y: scroll，内容变长变短时正文栏不左右跳）；
+   底色跟着内容滚（local），滚动层里的字照样走 ClearType；系统「减少动态效果」时 theme.css 关掉平滑滚动 */
+.aui-thread-viewport {
+  position: relative;
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: scroll;
+  scroll-behavior: smooth;
+  background: var(--bg-window) local;
+}
+/* 正文栏 = min(--ai-measure, 可用宽 − 2 × --sp-6)；中间区 < 620 时两侧换成 --sp-4（§11 第 3 条）。
+   至少和视口一样高（flex: 1），内容更高时按内容长高 */
+.aui-thread-col {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  width: 100%;
+  max-width: var(--ai-measure);
+  margin-inline: auto;
+  padding-top: var(--sp-4);
+}
+.ai-main .aui-thread-col {
+  width: min(calc(100% - 2 * var(--sp-6)), var(--ai-measure));
+  max-width: none;
+  margin-inline: auto;
+}
+@container ai-main (max-width: 620px) {
+  .ai-main .aui-thread-col { width: calc(100% - 2 * var(--sp-4)); }
+}
+/* 空态：问候 → 输入框 → 快捷任务这一整块在中间区可见高度（标题栏下沿到窗口底）里垂直居中。
+   正文栏在视口里是 flex: 1（至少和视口一样高、按内容长高），第一块和最后一块的 auto 外边距平分剩下的高度；
+   内容比视口高时剩余为 0，auto 外边距归零，从顶上开始滚（顶部不会被裁掉，不用绝对定位 / transform）。
+   线程里的消息组在空态是 display: none（:empty），第一块 = 问候，最后一块 = 输入框那一组。 */
+.ai-main .aui-thread-col.aui-thread-empty { padding-top: var(--ai-empty-top); }
+.ai-main .aui-thread-col.aui-thread-empty > :first-child { margin-top: auto; }
+.ai-main .aui-thread-col.aui-thread-empty > :last-child { margin-bottom: auto; }
+/* 左上角有「对话列表」按钮时，线程（和「正在载入对话…」）从它下面开始，不被它挡住开头 */
+.ai-main:has(> .air-reopen) .aui-thread-col { padding-top: var(--ai-reopen-clear); }
+.ai-main:has(> .air-reopen) > .ai-loading { padding-top: var(--ai-reopen-clear); }
+/* 空态多让出的上边距在底下补同样多：居中不被它往下推（内容溢出时开头照样在按钮下面） */
+.ai-main:has(> .air-reopen) .aui-thread-col.aui-thread-empty { padding-bottom: calc(var(--ai-reopen-clear) - var(--ai-empty-top)); }
+
+/* 切到的对话还在取历史（没有消息、也不是空态）：一行状态文字 */
+.aui-thread-loading { padding: var(--sp-4) 0; color: var(--text-muted); font-size: var(--fs-4); }
+
+/* 消息组：条与条之间 --sp-6；底下留 56px 再到输入框区。
+   isolation: 消息里自己的 z-index（过程步骤图标是 1）只在消息组里比，盖不过吸底的输入框区 */
+.aui-thread-messages {
+  display: flex;
+  flex-direction: column;
+  row-gap: var(--sp-6);
+  margin-bottom: calc(var(--sp-12) + var(--sp-2));
+  isolation: isolate;
+}
+.aui-thread-messages:empty { display: none; }
+
+/* 输入框区：有对话时吸在视口底部，消息从它底下滚过 —— 底色不透明（直角整块，圆角外框四角也不露出底下的字）；
+   空态时不吸底，跟着正文栏一起居中 */
+.aui-thread-viewport-footer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  overflow: visible;
+  padding-bottom: var(--sp-4);
+  background: var(--bg-window);
+}
+@media (min-width: 768px) {
+  .aui-thread-viewport-footer { padding-bottom: var(--sp-6); }
+}
+/* z-index：消息从它底下滚过时整块压在上面（上面消息组的 isolation 已经把消息里的层级关在里面，这里再明确一层） */
+.aui-thread-viewport-footer.is-docked {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin-top: auto;
+}
+/* 回到底部：浮在输入框区上方正中；已在底部时 assistant-ui 给它 disabled —— 藏起来但仍占位，出现时不跳动 */
+.aui-thread-scroll-to-bottom {
+  position: absolute;
+  top: calc(-1 * var(--sp-12));
+  z-index: 10;
+  align-self: center;
+}
+.aui-thread-scroll-to-bottom:disabled { visibility: hidden; }
+
+/* ---------------- 输入框外框（§6.1、§15 #30 #31） ----------------
+   外框 = AttachmentDropzone 那个 div：cursor:text（focusPolicy 靠它认出「输入框外壳」，点留白也算点进输入框） */
+.aui-composer-root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+.aui-composer-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-4);
+  background: var(--bg-surface);
+  cursor: text;
+  transition: border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+}
+.ai-main .aui-composer-shell {
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+  border-radius: var(--r-4);
+}
+.ai-main .aui-composer-shell:has(:focus-visible) { border-color: var(--border-control); }
+/* 拖图片进来（assistant-ui 的 AttachmentDropzone 写 data-dragging）：边框加深并改成虚线 + 一层悬停底。
+   只用中性令牌，不用强调色 */
+.ai-main .aui-composer-shell[data-dragging="true"] {
+  border-color: var(--border-control);
+  border-style: dashed;
+  background: var(--bg-hover);
+}
+/* 输入行：自动长高（assistant-ui 的 TextareaAutosize 写行内 height），最多 40% 视口高，再多自己滚；不给拖拽手柄 */
+.aui-composer-input {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  max-height: 40vh;
+  padding: var(--sp-1) 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  resize: none;
+}
+.aui-composer-input::placeholder { color: color-mix(in srgb, var(--text-muted) 60%, var(--bg-surface)); }
+.ai-main .aui-composer-input {
+  font-size: var(--fs-5);
+  line-height: var(--lh-text);
+}
+/* 运行中输入框要能看出可以先写下一句：只是占位文字变了，不加别的状态 */
+
+/* 操作行：左（「+」、模型）· 右（上下文圆环、发送 / 停止） */
+.aui-composer-action-wrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.aui-composer-actions-start { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; }
+.aui-composer-actions-end { display: flex; align-items: center; gap: 6px; }
+/* 停止：实心小方块（14px，比发送的箭头小一号） */
+.aui-composer-cancel.ui-iconbtn > svg { width: var(--icon-sm); height: var(--icon-sm); fill: currentColor; }
+
+/* ---------------- 附件缩略图（Attachments.tsx） ---------------- */
+/* 输入框里的一行：横向滚；没有附件时整行不占位。上下左右各借 2px（负外边距抵掉）给缩略图的焦点环，不被滚动裁掉 */
+.aui-composer-attachments {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: -2px;
+  padding: 2px;
+  overflow-x: auto;
+}
+.aui-composer-attachments:empty { display: none; }
+/* 用户消息里的附件：占满整行（两列都跨），靠右，在气泡上面 */
+.aui-user-message-attachments-end {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  width: 100%;
+}
+.aui-attachment-root { position: relative; flex: none; }
+.aui-attachment-tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  background: var(--bg-raised);
+  color: var(--text-muted-raised);
+  overflow: hidden;
+  cursor: pointer;
+}
+span.aui-attachment-tile { cursor: default; }
+/* 一圈内描边（压在图片上），悬停时整块压暗一点；上传失败时描边变红 */
+.aui-attachment-tile::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgb(var(--ink) / .1);
+  pointer-events: none;
+  transition: background-color var(--dur-1) var(--ease);
+}
+button.aui-attachment-tile:hover::after { background: rgb(var(--ink) / .1); }
+.aui-attachment-tile.is-error::after { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 60%, transparent); }
+/* 一条消息只带一张图时放大到 96px */
+.aui-attachment-root-message:only-child > .aui-attachment-tile { width: 96px; height: 96px; }
+.aui-attachment-tile-image { display: block; width: 100%; height: 100%; object-fit: cover; }
+.aui-attachment-tile-icon { width: 24px; height: 24px; }
+/* 上传中 / 失败：一层不透明度 70% 的底色盖住缩略图，只放图标（不用模糊滤镜） */
+.aui-attachment-tile-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg-surface) 70%, transparent);
+  color: var(--text-muted);
+}
+.aui-attachment-tile-overlay.is-error { color: var(--danger); }
+.aui-attachment-tile-overlay > svg { width: var(--icon-md); height: var(--icon-md); }
+/* 移除：缩略图右上角 20px 的圆钮；套件描边款底色不透明，压在任何图片上都看得清。
+   热区只往外（上、尾两边）多放 6px，不往缩略图里面伸：四周都放大的话 56px 缩略图的正中间也落在热区里，
+   点缩略图中间想看大图，结果把附件删了 */
+.aui-attachment-tile-remove.ui-iconbtn {
+  position: absolute;
+  top: var(--sp-1);
+  inset-inline-end: var(--sp-1);
+  width: 20px;
+  height: 20px;
+}
+.aui-attachment-tile-remove.ui-iconbtn > svg { width: 12px; height: 12px; }
+.aui-attachment-tile-remove::after {
+  content: "";
+  position: absolute;
+  inset-block-start: -6px;
+  inset-inline-end: -6px;
+  inset-block-end: 0;
+  inset-inline-start: 0;
+}
+/* 文件名提示里的上传失败原因（提示传送在 body 里，不受上面元素基线影响，外边距自己写） */
+.aui-attachment-error-message { margin: var(--sp-1) 0 0; color: var(--danger); }
+
+/* ---------------- 用户消息（Ai.tsx 的 SmUserMessage，§5.1） ----------------
+   两列 grid：左列留白（至少 72px），气泡在右列靠右；附件那一行跨两列 */
+.ai-user-msg {
+  display: grid;
+  grid-template-columns: minmax(72px, 1fr) auto;
+  grid-auto-rows: auto;
+  align-content: start;
+  row-gap: var(--sp-2);
+  padding-inline: var(--sp-2);
+}
+:where(.ai-user-msg > *) { grid-column: 2; }
+.ai-user-col { position: relative; grid-column: 2; min-width: 0; }
+.ai-user-bubble {
+  padding: var(--sp-2) var(--sp-4);
+  background: var(--ai-bubble);
+  border-radius: var(--r-3);
+  color: var(--text-primary);
+  font-size: var(--fs-5);
+  line-height: var(--lh-text);
+  overflow-wrap: break-word;
+}
+.ai-user-bubble:empty { display: none; }
+.ai-user-part { padding-block: var(--sp-1); }
+/* 编辑铅笔：贴在气泡左外侧、垂直居中，悬停这条消息或键盘聚焦到它时出现（这一层只有图标，平移不影响 ClearType） */
+.ai-user-edit-btnwrap {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 50%;
+  translate: -100% -50%;
+  padding-inline-end: var(--sp-2);
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease);
+}
+[dir="rtl"] .ai-user-edit-btnwrap { translate: 100% -50%; }
+.ai-user-msg:hover .ai-user-edit-btnwrap,
+.ai-user-edit-btnwrap:has(:focus-visible) { opacity: 1; }
+.ai-user-edit-btn.ui-iconbtn > svg { width: var(--icon-sm); height: var(--icon-sm); }
+
+/* 原地编辑：右对齐、最宽 85% 的输入框（圆角同旧版 24px），聚焦时外框加深（文本框自己不画框） */
+.ai-user-edit { display: flex; flex-direction: column; padding-inline: var(--sp-2); }
+.ai-user-edit-frame {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 85%;
+  margin-inline-start: auto;
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  background: var(--bg-surface);
+  transition: border-color var(--dur-1) var(--ease);
+}
+.ai-user-edit-frame:has(textarea:focus-visible) { border-color: var(--border-control); }
+.ai-user-edit-input {
+  display: block;
+  width: 100%;
+  min-height: 56px;
+  padding: var(--sp-3) var(--sp-4) var(--sp-1);
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  resize: none;
+}
+.ai-user-edit textarea { font-size: var(--fs-5); line-height: var(--lh-text); }
+.ai-user-edit-actions {
+  display: flex;
+  align-items: center;
+  align-self: flex-end;
+  gap: 6px;
+  margin: 0 10px 10px;
+}
+
+/* ---------------- 标题栏：AI 页插槽（App 传 <AiTitlebarSlot />，TitlebarControls 用 portal 渲染进来） ---------------- */
+.sh-titlebar > .sh-page-controls { display: flex; align-items: center; gap: var(--sp-2); }
+.sh-titlebar > .sh-page-controls:empty { display: none; }
+/* 第三级面包屑：会话栏隐藏 / 浮层时显示当前对话标题（§3.2） */
+.sh-titlebar .sh-crumb-tail { max-width: clamp(96px, 16vw, 280px); }
+.sh-titlebar .sh-crumb-mid { color: var(--text-muted); }
+
+/* ---------------- 键盘帮助弹层（KeyboardHelp.tsx，§10 / A.9；按 ? 打开） ---------------- */
+.ai-main > .ai-keys {
+  top: var(--sp-4);
+  right: var(--sp-4);
+  width: min(320px, calc(100% - 2 * var(--sp-4)));
+  padding: var(--sp-2) 0 var(--sp-3);
+  outline: none;
+}
+.ai-keys-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-2) var(--sp-1) var(--sp-4);
+  color: var(--text-muted);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-medium);
+}
+.ai-keys-close {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.ai-keys-close:hover { background: var(--bg-hover); color: var(--text-primary); }
+.ai-keys-close:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.ai-keys-list { margin: 0; padding: 0 var(--sp-4); display: grid; gap: var(--sp-1); }
+.ai-keys-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); min-height: 28px; }
+.ai-keys-row dt { display: inline-flex; gap: var(--sp-1); flex: none; }
+.ai-keys-row dd { margin: 0; color: var(--text-secondary); font-size: var(--fs-3); text-align: right; }

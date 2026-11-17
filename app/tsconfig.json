@@ -2,7 +2,7 @@
   "compilerOptions": {
     "target": "ES2020",
     "useDefineForClassFields": true,
-    /* lib 到 ES2022（target 保持 ES2020）：beUI 的 message-scroller 用了 Array#at，
+    /* lib 到 ES2022（target 保持 ES2020）：代码里用了 Array#at、String#replaceAll，
        WKWebView / Chromium 早就支持，这里只是让 tsc 认得。 */
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
@@ -15,10 +15,6 @@
     "isolatedModules": true,
     "noEmit": true,
     "jsx": "react-jsx",
-
-    /* beUI（beui.dev）组件按 shadcn 约定用 `@/` 自引用，别改它们的源码 */
-    "baseUrl": ".",
-    "paths": { "@/*": ["./src/*"] },
 
     /* Linting */
     "strict": true,

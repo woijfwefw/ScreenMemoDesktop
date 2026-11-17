@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "./ui/Button";
+import { t } from "./i18n";
 import { invoke } from "./platform";
 import Onboarding from "./onboarding/Onboarding";
 import Settings, { type EngineStatus, type EngineSettings } from "./pages/Settings";
@@ -16,6 +17,9 @@ import StorageViz from "./pages/StorageViz";
 import HistoryMaintenance from "./pages/HistoryMaintenance";
 import { initTheme } from "./theme";
 import { initMediaProtection } from "./mediaPrivacy";
+import { initPrivacy } from "./privacy";
+// 隐私遮挡的样式：全部规则挂在 :root[data-privacy="on"] 下，不靠层叠顺序取胜，放在这里和开关一起加载
+import "./privacy.css";
 import type { Page } from "./shell/types";
 import Sidebar, { PAGE_META } from "./shell/Sidebar";
 import Titlebar, { type ShellMenu } from "./shell/Titlebar";
@@ -24,9 +28,12 @@ import Viewer from "./timeline/Viewer";
 import { useDaySegments } from "./timeline/useDaySegments";
 import { markIconMissing, setIconRequester, useAppPalette } from "./timeline/appColor";
 import { rankApps } from "./timeline/bins";
+import { AiTitlebarSlot, type AskAiContext } from "./pages/ai/index";
 
 initTheme();
 initMediaProtection();
+// React 首次渲染前挂好 <html data-privacy>：开着遮挡重启，第一帧就是糊的
+initPrivacy();
 
 const ONBOARD_KEY = "sm_onboarded";
 
@@ -34,6 +41,9 @@ const ONBOARD_KEY = "sm_onboarded";
    宽窗口（≥1500）与窄窗口的右栏偏好分开记；窄窗口没记过时按宽度给默认值（<1200 默认收起）。 */
 const ASIDE_KEY = "sm_aside_open";
 const ASIDE_NARROW_KEY = "sm_aside_open_narrow";
+/* AI 助手页的右栏（来源 / AI 能看到）单独记：和时间线各记各的，同样按宽 / 窄窗口分开。没记过时默认收起（新用户先看到安静的空态） */
+const AI_ASIDE_KEY = "sm_ai_aside_open";
+const AI_ASIDE_NARROW_KEY = "sm_ai_aside_open_narrow";
 const SIDEBAR_KEY = "sm_sidebar_collapsed";
 const PANEL_BP = 1500;
 const ASIDE_DEFAULT_BP = 1200;
@@ -65,7 +75,8 @@ const PLACEHOLDER: Partial<Record<Page, { title: string; desc: string; points: s
   },
 };
 
-type ViewerState = { frame: FrameRow; list: FrameRow[] };
+/** highlight：从 AI 打开时带上的检索词（查看器里 OCR 高亮）；不给就用搜索框的词 */
+type ViewerState = { frame: FrameRow; list: FrameRow[]; highlight?: string };
 
 const sameFrame = (a: FrameRow, b: FrameRow) =>
   a.capturedAt === b.capturedAt &&
@@ -252,8 +263,11 @@ function MainApp() {
   const [asideWide, setAsideWide] = useState(() => readPref(ASIDE_KEY) ?? true);
   const [asideNarrow, setAsideNarrow] = useState<boolean | null>(() => readPref(ASIDE_NARROW_KEY));
   const [sbUserCollapsed, setSbUserCollapsed] = useState(() => readPref(SIDEBAR_KEY) ?? false);
+  const [aiAsideWide, setAiAsideWide] = useState(() => readPref(AI_ASIDE_KEY) ?? false);
+  const [aiAsideNarrow, setAiAsideNarrow] = useState(() => readPref(AI_ASIDE_NARROW_KEY) ?? false);
   const narrow = winW < PANEL_BP;
   const asideOpen = !narrow ? asideWide : asideNarrow ?? winW >= ASIDE_DEFAULT_BP;
+  const aiAsideOpen = !narrow ? aiAsideWide : aiAsideNarrow;
   // 右栏只属于时间线页：别的页面不该被它挤成图标栏
   const narrowBoth = narrow && asideOpen && page === "timeline";
   const sidebarCollapsed = sbUserCollapsed || narrowBoth;
@@ -271,6 +285,19 @@ function MainApp() {
     [narrow],
   );
   const toggleAside = useCallback(() => setAside(!asideOpen), [setAside, asideOpen]);
+  const setAiAside = useCallback(
+    (open: boolean) => {
+      if (!narrow) {
+        setAiAsideWide(open);
+        writePref(AI_ASIDE_KEY, open);
+      } else {
+        setAiAsideNarrow(open);
+        writePref(AI_ASIDE_NARROW_KEY, open);
+      }
+    },
+    [narrow],
+  );
+  const toggleAiAside = useCallback(() => setAiAside(!aiAsideOpen), [setAiAside, aiAsideOpen]);
   const toggleSidebar = useCallback(() => {
     // 窄窗口下侧栏是被右栏挤成图标栏的 → 用户要侧栏，就让右栏让位
     if (narrowBoth) {
@@ -311,19 +338,25 @@ function MainApp() {
         // 查看器开着时先关掉它（未失焦的备注在卸载时补存），否则焦点落到遮罩后面的搜索框
         setViewer(null);
         setPage("timeline");
-        // 从其他页切换时页面要等重渲染；搜索框常驻标题栏，这里只是保险
-        setTimeout(() => {
-          searchRef.current?.focus();
-          searchRef.current?.select();
-        }, 0);
+        // 从其他页切换时页面要等重渲染：AI 页的标题栏不放搜索框，要等切到时间线、标题栏把它挂上才聚焦得到（多等几帧兜底）
+        const focusSearch = (tries: number) => {
+          const input = searchRef.current;
+          if (input) {
+            input.focus();
+            input.select();
+          } else if (tries > 0) requestAnimationFrame(() => focusSearch(tries - 1));
+        };
+        setTimeout(() => focusSearch(3), 0);
         return;
       }
       if (mod && e.altKey && e.code === "KeyB") {
         e.preventDefault();
         if (page === "timeline") toggleAside();
+        else if (page === "ai") toggleAiAside();
         return;
       }
-      if (mod && !e.altKey && (e.code === "KeyB" || key === "b")) {
+      // !shiftKey：以后的 Ctrl Shift B 之类组合不误触侧栏
+      if (mod && !e.altKey && !e.shiftKey && (e.code === "KeyB" || key === "b")) {
         e.preventDefault();
         toggleSidebar();
         return;
@@ -343,7 +376,7 @@ function MainApp() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [menu, query, page, toggleAside, toggleSidebar]);
+  }, [menu, query, page, toggleAside, toggleAiAside, toggleSidebar]);
 
   // 弹层：点击外部关闭（每个弹层的锚点容器都带 data-menu-root；点另一个锚点 = 直接切换过去）
   useEffect(() => {
@@ -437,16 +470,16 @@ function MainApp() {
     [patchFrame],
   );
 
-  // 查看器：list = 打开时那一页正在显示的帧（← → 在其中切换）；不给就只看这一帧
-  const openViewer = useCallback((frame: FrameRow, list?: FrameRow[]) => {
-    setViewer({ frame, list: list?.length ? list : [frame] });
+  // 查看器：list = 打开时那一页正在显示的帧（← → 在其中切换）；不给就只看这一帧。
+  // opts.highlight：AI 页打开时带上的检索词（OCR 高亮）
+  const openViewer = useCallback((frame: FrameRow, list?: FrameRow[], opts?: { highlight?: string }) => {
+    setViewer({ frame, list: list?.length ? list : [frame], highlight: opts?.highlight });
   }, []);
-  const openSingle = useCallback((frame: FrameRow) => setViewer({ frame, list: [frame] }), []);
   // 收藏页：在整份收藏里切换。必须是稳定引用，否则每次轮询重渲染都会让 memo 的卡片全部重画
   const favFramesRef = useRef(favFrames);
   favFramesRef.current = favFrames;
   const openFavorite = useCallback((frame: FrameRow) => openViewer(frame, favFramesRef.current ?? [frame]), [openViewer]);
-  const navigateViewer = useCallback((frame: FrameRow) => setViewer((v) => (v ? { frame, list: v.list } : v)), []);
+  const navigateViewer = useCallback((frame: FrameRow) => setViewer((v) => (v ? { ...v, frame } : v)), []);
   const closeViewer = useCallback(() => setViewer(null), []);
   const viewerAppId = viewer?.frame.appId ?? null;
   useEffect(() => {
@@ -552,6 +585,36 @@ function MainApp() {
   }, [pickDay]);
   const todaySegments = useDaySegments(today);
 
+  /* ---------- AI 助手页的跳转与「问 AI」 ---------- */
+  /** 去时间线并滚到某个时刻（TimelinePage 的 focusTime；seq 只增：同一个时刻也能再跳） */
+  const [timelineFocus, setTimelineFocus] = useState<{ time: number; seq: number } | null>(null);
+  const timelineSeq = useRef(0);
+  const locateInTimeline = useCallback(
+    (time: number, appId?: string | null) => {
+      setViewer(null);
+      pickDay(dayKey(new Date(time)));
+      setAppFilter(appId ?? null);
+      setTimelineFocus({ time, seq: ++timelineSeq.current });
+      setPage("timeline");
+    },
+    [pickDay],
+  );
+  /** 从时间线 / 搜索 / 动态 / 查看器点「问 AI」：切到 AI 页，AI 页开一个新对话并把上下文放进输入框（seq 只增，同一个上下文也能再问） */
+  const [askAiRequest, setAskAiRequest] = useState<{ ctx: AskAiContext; seq: number } | null>(null);
+  const askSeq = useRef(0);
+  const askAi = useCallback((ctx: AskAiContext) => {
+    setViewer(null);
+    setAskAiRequest({ ctx, seq: ++askSeq.current });
+    setPage("ai");
+  }, []);
+  const clearAskAi = useCallback(() => setAskAiRequest(null), []);
+  /** AI 页面包屑第三级（会话栏隐藏 / 浮层时的当前对话标题） */
+  const [aiCrumb, setAiCrumb] = useState<string | null>(null);
+  const openAiSettings = useCallback((anchor?: string) => {
+    openSettingsSection("ai", anchor);
+    setPage("settings");
+  }, []);
+
   // 侧栏录制开关（与设置页的启停共用引擎命令）
   const [engineBusy, setEngineBusy] = useState(false);
   const toggleRecording = useCallback(async () => {
@@ -580,7 +643,7 @@ function MainApp() {
     <div
       className={`sh-app${sidebarCollapsed ? " sb-collapsed" : ""}${ready ? " ready" : ""}`}
       data-page={page}
-      data-aside={page === "timeline" && asideOpen ? "open" : "closed"}
+      data-aside={(page === "timeline" && asideOpen) || (page === "ai" && aiAsideOpen) ? "open" : "closed"}
     >
       <Sidebar
         page={page}
@@ -607,8 +670,8 @@ function MainApp() {
           page={page}
           sidebarCollapsed={sidebarCollapsed}
           onToggleSidebar={toggleSidebar}
-          asideOpen={asideOpen}
-          onToggleAside={toggleAside}
+          asideOpen={page === "ai" ? aiAsideOpen : asideOpen}
+          onToggleAside={page === "ai" ? toggleAiAside : toggleAside}
           menu={menu}
           onMenu={setMenu}
           day={selectedDay}
@@ -631,6 +694,8 @@ function MainApp() {
           query={query}
           onQuery={onQuery}
           searchRef={searchRef}
+          pageControls={page === "ai" ? <AiTitlebarSlot /> : null}
+          crumbTail={page === "ai" ? aiCrumb : null}
         />
 
         {page === "timeline" && (
@@ -657,6 +722,8 @@ function MainApp() {
             onOpenFrame={openViewer}
             onToggleStar={toggleStar}
             onOpenPage={setPage}
+            onAskAi={askAi}
+            focusTime={timelineFocus}
           />
         )}
 
@@ -700,6 +767,7 @@ function MainApp() {
               recording={recording}
               focusSegment={dynFocus}
               onFocusConsumed={clearDynFocus}
+              onAskAi={askAi}
             />
           </main>
         )}
@@ -709,11 +777,17 @@ function MainApp() {
             <Ai
               appName={appName}
               icons={icons}
-              onOpenFrame={openSingle}
-              onOpenSettings={(anchor) => {
-                openSettingsSection("ai", anchor);
-                setPage("settings");
-              }}
+              requestIcons={requestIcons}
+              openViewer={openViewer}
+              openSegment={openSegment}
+              locateInTimeline={locateInTimeline}
+              onOpenSettings={openAiSettings}
+              asideOpen={aiAsideOpen}
+              onAsideOpenChange={setAiAside}
+              askAiRequest={askAiRequest}
+              onAskAiConsumed={clearAskAi}
+              onCrumb={setAiCrumb}
+              recording={recording}
             />
           </main>
         )}
@@ -736,7 +810,7 @@ function MainApp() {
                     <div className="st-row-desc ob-path">{dataDir || "…"}</div>
                   </div>
                   <Button onClick={() => invoke("open_data_dir").catch(() => {})}>
-                    打开
+                    {t("打开")}
                   </Button>
                 </div>
               </section>
@@ -747,7 +821,7 @@ function MainApp() {
                     <div className="st-row-main">
                       <div className="st-row-title">
                         {d.platform === "macos" || d.platform === "windows" ? "💻 " : "📱 "}
-                        {d.name}
+                        <span className="st-device-name">{d.name}</span>
                       </div>
                       <div className="st-row-desc">{d.platform}</div>
                     </div>
@@ -801,7 +875,7 @@ function MainApp() {
         <Viewer
           frame={viewer.frame}
           list={viewer.list}
-          highlight={results ? query.trim() : ""}
+          highlight={viewer.highlight ?? (results ? query.trim() : "")}
           appName={appName}
           icons={icons}
           devices={devices}
@@ -809,6 +883,11 @@ function MainApp() {
           onClose={closeViewer}
           onToggleStar={toggleStar}
           onSaveNote={saveNote}
+          onAskAi={askAi}
+          // 上下文卡写「来自哪里」：动态页 → 动态；时间线上的搜索结果（不是 AI 页带着检索词打开的）→ 搜索；其余 → 时间线
+          askSource={page === "dynamics" ? "dynamics" : page === "timeline" && viewer.highlight === undefined && results ? "search" : "timeline"}
+          onLocate={(frame) => locateInTimeline(frame.capturedAt)}
+          onOpenSegment={openSegment}
         />
       )}
     </div>

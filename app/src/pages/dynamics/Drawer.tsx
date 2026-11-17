@@ -38,16 +38,19 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { Loader } from "@/components/motion/loader";
+import { Spinner } from "../../ui/Spinner";
+import { hasOpenLayer } from "../../ui/layers";
 import { invoke } from "../../platform";
 // FrameThumbnail 自己懒加载（进入视口才请求缩略图）：抽屉里上百张也不会一次全请求
 import { FrameThumbnail as FrameImg } from "../../ui/FrameThumbnail";
 import { AiProviderLogo } from "../../ui/AiProviderLogo";
+import { AiAssistantIcon } from "../../shell/AiIcon";
 import { languageLabel, outputLanguage, sameOutputLanguage } from "../../ai/outputLanguage";
 import type { EntityType } from "../../ai/segmentResult";
 import type { SegmentRow } from "../../ai/segments";
 import type { FrameRow } from "../../types";
 import { currentLang, t, tf, useT } from "../../i18n";
+import { privacyOn } from "../../privacy";
 import {
   ENTITY_TYPE_LABEL,
   appShares,
@@ -63,6 +66,7 @@ import {
 import { eventVMOf, flagsIn, segWindows, stepFrames, type EventVM, type FlagVM, type WindowVM } from "./eventVM";
 import { WindowEntry, useBrowserEventsAround, useBrowserPresence, useEntryMask } from "./WebEntry";
 import { splitStream } from "./JournalCard";
+import "../../timeline/aiEntry.css";
 import {
   AppIcons,
   ConfirmPill,
@@ -293,6 +297,8 @@ export type DrawerProps = {
   onNext: () => void;
   onClose: () => void;
   onLocate: () => void;
+  /** 可选「问 AI」（头部，归纳中 / 排队中以外的段都有）：Dynamics 用 segmentAskContext 拼上下文交给 App */
+  onAskAi?: (seg: SegmentRow) => void;
 };
 
 export function Drawer(p: DrawerProps) {
@@ -348,6 +354,8 @@ export function Drawer(p: DrawerProps) {
     if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
     const el = e.target as HTMLElement;
     if (e.key === "Escape") {
+      // 还有浮层开着（设置弹层之类）：交给浮层栈先收最上面那层，抽屉留着
+      if (hasOpenLayer()) return;
       e.preventDefault();
       p.onClose();
       return;
@@ -399,6 +407,12 @@ export function Drawer(p: DrawerProps) {
             {meta}
           </span>
           <span className="sp" />
+          {p.onAskAi && state !== "running" && state !== "queued" && (
+            <button type="button" className="dy-dr-ask" title={t("就这段动态问 AI")} onClick={() => p.onAskAi?.(seg)}>
+              <AiAssistantIcon size={15} strokeWidth={1.75} aria-hidden />
+              <span>{t("问 AI")}</span>
+            </button>
+          )}
           <span className="dy-dr-pos" aria-label={tf("第 {i} 条，共 {n} 条", { i: p.index + 1, n: p.total })}>
             {p.index + 1} / {p.total}
           </span>
@@ -452,13 +466,13 @@ export function Drawer(p: DrawerProps) {
           {/* 标题已经是状态字（失败 / 空摘要 / 待归纳）时不再重复；归纳中给一个转圈的签 */}
           {state === "running" && (
             <span className="dy-tag st">
-              <Loader variant="spinner" size={11} label={stateWord(state)} />
+              <Spinner size={11} />
               {stateWord(state)}
             </span>
           )}
           {state === "merging" && (
             <span className="dy-tag st">
-              <Loader variant="spinner" size={11} label={p.mergeText ?? t("合并中")} />
+              <Spinner size={11} />
               {p.mergeText ?? t("合并中")}
             </span>
           )}
@@ -814,7 +828,7 @@ function DrawerContent({
       </summary>
       <p className="dy-why">
         <b>
-          {dec.merging && <Loader variant="spinner" size={11} label={dec.word} />}
+          {dec.merging && <Spinner size={11} />}
           {dec.word}
         </b>
         {t(dec.reason)}
@@ -824,7 +838,11 @@ function DrawerContent({
           type="button"
           className="dy-btn line"
           onClick={() => {
-            if (window.confirm(tf("当前判断原因：{reason}\n\n仍要跳过判断并与上一条事件强制合并吗？", { reason: dec.reason }))) {
+            // 原生确认框 CSS 糊不到：隐私遮挡开着时不带模型写的判断原因（常引用窗口 / 网页标题）
+            const ask = privacyOn()
+              ? t("仍要跳过判断并与上一条事件强制合并吗？")
+              : tf("当前判断原因：{reason}\n\n仍要跳过判断并与上一条事件强制合并吗？", { reason: dec.reason });
+            if (window.confirm(ask)) {
               actions.onForceMerge(seg);
             }
           }}

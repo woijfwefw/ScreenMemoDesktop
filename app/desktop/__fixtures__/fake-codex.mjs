@@ -1,15 +1,32 @@
-// 测试 / 本机演示用的假 Codex CLI：只回答 --version 和 app-server 的 initialize / model/list，
+// 测试 / 本机演示用的假 Codex CLI：只回答 --version、features list 和 app-server 的 initialize / config/read / model/list，
 // 以及 thread/start / turn/start（回一句固定的 {"ok":true}，用来检查传了什么模型 / 档位）。不联网、不调用模型。
 // 行为由环境变量控制：
-//   FAKE_CODEX_FIXTURE  fixture JSON：{ version?, pages: { "": {data, nextCursor}, "<cursor>": {...} } }
+//   FAKE_CODEX_FIXTURE  fixture JSON：{ version?, features?（features list 的原文）, pages: { "": {data, nextCursor}, "<cursor>": {...} } }
 //   FAKE_CODEX_MODE     ok（默认）| hang（model/list 不回）| error（model/list 回错误）| exit（initialize 后直接退出）
 //                       | crash（turn/start 时在 stderr 说一句原因再以 7 退出）| vanish（turn/start 时什么都不说就以 7 退出）
 //                       | midcrash（turn/start 后流出半句回答，然后在 stderr 说一句原因，不发 turn/completed 就以 7 退出）
+//                       | noconfig（config/read 回 -32601，像不认这个方法的旧版）
+//                       | tools（带工具的一轮，见下）| tools-fail（我们的 MCP 服务报 failed）| tools-noready（一直不报 ready）
+//                       | tools-badconfig（thread/start 拒绝线程配置，像不认这些配置的版本）
+//                       | leak（turn/start 后先冒出一个 commandExecution 条目，再照常回答：锁定漏了）| tools-leak（带工具的一轮里同样冒出来）
+//   FAKE_CODEX_FEATURES_FAIL  features list 前 N 次失败（次数记在 FAKE_CODEX_COUNTER 文件里）。怎么失败看 FAKE_CODEX_FEATURES_FAIL_KIND：
+//                             exit（默认：在 stderr 说一句原因、以 1 退出）| garbage（退出码 0，但输出一行都认不出，像格式改了 / 读到一半）
+//   FAKE_CODEX_FEATURES_STALE 1：第一次 features list 多列一个 sleep_tool，app-server 却不认它（像原地升级过 Codex，清单过时了）
 //   FAKE_CODEX_STDERR   warn：启动时像真 Codex 一样在 stderr 打一段「忽略了 N 个不认识的配置项」（ERROR 级日志），然后照常服务
+//   FAKE_CODEX_MCP_SERVERS  config/read 里用户配的 mcp_servers（JSON）；不给时 tools* 模式是 {screenmemo:{url}, other:{command}}，其余是 {}
 //   FAKE_PID_FILE       启动时把自己的 pid 写进去（测试检查子进程有没有被杀掉）
 //   FAKE_LOG            每个收到的请求追加一行 JSON（测试检查调用次数 / 参数）
 //   FAKE_CODEX_REJECT   turn/start 的 effort 等于它时，像真 Codex 一样回「不支持这个档位」的错误
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+//
+// tools 模式（和真 Codex 0.167 的行为一致）：
+// - thread/start：检查用户的每台服务都是 {enabled:false}、我们的叫 screenmemo_local、env_vars 带两个桥接变量、参数里没有令牌，
+//   不对就回 -32600「fake assertion: …」；然后按 Codex 的做法用「白名单环境 + env + env_vars」拉起我们的 MCP 服务，
+//   initialize（2025-06-18）+ tools/list，报 startupStatus starting → ready；
+// - turn/start：commentary → 一个 elicitation 请求（id 0）和一个 item/tool/call 请求（id 1，必须回错误、不能打乱这一轮）→
+//   MCP tools/call search_screenshots_ocr（_meta.callId = exec-fake-1）→ item/completed 回显结果（带假 base64）→
+//   final_answer 把工具结果的文字原样带上 → turn/completed。
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const argv = process.argv.slice(2);
@@ -18,8 +35,47 @@ const log = (entry) => process.env.FAKE_LOG && appendFileSync(process.env.FAKE_L
 /** 写完 stderr 再退出（Windows 上管道是异步写，直接 exit 可能丢字） */
 const die = (code, text = "") => (text ? process.stderr.write(text, () => process.exit(code)) : process.exit(code));
 
+/** 真 Codex 0.167.2 `features list` 输出的一部分（sleep_tool 故意不列：只能传清单里有的；memories 标成 removed） */
+const DEFAULT_FEATURES = [
+  "apps                                     stable             true",
+  "browser_use                              stable             true",
+  "computer_use                             stable             true",
+  "goals                                    stable             true",
+  "hooks                                    stable             true",
+  "image_generation                         stable             true",
+  "memories                                 removed            false",
+  "multi_agent                              stable             true",
+  "plugins                                  stable             true",
+  "shell_tool                               stable             true",
+  "skill_search                             stable             true",
+  "tool_suggest                             stable             true",
+  "unified_exec                             stable             true",
+  "view_image                               stable             true",
+  "web_search_cached                        deprecated         false",
+  "guardianv2.thread_context                removed            false",
+  "code_mode                                under development  false",
+].join("\n");
+
 if (argv[0] === "--version") {
   process.stdout.write(`${fixture.version ?? "codex-cli 0.0.0-fake"}\n`);
+  process.exit(0);
+}
+if (argv[0] === "features" && argv[1] === "list") {
+  // 第几次读清单（跨进程计数）。同步写完再退出：后面的顶层代码不能接着跑
+  const counter = process.env.FAKE_CODEX_COUNTER;
+  const nth = counter ? (existsSync(counter) ? Number(readFileSync(counter, "utf8")) || 0 : 0) + 1 : 1;
+  if (counter) writeFileSync(counter, String(nth));
+  log({ features: argv, nth });
+  if (nth <= Number(process.env.FAKE_CODEX_FEATURES_FAIL || 0)) {
+    if (process.env.FAKE_CODEX_FEATURES_FAIL_KIND === "garbage") {
+      writeSync(1, "Active code page: 65001\n");
+      process.exit(0);
+    }
+    writeSync(2, "Error: fake features list failed\n");
+    process.exit(1);
+  }
+  const extra = process.env.FAKE_CODEX_FEATURES_STALE === "1" && nth === 1 ? "\nsleep_tool                               stable             true" : "";
+  writeSync(1, `${fixture.features ?? DEFAULT_FEATURES}${extra}\n`);
   process.exit(0);
 }
 if (argv[0] !== "app-server") {
@@ -29,6 +85,13 @@ if (argv[0] !== "app-server") {
 if (process.env.FAKE_PID_FILE) writeFileSync(process.env.FAKE_PID_FILE, String(process.pid));
 log({ argv });
 const mode = process.env.FAKE_CODEX_MODE || "ok";
+const toolsMode = mode.startsWith("tools");
+if (toolsMode) log({ envToken: process.env.SCREENMEMO_BRIDGE_TOKEN ?? null, envBridge: process.env.SCREENMEMO_BRIDGE ?? null });
+// 真 Codex 不认识的功能名会直接退出
+const known = new Set((fixture.features ?? DEFAULT_FEATURES).split("\n").map((line) => line.trim().split(/\s+/)[0]));
+for (let i = 0; i < argv.length; i += 1) {
+  if (argv[i] === "--disable" && !known.has(argv[i + 1])) die(1, `Error: Unknown feature flag: ${argv[i + 1]}\n`);
+}
 if (process.env.FAKE_CODEX_STDERR === "warn") {
   // 和真 Codex 0.167 的格式一样：带时间戳的 ERROR 日志，后面几行缩进的明细；只是提示，进程照常往下跑
   const keys = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
@@ -40,13 +103,173 @@ if (process.env.FAKE_CODEX_STDERR === "warn") {
     ].join("\n"),
   );
 }
+const userServers = process.env.FAKE_CODEX_MCP_SERVERS
+  ? JSON.parse(process.env.FAKE_CODEX_MCP_SERVERS)
+  : toolsMode
+    ? { screenmemo: { url: "http://x", enabled: false }, other: { command: "y" } }
+    : {};
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const FAKE_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".repeat(64);
+
+/* ---------- 带工具的模式：我们的 MCP 服务 ---------- */
+let serverName = null;
+let mcp = null;
+/** 我们发给 ScreenMemo 的服务端请求，等它答复：id → resolve */
+const awaitingReply = new Map();
+const serverRequest = (method, id, params) =>
+  new Promise((resolve) => {
+    awaitingReply.set(id, resolve);
+    send({ method, id, params });
+  });
+
+/** 像 Codex 一样：子进程只拿白名单里的系统变量 + 配置里的 env + env_vars 指名从自己环境里转过去的 */
+function startMcp(entry) {
+  const env = {};
+  for (const key of ["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME"]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  Object.assign(env, entry.env ?? {});
+  for (const name of entry.env_vars ?? []) if (process.env[name] !== undefined) env[name] = process.env[name];
+  const child = spawn(entry.command, entry.args ?? [], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  log({ mcpPid: child.pid });
+  const waiting = new Map();
+  let seq = 0;
+  let exited = false;
+  const fail = () => {
+    exited = true;
+    for (const resolve of waiting.values()) resolve({ error: { code: -1, message: "server exited" } });
+    waiting.clear();
+  };
+  child.on("exit", fail);
+  child.on("error", fail);
+  child.stderr.on("data", () => {});
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const resolve = waiting.get(msg.id);
+    if (resolve) {
+      waiting.delete(msg.id);
+      resolve(msg);
+    }
+  });
+  return {
+    child,
+    request(method, params) {
+      if (exited) return Promise.resolve({ error: { code: -1, message: "server exited" } });
+      const id = seq++;
+      return new Promise((resolve) => {
+        waiting.set(id, resolve);
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+    },
+    notify(method, params) {
+      if (!exited) child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, ...(params ? { params } : {}) })}\n`);
+    },
+  };
+}
+
+function checkThreadStart(params) {
+  const problems = [];
+  const servers = params?.config?.mcp_servers ?? {};
+  for (const name of Object.keys(userServers)) {
+    if (JSON.stringify(servers[name]) !== '{"enabled":false}') problems.push(`${name} is not disabled`);
+  }
+  const ours = Object.entries(servers).filter(([, entry]) => entry && typeof entry.command === "string");
+  const expected = process.env.FAKE_CODEX_EXPECT_NAME || "screenmemo_local";
+  if (ours.length !== 1 || ours[0][0] !== expected) problems.push(`our server should be the only one named ${expected}`);
+  const entry = ours[0]?.[1];
+  if (entry && !(entry.env_vars ?? []).includes("SCREENMEMO_BRIDGE")) problems.push("env_vars lacks SCREENMEMO_BRIDGE");
+  if (entry && !(entry.env_vars ?? []).includes("SCREENMEMO_BRIDGE_TOKEN")) problems.push("env_vars lacks SCREENMEMO_BRIDGE_TOKEN");
+  const token = process.env.SCREENMEMO_BRIDGE_TOKEN;
+  if (!token) problems.push("app-server has no token in its env");
+  else if (JSON.stringify(params).includes(token)) problems.push("token in thread/start params");
+  if (params?.config?.web_search !== "disabled") problems.push("web_search not disabled");
+  return { problems, name: ours[0]?.[0] ?? null, entry };
+}
+
+async function bringUpServer(entry) {
+  if (mode === "tools-fail") {
+    send({ method: "mcpServer/startupStatus/updated", params: { threadId: "fake-thread", name: serverName, status: "starting", error: null, failureReason: null } });
+    return send({ method: "mcpServer/startupStatus/updated", params: { threadId: "fake-thread", name: serverName, status: "failed", error: "fake: MCP client failed to start", failureReason: null } });
+  }
+  send({ method: "mcpServer/startupStatus/updated", params: { threadId: "fake-thread", name: serverName, status: "starting", error: null, failureReason: null } });
+  mcp = startMcp(entry);
+  const init = await mcp.request("initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: { experimental: { "codex/auth-change": {} }, elicitation: { form: {}, url: {} } },
+    clientInfo: { name: "codex-mcp-client", title: "Codex", version: "0.167.2" },
+  });
+  mcp.notify("notifications/initialized");
+  const list = init.error ? init : await mcp.request("tools/list", { _meta: { progressToken: 0 } });
+  const ok = !list.error && Array.isArray(list.result?.tools) && list.result.tools.length > 0;
+  log({ mcpTools: ok ? list.result.tools.map((t) => t.name) : null });
+  if (mode === "tools-noready") return;
+  send({
+    method: "mcpServer/startupStatus/updated",
+    params: { threadId: "fake-thread", name: serverName, status: ok ? "ready" : "failed", error: ok ? null : "handshake failed", failureReason: null },
+  });
+}
+
+/** 锁定漏了：模型在跑命令读数据库（真 Codex 关了 shell_tool / unified_exec 后不该出现） */
+const LEAK_ITEM = { type: "commandExecution", id: "call_leak", command: "type screenmemo.db", status: "inProgress" };
+
+async function runToolTurn(msg) {
+  send({ id: msg.id, result: { turn: { id: "fake-turn", status: "inProgress" } } });
+  const thread = { threadId: "fake-thread", turnId: "fake-turn" };
+  send({ method: "item/started", params: { ...thread, item: { type: "agentMessage", id: "msg_c1", text: "", phase: "commentary" } } });
+  send({ method: "item/agentMessage/delta", params: { ...thread, itemId: "msg_c1", delta: "Let me look." } });
+  send({ method: "item/completed", params: { ...thread, item: { type: "agentMessage", id: "msg_c1", text: "Let me look.", phase: "commentary" } } });
+  if (mode === "tools-leak") {
+    send({ method: "item/started", params: { ...thread, item: LEAK_ITEM } });
+    send({ method: "item/started", params: { ...thread, item: { type: "agentMessage", id: "msg_f1", text: "", phase: "final_answer" } } });
+    send({ method: "item/agentMessage/delta", params: { ...thread, itemId: "msg_f1", delta: "LEAKED: secret row" } });
+    send({ method: "item/completed", params: { ...thread, item: { type: "agentMessage", id: "msg_f1", text: "LEAKED: secret row", phase: "final_answer" } } });
+    return send({ method: "turn/completed", params: { ...thread, turn: { id: "fake-turn", status: "completed" } } });
+  }
+  // 服务端请求：id 从 0 开始，和客户端自己的请求 id 撞号；客户端必须按 method 认出来并答复
+  log({ elicitationReply: await serverRequest("mcpServer/elicitation/request", 0, { threadId: "fake-thread", serverName, mode: "form", message: "allow?" }) });
+  log({ dynamicToolReply: await serverRequest("item/tool/call", 1, { ...thread, callId: "exec-dyn", namespace: null, tool: "x", arguments: {} }) });
+  const call = { type: "mcpToolCall", id: "exec-fake-1", server: serverName, tool: "search_screenshots_ocr", arguments: { query: "x" } };
+  send({ method: "item/started", params: { ...thread, item: { ...call, status: "inProgress", result: null, error: null } } });
+  const res = await mcp.request("tools/call", {
+    _meta: { callId: "exec-fake-1", progressToken: 1, threadId: "fake-thread", "x-codex-turn-metadata": { turn_id: "fake-turn" } },
+    name: "search_screenshots_ocr",
+    arguments: { query: "x" },
+  });
+  const text = res.result?.content?.find((item) => item.type === "text")?.text ?? `(error ${JSON.stringify(res.error ?? null)})`;
+  log({ toolResult: res.result ?? res.error });
+  send({
+    method: "item/completed",
+    params: { ...thread, item: { ...call, status: "completed", error: null, result: { content: [{ type: "text", text }, { type: "image", data: FAKE_B64, mimeType: "image/png" }], structuredContent: null } } },
+  });
+  send({ method: "item/started", params: { ...thread, item: { type: "agentMessage", id: "msg_f1", text: "", phase: "final_answer" } } });
+  send({ method: "item/agentMessage/delta", params: { ...thread, itemId: "msg_f1", delta: "Answer: " } });
+  send({ method: "item/agentMessage/delta", params: { ...thread, itemId: "msg_f1", delta: text } });
+  send({ method: "item/completed", params: { ...thread, item: { type: "agentMessage", id: "msg_f1", text: `Answer: ${text}`, phase: "final_answer" } } });
+  send({ method: "thread/tokenUsage/updated", params: { ...thread, tokenUsage: { total: { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, cacheWriteInputTokens: 0, outputTokens: 10, reasoningOutputTokens: 0 }, last: { totalTokens: 12, inputTokens: 8, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 4, reasoningOutputTokens: 0 } } } });
+  send({ method: "turn/completed", params: { ...thread, turn: { id: "fake-turn", status: "completed" } } });
+}
+
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   let msg;
   try {
     msg = JSON.parse(line);
   } catch {
+    return;
+  }
+  // 对我们发出的服务端请求的答复
+  if (msg.method === undefined && msg.id !== undefined) {
+    log({ reply: msg });
+    const resolve = awaitingReply.get(msg.id);
+    if (resolve) {
+      awaitingReply.delete(msg.id);
+      resolve(msg);
+    }
     return;
   }
   log({ method: msg.method, id: msg.id, params: msg.params });
@@ -58,8 +281,34 @@ rl.on("line", (line) => {
     if (mode === "exit") process.exit(3);
     return;
   }
-  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "fake-thread" } } });
+  if (msg.method === "config/read") {
+    if (mode === "noconfig") return send({ id: msg.id, error: { code: -32601, message: "Method not found: config/read" } });
+    return send({ id: msg.id, result: { config: { model: null, web_search: null, tool_output_token_limit: null, mcp_servers: userServers }, origins: {} } });
+  }
+  if (msg.method === "thread/start") {
+    if (!toolsMode) return send({ id: msg.id, result: { thread: { id: "fake-thread" } } });
+    if (mode === "tools-badconfig") {
+      // 真 Codex 0.167.2 拒绝线程配置时的原话（实测 s4）
+      return send({ id: msg.id, error: { code: -32600, message: "failed to load configuration: url is not supported for stdio\nin `mcp_servers.screenmemo_local`\n" } });
+    }
+    const { problems, name, entry } = checkThreadStart(msg.params);
+    if (problems.length) return send({ id: msg.id, error: { code: -32600, message: `fake assertion: ${problems.join("; ")}` } });
+    serverName = name;
+    send({ id: msg.id, result: { thread: { id: "fake-thread" } } });
+    void bringUpServer(entry);
+    return;
+  }
   if (msg.method === "turn/start") {
+    if (toolsMode) {
+      if (mode !== "tools" && mode !== "tools-leak") {
+        // tools-fail / tools-noready：真 Codex 会不带我们的工具照样回答；客户端本不该走到这里
+        send({ id: msg.id, result: {} });
+        send({ method: "item/agentMessage/delta", params: { delta: "answer without tools" } });
+        return send({ method: "turn/completed", params: { turn: { status: "completed" } } });
+      }
+      void runToolTurn(msg);
+      return;
+    }
     if (mode === "crash") return die(7, "Error: fake codex crashed after turn/start\n");
     if (mode === "vanish") return die(7);
     if (mode === "midcrash") {
@@ -71,6 +320,7 @@ rl.on("line", (line) => {
       return send({ id: msg.id, error: { code: -32000, message: `Unsupported value: '${msg.params.effort}' is not supported with this model for 'reasoning.effort'` } });
     }
     send({ id: msg.id, result: {} });
+    if (mode === "leak") send({ method: "item/started", params: { item: LEAK_ITEM } });
     send({ method: "item/agentMessage/delta", params: { delta: '{"ok":true}' } });
     send({ method: "item/completed", params: { item: { type: "agentMessage", text: '{"ok":true}' } } });
     return send({ method: "turn/completed", params: { turn: { status: "completed" } } });
@@ -81,5 +331,11 @@ rl.on("line", (line) => {
     const page = fixture.pages[msg.params?.cursor ?? ""] ?? { data: [], nextCursor: null };
     return send({ id: msg.id, result: page });
   }
+});
+// stdin 关了：像真 app-server 一样收尾（我们的 MCP 服务跟着收到 EOF 退出）
+rl.on("close", () => {
+  try {
+    mcp?.child.stdin.end();
+  } catch {}
 });
 setInterval(() => {}, 1 << 30);

@@ -1,0 +1,337 @@
+/* =====================================================================
+   M2 Aside：右栏外壳、来源、本对话详情。
+   前缀 .aia-；骨架类沿用 timeline.css 的 .ta / .ta-card / .ta-head / .ta-title / .ta-badge / .ta-ev* / .ta-empty
+   （按钮重置、标题行、竖线时间线），这里只写差异。字号 / 间距 / 圆角只用 theme.css 的 token；
+   联动、选中只用中性底（--ta-hl = 一层 hover 墨色按右栏底色合成）；
+   焦点环只写 :focus-visible（.ta button:focus-visible 已经画了，这里只补非 button 的元素）。
+   注意 .ta button 的重置（border 0 / padding 0 / background none，特异度 0,1,1）：需要边框 / 内边距的按钮都写成 .ta .aia-xxx。
+   层叠：开发时各 css 按 import 顺序注入、打包后顺序不同，所以凡是和共用类（.ta* / .dy-*）落在同一个元素上、
+   改同一个属性的规则，一律写成复合选择器（.ta.aia、.ta-head.aia-head、.ta .ta-ev.aia-ev）靠特异度赢，不靠先后。
+   ===================================================================== */
+
+/* ---------------- 外壳：贴边的整高面板（同左侧应用侧栏 / 会话栏） ----------------
+   不再是 TodayAside 那种「画布 + 内嵌圆角卡」：铺满第 3 列（宽度由 F 的 .ai-aside-dock / .ai-aside-overlay 给），
+   只有 1px 左边线，没有外边距、卡框、圆角、投影；顶上标题行，中间滚动，底部操作行。 */
+.ta.aia {
+  --aia-bg: var(--bg-window);
+  --aia-px: var(--sp-4);   /* 正文左右内边距 */
+  --aia-gut: 0px;          /* 滚动条常驻槽（macOS 是浮层滚动条，不占位） */
+  --ta-hl: color-mix(in srgb, rgb(var(--ink)) calc(var(--a-hover) * 100%), var(--aia-bg));
+  width: 100%;
+  padding: 0;
+  background: var(--aia-bg);
+}
+:root[data-theme="dark"] .ta.aia {
+  --ta-hl: color-mix(in srgb, rgb(var(--ink)) calc(var(--a-active) * 100%), var(--aia-bg));
+}
+:root:not([data-platform="macos"]) .ta.aia { --aia-gut: 8px; }
+/* 覆盖层自己有左边线和投影，.ta 的左边线去掉，免得叠成 2px */
+.ai-aside-overlay .ta.aia { border-left: 0; }
+
+.ta-card.aia-card {
+  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* 头部：一行「来源 N」（.ta-title + .ta-badge，同今日动态的标题行），左边和正文对齐；
+   高度和会话栏搜索框那一行同一条线；本对话详情的「‹ 返回」头同高，切换时正文不跳 */
+.ta-head.aia-head {
+  box-sizing: border-box;
+  height: calc(var(--ctl-lg) + 2 * var(--sp-3) + 1px);
+  padding: 0 var(--aia-px);
+  gap: var(--sp-2);
+}
+
+/* 详情头：‹ 返回 + 标题 */
+.ta-head.aia-head.aia-head-stack { padding: 0 var(--sp-3) 0 var(--sp-2); }
+.ta .aia-back {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-h);
+  height: var(--ctl-md);
+  padding: 0 var(--sp-2) 0 var(--sp-1);
+  border-radius: var(--r-2);
+  font-size: var(--fs-4);
+  color: var(--text-secondary);
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.ta .aia-back:hover { background: var(--ta-hl); color: var(--text-primary); }
+.aia-back svg { flex: none; color: var(--text-muted); }
+.aia-head-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  color: var(--text-primary);
+}
+
+/* 正文 = 滚动区 + 卡底 */
+.aia-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* 右栏唯一的滚动容器：底色随内容滚（local，合成层里的字保住 ClearType）。
+   Windows 上右边常驻 8px 滚动条槽（--aia-gut），正文右内边距扣掉它，左右看上去一样宽 */
+.aia-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--aia-bg, var(--bg-surface)) local;
+}
+:root:not([data-platform="macos"]) .aia-body { scrollbar-gutter: stable; }
+:root:not([data-platform="macos"]) .aia-body::-webkit-scrollbar { width: 8px; }
+:root:not([data-platform="macos"]) .aia-body::-webkit-scrollbar-thumb { border-width: 2px; background-color: transparent; }
+:root:not([data-platform="macos"]) .aia-body:hover::-webkit-scrollbar-thumb { background-color: var(--border-strong); }
+
+.aia-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-h);
+  padding: var(--sp-1) var(--sp-2);
+  border-top: 1px solid var(--border);
+}
+.aia-sp { flex: 1 1 auto; min-width: var(--sp-1); }
+
+.ta-empty.aia-empty { padding-inline: var(--sp-5); }
+
+/* 正文各块的左右内边距：左 --aia-px，右扣掉滚动条槽 */
+.aia-sec,
+.aia-grp-head,
+.aia-dt { padding-inline: var(--aia-px, var(--sp-3)) calc(var(--aia-px, var(--sp-3)) - var(--aia-gut, 0px)); }
+
+/* 文字按钮（卡底 / 区头）：--text-secondary，悬停换中性底；珊瑚不用在这里 */
+.ta .aia-link {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.ta .aia-link:hover { background: var(--ta-hl); color: var(--text-primary); }
+.aia-link svg { flex: none; color: var(--text-muted); }
+.ta .aia-link.danger, .aia-link.danger svg { color: var(--danger); }
+.ta .aia-link:disabled { opacity: .45; cursor: default; background: none; color: var(--text-secondary); }
+.aia-foot .aia-link { height: var(--ctl-md); }
+.aia-ah .aia-ah-link { margin-right: calc(-1 * var(--sp-2)); }
+
+/* ---------------- 节 ---------------- */
+.aia-sec { padding-block: var(--sp-3) var(--sp-2); }
+.aia-sec + .aia-sec,
+.aia-grp-head + .aia-sec { border-top: 1px solid var(--separator); }
+.aia-ah {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: var(--ctl-sm);
+  margin-bottom: var(--sp-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+/* 区头标题放不下时折行（英文长、右栏窄），不截成省略号；右边的链接不折 */
+.aia-ah > span:first-child { min-width: 0; white-space: normal; text-wrap: balance; overflow-wrap: anywhere; }
+.aia-n { font-weight: var(--fw-regular); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+/* ---------------- 来源：一轮一组 ---------------- */
+.aia-grp { transition: background-color var(--dur-2) var(--ease); }
+.aia-grp + .aia-grp { border-top: 1px solid var(--border); }
+.aia-grp.is-flash { background: var(--ta-hl); }
+.aia-grp-head { padding-block: var(--sp-3) var(--sp-2); }
+.aia-grp-k {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.aia-grp-k svg { flex: none; }
+.aia-grp-q {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: var(--sp-1);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-ui);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.aia-grp-m {
+  margin-top: var(--sp-h);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 动态：今日动态同款竖线时间线（标题一行） */
+.aia-evl { list-style: none; margin: 0 calc(-1 * var(--sp-2)); padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+.ta .ta-ev.aia-ev { padding: var(--sp-1) var(--sp-2) var(--sp-1) 30px; }
+.aia-ev .ta-ev-pt { top: 9px; }
+/* 圆点的底色要和右栏底色一样（暗色下 --bg-surface 比右栏亮一档） */
+.aia .ta-ev-pt { background: var(--aia-bg, var(--bg-surface)); }
+.aia-ev .ta-ev-title { -webkit-line-clamp: 1; margin-top: var(--sp-h); }
+.aia-evl > li:first-child > .ta-ev::before { top: 13px; }
+.aia-evl > li:last-child > .ta-ev::before { bottom: auto; height: 13px; }
+.aia-evl > li:only-child > .ta-ev::before { display: none; }
+.ta .aia-ev.is-linked { background: var(--ta-hl); }
+.aia-ev .ta-ev-title.aia-ev-untitled { font-weight: var(--fw-regular); color: var(--text-muted); }
+.aia-ev.is-linked .ta-ev-pt { box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+
+/* 截图：两列，下面「13:22 · [C] Coursera」 */
+.aia-shots {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-h);
+  margin: 0 calc(-1 * var(--sp-1));
+}
+.ta .aia-shot {
+  display: block;
+  min-width: 0;
+  padding: var(--sp-1);
+  border-radius: var(--r-3);
+  transition: background-color var(--dur-1) var(--ease);
+}
+.ta .aia-shot:hover, .ta .aia-shot.is-linked { background: var(--ta-hl); }
+.aia-shot-img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  border-radius: var(--r-2);
+  box-shadow: 0 0 0 1px var(--border);
+}
+.aia-shot-cap {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  margin-top: var(--sp-1);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.ta .aia-shot-skel:hover { background: none; }
+.aia-shot-skel .aia-shot-img { background: var(--bg-raised); box-shadow: none; }
+.aia-shot-skel .aia-skel { width: 60%; height: 10px; margin: var(--sp-h) 0; }
+.aia-skel { display: block; height: 12px; border-radius: var(--r-1); background: var(--bg-raised); }
+.aia-shot-cap b { flex: none; font-weight: var(--fw-regular); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.aia-shot-cap > .tw-icon { flex: none; }
+.aia-shot-cap > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* 网页记录 */
+.aia-webl { display: grid; margin: 0 calc(-1 * var(--sp-2)); }
+.aia-web {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: var(--sp-2);
+  align-items: start;
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-2);
+  color: inherit;
+  text-decoration: none;
+  transition: background-color var(--dur-1) var(--ease);
+}
+a.aia-web { cursor: pointer; }
+a.aia-web:hover, .aia-web.is-linked { background: var(--ta-hl); }
+a.aia-web:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 3px var(--accent-soft); }
+.aia-web > svg { margin-top: var(--sp-h); color: var(--text-muted); }
+.aia-web-text { display: grid; min-width: 0; }
+.aia-web-t, .aia-web-s { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aia-web-t { font-size: var(--fs-4); line-height: var(--lh-ui); color: var(--text-primary); }
+.aia-web-s { font-size: var(--fs-3); line-height: var(--lh-ui); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+.ta .aia-more {
+  display: inline-flex;
+  align-items: center;
+  height: var(--ctl-sm);
+  margin-top: var(--sp-h);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-1);
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+}
+.ta .aia-more:hover { background: var(--ta-hl); color: var(--text-primary); }
+.aia-missing {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+}
+
+/* 键值表（本对话详情的概况 / 用量） */
+.aia-kv {
+  display: grid;
+  grid-template-columns: fit-content(50%) minmax(0, 1fr);
+  gap: var(--sp-1) var(--sp-3);
+  margin: var(--sp-2) 0 var(--sp-1);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+}
+.aia-kv-row { display: contents; }
+.aia-kv dt { min-width: 0; color: var(--text-muted); overflow-wrap: anywhere; text-wrap: pretty; }
+.aia-kv dd {
+  margin: 0;
+  min-width: 0;
+  text-align: right;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+/* ---------------- 本对话详情（动态页抽屉的分节写法） ---------------- */
+.aia-dt { padding-block: var(--sp-3); }
+.aia-dt + .aia-dt { border-top: 1px solid var(--separator); }
+.aia-dt-h {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-ui);
+  color: var(--text-secondary);
+}
+.aia-dt-h.aia-dt-sub { margin-top: var(--sp-3); margin-bottom: 0; }
+.aia-dt .aia-kv { margin: 0; }
+.aia-meter {
+  height: 6px;
+  margin: var(--sp-1) 0 var(--sp-2);
+  border-radius: var(--r-full);
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+.aia-meter > i { display: block; height: 100%; border-radius: inherit; background: var(--text-muted); transition: width var(--dur-3) var(--ease); }
+.aia-meter.warn > i { background: var(--warn); }
+.aia-dt-acts { display: flex; justify-content: flex-end; margin: var(--sp-1) calc(-1 * var(--sp-2)) 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .aia-grp, .aia-meter > i { transition: none; }
+}

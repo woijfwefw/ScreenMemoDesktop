@@ -13,19 +13,21 @@
  *      模式同步到 <html data-input="keyboard|pointer">，给没法用 :focus-visible 表达的样式兜底。
  *   2. 包一层 HTMLElement/SVGElement.prototype.focus：调用方没指定 focusVisible 时，
  *      按当前模式补上 { focusVisible: keyboard }（Chromium 152 支持这个 FocusOptions 字段）。
- *      React autoFocus、Radix / assistant-ui 的焦点陷阱与焦点归还、菜单、组合框都走这里。
+ *      React autoFocus、自有套件（ui/*）弹层 / 对话框的焦点归还、assistant-ui 的输入框聚焦、菜单、组合框都走这里。
  *   3. 包一层 HTMLDialogElement.prototype.showModal：指针模式下打开对话框，自动聚焦的元素去掉焦点环。
  *   4. 键盘操作当前焦点时（Enter / Esc / 方向键等）补上焦点环 —— Chromium 对「鼠标点过的按钮再按键」不会自己补；
  *      指针按下时：当前焦点元素（非文本框）若还带着键盘留下的环，就静默地去掉；
  *      点进一个被脚本静默聚焦（没画聚焦态）的文本框，则补上聚焦态 —— 和点进普通文本框一致。
  *      「点进文本框」也包括点它外面那层 cursor:text 的外壳（输入框留白 / 内边距，组件在 mousedown 里 focus() 输入框）。
  *   5. 静默切换焦点环时组件收不到 focus/blur，所以在元素上派发冒泡的 FOCUS_RING_EVENT，
- *      需要跟踪聚焦态的组件（motion/input）据此重新读取 :focus-visible。
+ *      要在 JS 里跟踪聚焦态的组件据此重新读取 :focus-visible（ui/Tooltip：键盘聚焦弹出的提示，环被收掉就收起；
+ *      其余套件控件的聚焦态都写在 CSS 的 :focus-visible / :has(:focus-visible) 上，浏览器自己会重算）。
  *
  * 键盘导航（Tab、方向键、Enter/空格、Esc、快捷键）照常显示焦点环；鼠标直接点进文本框，
  * Chromium 原生就会给 :focus-visible，所以输入框的聚焦态照常出现。
  * 样式侧的约定：画环/光晕一律写 :focus-visible 或 :has(:focus-visible)，不要写 :focus / :focus-within。
  */
+import { FOCUS_RING_EVENT } from "./focusRingEvent";
 
 declare global {
   // TS 5.8 的 lib.dom 还没收录这个字段（HTML 规范已定义，Chromium 已实现）
@@ -36,8 +38,8 @@ declare global {
 
 export type InputModality = "keyboard" | "pointer";
 
-/** 焦点策略静默切换某元素的焦点环后，在该元素上派发（冒泡）的事件名 */
-export const FOCUS_RING_EVENT = "screenmemo:focusring";
+/** 焦点策略静默切换某元素的焦点环后，在该元素上派发（冒泡）的事件名（定义在没有副作用的 focusRingEvent.ts） */
+export { FOCUS_RING_EVENT };
 
 /** 键盘事件里策略关心的字段（便于纯逻辑测试） */
 export interface KeyLike {
@@ -238,7 +240,7 @@ export function createFocusPolicy(env: FocusPolicyEnv): FocusPolicy {
     try { return env.isTextCursor(t); } catch { return false; }
   };
 
-  // 只认真实输入：motion 的 press 手势在 Enter 时会派发合成的 pointerdown（isTrusted=false），不能把它当成鼠标
+  // 只认真实输入：脚本派发的合成 pointerdown（isTrusted=false，例如手势库在 Enter 时模拟一次按压）不能当成鼠标
   const synthetic = (ev: Event) => ev.isTrusted === false;
 
   const intentOf = (ev: Event): KeyIntent => {

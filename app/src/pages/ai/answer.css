@@ -1,0 +1,847 @@
+/* =====================================================================
+   M4 Answer：回答正文（AnswerMarkdown）、时间槽、证据 chip、悬停预览、页脚、来源条、跟进建议、应用使用时长图。
+   前缀 .aim-。字号 / 间距 / 圆角只用 theme.css 的 token；焦点环只写 :focus-visible（全局规则已画，这里不覆盖）；
+   联动高亮只用中性 --bg-hover，不画珊瑚描边；珊瑚 --accent 只出现在动态引用悬停时的文字上。
+   ui.css 里旧的 .ai-evidence / .ai-evidence-chip / .ai-appmark* 已删；
+   .ai-md 动态页抽屉还在用（Drawer.tsx），.cv-* 图表还在用（ai/render.tsx），都留着。
+   ===================================================================== */
+
+/* ---------------- 正文：15 / 1.8（规格 §2.2） ---------------- */
+.aim-md {
+  font-size: var(--fs-5);
+  line-height: var(--lh-read);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.aim-md > :first-child { margin-top: 0; }
+.aim-md > :last-child { margin-bottom: 0; }
+.aim-md p { margin: 0 0 var(--sp-3); text-wrap: pretty; }
+.aim-md strong, .aim-md b { font-weight: var(--fw-semibold); }
+.aim-md h1, .aim-md h2, .aim-md h3, .aim-md h4 {
+  margin: var(--sp-5) 0 var(--sp-2);
+  font-size: var(--fs-5);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-ui);
+}
+.aim-md h1 { font-size: var(--fs-6); }
+.aim-md ul, .aim-md ol { margin: var(--sp-1) 0 var(--sp-3); padding-inline-start: var(--sp-6); }
+/* AI 页的元素基线（ai.css）把列表符号清成 none，Markdown 回答要它们 */
+.aim-md ul { list-style-type: disc; }
+.aim-md ol { list-style-type: decimal; }
+.aim-md ul ul { list-style-type: circle; }
+.aim-md li { margin: var(--sp-h) 0; }
+.aim-md li > p { margin-bottom: var(--sp-1); }
+.aim-md hr { margin: var(--sp-4) 0; border: 0; border-top: 1px solid var(--separator); }
+.aim-md blockquote {
+  margin: var(--sp-2) 0 var(--sp-3);
+  padding: 0 0 0 var(--sp-3);
+  border-inline-start: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+.aim-md :not(pre) > code {
+  padding: 1px var(--sp-1);
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: var(--fs-4);
+}
+.aim-md a { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--border-control); text-underline-offset: 3px; }
+.aim-md a:hover { text-decoration-color: currentColor; }
+.aim-md .katex-display { overflow-x: auto; overflow-y: hidden; padding: var(--sp-1) 0; }
+
+/* ---------------- 表格：卡片外框、只留横线、占满正文栏；列的类别由 rehypeTableCols 标出 ----------------
+   数字列右对齐、等宽数字、不折行；时间列等宽数字、次要色；证据列收窄到内容宽；第一列加重。
+   自己横向滚，左右还有内容时边缘出一道淡影（纯 CSS 的 local / scroll 背景）；窄栏下第一列吸附。 */
+.aim-table { margin: var(--sp-3) 0 var(--sp-4); border: 1px solid var(--border); border-radius: var(--r-3); overflow: hidden; }
+.aim-table-scroll {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  background:
+    linear-gradient(to right, var(--bg-window) 30%, transparent) left / 24px 100% no-repeat local,
+    linear-gradient(to left, var(--bg-window) 30%, transparent) right / 24px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, rgb(var(--shadow-rgb) / var(--sh-a2)), transparent) left / 8px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, rgb(var(--shadow-rgb) / var(--sh-a2)), transparent) right / 8px 100% no-repeat scroll,
+    var(--bg-window);
+}
+.aim-table table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--fs-4); line-height: 20px; }
+.aim-table :is(th, td) {
+  padding: 9px var(--sp-3);
+  border: 0;
+  text-align: start;
+  vertical-align: top;
+  min-width: 4.5em;
+  max-width: 24em;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.aim-table thead th {
+  padding-block: var(--sp-2);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-medium);
+  color: var(--text-secondary);
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.aim-table tbody tr + tr > * { border-top: 1px solid var(--separator); }
+.aim-table tbody tr:hover > * { background: var(--bg-hover); }
+.aim-table [data-first] { min-width: 7em; font-weight: var(--fw-medium); color: var(--text-primary); }
+.aim-table thead th[data-first] { font-weight: var(--fw-medium); color: var(--text-secondary); }
+.aim-table [data-num] { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.aim-table [data-time] { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+/* 第一列是日期 / 时刻时（按天的表）照样是对象列：主色，不跟时间列变次要色 */
+.aim-table td[data-first][data-time] { color: var(--text-primary); }
+.aim-table thead th[data-time] { color: var(--text-secondary); }
+.aim-table [data-ev] { width: 1%; min-width: 0; white-space: nowrap; }
+/* 证据列里的「图 N」标记：格子已经有内边距，标记不再留左外边距 */
+.aim-table [data-ev] .aim-ev:first-child { margin-inline-start: 0; }
+.aim-table[data-clamped] tbody tr:nth-child(n + 11) { display: none; }
+.aim-table-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: var(--ctl-lg);
+  border: 0;
+  border-top: 1px solid var(--separator);
+  background: none;
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.aim-table-more:hover { background: var(--bg-hover); color: var(--text-primary); }
+@container ai-main (max-width: 560px) {
+  .aim-table :is(th, td) { padding-inline: 10px; }
+  .aim-table [data-first] { position: sticky; inset-inline-start: 0; z-index: 1; background: var(--bg-window); }
+  /* 和 --bg-inset 叠在窗口底色上看起来一样的实色（吸附的表头格不能透明） */
+  .aim-table thead th[data-first] { background: color-mix(in srgb, var(--bg-window), rgb(var(--ink)) 4%); }
+}
+
+/* ---------------- 代码块（CodeBlock.tsx） ----------------
+   卡头（图标 · 文件名 / 语言 · 复制）+ 代码区（行号 + 代码，超过 maxHeight 自己滚）。
+   卡头和代码区都是不透明的凸起面底色；代码区底色随内容滚（local），滚动时字照样走 ClearType。 */
+.aim-code {
+  min-width: 0;
+  margin: 0 0 var(--sp-3);
+  border-radius: var(--r-3);
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+.aim-code-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 var(--sp-1) 0 var(--sp-3);
+  background: var(--bg-raised);
+  color: var(--text-muted-raised);
+  line-height: var(--lh-tight);
+}
+.aim-code-ic { flex: none; width: var(--icon-sm); height: var(--icon-sm); }
+.aim-code-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+}
+/* 两个类：套件 .ui-iconbtn（kit.css 在本文件之后加载）把外边距清成 0 */
+.aim-code-head > .aim-code-copy { margin-inline-start: auto; }
+.aim-code-scroll {
+  overflow: auto;
+  padding: var(--sp-2) 0;
+  border-top: 1px solid var(--border);
+  background: var(--bg-raised) local;
+}
+.aim-code-pre {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-3);
+  line-height: 20px;
+}
+/* 不折行时整块按最长一行算宽度，横向滚动 */
+.aim-code:not([data-wrap]) .aim-code-pre { min-width: max-content; }
+.aim-code-line { display: grid; grid-template-columns: 44px minmax(0, 1fr); min-height: 20px; }
+.aim-code-ln {
+  padding-inline-end: var(--sp-3);
+  color: var(--text-faint);
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.aim-code-tx { padding-inline: var(--sp-1) var(--sp-4); white-space: pre; }
+.aim-code[data-wrap] .aim-code-tx { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* 着色：每个片段带亮 / 暗两种颜色（--sk-l / --sk-d），没有颜色的片段跟正文色 */
+.aim-code-tok { color: var(--sk-l, currentColor); }
+:root[data-theme="dark"] .aim-code-tok { color: var(--sk-d, var(--sk-l, currentColor)); }
+
+/* ---------------- 文件条（FilePart.tsx：消息里的文件 part） ---------------- */
+.aui-file-root {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  max-width: 100%;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  font-size: 14px;
+  line-height: 20px;
+  transition: background-color var(--dur-1) var(--ease);
+}
+.aui-file-root:hover { background: color-mix(in srgb, var(--bg-raised) 50%, transparent); }
+.aui-file-icon { display: inline-flex; flex: none; color: var(--text-muted); }
+.aui-file-icon > svg { width: var(--icon-lg); height: var(--icon-lg); }
+.aui-file-text { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--sp-h); min-width: 0; }
+.aui-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--fw-medium); }
+.aui-file-size { color: var(--text-muted); font-size: var(--fs-3); line-height: 16px; }
+.aui-file-download {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  padding: var(--sp-1);
+  border-radius: var(--r-2);
+  color: var(--text-muted);
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.aui-file-download:hover { background: var(--bg-hover); color: var(--text-primary); }
+.aui-file-download > svg { width: var(--icon-md); height: var(--icon-md); }
+
+/* chip 和前面最后一个词不分行 */
+.aim-nw { white-space: nowrap; }
+
+/* ---------------- 时间列表：左侧时间槽（同动态卡片的时间槽，min-width 6.5em） ---------------- */
+.aim-md ul.aim-tl, .aim-md ol.aim-tl {
+  --aim-slot: 6.5em;
+  list-style: none;
+  margin: var(--sp-2) 0 var(--sp-3);
+  padding: 0;
+  display: grid;
+  row-gap: var(--sp-h);
+}
+.aim-md .aim-tl > li {
+  margin: 0;
+  padding-inline-start: calc(var(--aim-slot) + var(--sp-3));
+  text-wrap: pretty;
+}
+.aim-tl-time {
+  display: inline-block;
+  min-width: var(--aim-slot);
+  margin-inline-start: calc(-1 * (var(--aim-slot) + var(--sp-3)));
+  margin-inline-end: var(--sp-3);
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+/* ---------------- 动态引用：点状下划线，悬停文字变珊瑚（--accent 的唯一常见用处） ---------------- */
+.aim-seg {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-decoration-color: var(--border-strong);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 6px;
+  border-radius: var(--r-1);
+}
+.aim-seg:hover { color: var(--accent); text-decoration-color: currentColor; }
+.aim-seg.is-inline { font-weight: var(--fw-medium); text-underline-offset: 4px; }
+.aim-seg.is-muted { cursor: default; text-decoration: none; color: var(--text-secondary); }
+.aim-seg.is-linked { background: var(--bg-hover); box-shadow: 0 0 0 3px var(--bg-hover); }
+
+/* ---------------- 应用标记 ---------------- */
+.aim-app { white-space: nowrap; }
+.aim-app .aim-appic { margin-inline-end: var(--sp-1); vertical-align: -2px; }
+.aim-appic {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: var(--r-1);
+  object-fit: contain;
+}
+/* 首字母方块只在 ≥16px 时用（AppGlyph）：字号 12px，中文小字下限 */
+.aim-appic-letter {
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+}
+/* 更小的没有图标时：中性的窗口图标 */
+.aim-appic-generic { color: var(--text-muted); }
+
+/* ---------------- 行内证据 chip：迷你截图 + 时刻 ---------------- */
+.aim-ev {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 21px;
+  margin-inline-start: var(--sp-1);
+  padding: var(--sp-h) var(--sp-1) var(--sp-h) var(--sp-h);
+  vertical-align: 1px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-1);
+  background: var(--bg-surface);
+  font-family: inherit;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  line-height: 1;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+}
+.aim-ev + .aim-ev { margin-inline-start: var(--sp-1); }
+.aim-ev:hover, .aim-ev.is-linked { border-color: var(--border-strong); background: var(--bg-hover); color: var(--text-primary); }
+.aim-ev-thumb {
+  display: block;
+  flex: none;
+  width: 24px;
+  height: 15px;
+  border-radius: 2px;
+  object-fit: cover;
+  object-position: top;
+  background: var(--bg-raised);
+}
+.aim-ev-ic { flex: none; margin-inline-start: var(--sp-1); color: var(--text-muted); }
+.aim-ev-more { padding: var(--sp-h) var(--sp-2); font-weight: var(--fw-medium); }
+.aim-ev.is-pending { cursor: default; color: var(--text-muted); }
+.aim-ev.is-pending:hover { border-color: var(--border); background: var(--bg-surface); color: var(--text-muted); }
+.aim-ev.is-gone {
+  padding: var(--sp-h) var(--sp-2);
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: default;
+}
+.aim-ev.is-gone:hover { border-color: var(--border); background: transparent; color: var(--text-muted); }
+.aim-ev-n { margin-inline-start: var(--sp-1); }
+.aim-web { padding-inline: var(--sp-1) var(--sp-2); }
+
+/* 正文里的截图引用「▣ 图 N」（大图在这一段后面）：中性底的小标记，悬停 / 和大图联动时加深 */
+.aim-ev.aim-ev-fig {
+  gap: var(--sp-1);
+  height: 20px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-1);
+  background: var(--bg-hover);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-medium);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.aim-ev.aim-ev-fig:hover, .aim-ev.aim-ev-fig.is-linked { background: var(--bg-active); color: var(--text-primary); }
+.aim-ev.aim-ev-fig > svg { flex: none; color: var(--text-muted); }
+.aim-ev.aim-ev-fig.is-pending { background: transparent; box-shadow: inset 0 0 0 1px var(--border); color: var(--text-muted); cursor: default; }
+.aim-ev.aim-ev-fig.is-pending:hover { background: transparent; color: var(--text-muted); }
+
+/* ---------------- 正文里引用的截图（AnswerFigures.tsx）：引用它的那一块后面 ----------------
+   和正文同一栏、同样的左右边距，不伸出正文栏；上下间距和段落一样。图只要认得出是哪一屏，看清靠点开查看器：
+   1 张按原图比例、高不超过 300（16:9 时 533×300，靠左，和正文起头对齐）；2 张两列、3 张三列，都是 16:9。 */
+.aim-figs {
+  --aim-fig-h: 300px;
+  display: grid;
+  grid-template-columns: repeat(var(--aim-fig-cols, 2), minmax(0, 1fr));
+  gap: var(--sp-3) var(--sp-3);
+  width: 100%;
+  margin: var(--sp-1) 0 var(--sp-4);
+}
+.aim-figs[data-n="1"] { --aim-fig-cols: 1; justify-items: start; }
+.aim-figs[data-n="3"] { --aim-fig-cols: 3; gap: var(--sp-3) var(--sp-2); }
+.aim-figs[data-n="1"] > .aim-fig { width: min(100%, calc(var(--aim-fig-h) * var(--ar, 1.778))); }
+.aim-figs-foot {
+  grid-column: 1 / -1;
+  justify-self: stretch;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-3);
+  margin-top: calc(-1 * var(--sp-2));
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+}
+.aim-figs-foot .aim-link { margin-inline-start: calc(-1 * var(--sp-2)); }
+.aim-figs-foot .aim-link:disabled { cursor: default; opacity: .6; }
+.aim-fig { margin: 0; min-width: 0; }
+.aim-fig-media {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: var(--ar, 16 / 9);
+  max-height: var(--aim-fig-h);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-3);
+  overflow: hidden;
+  background: var(--bg-raised);
+  box-shadow: var(--hairline);
+  cursor: zoom-in;
+}
+/* 悬停 / 和正文标记联动：中性的一圈（细线加深 + 4px 半透明环），不用强调色 */
+button.aim-fig-media:hover, .aim-fig.is-linked .aim-fig-media { box-shadow: 0 0 0 1px var(--border-strong), 0 0 0 4px var(--bg-active); }
+.aim-fig-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: 0;
+  transition: opacity var(--dur-2) var(--ease);
+}
+.aim-fig-img.is-loaded { opacity: 1; }
+.aim-fig-zoom {
+  position: absolute;
+  inset-inline-end: var(--sp-2);
+  inset-block-end: var(--sp-2);
+  display: grid;
+  place-items: center;
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  border-radius: var(--r-full);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-2), var(--hairline);
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease);
+}
+.aim-fig-media:hover .aim-fig-zoom, .aim-fig-media:focus-visible .aim-fig-zoom { opacity: 1; }
+.aim-fig-cap {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  margin-top: var(--sp-2);
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.aim-fig-no { flex: none; font-weight: var(--fw-semibold); color: var(--text-secondary); }
+.aim-fig-time { flex: none; font-variant-numeric: tabular-nums; }
+.aim-fig-app { display: inline-flex; align-items: center; gap: var(--sp-1); min-width: 0; overflow: hidden; }
+.aim-fig-app-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.aim-fig-loc { flex: none; margin-inline-start: auto; margin-inline-end: calc(-1 * var(--sp-2)); }
+.aim-fig.is-pending .aim-fig-media { cursor: default; animation: aim-skel 1.4s ease-in-out infinite; }
+.aim-fig.is-missing .aim-fig-media {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--sp-1);
+  cursor: default;
+  color: var(--text-muted);
+  font-size: var(--fs-3);
+}
+@media (prefers-reduced-motion: reduce) {
+  .aim-fig-img { transition: none; }
+  .aim-fig.is-pending .aim-fig-media { animation: none; }
+}
+
+/* ---------------- 悬停预览（.sh-pop，portal 到 body，fixed 定位） ----------------
+   和 shell.css 的 .sh-pop 在同一元素上、改同样的属性（字号、动画）：写成 .sh-pop.aim-preview 靠特异度赢，不靠 css 先后 */
+.sh-pop.aim-preview {
+  width: 360px;
+  padding: var(--sp-2);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+  white-space: normal;
+  animation: none;
+}
+.aim-preview.is-two { width: 552px; }
+.aim-preview-shots { display: grid; grid-template-columns: 1fr; gap: var(--sp-2); }
+.aim-preview.is-two .aim-preview-shots { grid-template-columns: 1fr 1fr; }
+.aim-preview-shot { margin: 0; min-width: 0; }
+.aim-preview-img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--r-1);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  object-fit: contain;
+}
+.aim-preview-shot figcaption {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  margin-top: var(--sp-1);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.aim-preview-shot figcaption b { font-weight: var(--fw-regular); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.aim-preview-app { overflow: hidden; text-overflow: ellipsis; }
+.aim-preview-ft {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--sp-2);
+  row-gap: var(--sp-1);
+  margin-top: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.aim-preview-hint { display: inline-flex; align-items: center; gap: var(--sp-1); white-space: nowrap; }
+.aim-preview-hint .sh-kbd { height: 18px; }
+.aim-sp { flex: 1 1 0; min-width: var(--sp-2); }
+
+/* 中性文字按钮（悬停加底，不变珊瑚） */
+.aim-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-1);
+  background: none;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-regular);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.aim-link:hover { background: var(--bg-hover); color: var(--text-primary); }
+.aim-link svg { flex: none; color: var(--text-muted); }
+
+/* ---------------- 应用使用时长图（chart-v1 app-share）和其它图表 ----------------
+   所有 chart-v1 块一样的卡片：1px --border、--r-3、--bg-surface、宽度等于正文栏。
+   系列图（ui.css 的 .cv，别处还在用，不改它）在这里套卡片；它自己那层 .cv-svg-wrap 边框去掉（不套两层框）。 */
+.aim-chart { margin: var(--sp-3) 0 var(--sp-4); }
+.aim-chart .cv { margin: 0; }
+.aim-chart > .cv {
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+}
+.aim-chart .cv-title { font-size: var(--fs-4); font-weight: var(--fw-semibold); line-height: 20px; }
+.aim-chart .cv-svg-wrap { padding: 0; border: 0; border-radius: 0; background: none; }
+.aim-share {
+  margin: 0;
+  padding: var(--sp-3) var(--sp-4) var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+  font-size: var(--fs-4);
+  line-height: var(--lh-ui);
+}
+.aim-share-hd {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+  margin-bottom: var(--sp-1);
+  line-height: 20px;
+  white-space: nowrap;
+}
+.aim-share-t { flex: none; font-weight: var(--fw-semibold); }
+.aim-share-s { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-3); color: var(--text-muted); }
+.aim-share-tot { margin-inline-start: auto; flex: none; font-size: var(--fs-3); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.aim-share-rows { display: grid; }
+.aim-share-row {
+  display: grid;
+  grid-template-columns: minmax(88px, 120px) minmax(0, 1fr) minmax(64px, auto);
+  align-items: center;
+  column-gap: var(--sp-3);
+  width: calc(100% + var(--sp-4));
+  height: 26px;
+  margin: 0 calc(-1 * var(--sp-2));
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+}
+button.aim-share-row { cursor: pointer; }
+button.aim-share-row:hover { background: var(--bg-hover); }
+.aim-share-nm { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; color: var(--text-primary); white-space: nowrap; }
+.aim-share-nm span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.aim-share-ic { width: 16px; height: 16px; flex: none; border-radius: var(--r-1); object-fit: contain; }
+.aim-share-letter {
+  display: inline-grid;
+  place-items: center;
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-size: var(--fs-1);
+  font-weight: var(--fw-semibold);
+}
+.aim-share-track { height: 8px; min-width: 0; }
+.aim-share-bar { display: block; height: 100%; border-radius: 2px; }
+.aim-share-v { text-align: end; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.aim-share-ft { margin: var(--sp-1) 0 0; font-size: var(--fs-3); color: var(--text-muted); }
+/* 两段时间对比：粗条 = 本段（应用色），下面贴一条细条 = 上一段（中性）；第 4 列写增减（不用红绿） */
+.aim-share-prev { flex: none; font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.aim-share.is-compare .aim-share-row {
+  grid-template-columns: minmax(88px, 140px) minmax(0, 1fr) minmax(64px, auto) minmax(72px, auto);
+  height: auto;
+  min-height: 32px;
+}
+.aim-share.is-compare .aim-share-track { display: flex; flex-direction: column; gap: 2px; height: auto; }
+.aim-share.is-compare .aim-share-track > .aim-share-bar { height: 8px; }
+.aim-share.is-compare .aim-share-track > .aim-share-bar.is-prev { height: 4px; background: var(--border-strong); }
+.aim-share-d { text-align: end; font-size: var(--fs-3); color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* 几个关键总数（chart-v1 stats）：2–4 块，每块标签 / 大数字 / 增减 + 说明 */
+.aim-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--sp-2); }
+.aim-stat {
+  min-width: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+}
+.aim-stat-l { font-size: var(--fs-3); line-height: var(--lh-ui); color: var(--text-muted); }
+.aim-stat-v {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-7);
+  line-height: var(--lh-tight);
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.aim-stat-d { margin-top: var(--sp-1); font-size: var(--fs-3); line-height: var(--lh-ui); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.aim-stat-n { color: var(--text-muted); }
+
+/* 流式骨架：和成品同尺寸 */
+.aim-chart-skel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--bg-surface);
+}
+.aim-skel-line, .aim-skel-block {
+  display: block;
+  border-radius: var(--r-1);
+  background: var(--bg-raised);
+  animation: aim-skel 1.4s ease-in-out infinite;
+}
+.aim-skel-line { height: 10px; }
+.aim-skel-head { width: 42%; height: 12px; }
+.aim-skel-block { height: 200px; }
+.aim-skel-row { display: grid; grid-template-columns: 96px minmax(0, 1fr) 56px; align-items: center; gap: var(--sp-3); height: 18px; }
+/* stats 的骨架：3 个同样大小的灰块（不套外层卡片） */
+.aim-chart-skel.is-stats { flex-direction: row; padding: 0; border: 0; background: none; }
+.aim-skel-stat { flex: 1 1 0; height: 92px; border-radius: var(--r-3); }
+@keyframes aim-skel { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) {
+  .aim-skel-line, .aim-skel-block { animation: none; }
+}
+
+/* ---------------- 回答页脚 ---------------- */
+.aim-foot-wrap { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.aim-foot { display: flex; align-items: center; gap: var(--sp-h); min-width: 0; margin-inline-start: calc(-1 * var(--sp-2)); }
+.aim-q {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  height: var(--ctl-md);
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.aim-q:hover, .aim-q.is-on { background: var(--bg-hover); color: var(--text-primary); }
+.aim-q > svg { flex: none; color: var(--text-muted); }
+.aim-q-text { overflow: hidden; text-overflow: ellipsis; }
+
+/* 右侧操作：最后一条常驻；其它回答悬停 / 键盘聚焦时出现 */
+.aim-actions { display: flex; align-items: center; gap: var(--sp-h); flex: none; opacity: 0; pointer-events: none; transition: opacity .12s; }
+.aim-actions[data-pinned],
+[data-slot="aui_assistant-message-root"]:hover .aim-actions,
+[data-slot="aui_assistant-message-root"]:has(:focus-visible) .aim-actions,
+[data-slot="aui_assistant-message-root"]:focus-visible .aim-actions { opacity: 1; pointer-events: auto; }
+.aim-ib {
+  display: inline-grid;
+  place-items: center;
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.aim-ib:hover, .aim-ib.is-on { background: var(--bg-hover); color: var(--text-primary); }
+.aim-ib:disabled { opacity: .45; pointer-events: none; }
+
+.aim-menu { width: 220px; top: calc(100% + 6px); }
+.aim-menu .sh-cmd-list { margin-bottom: var(--sp-1); }
+.aim-menu.is-up, .aim-details.is-up { top: auto; bottom: calc(100% + 6px); }
+.aim-details { width: 300px; top: calc(100% + 6px); padding: var(--sp-3); }
+.aim-details-h { margin-bottom: var(--sp-2); font-size: var(--fs-3); font-weight: var(--fw-semibold); color: var(--text-secondary); }
+.aim-details-grid { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: var(--sp-3); row-gap: var(--sp-1); margin: 0; font-size: var(--fs-3); line-height: var(--lh-ui); }
+.aim-details-grid dt { color: var(--text-muted); white-space: nowrap; }
+.aim-details-grid dd { margin: 0; color: var(--text-primary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* ---------------- 原地来源块（右栏关着时）：贴边的分节列表，不套卡片，宽度就是正文栏 ----------------
+   截图是一排紧凑的小卡（704 宽时每行 4 张、每张 170×96；635 宽时 153×86；窄于 560 时 2 列），看清靠点开查看器；
+   动态一段一行、网页一条一行；
+   悬停 / 联动只用中性底（--bg-hover），截图加一圈 --hairline-strong。 */
+.aim-src {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--separator);
+  font-size: var(--fs-3);
+  line-height: var(--lh-ui);
+}
+.aim-src-sec { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.aim-src-h {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: var(--ctl-sm);
+  color: var(--text-muted);
+}
+.aim-src-lab { font-weight: var(--fw-medium); color: var(--text-muted); }
+.aim-src-n { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.aim-src-h .aim-link { margin-inline-end: calc(-1 * var(--sp-2)); }
+.aim-src-shots {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: var(--sp-3) var(--sp-2);
+}
+@container ai-main (max-width: 560px) {
+  .aim-src-shots { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.aim-src-shot {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.aim-src-shot.is-pending { cursor: default; }
+.aim-src-img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--r-2);
+  box-shadow: var(--hairline);
+  background: var(--bg-raised);
+  object-fit: cover;
+  object-position: top;
+}
+.aim-src-shot.is-pending .aim-src-img { animation: aim-skel 1.4s ease-in-out infinite; }
+.aim-src-shot:hover .aim-src-img, .aim-src-shot.is-linked .aim-src-img { box-shadow: 0 0 0 1px var(--border-strong), 0 0 0 3px var(--bg-active); }
+.aim-src-cap {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  margin-top: var(--sp-1);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.aim-src-no { flex: none; font-weight: var(--fw-semibold); color: var(--text-secondary); }
+.aim-src-time { flex: none; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.aim-src-app { display: inline-flex; flex: none; align-items: center; margin-inline-start: auto; color: var(--text-muted); }
+.aim-src-all { align-self: flex-start; margin-inline-start: calc(-1 * var(--sp-2)); }
+.aim-src-note { color: var(--text-muted); }
+.aim-src-segs { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.aim-src-seg, .aim-src-web {
+  display: grid;
+  grid-template-columns: 9.5em minmax(0, 1fr) auto;
+  column-gap: var(--sp-3);
+  align-items: start;
+  width: calc(100% + 2 * var(--sp-2));
+  margin-inline: calc(-1 * var(--sp-2));
+  padding: var(--sp-2);
+  border: 0;
+  border-radius: var(--r-2);
+  background: none;
+  font: inherit;
+  font-size: var(--fs-4);
+  line-height: var(--lh-ui);
+  color: var(--text-primary);
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+}
+.aim-src-seg:hover, .aim-src-seg.is-linked, .aim-src-web:hover, .aim-src-web.is-linked { background: var(--bg-hover); }
+.aim-src-seg-time {
+  padding-top: 1px;
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.aim-src-seg-t {
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.aim-src-seg-none { color: var(--text-muted); }
+.aim-src-seg-apps { display: inline-flex; align-items: center; gap: var(--sp-h); padding-top: 1px; }
+.aim-src-seg-app { display: inline-flex; }
+.aim-src-more { margin-inline-start: var(--sp-h); font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+/* 网页行：图标列窄（不需要 9.5em 的时间列） */
+.aim-src-web { grid-template-columns: 14px minmax(0, 1fr) auto; }
+.aim-src-globe { margin-top: 3px; color: var(--text-muted); }
+.aim-src-web-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+.aim-src-web-m { font-size: var(--fs-3); color: var(--text-muted); white-space: nowrap; }
+@container ai-main (max-width: 620px) {
+  .aim-src-seg { grid-template-columns: minmax(0, 1fr) auto; }
+  .aim-src-seg-time { grid-column: 1 / -1; }
+}
+.aim-src-ft { display: flex; justify-content: flex-end; margin-top: calc(-1 * var(--sp-2)); margin-inline-end: calc(-1 * var(--sp-2)); }
+@media (prefers-reduced-motion: reduce) {
+  .aim-src-shot.is-pending .aim-src-img { animation: none; }
+}
+
+/* ---------------- 跟进建议：outline 胶囊，高 28（concept 偏差 3） ---------------- */
+.aim-follow { display: flex; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; }
+.aim-fu {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+  height: var(--ctl-md);
+  padding: 0 var(--sp-3) 0 var(--sp-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-full);
+  background: var(--bg-window);
+  font-size: var(--fs-4);
+  color: var(--text-primary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.aim-fu:hover { background: var(--bg-accent); }
+.aim-fu svg { flex: none; color: var(--text-muted); }
+.aim-fu-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }

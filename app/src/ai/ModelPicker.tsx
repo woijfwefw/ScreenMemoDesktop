@@ -1,7 +1,7 @@
 /**
  * 用途模型选择器：设置页的用途行（field）、对话输入框左下（composer）、动态页归纳设置的第二页（inline）共用。
  *
- * - 面板直接渲染在 PopoverContent 里（不再套一层 portal 的下拉），点击不会被当成「点到外面」。
+ * - 面板直接渲染在套件的 PopoverContent 里（ui/Popover），只在打开时挂载；点击不会被当成「点到外面」。
  * - 按服务分节，跨服务搜索；默认筛选（只看对话模型 / 只看能看图的 / 只看图片生成模型）旁边写着藏了多少个。
  * - 列表高度按触发器那一侧的剩余空间量，列表在面板内部滚动，所有模型都够得着；当前值不会被分页藏起来。
  * - 选择只调用一次 onChange；调用方一次保存写入服务 + 模型。
@@ -10,7 +10,8 @@
  */
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import { Ban, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleDashed, Filter, PencilLine, RefreshCw } from "lucide-react";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/motion/popover";
+import { Popover, PopoverContent, PopoverTrigger } from "../ui/Popover";
+import { Select } from "../ui/Select";
 import { t, tf, useT } from "../i18n";
 import { AiProviderLogo } from "../ui/AiProviderLogo";
 import { ProviderMark } from "../settings/ai/ProviderMark";
@@ -36,8 +37,6 @@ export type PickerOnChange = (sel: PickerSelection, opts?: { addManual?: boolean
 const PAGE = 20;
 const GAP = 8;
 const TITLEBAR = 48;
-/** 关掉后多久卸载面板（等收起动画放完）：关着的面板不再跟着设置 / 列表变化重算 */
-const UNMOUNT_MS = 400;
 
 const CHIP_LABEL: Record<Purpose, string> = { chat: "只看对话模型", segments: "只看能看图的模型", images: "只看图片生成模型" };
 const HIDDEN_LABEL: Record<Purpose, string> = {
@@ -612,18 +611,13 @@ export function ModelPickerPanel({
 
       {manual.open && (
         <div className="sai-pick-manual">
-          <select
-            className="sai-select"
-            aria-label={t("服务")}
+          <Select
+            size="sm"
+            ariaLabel={t("服务")}
             value={manual.providerId}
-            onChange={(e) => setManual((m) => ({ ...m, providerId: e.target.value }))}
-          >
-            {manualEligible.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+            onChange={(v) => setManual((m) => ({ ...m, providerId: v }))}
+            options={manualEligible.map((p) => ({ value: p.id, label: p.name }))}
+          />
           <input
             ref={manualRef}
             className="sai-input sai-mono"
@@ -778,9 +772,6 @@ export function ModelPicker({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [side, setSide] = useState<"top" | "bottom">(variant === "composer" ? "top" : "bottom");
   const [maxH, setMaxH] = useState(480);
-  const [mountKey, setMountKey] = useState(0);
-  /** 面板是否挂着：打开时挂上，关掉后等收起动画放完再卸载 */
-  const [mounted, setMounted] = useState(false);
 
   const setOpen = useCallback(
     (next: boolean) => {
@@ -790,24 +781,23 @@ export function ModelPicker({
     [openProp, onOpenChange],
   );
 
-  // 打开时量一次：选哪一侧、面板最多多高
+  // 打开时量一次：选哪一侧、面板最多多高。
+  // 输入框里的（composer）平时贴着窗口底部，优先往上开；新对话首页上输入框在页面上半部，上面放不下就往下开——
+  // 上面够 360 或不比下面窄才往上。设置页的（field）优先往下，下面不到 360 且上面更宽才往上。
+  // 高度 = 那一侧的空间（已减去和触发器的间距、离窗口边 16px，往上时再让出 48px 标题栏 / 右上角窗口按钮区），最多 600、最少 120；
+  // 往上开时绝不压到标题栏（空间不到 120 也只给到标题栏下沿，列表在面板里滚）
   useLayoutEffect(() => {
     if (!open) return;
-    setMountKey((k) => k + 1);
-    setMounted(true);
     const r = triggerRef.current?.getBoundingClientRect();
     if (!r) return;
     const below = window.innerHeight - r.bottom - GAP - 16;
     const above = r.top - GAP - 16 - TITLEBAR;
-    const s = variant === "composer" ? "top" : below < 360 && above > below ? "top" : "bottom";
+    const s = variant === "composer" ? (above >= 360 || above >= below ? "top" : "bottom") : below < 360 && above > below ? "top" : "bottom";
+    const room = s === "top" ? above : below;
+    const h = Math.min(600, Math.max(120, room));
     setSide(s);
-    setMaxH(Math.max(240, Math.min(600, s === "top" ? above : below)));
+    setMaxH(s === "top" ? Math.max(1, Math.min(h, above)) : h);
   }, [open, variant]);
-  useEffect(() => {
-    if (open || !mounted) return;
-    const timer = window.setTimeout(() => setMounted(false), UNMOUNT_MS);
-    return () => window.clearTimeout(timer);
-  }, [open, mounted]);
 
   const select: PickerOnChange = (sel, opts) => {
     if (onChange) onChange(sel, opts);
@@ -864,35 +854,32 @@ export function ModelPicker({
     );
 
   return (
-    <Popover open={open} onOpenChange={setOpen} side={side} align={variant === "composer" ? "start" : "end"} sideOffset={GAP} panelRadius={12}>
+    <Popover open={open} onOpenChange={setOpen} side={side} align={variant === "composer" ? "start" : "end"} sideOffset={GAP}>
       <PopoverTrigger>{trigger}</PopoverTrigger>
-      <PopoverContent className="sai sai-pick-pop">
-        {mounted && mountKey > 0 && (
-          <div className="sai-pick-size" data-variant={variant}>
-            <ModelPickerPanel
-              key={mountKey}
-              purpose={purpose}
-              onSelect={select}
-              onClose={close}
-              onManage={
-                onManage &&
-                (() => {
-                  setOpen(false);
-                  onManage();
-                })
-              }
-              onFix={
-                onFix &&
-                ((id) => {
-                  setOpen(false);
-                  onFix(id);
-                })
-              }
-              maxHeight={maxH}
-              autoFocus={open}
-            />
-          </div>
-        )}
+      {/* 面板只在打开时挂载（关掉即卸载，下次打开是全新的搜索 / 分页状态） */}
+      <PopoverContent className="sai sai-pick-pop" ariaLabel={t(PURPOSE_MODEL_LABEL[purpose])}>
+        <div className="sai-pick-size" data-variant={variant}>
+          <ModelPickerPanel
+            purpose={purpose}
+            onSelect={select}
+            onClose={close}
+            onManage={
+              onManage &&
+              (() => {
+                setOpen(false);
+                onManage();
+              })
+            }
+            onFix={
+              onFix &&
+              ((id) => {
+                setOpen(false);
+                onFix(id);
+              })
+            }
+            maxHeight={maxH}
+          />
+        </div>
       </PopoverContent>
     </Popover>
   );

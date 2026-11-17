@@ -15,10 +15,13 @@
  * 纯函数在 ./dynamics/model.ts，样式在 ./dynamics.css。
  */
 import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FocusEvent, type KeyboardEvent } from "react";
-import { RadioGroup, RadioGroupItem } from "@/components/motion/radio";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/motion/popover";
+import type { AskAiContext } from "./ai/types";
 import { ArrowDown, ArrowUp, ChevronsDownUp } from "lucide-react";
 import { Button } from "../ui/Button";
+import { Dialog } from "../ui/Dialog";
+import { hasOpenLayer } from "../ui/layers";
+import { Popover, PopoverContent, PopoverTrigger } from "../ui/Popover";
+import { Radio, RadioGroup } from "../ui/Radio";
 import { NumField } from "../ui/NumField";
 import { invoke } from "../platform";
 import type { FrameRow } from "../types";
@@ -37,7 +40,7 @@ import { SCRUB_OTHER, type AppPalette } from "../timeline/appColor";
 import { currentLang, t, tf, useT } from "../i18n";
 import { EventStrip, type Band, type BandSource, type StripEvent } from "./dynamics/EventStrip";
 import { DyFold, DyFoldBar, descSourceOf, fmtHm, fmtNum, openInViewer, stateWord, type DrawerTarget, type RowActions, type RowCtx } from "./dynamics/Row";
-import { JournalCard } from "./dynamics/JournalCard";
+import { JournalCard, segmentAskContext } from "./dynamics/JournalCard";
 import { Drawer } from "./dynamics/Drawer";
 import { eventVMOf } from "./dynamics/eventVM";
 import { refitAll } from "./dynamics/fit";
@@ -193,6 +196,7 @@ export default function Dynamics({
   recording,
   focusSegment,
   onFocusConsumed,
+  onAskAi,
 }: {
   appName: (id: string | null) => string;
   icons: Record<string, string>;
@@ -213,6 +217,8 @@ export default function Dynamics({
    *  seq 在 App 里只增不减（同一段也能再跳一次）；day = 这一段在哪一天，切到别的日子就作废 */
   focusSegment?: { id: number; seq: number; day?: string } | null;
   onFocusConsumed?: () => void;
+  /** 「问 AI」（M7 在动态卡片和抽屉上加按钮）：App 切到 AI 页并把这一段放进输入框 */
+  onAskAi?: (ctx: AskAiContext) => void;
 }) {
   useT();
   const [segments, setSegments] = useState<SegmentRow[] | null>(null);
@@ -1220,6 +1226,20 @@ export default function Dynamics({
     [mixed, aiReady, busy, palette, icons, appName],
   );
 
+  /* ----- 「问 AI」（卡片和详情抽屉）：拼好这一段的上下文交给 App（切到 AI 页、开新对话、放进输入框）。
+     稳定引用（卡片是 memo 的）：App / 当天 / 应用名都走 ref；App 没传 onAskAi 时不出现按钮 ----- */
+  const onAskAiRef = useRef(onAskAi);
+  onAskAiRef.current = onAskAi;
+  const askDayRef = useRef(day);
+  askDayRef.current = day;
+  const appNameRef = useRef(appName);
+  appNameRef.current = appName;
+  const canAsk = !!onAskAi;
+  const askSegment = useMemo(
+    () => (canAsk ? (seg: SegmentRow) => onAskAiRef.current?.(segmentAskContext(seg, askDayRef.current, appNameRef.current)) : undefined),
+    [canAsk],
+  );
+
   /* ----- 全部收起 / 全部展开：切换前记下第一段看得见的行，切完把它放回小时标题下面（人还停在同一段上） ----- */
   const viewAnchor = useRef<number | null>(null);
   /** 切换前记下第一段看得见的行（详情开着时就是选中的那张），切完把它放回小时标题下面 */
@@ -1270,6 +1290,8 @@ export default function Dynamics({
     const list = listRef.current;
     if (!list) return;
     if (e.key === "Escape") {
+      // 还有浮层开着（比如键盘 Tab 出来、没收起的设置弹层）：这一下 Esc 归浮层栈，先收最上面那层，不动详情和卡片
+      if (hasOpenLayer()) return;
       // 确认框自己处理 Esc。详情开着：关掉它、焦点回到选中的卡片；否则收起焦点所在的那张卡片
       if (selectedRef.current) {
         e.preventDefault();
@@ -1527,6 +1549,7 @@ export default function Dynamics({
       mergeText={state === "merging" ? mergeStage?.text : undefined}
       ctx={rowCtx}
       actions={actions}
+      onAskAi={askSegment}
     />
   );
 
@@ -1649,7 +1672,7 @@ export default function Dynamics({
                           disabled={localCancelling}
                           onClick={() => {
                             setLocalCancelling(true);
-                            setTicker("正在停止当前请求…");
+                            setTicker(t("正在停止当前请求…"));
                             localAbortRef.current?.abort();
                           }}
                         >
@@ -1676,7 +1699,6 @@ export default function Dynamics({
                         }}
                         side="bottom"
                         align="end"
-                        panelRadius={12}
                       >
                         <PopoverTrigger>
                           <button
@@ -1690,7 +1712,10 @@ export default function Dynamics({
                             <Chevron dir="down" />
                           </button>
                         </PopoverTrigger>
-                        <PopoverContent className={`dy-settings-popover${popPage === 2 ? " dy-settings-popover-wide" : ""}`}>
+                        <PopoverContent
+                          className={`dy-settings-popover${popPage === 2 ? " dy-settings-popover-wide" : ""}`}
+                          ariaLabel={t("归纳设置")}
+                        >
                           {popPage === 1 ? (
                             <>
                               <div className="dy-pop-title">{t("归纳设置")}</div>
@@ -1834,7 +1859,7 @@ export default function Dynamics({
                     setLocalError(null);
                   }}
                 >
-                  知道了
+                  {t("知道了")}
                 </button>
               </div>
             )}
@@ -1845,7 +1870,7 @@ export default function Dynamics({
                 <p className="hm-sub">{tf("有截图的日子会被切成 {m} 分钟的时间段，AI 把每段看图归纳成一条动态。", { m: windowMinutes })}</p>
                 {prevRecordedDay && (
                   <Button size="sm" style={{ marginTop: 14 }} onClick={() => onPickDay(prevRecordedDay)}>
-                    看最近有记录的一天：{fmtDayLabel(prevRecordedDay)}
+                    {tf("看最近有记录的一天：{day}", { day: fmtDayLabel(prevRecordedDay) })}
                   </Button>
                 )}
               </div>
@@ -1971,60 +1996,60 @@ export default function Dynamics({
               onNext={() => stepSel(1)}
               onClose={() => closeDrawer()}
               onLocate={locateSelected}
+              onAskAi={askSegment}
             />
           )}
         </div>
       </div>
 
-      {dialog && (
-        <div className="dy-modal-mask" onClick={() => setDialog(null)}>
-          <div className="dy-modal" onClick={(e) => e.stopPropagation()}>
-            <h3 className="dy-modal-title">{dialog === "rebuild" ? "重建动态" : "补全动态"}</h3>
-            <p className="dy-modal-desc">
-              {dialog === "rebuild"
-                ? "删除所选范围内的全部事件卡片，重新规划并归纳。会重新消耗 AI 调用。"
-                : "扫描所选范围，规划并归纳缺失的时间窗；已完成的卡片保持不动。"}
-            </p>
-            {/* RadioGroupItem 只接字符串 label，装不下这里的 strong+em 两行，
-                所以让它只画那个点，富文本仍留在外层 .dy-modal-opt 里。 */}
-            <RadioGroup
-              className="contents"
-              value={scope}
-              onValueChange={(next) => setScope(next as typeof scope)}
-            >
-              <label className={`dy-modal-opt${scope === "day" ? " on" : ""}`} onClick={() => setScope("day")}>
-                <RadioGroupItem value="day" />
-                <span>
-                  <strong>{fmtDayLabel(day)}</strong>
-                  <em>{segments ? `${segments.length} 个时间段` : ""}</em>
-                </span>
-              </label>
-              <label className={`dy-modal-opt${scope === "all" ? " on" : ""}`} onClick={() => setScope("all")}>
-                <RadioGroupItem value="all" />
-                <span>
-                  <strong>全部日期</strong>
-                  <em>{allDays && allDays.length > 0 ? `共 ${allDays.length} 天` : "…"}</em>
-                </span>
-              </label>
-            </RadioGroup>
-            <p className="dy-modal-model">
-              使用模型：{segCtx ? `${segCtx.entry.name} · ${segCtx.model || (segCtx.entry.provider.endsWith("-cli") ? modelLabelFor(segCtx.entry, "") : "未选模型")}` : "未配置"}
-            </p>
-            <div className="dy-modal-actions">
-              <Button onClick={() => setDialog(null)}>
-                取消
-              </Button>
-              <Button
-                variant={dialog === "rebuild" ? "danger" : "primary"}
-                className={dialog === "rebuild" ? "ap-btn-danger" : undefined}
-                onClick={() => void startBatch()}
-              >
-                {dialog === "rebuild" ? "开始重建" : "开始补全"}
-              </Button>
-            </div>
-          </div>
+      {/* 补全 / 重建：原生模态对话框（Esc、点遮罩、取消都关；关掉后焦点回到打开它的按钮） */}
+      <Dialog
+        open={dialog !== null}
+        onClose={() => setDialog(null)}
+        labelledBy="dy-modal-title"
+        describedBy="dy-modal-desc"
+        panelClassName="dy-modal"
+      >
+        <h3 id="dy-modal-title" className="dy-modal-title">
+          {dialog === "rebuild" ? t("重建动态") : t("补全动态")}
+        </h3>
+        <p id="dy-modal-desc" className="dy-modal-desc">
+          {dialog === "rebuild"
+            ? t("删除所选范围内的全部事件卡片，重新规划并归纳。会重新消耗 AI 调用。")
+            : t("扫描所选范围，规划并归纳缺失的时间窗；已完成的卡片保持不动。")}
+        </p>
+        {/* 原生单选放在 label 里：点整张选项就选中；整组一个 Tab 停靠点，方向键切换（浏览器自带）。
+            strong + em 两行留在外层 .dy-modal-opt 里，单选只画那个点 */}
+        <RadioGroup className="dy-modal-opts" ariaLabel={t("范围")} value={scope} onValueChange={(next) => setScope(next as typeof scope)}>
+          <label className={`dy-modal-opt${scope === "day" ? " on" : ""}`}>
+            <Radio value="day" />
+            <span>
+              <strong>{fmtDayLabel(day)}</strong>
+              <em>{segments ? tf("{n} 个时间段", { n: segments.length }) : ""}</em>
+            </span>
+          </label>
+          <label className={`dy-modal-opt${scope === "all" ? " on" : ""}`}>
+            <Radio value="all" />
+            <span>
+              <strong>{t("全部日期")}</strong>
+              <em>{allDays && allDays.length > 0 ? tf("共 {n} 天", { n: allDays.length }) : "…"}</em>
+            </span>
+          </label>
+        </RadioGroup>
+        <p className="dy-modal-model">
+          {segCtx
+            ? tf("使用模型：{model}", {
+                model: `${segCtx.entry.name} · ${segCtx.model || (segCtx.entry.provider.endsWith("-cli") ? modelLabelFor(segCtx.entry, "") : t("未选模型"))}`,
+              })
+            : tf("使用模型：{model}", { model: t("未配置") })}
+        </p>
+        <div className="dy-modal-actions">
+          <Button onClick={() => setDialog(null)}>{t("取消")}</Button>
+          <Button variant={dialog === "rebuild" ? "danger" : "primary"} onClick={() => void startBatch()}>
+            {dialog === "rebuild" ? t("开始重建") : t("开始补全")}
+          </Button>
         </div>
-      )}
+      </Dialog>
     </>
   );
 }
