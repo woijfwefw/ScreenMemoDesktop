@@ -1,3 +1,8 @@
+/**
+ * 过程区的纯逻辑（toolPresenter.ts、TurnProcess.tsx 的 lineText 等）：D03 的分组规则（§3.3）、行文案（rangeName 整句）、
+ * 自动展开、第一层的一句话、计时、正文 / 卡片的 part 布局、压缩分隔线、本机 CLI 轮次的兜底说明、英文词条。
+ * 周起始按系统区域：测试里把区域钉住（withLocale），和机器无关。
+ */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -5,7 +10,9 @@ import { describe, expect, it, vi } from "vitest";
 
 // i18n 在模块加载时读 localStorage（node 环境里没有）：先打桩再动态导入
 vi.stubGlobal("localStorage", { getItem: () => "zh", setItem: () => {}, removeItem: () => {} });
-const { turnTiming } = await import("./context");
+vi.stubGlobal("navigator", { language: "en-US" });
+const i18n = await import("../../i18n");
+const { turnTiming, turnTimingOf } = await import("./context");
 const { canRetryCliTurn, cliFallbackOf, cliReasonText, lineText, stoppedOf } = await import("./TurnProcess");
 const { bridgeFailureCopy } = await import("../../ai/cliTools");
 const { default: PROCESS_EN } = await import("./strings/process");
@@ -15,11 +22,19 @@ const {
   buildTurnModel,
   compactionBoundary,
   formatDuration,
+  formatTook,
+  hasExpandingToolRow,
+  hasToolRow,
   layoutMessageParts,
   partSignature,
+  presentTool,
   summarizeTurn,
+  toolSummaryText,
   turnElapsed,
 } = await import("./toolPresenter");
+
+type ProcessRow = import("./toolPresenter").ProcessRow;
+type TurnModel = import("./toolPresenter").TurnModel;
 
 /* ---------------- 造 AI SDK 的 UIMessage part ---------------- */
 let seq = 0;
@@ -32,9 +47,52 @@ const tool = (name: string, input: any = {}, output?: any, state?: string) => ({
 });
 const text = (value: string) => ({ type: "text", text: value });
 const reasoning = (value: string, state: "streaming" | "done" = "done") => ({ type: "reasoning", text: value, state });
+const invalid = (name: string, rawInput: any, detail = "limit: Too big: expected number to be <=50") => ({
+  type: `tool-${name}`,
+  toolCallId: `call_${++seq}`,
+  state: "output-error",
+  rawInput,
+  errorText: `Invalid input for ${name}: ${detail}`,
+  providerExecuted: true,
+});
 
-describe("buildTurnModel：一条消息只有一个过程（分组）", () => {
-  it("工具和推理都进步骤，最后一个步骤之后的文字是正文", () => {
+const rowsOf = (model: Pick<TurnModel, "items">) => model.items.filter((item): item is ProcessRow => item.type === "row");
+const kinds = (model: Pick<TurnModel, "items">) => model.items.map((item) => (item.type === "row" ? item.kind : item.type));
+
+const at = (y: number, m: number, d: number, h = 0, min = 0, s = 0) => new Date(y, m - 1, d, h, min, s).getTime();
+/** 这一轮开始于 2026-11-17（周二）16:24:53 */
+const STARTED = at(2026, 11, 17, 16, 24, 53);
+const THIS_WEEK = { start_local: "2026-11-16 00:00", end_local: "2026-11-17 16:24" };
+const LAST_WEEK = { start_local: "2026-11-09 00:00", end_local: "2026-11-15" };
+
+const realResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+/** 把「系统区域」钉成 locale（weekStartDay() 读 Intl.DateTimeFormat().resolvedOptions().locale） */
+function withLocale<T>(locale: string, fn: () => T): T {
+  const spy = vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementation(function (this: Intl.DateTimeFormat) {
+    return { ...realResolved.call(this), locale };
+  });
+  try {
+    return fn();
+  } finally {
+    spy.mockRestore();
+  }
+}
+/** 周一起（zh-CN）建模型 */
+const monday = (parts: any[], opts: { running?: boolean; startedAt?: number | null } = {}) =>
+  withLocale("zh-CN", () => buildTurnModel(parts, { running: opts.running ?? false, startedAt: opts.startedAt === undefined ? STARTED : opts.startedAt }));
+const en = <T,>(fn: () => T): T => {
+  i18n.setLangPref("en");
+  try {
+    return fn();
+  } finally {
+    i18n.setLangPref("zh");
+  }
+};
+/** Intl 的区间写法用细空格（U+2009）：比较时统一成普通空格 */
+const plain = (value: string | undefined) => (value ?? "").replace(/[   ]/g, " ");
+
+describe("buildTurnModel：一条消息只有一个过程", () => {
+  it("工具和推理都进列表，最后一个步骤之后的文字是正文", () => {
     const model = buildTurnModel(
       [
         { type: "step-start" },
@@ -45,32 +103,23 @@ describe("buildTurnModel：一条消息只有一个过程（分组）", () => {
       ],
       { running: false },
     );
-    expect(model.items.map((item) => item.type)).toEqual(["reasoning", "tool"]);
+    expect(kinds(model)).toEqual(["reasoning", "segSearch"]);
     expect(model.answerText).toBe("昨天下午主要在学线性代数。");
     expect(model.hasProcess).toBe(true);
-    const step = model.items[1];
-    expect(step.type === "tool" && step.label).toBe("搜索动态「线性代数」");
-    expect(step.type === "tool" && step.detail).toBe("6 段");
-    expect(step.type === "tool" && step.durationMs).toBe(1200);
+    const row = rowsOf(model)[0];
+    expect([row.label, row.detail, row.durationMs]).toEqual(["搜索动态「线性代数」", "6 段", 1200]);
   });
 
   it("模型在工具之间插的文字是步骤之间的说明，不进正文", () => {
     const model = buildTurnModel(
-      [
-        text("我先看看使用时长"),
-        tool("search_segments", {}, { count: 2 }),
-        text("再看看截图"),
-        tool("get_images", { ids: [1, 2] }, { count: 2, frame_ids: [1, 2] }),
-        text("结论：……"),
-      ],
+      [text("我先看看使用时长"), tool("search_segments", {}, { count: 2 }), text("再看看截图"), tool("get_images", { ids: [1, 2] }, { count: 2, frame_ids: [1, 2] }), text("结论：……")],
       { running: false },
     );
-    expect(model.items.map((item) => item.type)).toEqual(["note", "tool", "note", "tool"]);
+    expect(kinds(model)).toEqual(["note", "segSearch", "note", "images"]);
     expect(model.items[0].type === "note" && model.items[0].text).toBe("我先看看使用时长");
     expect(model.answerText).toBe("结论：……");
-    // get_images 看过的截图：缩略图条
-    const images = model.items[3];
-    expect(images.type === "tool" && images.frameIds).toEqual([1, 2]);
+    // 查看截图的缩略图
+    expect(rowsOf(model)[1].frameIds).toEqual([1, 2]);
   });
 
   it("同一个 toolCallId 出现两次（concat 合并的几条消息）：保留第一次的位置、最后一次的状态（和 assistant-ui 的去重一致）", () => {
@@ -79,12 +128,11 @@ describe("buildTurnModel：一条消息只有一个过程（分组）", () => {
     const model = buildTurnModel([first, text("好的，"), later, text("已经停用了。")], { running: false });
     expect(model.tools).toHaveLength(1);
     expect(model.tools[0].status).toBe("done");
-    // assistant-ui 把后一次去掉、留在第一次的位置：两段文字都在最后一个步骤之后，都是正文（不会既是说明又进正文）
-    expect(model.items.map((item) => item.type)).toEqual(["tool"]);
+    expect(kinds(model)).toEqual(["mcpConfig"]);
     expect(model.answerText).toBe("好的，已经停用了。");
   });
 
-  it("update_todos 不单独成步：最新一次里还没做完的项变成 ○ 计划步骤；current_time 不成步（过程里不列「理解问题」）", () => {
+  it("update_todos 是一行「定了 N 步计划」：条目用最新一次的、编号列出（不标完成），位置在第一次调用处；current_time 不成步", () => {
     const model = buildTurnModel(
       [
         tool("current_time", {}, { now_local: "2026-11-16 15:41" }),
@@ -92,13 +140,7 @@ describe("buildTurnModel：一条消息只有一个过程（分组）", () => {
         tool("search_segments", { query: "course" }, { count: 23 }),
         tool(
           "update_todos",
-          {
-            items: [
-              { text: "搜索动态", status: "completed" },
-              { text: "按课程汇总，写周报", status: "in_progress" },
-              { text: "导出文件", status: "pending" },
-            ],
-          },
+          { items: [{ text: "搜索动态", status: "completed" }, { text: "按课程汇总，写周报", status: "in_progress" }, { text: "导出文件", status: "pending" }] },
           {
             count: 3,
             items: [
@@ -111,13 +153,17 @@ describe("buildTurnModel：一条消息只有一个过程（分组）", () => {
       ],
       { running: true },
     );
-    expect(model.items.map((item) => (item.type === "tool" ? item.name : item.type))).toEqual(["search_segments"]);
-    expect(model.plan.map((p) => [p.text, p.status])).toEqual([
-      ["按课程汇总，写周报", "in_progress"],
-      ["导出文件", "pending"],
-    ]);
+    expect(kinds(model)).toEqual(["plan", "segSearch"]);
+    const plan = rowsOf(model)[0];
+    expect(plan.label).toBe("定了 3 步计划");
+    expect(plan.planItems).toEqual(["搜索动态", "按课程汇总，写周报", "导出文件"]);
+    expect(plan.members).toHaveLength(2);
+    // 计划不算工具调用（摘要、计数不数它）
     expect(model.tools.map((step) => step.name)).toEqual(["search_segments"]);
-    expect("timeParts" in model).toBe(false);
+    expect("plan" in model).toBe(false);
+    expect(en(() => buildTurnModel([tool("update_todos", { items: [{ text: "a" }] }, { count: 1, items: [{ text: "a" }] })], { running: false }).items[0])).toMatchObject({
+      label: "Made a 1-step plan",
+    });
   });
 
   it("只看了下时间就回答：没有步骤可列（过程行是静态的「用时 …」），正文照常", () => {
@@ -137,266 +183,327 @@ describe("buildTurnModel：一条消息只有一个过程（分组）", () => {
   });
 });
 
-describe("同类工具连续 ≥3 次合并成一行", () => {
-  it("3 次细读截图文字合并：「细读 5 张截图的文字」", () => {
+describe("分组：按桶合成一行（§3.3）", () => {
+  it("截图文字（有搜索词）整轮一行，推理和说明不打断，位置在第一次成功的地方；关键词表按命中数、同一串翻页只算一次 total_count", () => {
     const model = buildTurnModel(
       [
-        tool("get_frame_text", { ids: [1, 2] }, { count: 2, duration_ms: 300 }),
-        tool("get_frame_text", { ids: [3] }, { count: 1, duration_ms: 200 }),
-        tool("get_frame_text", { ids: [4, 5] }, { count: 2, duration_ms: 500 }),
+        tool("search_screenshots_ocr", { query: "本周", limit: 20, offset: 0 }, { count: 20, total_count: 62, has_more: true, next_offset: 20 }),
+        reasoning("还不够"),
+        tool("search_screenshots_ocr", { query: "上周" }, { count: 3, total_count: 3 }),
+        text("再找找"),
+        tool("search_screenshots_ocr", { query: "本周", limit: 20, offset: 20 }, { count: 20, total_count: 62 }),
+        tool("search_screenshots_ocr", { query: "时长", app: "Figma" }, { count: 0, total_count: 0 }),
         text("答案"),
       ],
       { running: false },
     );
-    expect(model.items).toHaveLength(1);
-    const group = model.items[0];
-    expect(group.type).toBe("group");
-    if (group.type !== "group") return;
-    expect(group.label).toBe("细读 5 张截图的文字");
-    expect(group.items.map((item) => item.type)).toEqual(["tool", "tool", "tool"]);
-    expect(group.durationMs).toBe(1000);
-    expect(group.status).toBe("done");
+    expect(kinds(model)).toEqual(["ocr", "reasoning", "note"]);
+    const ocr = rowsOf(model)[0];
+    expect([ocr.label, ocr.detail]).toEqual(["在截图文字里搜了 4 次", "找到 65 处"]);
+    expect(ocr.queries).toEqual([
+      { q: "本周", calls: 2, hits: 62, given: 40 },
+      { q: "上周", calls: 1, hits: 3, given: 3 },
+      { q: "时长", calls: 1, hits: 0, given: 0 },
+    ]);
     // 合并不影响计数：摘要按每次调用算
+    expect(model.tools).toHaveLength(4);
+  });
+
+  it("截图文字只有一次：退回单次说法，不画关键词表", () => {
+    const row = rowsOf(buildTurnModel([tool("search_screenshots_ocr", { query: "预算" }, { count: 3, total_count: 9 })], { running: false }))[0];
+    expect([row.label, row.detail, row.queries]).toEqual(["在截图文字里找「预算」", "3 处", undefined]);
+  });
+
+  it("细读整轮一行（推理不打断）：张数 = 各次结果之和，缩略图 = 帧 id 并集（按出现先后）", () => {
+    const model = buildTurnModel(
+      [
+        tool("get_frame_text", { ids: [1, 2] }, { count: 2, frames: [{ id: 1 }, { id: 2 }], duration_ms: 300 }),
+        reasoning("还不够"),
+        tool("get_frame_text", { ids: [3] }, { count: 1, frames: [{ id: 3 }], duration_ms: 200 }),
+        tool("get_frame_text", { ids: [2, 4] }, { count: 2, frames: [{ id: 2 }, { id: 4 }], duration_ms: 500 }),
+        text("答案"),
+      ],
+      { running: false },
+    );
+    expect(kinds(model)).toEqual(["frameText", "reasoning"]);
+    const row = rowsOf(model)[0];
+    expect([row.label, row.durationMs, row.status]).toEqual(["细读了 5 张截图里的文字", 1000, "done"]);
+    expect(row.frameIds).toEqual([1, 2, 3, 4]);
     expect(model.tools).toHaveLength(3);
   });
 
-  it("推理 / 说明打断合并：夹在中间的推理不再收进组里，前后各算各的", () => {
+  it("搜索动态 / 画面内容 / 应用用时按参数签名：不同时间段各一行，完全重复的合并", () => {
     const model = buildTurnModel(
       [
-        tool("get_frame_text", { ids: [1] }, { count: 1 }),
-        tool("get_frame_text", { ids: [2] }, { count: 1 }),
-        tool("get_frame_text", { ids: [3] }, { count: 1 }),
-        reasoning("还不够"),
-        tool("get_frame_text", { ids: [4] }, { count: 1 }),
-        tool("get_frame_text", { ids: [5] }, { count: 1 }),
-        tool("get_frame_text", { ids: [6] }, { count: 1 }),
-        text("再看看"),
-        tool("get_frame_text", { ids: [7] }, { count: 1 }),
-        text("答案"),
+        tool("search_segments", { query: "a" }, { count: 2 }),
+        tool("search_segments", { query: "b" }, { count: 3 }),
+        tool("search_segments", { query: "a" }, { count: 2 }),
+        tool("search_ai_image_meta", { query: "海报" }, { count: 2 }),
       ],
       { running: false },
     );
-    expect(model.items.map((item) => item.type)).toEqual(["group", "reasoning", "group", "note", "tool"]);
-    for (const item of model.items) if (item.type === "group") expect(item.items.every((x) => x.type === "tool")).toBe(true);
+    expect(rowsOf(model).map((row) => [row.label, row.members.length])).toEqual([
+      ["搜索动态「a」", 2],
+      ["搜索动态「b」", 1],
+      ["按画面内容找「海报」", 1],
+    ]);
   });
 
-  it("组的搜索词去重、按先后；组里有一行没恢复的失败时整组照常是完成，只记 failedCount", () => {
+  it("动态样本只合相邻的几次（推理不算隔断，别的工具调用算）；动态总结按段", () => {
     const model = buildTurnModel(
       [
-        tool("search_screenshots_ocr", { query: "本周" }, { count: 2 }),
-        tool("search_screenshots_ocr", { query: "上周" }, { count: 3 }),
-        tool("search_screenshots_ocr", { query: "本周" }, { error: "范围太大" }),
-        tool("search_screenshots_ocr", { query: " " }, { count: 1 }),
-        tool("search_screenshots_ocr", { query: "近7天" }, { count: 4 }),
-        text("答案"),
+        tool("get_segment_samples", { segment_id: 1 }, { segment_id: 1, count: 3 }),
+        reasoning("再看一段"),
+        tool("get_segment_samples", { segment_id: 2 }, { segment_id: 2, count: 2 }),
+        tool("search_segments", { query: "x" }, { count: 1 }),
+        tool("get_segment_samples", { segment_id: 3 }, { segment_id: 3, count: 4 }),
+        tool("get_segment_result", { segment_id: 3 }, { segment_id: 3 }),
+        tool("get_segment_result", { segment_id: 3, max_chars: 9000 }, { segment_id: 3 }),
       ],
       { running: false },
     );
-    expect(model.items).toHaveLength(1);
-    const group = model.items[0];
-    if (group.type !== "group") throw new Error("not a group");
-    expect(group.queries).toEqual(["本周", "上周", "近7天"]);
-    // 第 3 次（失败）后面跟的是同名的第 4 次：算重试，不是没恢复的失败
-    expect(group.retryCount).toBe(1);
-    expect(group.failedCount).toBe(0);
-    expect(group.items).toHaveLength(4);
-    expect(group.label).toBe("在截图文字里找了 4 次");
-    const failing = buildTurnModel(
-      [
-        tool("search_screenshots_ocr", { query: "a" }, { count: 2 }),
-        tool("search_screenshots_ocr", { query: "b" }, { count: 3 }),
-        tool("search_screenshots_ocr", { query: "c" }, { count: 1 }),
-        tool("search_screenshots_ocr", { query: "d" }, { error: "坏了" }),
-        tool("get_images", { ids: [1] }, { count: 1 }),
-      ],
-      { running: false },
-    );
-    const g = failing.items[0];
-    if (g.type !== "group") throw new Error("not a group");
-    expect(g.status).toBe("done");
-    expect(g.failedCount).toBe(1);
-    // 全部失败才是失败（同一类、不同名的工具：不算重试）
-    const allFailed = buildTurnModel(
-      [
-        tool("get_segment_result", { segment_id: 1 }, { error: "动态事件 #1 不存在" }),
-        tool("get_segment_samples", { segment_id: 2 }, { error: "动态事件 #2 不存在" }),
-        tool("get_segment_result", { segment_id: 3 }, { error: "动态事件 #3 不存在" }),
-      ],
-      { running: false },
-    );
-    const all = allFailed.items[0];
-    if (all.type !== "group") throw new Error("not a group");
-    expect([all.status, all.failedCount, all.retryCount]).toEqual(["error", 3, 0]);
+    expect(rowsOf(model).map((row) => [row.label, row.detail ?? null, row.members.length])).toEqual([
+      ["看了 2 段动态的截图", "5 张", 2],
+      ["搜索动态「x」", "1 段", 1],
+      ["看了一段动态的 4 张截图", null, 1],
+      ["读了一段动态的完整总结", null, 2],
+    ]);
   });
 
-  it("只有 2 次不合并；被别的工具隔开的不算连续", () => {
-    const two = buildTurnModel([tool("search_segments", {}, { count: 1 }), tool("search_segments", {}, { count: 2 })], { running: false });
-    expect(two.items.map((item) => item.type)).toEqual(["tool", "tool"]);
-    const split = buildTurnModel(
-      [
-        tool("search_segments", {}, { count: 1 }),
-        tool("search_segments", {}, { count: 1 }),
-        tool("get_images", { ids: [1] }, { count: 1 }),
-        tool("search_segments", {}, { count: 1 }),
-      ],
-      { running: false },
-    );
-    expect(split.items.map((item) => item.type)).toEqual(["tool", "tool", "tool", "tool"]);
+  it("动态样本借同一轮动态总结的标题（守卫拦下的不借）", () => {
+    const result = (withheld: boolean) =>
+      tool("get_segment_result", { segment_id: 7 }, { segment_id: 7, summary_withheld: withheld, structured_json: '{"v":2,"title":"Linear Algebra · Week 3"}' });
+    const titled = rowsOf(buildTurnModel([tool("get_segment_samples", { segment_id: 7 }, { segment_id: 7, count: 3 }), result(false)], { running: false }));
+    expect(titled.map((row) => row.label)).toEqual(["看了动态「Linear Algebra · Week 3」的 3 张截图", "读了动态「Linear Algebra · Week 3」的完整总结"]);
+    const withheld = rowsOf(buildTurnModel([tool("get_segment_samples", { segment_id: 7 }, { segment_id: 7, count: 1 }), result(true)], { running: false }));
+    expect(withheld.map((row) => row.label)).toEqual(["看了一段动态的 1 张截图", "读了一段动态的完整总结"]);
   });
 
-  it("搜索动态 3 次：「搜索动态 3 次 · 9 段」；get_segment_result 和 get_segment_samples 算同一类", () => {
-    const searches = buildTurnModel(
-      [tool("search_segments", { query: "a" }, { count: 2 }), tool("search_segments", { query: "b" }, { count: 3 }), tool("search_segments", {}, { count: 4 })],
+  it("外部 MCP 同名连续 ≥3 次才合；子代理、改 MCP 配置、生成图片每次一行", () => {
+    const mcp = buildTurnModel([1, 2, 3].map(() => tool("mcp__notion__search", {}, { ok: true })), { running: false });
+    expect(rowsOf(mcp).map((row) => [row.label, row.detail])).toEqual([["用了「notion」的 search", "3 次"]]);
+    const two = buildTurnModel([1, 2].map(() => tool("mcp__notion__search", {}, { ok: true })), { running: false });
+    expect(rowsOf(two)).toHaveLength(2);
+    const images = buildTurnModel(
+      [tool("generate_image", { prompt: "a" }, { count: 1, images: [] }), tool("generate_image", { prompt: "b" }, { count: 1, images: [] }), tool("generate_image", { prompt: "c" }, { count: 1, images: [] })],
       { running: false },
     );
-    const group = searches.items[0];
-    expect(group.type === "group" && [group.label, group.detail]).toEqual(["搜索动态 3 次", "9 段"]);
-    const opens = buildTurnModel(
-      [tool("get_segment_result", { segment_id: 1 }, {}), tool("get_segment_samples", { segment_id: 1 }, { count: 4 }), tool("get_segment_result", { segment_id: 2 }, {})],
-      { running: false },
-    );
-    expect(opens.items[0].type === "group" && opens.items[0].label).toBe("打开 3 段动态");
+    expect(kinds(images)).toEqual(["generate", "generate", "generate"]);
+    expect(images.generated).toHaveLength(3);
   });
 
-  it("组里有一次还在跑：组是运行中", () => {
+  it("行里有一次还在跑：这一行在跑，活标题说正在跑的那一次", () => {
     const model = buildTurnModel(
       [tool("search_screenshots_ocr", { query: "a" }, { count: 1 }), tool("search_screenshots_ocr", { query: "b" }, { count: 0 }), tool("search_screenshots_ocr", { query: "c" })],
       { running: true },
     );
-    expect(model.items[0].type === "group" && model.items[0].status).toBe("running");
-    expect(model.current?.type === "tool" && model.current.running).toBe("正在截图文字里找「c」");
-  });
-
-  it("子代理、改 MCP 配置、生成图片不合并", () => {
-    const model = buildTurnModel(
-      [tool("generate_image", { prompt: "a" }, { count: 1, images: [] }), tool("generate_image", { prompt: "b" }, { count: 1, images: [] }), tool("generate_image", { prompt: "c" }, { count: 1, images: [] })],
-      { running: false },
-    );
-    expect(model.items.map((item) => item.type)).toEqual(["tool", "tool", "tool"]);
-    expect(model.generated).toHaveLength(3);
+    const row = rowsOf(model)[0];
+    expect(row.status).toBe("running");
+    expect(model.current).toBe(row);
+    expect(model.current?.type === "row" && model.current.running).toBe("正在截图文字里找「c」");
   });
 });
 
-/* ---------------- 折叠：失败后重试、翻页、被切开的推理 ---------------- */
+describe("失败：并进之后第一个同名成功的那一行（不要求相邻、按工具名认）", () => {
+  const range = LAST_WEEK;
 
-const invalid = (name: string, rawInput: any, detail = "limit: Too big: expected number to be <=50") => ({
-  type: `tool-${name}`,
-  toolCallId: `call_${++seq}`,
-  state: "output-error",
-  rawInput,
-  errorText: `Invalid input for ${name}: ${detail}`,
-  providerExecuted: true,
-});
-const range = { start_local: "2026-11-09 00:00", end_local: "2026-11-15" };
-const page = (offset: number, count: number, next: number | null, extra: any = {}) =>
-  tool("search_segments", { ...range, limit: 50, offset }, { count, next_offset: next, has_more: next != null, total_count: 379, duration_ms: 10, ...extra });
-
-describe("失败后重试：折进重试成功的那一行", () => {
-  it("错 + 对 → 一行，retries 1 次，状态完成；行上不出现校验器原句", () => {
+  it("错 + 对 → 一行，retry 1 次（参数没通过校验），状态完成；行上不出现校验器原句", () => {
     const model = buildTurnModel([invalid("search_segments", { ...range, limit: 100 }), tool("search_segments", { ...range, limit: 50 }, { count: 30 }), text("答案")], {
       running: false,
     });
     expect(model.items).toHaveLength(1);
-    const step = model.items[0];
-    if (step.type !== "tool") throw new Error("not a tool");
-    expect(step.status).toBe("done");
-    expect(step.retries).toHaveLength(1);
-    expect(step.retries?.[0].rawError).toBe("Invalid input for search_segments: limit: Too big: expected number to be <=50");
-    expect(step.retries?.[0].error).toBe("参数不对，没有执行");
-    expect(step.error).toBeUndefined();
-    // 折叠前的全部工具步骤还在（摘要、计数用）
+    const row = rowsOf(model)[0];
+    expect(row.status).toBe("done");
+    expect(row.retry).toEqual({ count: 1, invalid: true });
+    expect(row.members.map((step) => step.status)).toEqual(["error", "done"]);
+    expect(row.members[0].rawError).toBe("Invalid input for search_segments: limit: Too big: expected number to be <=50");
+    expect(row.error).toBeUndefined();
+    // 合并前的全部工具调用还在（摘要、计数用）
     expect(model.tools).toHaveLength(2);
   });
 
-  it("错 + 错 + 对 → retries 2 次；中间隔着推理也算", () => {
-    const model = buildTurnModel(
-      [invalid("search_segments", { limit: 100 }), reasoning("改一下"), invalid("search_segments", { limit: 80 }), tool("search_segments", { limit: 50 }, { count: 3 })],
-      { running: false },
-    );
-    expect(model.items.map((item) => item.type)).toEqual(["reasoning", "tool"]);
-    const step = model.items[1];
-    expect(step.type === "tool" && step.retries?.length).toBe(2);
-  });
-
-  it("失败后面跟的是别的工具：留下一行没恢复的失败（标签按 rawInput 写，报错是人话）", () => {
+  it("失败并进的是后面任意一次同名成功：中间隔着推理、别的工具都算；签名不同也算（按工具名认）", () => {
     const model = buildTurnModel(
       [
-        invalid("search_screenshots_ocr", { query: "", start_local: "2026-11-16 00:00", end_local: "2026-11-17 16:24" }, "query: Too small: expected string to have >=1 characters"),
+        invalid("search_screenshots_ocr", { query: "", ...THIS_WEEK }, "query: Too small"),
         tool("search_ai_image_meta", {}, { count: 3 }),
+        reasoning("换个说法"),
+        invalid("search_screenshots_ocr", { query: "" }, "query: Too small"),
+        tool("search_screenshots_ocr", { query: "本周" }, { count: 2, total_count: 2 }),
+        tool("search_screenshots_ocr", { query: "上周" }, { count: 1, total_count: 1 }),
       ],
       { running: false },
     );
-    const step = model.items[0];
-    if (step.type !== "tool") throw new Error("not a tool");
-    expect(step.status).toBe("error");
-    expect(step.label).toBe("列出 11/16–11/17 的截图");
-    expect(step.error).toBe("参数不对，没有执行");
-    expect(step.rawError).toContain("Too small");
-    // 失败的步骤能点开看 AI 收到的报错原句
-    expect(step.hasContext).toBe(true);
+    // 截图文字那一行放在第一次成功的位置（推理之后）
+    expect(kinds(model)).toEqual(["meta", "reasoning", "ocr"]);
+    const ocr = rowsOf(model)[1];
+    expect(ocr.members).toHaveLength(4);
+    expect(ocr.label).toBe("在截图文字里搜了 4 次");
+    expect(ocr.retry).toEqual({ count: 2, invalid: true });
   });
 
-  it("子代理、生成图片、改 MCP 设置失败后不当重试折叠", () => {
-    const model = buildTurnModel(
-      [tool("generate_image", { prompt: "a" }, { error: "额度不够" }), tool("generate_image", { prompt: "a" }, { count: 1, images: [] })],
-      { running: false },
-    );
-    expect(model.items.map((item) => item.type === "tool" && item.status)).toEqual(["error", "done"]);
+  it("有别的错：「出错 N 次，已重试」；全是参数不对：「N 次参数不对，已重试」", async () => {
+    const { retryText } = await import("./toolPresenter");
+    const other = rowsOf(
+      buildTurnModel([tool("get_segment_result", { segment_id: 1 }, { error: "动态事件 #1 不存在" }), tool("get_segment_result", { segment_id: 2 }, { segment_id: 2 })], { running: false }),
+    )[0];
+    expect(other.retry).toEqual({ count: 1, invalid: false });
+    expect(retryText(other.retry!)).toBe("出错 1 次，已重试");
+    expect(retryText({ count: 2, invalid: false })).toBe("出错 2 次，已重试");
+    expect(retryText({ count: 1, invalid: true })).toBe("参数不对，已重试");
+    expect(retryText({ count: 2, invalid: true })).toBe("2 次参数不对，已重试");
+    expect(en(() => [retryText({ count: 1, invalid: true }), retryText({ count: 2, invalid: true }), retryText({ count: 1, invalid: false }), retryText({ count: 3, invalid: false })])).toEqual([
+      "Invalid parameters — retried",
+      "Invalid parameters 2 times — retried",
+      "Failed once — retried",
+      "Failed 3 times — retried",
+    ]);
+  });
+
+  it("后面再没有同名成功的：自成一行没恢复的失败（说法按 rawInput 写，报错是人话）", () => {
+    const model = monday([
+      invalid("search_screenshots_ocr", { query: "", start_local: "2026-11-16 00:00", end_local: "2026-11-17 16:24" }, "query: Too small: expected string to have >=1 characters"),
+      tool("search_ai_image_meta", {}, { count: 3 }),
+    ]);
+    const row = rowsOf(model)[0];
+    expect(row.status).toBe("error");
+    expect(row.label).toBe("列出本周的截图");
+    expect(row.error).toBe("参数不对，没有执行");
+    expect(row.members[0].rawError).toContain("Too small");
+    // 失败的那一次在「看交给 AI 的内容」里列 AI 收到的报错原句
+    expect(row.members[0].hasContext).toBe(true);
+    // 失败的参数不可信：不画范围条
+    expect(row.ranges).toEqual([]);
+  });
+
+  it("子代理、生成图片、改 MCP 设置失败后不并进后面", () => {
+    const model = buildTurnModel([tool("generate_image", { prompt: "a" }, { error: "额度不够" }), tool("generate_image", { prompt: "a" }, { count: 1, images: [] })], {
+      running: false,
+    });
+    expect(rowsOf(model).map((row) => row.status)).toEqual(["error", "done"]);
   });
 });
 
-describe("翻页：同一次查询翻的多页合成一行", () => {
-  it("offset 0/50/…/350，中间隔着别的工具 → 一行 8 页 · 379 段", () => {
-    const model = buildTurnModel(
-      [
-        page(0, 50, 50),
-        tool("search_ai_image_meta", {}, { count: 3 }),
-        tool("get_segment_samples", { segment_id: 1 }, { count: 3 }),
-        ...[50, 100, 150, 200, 250, 300].map((offset) => page(offset, 50, offset + 50)),
-        page(350, 29, null),
-        text("答案"),
-      ],
-      { running: false },
-    );
-    const segs = model.items.filter((item) => item.type === "tool" && item.kind === "segSearch");
+describe("翻页：同一个签名的几页合成一行", () => {
+  const page = (offset: number, count: number, next: number | null, extra: any = {}) =>
+    tool("search_segments", { ...LAST_WEEK, limit: 50, offset }, { count, next_offset: next, has_more: next != null, total_count: 379, duration_ms: 10, ...extra });
+
+  it("offset 0/50/…/350，中间隔着别的工具、推理 →「翻上周的动态 · 8 页，共 379 段」", () => {
+    const model = monday([
+      page(0, 50, 50),
+      tool("search_ai_image_meta", {}, { count: 3 }),
+      reasoning("接着翻"),
+      ...[50, 100, 150, 200, 250, 300].map((offset) => page(offset, 50, offset + 50)),
+      page(350, 29, null),
+      text("答案"),
+    ]);
+    const segs = rowsOf(model).filter((row) => row.kind === "segSearch");
     expect(segs).toHaveLength(1);
-    const step = segs[0];
-    if (step.type !== "tool") throw new Error("not a tool");
-    expect(step.pages).toHaveLength(8);
-    expect(step.label).toBe("搜索了 11/09–11/15 的动态");
-    expect(step.detail).toBe("共 8 页 · 379 段");
-    expect(step.durationMs).toBe(80);
+    const row = segs[0];
+    expect([row.label, row.detail, row.durationMs]).toEqual(["翻上周的动态", "8 页，共 379 段", 80]);
+    expect(row.paging).toEqual({ pages: 8, read: 379, total: 379, done: true });
     // 位置和 key 用第一页的
-    expect(model.items[0]).toBe(step);
-    expect(step.key).toBe(model.tools[0].key);
+    expect(model.items[0]).toBe(row);
+    expect(row.key).toBe(model.tools[0].key);
+    expect(en(() => rowsOf(monday([page(0, 50, 50), ...[50, 100, 150, 200, 250, 300].map((o) => page(o, 50, o + 50)), page(350, 29, null)]))[0])).toMatchObject({
+      label: "Went through last week's Moments",
+      detail: "8 pages, 379 in all",
+    });
   });
 
-  it("不是从第 1 页开始翻的：「第 2–8 页」；中间插了推理就不再接", () => {
-    const from2 = buildTurnModel([...[50, 100, 150, 200, 250, 300].map((offset) => page(offset, 50, offset + 50)), page(350, 29, null)], { running: false });
-    const step = from2.items[0];
-    expect(step.type === "tool" && step.detail).toBe("第 2–8 页 · 329 段");
-    const broken = buildTurnModel([page(0, 50, 50), reasoning("再翻一页"), page(50, 50, 100)], { running: false });
-    expect(broken.items.map((item) => item.type)).toEqual(["tool", "reasoning", "tool"]);
+  it("还没翻完：「4 页，200 / 379 段」；只有一页：「50 段」", () => {
+    const partial = rowsOf(monday([0, 50, 100, 150].map((offset) => page(offset, 50, offset + 50))))[0];
+    expect(partial.detail).toBe("4 页，200 / 379 段");
+    expect(partial.paging).toEqual({ pages: 4, read: 200, total: 379, done: false });
+    expect(rowsOf(monday([page(0, 50, 50)]))[0].detail).toBe("50 段");
   });
 
-  it("参数不同（换了时间段）不接；翻页那一行带上前面的重试", () => {
-    const model = buildTurnModel(
-      [invalid("search_segments", { ...range, limit: 100 }), page(0, 50, 50), tool("search_segments", { start_local: "2026-11-16 00:00", limit: 50, offset: 50 }, { count: 3 }), page(50, 50, 100)],
-      { running: false },
-    );
-    expect(model.items).toHaveLength(2);
-    const [paged, other] = model.items;
-    expect(paged.type === "tool" && [paged.pages?.length, paged.retries?.length, paged.detail]).toEqual([2, 1, "共 2 页 · 100 段"]);
-    expect(other.type === "tool" && other.pages).toBeUndefined();
+  it("参数不同（换了时间段）的是另一行；翻页那一行带上前面的重试", () => {
+    const model = monday([
+      invalid("search_segments", { ...LAST_WEEK, limit: 100 }),
+      page(0, 50, 50),
+      tool("search_segments", { start_local: "2026-11-16 00:00", limit: 50, offset: 50 }, { count: 3 }),
+      page(50, 50, 100),
+    ]);
+    const [paged, other] = rowsOf(model);
+    expect([paged.paging?.pages, paged.retry?.count, paged.detail]).toEqual([2, 1, "2 页，100 / 379 段"]);
+    expect(other.members).toHaveLength(1);
   });
 
-  it("最后一页还在跑：这一行在跑，之前的页数照算", () => {
-    const model = buildTurnModel([page(0, 50, 50), tool("search_segments", { ...range, limit: 50, offset: 50 })], { running: true });
-    const step = model.items[0];
-    if (step.type !== "tool") throw new Error("not a tool");
-    expect(step.status).toBe("running");
-    expect(step.pages).toHaveLength(2);
-    expect(model.current?.type === "tool" && model.current.status).toBe("running");
+  it("最后一页还在跑：这一行在跑，已完成的页照算", () => {
+    const model = monday([page(0, 50, 50), tool("search_segments", { ...LAST_WEEK, limit: 50, offset: 50 })], { running: true });
+    const row = rowsOf(model)[0];
+    expect(row.status).toBe("running");
+    expect(row.members).toHaveLength(2);
+    expect(row.paging).toEqual({ pages: 1, read: 50, total: 379, done: false });
+    expect(row.running).toBe("正在翻上周的动态");
+    expect(model.current).toBe(row);
+  });
+});
+
+describe("时间段的叫法（rangeName：和这一轮开始的时刻比，认得出本周 / 上周 / 今天 / 昨天就用整句）", () => {
+  const seg = (range: Record<string, string>) => tool("search_segments", range, { count: 1 });
+  const labelOf = (parts: any[], locale = "zh-CN", startedAt: number | null = STARTED) =>
+    withLocale(locale, () => rowsOf(buildTurnModel(parts, { running: false, startedAt }))[0].label);
+
+  it("本周（结束写成纯日期 = 次日零点也认）/ 上周 / 今天 / 昨天 / 区间 / 没写起点", () => {
+    expect(labelOf([seg(THIS_WEEK)])).toBe("翻本周的动态");
+    expect(labelOf([seg({ start_local: "2026-11-16", end_local: "2026-11-17" })])).toBe("翻本周的动态");
+    expect(labelOf([seg(LAST_WEEK)])).toBe("翻上周的动态");
+    expect(labelOf([seg({ start_local: "2026-11-17 00:00" })])).toBe("翻今天的动态");
+    expect(labelOf([seg({ start_local: "2026-11-16", end_local: "2026-11-16" })])).toBe("翻昨天的动态");
+    expect(labelOf([seg({ start_local: "2026-11-01", end_local: "2026-11-09" })])).toBe("翻 11/1–11/9 的动态");
+    // 没写起点（不限）：不带范围的整句
+    expect(labelOf([seg({ end_local: "2026-11-15" })])).toBe("翻动态");
+    expect(labelOf([tool("search_screenshots_ocr", { query: "" }, { count: 2 })])).toBe("列出截图");
+    expect(labelOf([tool("search_ai_image_meta", {}, { count: 2 })])).toBe("按画面内容找截图");
+    expect(labelOf([tool("get_app_usage", {}, undefined, "input-available")])).toBe("统计了应用用时");
+  });
+
+  it("周日起的区域：同一个区间不再是「本周」，写日期区间", () => {
+    // 11/16 是周一：周日起时本周从 11/15 开始
+    expect(labelOf([seg(THIS_WEEK)], "en-US")).toBe("翻 11/16–11/17 的动态");
+    expect(labelOf([seg({ start_local: "2026-11-15 00:00", end_local: "2026-11-17 16:24" })], "en-US")).toBe("翻本周的动态");
+    expect(labelOf([seg({ start_local: "2026-11-08", end_local: "2026-11-14" })], "en-US")).toBe("翻上周的动态");
+  });
+
+  it("用这一轮开始的时刻，不用现在：下周再打开，「本周」还是「本周」；没给开始时刻只写日期区间", () => {
+    const later = vi.spyOn(Date, "now").mockReturnValue(at(2026, 11, 25, 9));
+    try {
+      expect(labelOf([seg(THIS_WEEK)])).toBe("翻本周的动态");
+    } finally {
+      later.mockRestore();
+    }
+    expect(labelOf([seg(THIS_WEEK)], "zh-CN", null)).toBe("翻 11/16–11/17 的动态");
+  });
+
+  it("各种工具的整句（预设 / 区间）", () => {
+    const shots = (range: Record<string, string>) => tool("search_screenshots_ocr", { query: "", ...range }, { count: 12 });
+    expect(labelOf([shots(THIS_WEEK)])).toBe("列出本周的截图");
+    expect(labelOf([shots({ start_local: "2026-11-01", end_local: "2026-11-09" })])).toBe("列出 11/1–11/9 的截图");
+    expect(labelOf([tool("search_ai_image_meta", LAST_WEEK, { count: 3 })])).toBe("按画面内容找上周的截图");
+    expect(labelOf([tool("get_app_usage", {}, { start_local: "2026-11-17 00:00", end_local: "2026-11-17 16:24" })])).toBe("统计了今天的应用用时");
+    expect(labelOf([tool("get_app_usage", { start_local: "2026-11-16", end_local: "2026-11-16" }, {})])).toBe("统计了昨天的应用用时");
+  });
+
+  it("英文按整句写（不把 This week 拼进句子），区间按 Intl 写", () => {
+    const enLabel = (parts: any[]) => en(() => plain(labelOf(parts)));
+    expect(enLabel([seg(THIS_WEEK)])).toBe("Went through this week's Moments");
+    expect(enLabel([seg(LAST_WEEK)])).toBe("Went through last week's Moments");
+    expect(enLabel([seg({ start_local: "2026-11-17 00:00" })])).toBe("Went through today's Moments");
+    expect(enLabel([seg({ start_local: "2026-11-16", end_local: "2026-11-16" })])).toBe("Went through yesterday's Moments");
+    expect(enLabel([seg({ start_local: "2026-11-01", end_local: "2026-11-09" })])).toBe("Went through Moments from Nov 1 – 9");
+    expect(enLabel([tool("search_ai_image_meta", THIS_WEEK, { count: 3 })])).toBe("Searched this week's screenshots by what's on screen");
+    expect(enLabel([tool("search_screenshots_ocr", { query: "", ...LAST_WEEK }, { count: 3 })])).toBe("Listed last week's screenshots");
+    expect(enLabel([tool("get_app_usage", THIS_WEEK, {})])).toBe("Added up this week's app usage");
+    expect(enLabel([seg({ end_local: "2026-11-15" })])).toBe("Went through Moments");
+  });
+
+  it("范围条：没写起点的画成开放起点（-Infinity），结束没写的到这一轮开始", () => {
+    const open = withLocale("zh-CN", () => rowsOf(buildTurnModel([seg({ end_local: "2026-11-15" })], { running: false, startedAt: STARTED }))[0]);
+    expect(open.ranges).toEqual([{ start: -Infinity, end: at(2026, 11, 16) }]);
+    const noEnd = withLocale("zh-CN", () => rowsOf(buildTurnModel([seg({ start_local: "2026-11-17 00:00" })], { running: false, startedAt: STARTED }))[0]);
+    expect(noEnd.ranges).toEqual([{ start: at(2026, 11, 17), end: STARTED }]);
   });
 });
 
@@ -415,7 +522,7 @@ describe("被切开的推理（Codex 的 X、X#2）接成一段", () => {
       ],
       { running: false },
     );
-    expect(model.items.map((item) => item.type)).toEqual(["reasoning", "tool", "tool", "reasoning", "tool", "reasoning"]);
+    expect(kinds(model)).toEqual(["reasoning", "frameText", "images", "reasoning", "reasoning"]);
     const first = model.items[0];
     expect(first.type === "reasoning" && first.text).toBe("上周同期的记录不完整。");
   });
@@ -439,27 +546,31 @@ describe("状态", () => {
     );
     expect(model.tools.map((step) => step.status)).toEqual(["error", "error"]);
     expect(model.tools[0].error).toBe("动态事件 #7 不存在");
+    expect(rowsOf(model).map((row) => [row.status, row.error])).toEqual([
+      ["error", "动态事件 #7 不存在"],
+      ["error", "执行失败"],
+    ]);
   });
 
   it("等你确认 / 已拒绝的 MCP 配置调用", () => {
     const waiting = buildTurnModel([tool("configure_mcp_server", { action: "remove", name: "x" }, undefined, "approval-requested")], { running: false });
     expect(waiting.tools[0].status).toBe("waiting");
-    expect(waiting.tools[0].detail).toBe("需要你确认");
-    expect(waiting.current?.type).toBe("tool");
+    const row = rowsOf(waiting)[0];
+    expect([row.status, row.detail]).toEqual(["waiting", "需要你确认"]);
+    expect(waiting.current).toBe(row);
     expect(waiting.approvals).toHaveLength(1);
-    const denied = buildTurnModel(
-      [{ ...tool("configure_mcp_server", { action: "remove" }), state: "output-denied", approval: { id: "a", approved: false } }],
-      { running: false },
-    );
+    const denied = buildTurnModel([{ ...tool("configure_mcp_server", { action: "remove" }), state: "output-denied", approval: { id: "a", approved: false } }], { running: false });
     expect(denied.tools[0].status).toBe("denied");
+    expect(rowsOf(denied)[0].status).toBe("denied");
   });
 
   it("没有结果、消息也不在跑了：停住了（不是转圈）", () => {
     const model = buildTurnModel([tool("get_images", { ids: [1, 2, 3] })], { running: false });
     expect(model.tools[0].status).toBe("stopped");
+    expect(rowsOf(model)[0].status).toBe("stopped");
     const live = buildTurnModel([tool("get_images", { ids: [1, 2, 3] })], { running: true });
     expect(live.tools[0].status).toBe("running");
-    expect(live.tools[0].running).toBe("正在查看截图 3 张");
+    expect(rowsOf(live)[0].running).toBe("正在看 3 张截图");
   });
 
   it("子代理：运行中按任务列出，完成后按结果列出（失败的写原因）", () => {
@@ -486,29 +597,62 @@ describe("状态", () => {
   });
 });
 
-describe("自动收起：第一个正文 token 到达时收起；用户手动开合过的以用户为准", () => {
-  it("工具之后只有一句短说明：还不算开始写回答", () => {
-    const model = buildTurnModel([tool("search_segments", {}, { count: 1 }), text("我再看看截图")], { running: true });
-    expect(model.answerStarted).toBe(false);
-    expect(autoExpanded({ running: true, waiting: false, answerStartedOnce: model.answerStarted })).toBe(true);
+describe("运行中自动展开（§3.3）：有时间带不展开；没有时间带、出现工具行才展开；展开过就不收；正文开始就收起", () => {
+  const base = { running: true, waiting: false, answerStartedOnce: false, autoOpenedOnce: false, hasToolRow: true, hasStrip: false };
+
+  it("没有时间带、有工具行：展开；有时间带（画了或在占位）：不展开", () => {
+    expect(autoExpanded(base)).toBe(true);
+    expect(autoExpanded({ ...base, hasStrip: true })).toBe(false);
   });
 
-  it("正文够长或换行了：开始写回答 → 收起", () => {
+  it("只有计划行 / 只有推理：不展开（计划行不算工具行）", () => {
+    const planOnly = buildTurnModel([tool("update_todos", { items: [{ text: "a" }] }, { count: 1, items: [{ text: "a" }] })], { running: true });
+    expect(hasToolRow(planOnly)).toBe(false);
+    expect(autoExpanded({ ...base, hasToolRow: hasToolRow(planOnly) })).toBe(false);
+    const thinking = buildTurnModel([reasoning("先想想", "streaming")], { running: true });
+    expect(hasToolRow(thinking)).toBe(false);
+    expect(hasToolRow(buildTurnModel([tool("search_segments", {}, { count: 1 })], { running: true }))).toBe(true);
+  });
+
+  it("hasExpandingToolRow：区间还没定下来的带时间段调用（参数在流 / 失败了）不算；不带时间段的工具在任何状态都算", () => {
+    const streaming = (name: string) => tool(name, undefined, undefined, "input-streaming");
+    // API 模型：search_segments 的参数还在流——时间带还没有窗口，不能据此锁开列表
+    expect(hasToolRow(buildTurnModel([streaming("search_segments")], { running: true }))).toBe(true);
+    expect(hasExpandingToolRow(buildTurnModel([streaming("search_segments")], { running: true }))).toBe(false);
+    expect(hasExpandingToolRow(buildTurnModel([streaming("get_app_usage")], { running: true }))).toBe(false);
+    // 对话 4 #3：参数不对（output-error）
+    expect(hasExpandingToolRow(buildTurnModel([invalid("search_segments", { limit: 100 })], { running: true }))).toBe(false);
+    // 参数齐了：算（没写起点、永远出不了时间带的也算，这时列表该展开）
+    expect(hasExpandingToolRow(buildTurnModel([tool("search_segments", { query: "耳机" })], { running: true }))).toBe(true);
+    expect(hasExpandingToolRow(buildTurnModel([tool("search_segments", {}, { count: 1 })], { running: true }))).toBe(true);
+    // 不带时间段的工具：在流也算
+    expect(hasExpandingToolRow(buildTurnModel([streaming("get_frame_text")], { running: true }))).toBe(true);
+    // 同一行里有一次已经齐了的：算
+    expect(hasExpandingToolRow(buildTurnModel([invalid("search_segments", { limit: 100 }), tool("search_segments", { query: "x" })], { running: true }))).toBe(true);
+  });
+
+  it("自动展开过之后出现时间带也不收起；正文一开始就收起（之后不再自动展开）", () => {
+    expect(autoExpanded({ ...base, autoOpenedOnce: true, hasStrip: true })).toBe(true);
+    expect(autoExpanded({ ...base, autoOpenedOnce: true, answerStartedOnce: true })).toBe(false);
+  });
+
+  it("等你确认照旧展开；完成后、历史消息默认收起", () => {
+    expect(autoExpanded({ ...base, running: false, waiting: true, hasStrip: true, hasToolRow: false })).toBe(true);
+    expect(autoExpanded({ ...base, running: false })).toBe(false);
+  });
+
+  it("工具之后只有一句短说明：还不算开始写回答；正文够长或换行了才算", () => {
+    const short = buildTurnModel([tool("search_segments", {}, { count: 1 }), text("我再看看截图")], { running: true });
+    expect(short.answerStarted).toBe(false);
     const long = buildTurnModel([tool("search_segments", {}, { count: 1 }), text("昨".repeat(ANSWER_START_CHARS))], { running: true });
     expect(long.answerStarted).toBe(true);
     const newline = buildTurnModel([tool("search_segments", {}, { count: 1 }), text("结论\n- 13:05")], { running: true });
     expect(newline.answerStarted).toBe(true);
-    expect(autoExpanded({ running: true, waiting: false, answerStartedOnce: true })).toBe(false);
   });
 
-  it("完成后、历史消息默认收起；等你确认时展开", () => {
-    expect(autoExpanded({ running: false, waiting: false, answerStartedOnce: false })).toBe(false);
-    expect(autoExpanded({ running: false, waiting: true, answerStartedOnce: false })).toBe(true);
-  });
-
-  it("运行中第一层说的是最后一个在跑的步骤；正文开始后说「正在写回答」由组件按 answerText 判断", () => {
+  it("运行中第一层说的是最后一个在跑的行；正文开始后不再说「正在想」", () => {
     const model = buildTurnModel([tool("search_segments", { query: "耳机" })], { running: true });
-    expect(model.current?.type === "tool" && model.current.running).toBe("正在搜索动态「耳机」");
+    expect(model.current?.type === "row" && model.current.running).toBe("正在搜索动态「耳机」");
     const writing = buildTurnModel([reasoning("想好了"), text("结论")], { running: true });
     expect(writing.current).toBeNull();
     expect(writing.answerText).toBe("结论");
@@ -528,58 +672,163 @@ describe("第一层的一句话：完成后只写用时", () => {
     expect(lineText(buildTurnModel([text("答")], { running: false }), { ...idle, elapsedMs: 5_200 }).text).toBe("用时 5 秒");
   });
 
-  it("停止：「已停止 · 用时 12 秒」；没有计时只写「已停止」", () => {
-    expect(lineText(model, { ...idle, stopped: true, elapsedMs: 12_400 })).toEqual({ kind: "stopped", text: "已停止 · 用时 12 秒", timed: true });
+  it("停止：「已停止 · 12 秒」（不带「用时」）；没有计时只写「已停止」", () => {
+    expect(lineText(model, { ...idle, stopped: true, elapsedMs: 12_400 })).toEqual({ kind: "stopped", text: "已停止 · 12 秒", timed: true });
     expect(lineText(model, { ...idle, stopped: true })).toEqual({ kind: "stopped", text: "已停止", timed: false });
   });
 
-  it("运行中、等确认、出错不变（时间由组件另拼在后面）", () => {
+  it("出错：「未完成」；运行中是活标题那一句；等确认「等你确认 · 标签」", () => {
     const live = buildTurnModel([tool("search_segments", { query: "耳机" })], { running: true });
     expect(lineText(live, { ...idle, running: true, elapsedMs: 12_000 })).toEqual({ kind: "running", text: "正在搜索动态「耳机」", timed: false });
     expect(lineText(live, { ...idle, running: true, hasParts: false, elapsedMs: 1000 }).text).toBe("正在连接…");
     expect(lineText(model, { ...idle, waiting: true, elapsedMs: 5000 })).toEqual({ kind: "waiting", text: "等你确认", timed: false });
-    expect(lineText(model, { ...idle, errored: true, elapsedMs: 5000 })).toEqual({ kind: "error", text: "查到一半出错了", timed: false });
+    const approval = buildTurnModel([tool("configure_mcp_server", { action: "remove", name: "x" }, undefined, "approval-requested")], { running: false });
+    expect(lineText(approval, { ...idle, waiting: true }).text).toBe("等你确认 · 修改外部 MCP 设置");
+    expect(lineText(model, { ...idle, errored: true, elapsedMs: 5000 })).toEqual({ kind: "error", text: "未完成", timed: false });
   });
 
-  it("英文：Took 3m 11s、Stopped after 12s、Done", async () => {
-    const { setLangPref } = await import("../../i18n");
-    setLangPref("en");
-    try {
+  it("英文：Took 3m 11s、Stopped · 12s、Didn't finish、Done", () => {
+    en(() => {
       expect(lineText(model, { ...idle, elapsedMs: 191_605 }).text).toBe("Took 3m 11s");
-      expect(lineText(model, { ...idle, stopped: true, elapsedMs: 12_000 }).text).toBe("Stopped after 12s");
+      expect(lineText(model, { ...idle, stopped: true, elapsedMs: 12_000 }).text).toBe("Stopped · 12s");
+      expect(lineText(model, { ...idle, errored: true }).text).toBe("Didn't finish");
       expect(lineText(model, idle).text).toBe("Done");
-      const folded = buildTurnModel(
-        [
-          { type: "tool-search_segments", toolCallId: "en1", state: "output-error", rawInput: { limit: 100 }, errorText: "Invalid input for search_segments: limit: x" },
-          ...[0, 50, 100, 150, 200, 250, 300, 350].map((offset) => tool("search_segments", { limit: 50, offset }, { count: 50, next_offset: offset + 50 })),
-        ],
-        { running: false },
-      );
-      const step = folded.items[0];
-      expect(step.type === "tool" && step.detail).toBe("8 pages · 400");
-      expect(PROCESS_EN["重试 1 次"]).toBe("retried once");
+      expect(lineText(model, { ...idle, running: true, hasParts: false }).text).toBe("Connecting…");
       expect(PROCESS_EN["参数不对，没有执行"]).toBe("Invalid parameters, so it didn't run");
-    } finally {
-      setLangPref("zh");
-    }
+    });
   });
 
   it("完成后的同类计数摘要（悬停提示里用）按工具类别汇总", () => {
-    const model = buildTurnModel(
-      [
-        tool("search_segments", {}, { count: 4 }),
-        tool("search_segments", {}, { count: 2 }),
-        tool("get_frame_text", { ids: [1, 2] }, { count: 2 }),
-        text("答案"),
-      ],
+    const counted = buildTurnModel(
+      [tool("search_segments", {}, { count: 4 }), tool("search_segments", {}, { count: 2 }), tool("get_frame_text", { ids: [1, 2] }, { count: 2 }), text("答案")],
       { running: false },
     );
-    expect(summarizeTurn(model)).toBe("查了 6 段动态，细读 2 张截图");
+    expect(summarizeTurn(counted)).toBe("查了 6 段动态，细读 2 张截图");
   });
 
   it("只有推理：「想了想」；什么都没有：「写回答」", () => {
     expect(summarizeTurn(buildTurnModel([reasoning("嗯"), text("答")], { running: false }))).toBe("想了想");
     expect(summarizeTurn(buildTurnModel([text("答")], { running: false }))).toBe("写回答");
+  });
+});
+
+describe("英文：命中数、进行中的说法、细读那一行、一次调用的一句摘要（数到 1 用单数）", () => {
+  it("presentTool / 行 / toolSummaryText", () => {
+    en(() => {
+      expect(presentTool("get_segment_samples", { segment_id: 1 }, { count: 1 }).label).toBe("Looked at 1 screenshot from a Moment");
+      expect(presentTool("get_segment_samples", { segment_id: 1 }, { count: 3 }).label).toBe("Looked at 3 screenshots from a Moment");
+      expect(presentTool("get_images", { ids: [9] }, undefined).running).toBe("Looking at 1 screenshot");
+      expect(presentTool("get_frame_text", { ids: [9, 10] }, undefined).running).toBe("Reading the text in 2 screenshots closely");
+      const frames = rowsOf(
+        buildTurnModel(
+          [tool("get_frame_text", { ids: [1] }, { count: 1 }), tool("get_frame_text", { ids: [2] }, { count: 0 }), tool("get_frame_text", { ids: [3] }, { count: 0 })],
+          { running: false },
+        ),
+      )[0];
+      expect(frames.label).toBe("Read the text in 1 screenshot closely");
+      expect(rowsOf(buildTurnModel([tool("search_screenshots_ocr", { query: "a" }, { count: 1, total_count: 1 }), tool("search_screenshots_ocr", { query: "b" }, { count: 0, total_count: 0 })], { running: false }))[0].detail).toBe("1 match");
+      expect(toolSummaryText(tool("get_frame_text", { ids: [5] }, { count: 1 }))).toBe("#5 · 1 frame");
+      expect(toolSummaryText(tool("update_todos", { items: [{}] }, { count: 1 }))).toBe("1 item");
+    });
+  });
+});
+
+describe("英文词条：过程区用到的每一句都有英文（扫源码里的中文 key）", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const stripComments = (source: string) => source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const CJK = /[一-鿿]/;
+  const unquote = (raw: string) => JSON.parse(`"${raw}"`) as string;
+  const keysIn = (source: string, all: boolean): string[] => {
+    const code = stripComments(source);
+    const keys = new Set<string>();
+    const add = (raw: string) => {
+      const key = unquote(raw);
+      if (CJK.test(key)) keys.add(key);
+    };
+    if (all) {
+      for (const m of code.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) add(m[1]);
+    } else {
+      for (const m of code.matchAll(/\b(?:t|tf)\(\s*"((?:[^"\\]|\\.)*)"/g)) add(m[1]);
+      for (const m of code.matchAll(/\b(?:plural|counted)\(\s*[^,]+,\s*"((?:[^"\\]|\\.)*)",\s*"((?:[^"\\]|\\.)*)"/g)) {
+        add(m[1]);
+        add(m[2]);
+      }
+      for (const m of code.matchAll(/\b(?:done|running):\s*"((?:[^"\\]|\\.)*)"/g)) add(m[1]);
+      for (const m of code.matchAll(/\?\s*"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"/g)) {
+        add(m[1]);
+        add(m[2]);
+      }
+    }
+    return [...keys];
+  };
+
+  it("TurnProcess / LiveTitle / liveText / GivenPanel / StepContext 里的每句中文、toolPresenter 里 t / tf / 整句表的每个 key", () => {
+    const keys = [
+      ...["./TurnProcess.tsx", "./LiveTitle.tsx", "./liveText.ts", "./GivenPanel.tsx", "./StepContext.tsx"].flatMap((path) => keysIn(read(path), true)),
+      ...keysIn(read("./toolPresenter.ts"), false),
+    ];
+    expect(keys.length).toBeGreaterThan(120);
+    en(() => {
+      for (const key of keys) {
+        const english = i18n.t(key);
+        expect(english, key).not.toBe(key);
+        expect(english, key).not.toMatch(CJK);
+      }
+    });
+  });
+
+  it("附录 C 的新词条在这个模块的词典里（核心词典已有的「停止」「、」「用时 {d}」不重写）", () => {
+    const keys = [
+      "翻本周的动态",
+      "翻上周的动态",
+      "翻今天的动态",
+      "翻昨天的动态",
+      "翻 {range} 的动态",
+      "正在翻本周的动态",
+      "正在翻 {range} 的动态",
+      "{n} 页，共 {total} 段",
+      "{n} 页，{read} / {total} 段",
+      "{done} / {total} 段",
+      "在截图文字里搜了 {times} 次",
+      "找到 {count} 处",
+      "找到 1 处",
+      "参数不对，已重试",
+      "{count} 次参数不对，已重试",
+      "出错 {count} 次，已重试",
+      "定了 {count} 步计划",
+      "定了 1 步计划",
+      "看了动态「{title}」的 {count} 张截图",
+      "看了 {k} 段动态的截图",
+      "读了动态「{title}」的完整总结",
+      "细读了 {count} 张截图里的文字",
+      "正在细读 {count} 张截图里的文字",
+      "看了 {count} 张截图",
+      "按画面内容找本周的截图",
+      "列出本周的截图",
+      "统计了本周的应用用时",
+      "翻动态",
+      "正在翻动态",
+      "按画面内容找截图",
+      "列出截图",
+      "统计了应用用时",
+      "看交给 AI 的内容",
+      "动态 {n} 段",
+      "截图文字 {n} 处",
+      "{n} 张截图全文",
+      "{n} 段动态总结",
+      "{n} 张样本截图",
+      "{n} 条画面描述",
+      "已停止 · {d}",
+      "未完成",
+    ];
+    for (const key of keys) expect(PROCESS_EN[key], key).toBeTruthy();
+    expect(PROCESS_EN["翻 {range} 的动态"]).toBe("Went through Moments from {range}");
+    expect(PROCESS_EN["看交给 AI 的内容"]).toBe("See what the AI received");
+    en(() => {
+      expect(i18n.t("停止")).toBe("Stop");
+      expect(i18n.t("、")).not.toBe("、");
+    });
+    expect("停止" in PROCESS_EN || "、" in PROCESS_EN).toBe(false);
   });
 });
 
@@ -592,6 +841,17 @@ describe("计时：只读 startedAt / finishedAt", () => {
       finishedAt: 200,
       running: false,
     });
+  });
+
+  it("turnTimingOf（过程行和来源说明行同一个口径）：第一条的 startedAt 和最后一条的计时取早的；formatTook 至少 1 秒", () => {
+    const first = { metadata: { startedAt: 100 } };
+    const last = { metadata: { startedAt: 150, finishedAt: 900 } };
+    expect(turnTimingOf([first, last], { running: false, pendingSince: null })).toEqual({ startedAt: 100, finishedAt: 900, running: false });
+    expect(turnTimingOf([last], { running: false, pendingSince: null })).toEqual({ startedAt: 150, finishedAt: 900, running: false });
+    expect(turnTimingOf([], { running: true, pendingSince: 42 }).startedAt).toBe(42);
+    expect(formatTook(0)).toBe("1 秒");
+    expect(formatTook(600)).toBe("1 秒");
+    expect(formatTook(14_000)).toBe("14 秒");
   });
 
   it("turnElapsed：运行中按现在算，完成按 finishedAt 算，切会话 / 重挂载不归零（只依赖 startedAt）", () => {

@@ -1,70 +1,97 @@
 /**
- * M4 Answer：证据悬停预览（规格 §5.5）——悬停 chip 150ms 或 Tab 聚焦时弹出 .sh-pop：
- * 1–2 张 16:9 预览（一张 344×194，两张各 264 宽；object-fit: contain，maxDim 1024 和正文单张图、高分屏下的并排图共用缓存），下面写「11/15 14:41 · [图标] Figma」；
- * 正文里的「图 N」标记只在对应的大图露出不到一半、或超过 8 张上限没出大图时才弹（EvidenceChip）；底部「[Enter] 打开 · [←→] 在本回答 7 张里切换」+「在时间线中定位」。
- * Esc 关（useEscapeLayer）。用 portal + fixed 定位：对话列会滚动 / 裁切，弹层不能被裁掉；下面放不下就翻到 chip 上方。
- * 说明只写时刻和应用名，不写窗口标题。
+ * D03 · 时刻 chip 的悬停预览卡（规格 §3.4「预览卡」，Recall 式）——悬停 chip 150ms 或 Tab 聚焦时弹出 .sh-pop.aim-pv：
+ * - 宽 296、内距 8：一张 280×158 的焦点裁切（FocusCrop，裁切框按正文并排图 346×196 算、等比缩小；锚点 = chip 所在那一行 / 那一句的锚点词）；
+ * - 有强命中（focusCrop.isStrongHit：数字 + 单位、引号里的词、像标签一样出现的应用名）：
+ *   .aim-pv-ocr = 命中的那一行截图文字（命中框和同一行、在裁切框里的邻居按 x 拼接），锚点用 <mark>；
+ *   .aim-pv-meta = 12px 应用图标 + 应用名 · 窗口标题（.aim-pv-win，省略）+ 右侧「17:25:13」。
+ * - 没有强命中（对话 4 末段「最后一段样本显示 Telegram」那张：句子里没有一样东西出现在截图文字里）：不裁，整张图按比例缩放；
+ *   不拿本轮检索词凑一行无关的 OCR 碎片（「O 14小时前」），那一行改写窗口标题（.aim-pv-title > .aim-pv-win，最多两行），
+ *   .aim-pv-meta 只写应用和时刻。没有窗口标题就只有 meta 那一行。
+ * - 没有应用 id 的帧不写「未知」。
+ * - 设置里开了隐私模式 / NSFW 保护、这一帧被认成敏感的（isPrivateFrame / isNsfwFrame，同 FrameCard、查看器）：图照旧模糊，
+ *   不写屏幕文字那一行、不写窗口标题，换一句「已按你的设置遮住」，只留应用和时刻。
+ * - 定位：右边缘对齐正文栏（anchor.closest(".aim-md")）的右边缘、不超出栏；下面放不下翻到 chip 上方。portal + fixed：
+ *   对话列会滚动 / 裁切，弹层不能被裁掉；对话一滚动就关（不跟着飘）。Esc 关（useEscapeLayer）。
+ * - 没有旧的脚注（Enter / ←→ / 在时间线中定位）：Enter 在 chip 上照旧开查看器，定位交给时间带和图注的当天位置刻度。
+ * 多帧 chip 只预览第一张。
+ *
+ * 另外放着几处共用的小件（契约，别处在用）：AppGlyph（应用图标）；clockOf / frameStamp / evidenceStamp / evidenceRange
+ * （实现挪到了 dateFormat.ts，这里原样转出）。
  */
-import { useLayoutEffect, useRef, useState, type FC } from "react";
+import { useLayoutEffect, useRef, useState, type CSSProperties, type FC, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, LocateFixed } from "lucide-react";
+import { AppWindow } from "lucide-react";
 import type { FrameRow } from "../../types";
-import { FrameThumbnail } from "../../ui/FrameThumbnail";
-import { t, tf, useT } from "../../i18n";
+import { t, useT } from "../../i18n";
+import { isNsfwFrame, isPrivateFrame, useMediaProtection } from "../../mediaPrivacy";
 import { useAiPage, useEscapeLayer } from "./context";
-import { shortDate, shortDateFrom } from "./dateFormat";
+import { clockSecOf } from "./dateFormat";
+import { anchorTerms, markTerms, regionExtent, regionsOfFrame, regionsOverflow, strongLine, type Size } from "./focusCrop";
+import { FocusCrop, naturalSizeOf } from "./FocusCrop.tsx";
 import "./answer.css";
 
-export type EvidencePreviewProps = {
-  /** 触发它的 chip 元素（定位用） */
-  anchor: HTMLElement | null;
-  messageId: string;
-  /** 这处引用的帧（预览前 1–2 张） */
-  frames: FrameRow[];
-  /** 本回答引用的全部截图（查看器在里面 ← →） */
-  list: FrameRow[];
-  onClose: () => void;
-  /** 指针进 / 出弹层（chip 用它保持弹层开着，好去点「在时间线中定位」） */
-  onPointerEnter?: () => void;
-  onPointerLeave?: () => void;
-};
+export { clockOf, evidenceRange, evidenceStamp, frameStamp } from "./dateFormat";
 
-const pad2 = (n: number) => String(n).padStart(2, "0");
-/** 「11/15 14:41」/「Nov 15 14:41」（日期按界面语言：dateFormat.ts） */
-export const frameStamp = (ms: number) => `${shortDate(ms)} ${clockOf(ms)}`;
-/** 「14:41」 */
-export const clockOf = (ms: number) => {
-  const d = new Date(ms);
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-};
+/* =====================================================================
+   应用图标
+   ===================================================================== */
 
-const sameLocalDay = (a: number, b: number) => {
-  const x = new Date(a);
-  const y = new Date(b);
-  return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate();
-};
-/**
- * 证据 chip 上的时刻：今天的只写「14:41」，别的日子带上日期「11/14 14:41」（英文「Nov 14 14:41」），不是今年再加年份
- * 「2025/11/14 14:41」（和右栏「来源」、悬停预览、覆盖卡同一种写法，免得正文写「16:21」、右栏写「11/14 16:21」对不上）。
- */
-export const evidenceStamp = (ms: number, now = Date.now()) => {
-  if (sameLocalDay(ms, now)) return clockOf(ms);
-  return `${shortDateFrom(ms, now)} ${clockOf(ms)}`;
-};
-/** 一段时间「13:05–14:20」；不是今天的在前面带一次日期「11/14 13:05–14:20」 */
-export const evidenceRange = (start: number, end: number, now = Date.now()) => {
-  const head = evidenceStamp(start, now);
-  if (!(end > start)) return head;
-  return `${head}–${sameLocalDay(start, end) ? clockOf(end) : evidenceStamp(end, now)}`;
-};
+/** 深色图标（按图标数据记）：画到 16×16 canvas，不透明像素占一半以上、平均亮度 < 0.2 */
+const darkIcons = new Map<string, boolean>();
+
+function isDarkIcon(img: HTMLImageElement): boolean {
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 16;
+    canvas.height = 16;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true } as CanvasRenderingContext2DSettings);
+    if (!ctx) return false;
+    ctx.drawImage(img, 0, 0, 16, 16);
+    const data = ctx.getImageData(0, 0, 16, 16).data;
+    let opaque = 0;
+    let lum = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 128) continue;
+      opaque += 1;
+      const [r, g, b] = [data[i], data[i + 1], data[i + 2]].map((v) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      lum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    return opaque > 128 && lum / opaque < 0.2;
+  } catch {
+    // 读不了像素（跨源等）：不加细环
+    return false;
+  }
+}
 
 /**
  * 应用图标（16 / 12px）：有图标用图；没有时 16px 及以上退成首字母方块（字号 12px：中文小字下限，「微信」的「微」也看得清）；
- * 更小的方块放不下 12px 的字，用中性的窗口图标（应用名就在旁边写着）
+ * 更小的方块放不下 12px 的字，用中性的窗口图标（应用名就在旁边写着）。
+ * 深色图标（ScreenMemo 自己的深色圆形图标这类）加 data-dark：暗色主题下 answer.css 给它一圈 1px 的浅色细环，免得糊进背景。
  */
 export function AppGlyph({ icon, name, size = 16 }: { icon?: string; name: string; size?: number }) {
   if (icon) {
-    return <img className="aim-appic" src={`data:image/png;base64,${icon}`} alt="" draggable={false} style={{ width: size, height: size }} />;
+    const dark = darkIcons.get(icon);
+    const onLoad = (e: SyntheticEvent<HTMLImageElement>) => {
+      if (darkIcons.has(icon)) return;
+      const value = isDarkIcon(e.currentTarget);
+      darkIcons.set(icon, value);
+      if (darkIcons.size > 300) darkIcons.delete(darkIcons.keys().next().value as string);
+      if (value) e.currentTarget.setAttribute("data-dark", "");
+    };
+    return (
+      <img
+        className="aim-appic"
+        src={`data:image/png;base64,${icon}`}
+        alt=""
+        draggable={false}
+        data-dark={dark ? "" : undefined}
+        onLoad={dark === undefined ? onLoad : undefined}
+        style={{ width: size, height: size }}
+      />
+    );
   }
   if (size < 16) return <AppWindow className="aim-appic aim-appic-generic" size={size} aria-hidden />;
   return (
@@ -74,14 +101,126 @@ export function AppGlyph({ icon, name, size = 16 }: { icon?: string; name: strin
   );
 }
 
+/* =====================================================================
+   预览卡
+   ===================================================================== */
+
+/** 卡里那张裁切图的尺寸 */
+export const PREVIEW_CROP: Size = { w: 280, h: 158 };
+/** 卡里的裁切框按正文并排图（346×196）算：和正文那张图是同一块，只是等比缩小（稿子 hover.png） */
+export const PREVIEW_PLAN: Size = { w: 346, h: 196 };
+
+/**
+ * chip 所在那一行（表格行：除证据格外的单元格）/ 那一句（.aim-sent）/ 那一项 / 那一段的文字 → 锚点词
+ */
+export function contextAnchors(el: HTMLElement | null): string[] {
+  if (!el) return [];
+  const row = el.closest("tr");
+  if (row) {
+    const cells = Array.from(row.children).filter((cell) => !cell.hasAttribute("data-ev"));
+    return anchorTerms(cells.map((cell) => cell.textContent ?? "").join(" "));
+  }
+  const scope = el.closest(".aim-sent") ?? el.closest("li") ?? el.closest("p");
+  return anchorTerms(scope?.textContent ?? "");
+}
+
+export type EvidencePreviewCardProps = {
+  messageId: string;
+  frame: FrameRow;
+  anchors: readonly string[];
+  style?: CSSProperties;
+  cardRef?: (el: HTMLDivElement | null) => void;
+  onPointerEnter?: () => void;
+  onPointerLeave?: () => void;
+};
+
+/** 卡本身（不定位、不挂 portal：静态渲染和单测直接用它） */
+export function EvidencePreviewCard({ messageId, frame, anchors, style, cardRef, onPointerEnter, onPointerLeave }: EvidencePreviewCardProps) {
+  useT();
+  const page = useAiPage();
+  const protection = useMediaProtection();
+  const [natural, setNatural] = useState<Size | null>(() => naturalSizeOf(frame.id));
+  // 隐私模式 / NSFW 保护遮住的帧（同 FrameCard、查看器）：图照旧模糊，屏幕文字那一行和窗口标题都不写，只留应用和时刻
+  const concealed = (protection.privacyMode && isPrivateFrame(frame)) || (protection.nsfwProtection && isNsfwFrame(frame));
+  const regions = concealed ? [] : regionsOfFrame(frame);
+  // 那一行字（只在有强命中时）：原图尺寸还不知道、或和 OCR 坐标对不上时，按 region 的外包估一个框（只用来挑同一行的邻居）
+  const img = natural && !regionsOverflow(regions, natural) ? natural : regionExtent(regions);
+  const ocr = regions.length > 0 ? strongLine(regions, anchors, img, PREVIEW_PLAN) : null;
+  const line = ocr?.text ?? "";
+  const app = frame.appId ? page.appName(frame.appId) : "";
+  const win = concealed ? "" : (frame.windowTitle ?? "").trim();
+  // 没有强命中：那一行改写窗口标题，meta 里就不再重复它
+  const winInMeta = !!line && !!win;
+  return (
+    <div
+      ref={cardRef}
+      className="sh-pop aim-pv"
+      role="dialog"
+      aria-label={t("截图预览")}
+      data-turn={messageId}
+      style={style}
+      onMouseEnter={onPointerEnter}
+      onMouseLeave={onPointerLeave}
+    >
+      <div className="aim-pv-crop">
+        <FocusCrop frame={frame} anchors={anchors} size={PREVIEW_CROP} planSize={PREVIEW_PLAN} onNatural={setNatural} />
+      </div>
+      {concealed ? (
+        <div className="aim-pv-title aim-pv-concealed">{t("这张截图可能含敏感内容，文字已按你的设置遮住")}</div>
+      ) : line ? (
+        <div className="aim-pv-ocr">
+          {markTerms(line, ocr?.terms ?? []).map(([text, hit], i) => (hit ? <mark key={i}>{text}</mark> : <span key={i}>{text}</span>))}
+        </div>
+      ) : (
+        win && (
+          <div className="aim-pv-title">
+            <span className="aim-pv-win" title={win}>
+              {win}
+            </span>
+          </div>
+        )
+      )}
+      <div className="aim-pv-meta">
+        {app && (
+          <>
+            <AppGlyph icon={frame.appId ? page.icons[frame.appId] : undefined} name={app} size={12} />
+            <span className={`aim-pv-app${winInMeta ? "" : " is-solo"}`}>{app}</span>
+          </>
+        )}
+        {app && winInMeta && <span aria-hidden="true">·</span>}
+        {winInMeta && (
+          <span className="aim-pv-win" title={win}>
+            {win}
+          </span>
+        )}
+        <span className="aim-pv-t">{clockSecOf(frame.capturedAt)}</span>
+      </div>
+    </div>
+  );
+}
+
+export type EvidencePreviewProps = {
+  /** 触发它的 chip 元素（定位、取锚点用） */
+  anchor: HTMLElement | null;
+  messageId: string;
+  /** 这处引用的帧（只预览第一张） */
+  frames: FrameRow[];
+  /** 本轮的截图文字检索词。不再用于裁切：检索词是整轮的，不是这一处引用说的东西（对话 4 的「小时」命中「14小时前」），
+   *  只算弱命中——卡上不裁、不出 OCR 那一行。留着这个参数，调用方（TimeChip）照旧传 */
+  queries?: readonly string[];
+  onClose: () => void;
+  /** 指针进 / 出弹层（chip 用它保持弹层开着） */
+  onPointerEnter?: () => void;
+  onPointerLeave?: () => void;
+};
+
 const GAP = 8;
 const MARGIN = 8;
 
-export const EvidencePreview: FC<EvidencePreviewProps> = ({ anchor, messageId, frames, list, onClose, onPointerEnter, onPointerLeave }) => {
-  useT();
-  const page = useAiPage();
-  const ref = useRef<HTMLDivElement>(null);
+export const EvidencePreview: FC<EvidencePreviewProps> = ({ anchor, messageId, frames, onClose, onPointerEnter, onPointerLeave }) => {
+  const ref = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const [anchors] = useState(() => contextAnchors(anchor));
   useEscapeLayer(true, onClose);
 
   useLayoutEffect(() => {
@@ -89,11 +228,14 @@ export const EvidencePreview: FC<EvidencePreviewProps> = ({ anchor, messageId, f
     if (!anchor || !el) return;
     const place = () => {
       const a = anchor.getBoundingClientRect();
+      const col = anchor.closest(".aim-md")?.getBoundingClientRect();
       const w = el.offsetWidth;
       const h = el.offsetHeight;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const left = Math.min(Math.max(MARGIN, a.left - 40), Math.max(MARGIN, vw - w - MARGIN));
+      // 右边缘对齐正文栏的右边缘，不超出栏；找不到栏时靠着 chip
+      let left = col && col.width > 0 ? Math.max(col.left, col.right - w) : a.left - 40;
+      left = Math.min(Math.max(MARGIN, left), Math.max(MARGIN, vw - w - MARGIN));
       const below = a.bottom + GAP;
       const top = below + h <= vh - MARGIN || a.top - GAP - h < MARGIN ? below : a.top - GAP - h;
       setPos({ top: Math.round(top), left: Math.round(left) });
@@ -110,60 +252,20 @@ export const EvidencePreview: FC<EvidencePreviewProps> = ({ anchor, messageId, f
     };
   }, [anchor, onClose, frames.length]);
 
-  if (!anchor || frames.length === 0) return null;
-  const shown = frames.slice(0, 2);
-  const first = shown[0];
+  const frame = frames[0];
+  if (!anchor || !frame) return null;
   return createPortal(
-    <div
-      ref={ref}
-      className={`sh-pop aim-preview${shown.length > 1 ? " is-two" : ""}`}
-      role="dialog"
-      aria-label={t("截图预览")}
-      data-turn={messageId}
+    <EvidencePreviewCard
+      messageId={messageId}
+      frame={frame}
+      anchors={anchors}
+      cardRef={(el) => {
+        ref.current = el;
+      }}
       style={{ position: "fixed", top: pos?.top ?? -9999, left: pos?.left ?? -9999, visibility: pos ? "visible" : "hidden" }}
-      onMouseEnter={onPointerEnter}
-      onMouseLeave={onPointerLeave}
-    >
-      <div className="aim-preview-shots">
-        {shown.map((frame) => {
-          const name = page.appName(frame.appId);
-          return (
-            <figure key={frame.id} className="aim-preview-shot">
-              <FrameThumbnail frame={frame} maxDim={1024} className="aim-preview-img" />
-              <figcaption>
-                <b>{frameStamp(frame.capturedAt)}</b>
-                <AppGlyph icon={frame.appId ? page.icons[frame.appId] : undefined} name={name} size={12} />
-                <span className="aim-preview-app">{name}</span>
-              </figcaption>
-            </figure>
-          );
-        })}
-      </div>
-      <div className="aim-preview-ft">
-        <span className="aim-preview-hint">
-          <kbd className="sh-kbd">Enter</kbd>
-          {t("打开")}
-        </span>
-        {list.length > 1 && (
-          <span className="aim-preview-hint">
-            <kbd className="sh-kbd">← →</kbd>
-            {tf("在本回答 {n} 张里切换", { n: list.length })}
-          </span>
-        )}
-        <span className="aim-sp" />
-        <button
-          type="button"
-          className="aim-link"
-          onClick={() => {
-            onClose();
-            page.nav.locateInTimeline(first.capturedAt);
-          }}
-        >
-          <LocateFixed size={14} aria-hidden />
-          {t("在时间线中定位")}
-        </button>
-      </div>
-    </div>,
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
+    />,
     document.body,
   );
 };

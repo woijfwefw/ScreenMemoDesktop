@@ -71,9 +71,16 @@ export const PRIVATE_TITLE_SELECTORS = [
   ".aia-web[title]",
   ".aia-ev[title]",
   ".aim-web[title]",
-  ".aim-seg[title]",
-  // 回答下方来源块：动态标题（两行截断，完整标题在提示里）
+  // D03 正文：动态 chip / 议程时段的提示是动态标题；时刻 chip 悬停预览卡里省略的窗口标题
+  ".aim-tc-seg[title]",
+  ".aim-ag-t[title]",
+  ".aim-pv-win[title]",
+  // 来源 Day One 行：动态标题（单行省略，完整标题在提示里）
   ".aim-src-seg-t[title]",
+  // 过程（D03）：省略的关键词 / 步骤标签 / 「交给 AI 的内容」的节标题若带完整文字的提示，同样收起
+  ".aip-q[title]",
+  ".aip-step-label[title]",
+  ".aip-given-h[title]",
 ] as const;
 export const PRIVATE_TITLE_SELECTOR = PRIVATE_TITLE_SELECTORS.join(", ");
 

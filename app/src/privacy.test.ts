@@ -366,6 +366,11 @@ describe("privacy.css", () => {
     const fig = rules.find(([s]) => s === `${ON} .aim-fig .frame-thumbnail.aim-fig-img`)?.[1] ?? "";
     expect(fig).toContain("--media-blur: var(--privacy-blur-img-lg);");
     expect(fig).toContain("clip-path");
+    // D03：时刻 chip 悬停预览卡里的焦点裁切（放大过的局部）同一档；只改变量，滤镜仍是上面 .frame-thumbnail 那条管线
+    const crop = rules.find(([s]) => s === `${ON} .aim-pv .frame-thumbnail.aim-crop-img`)?.[1] ?? "";
+    expect(crop).toContain("--media-blur: var(--privacy-blur-img-lg);");
+    expect(crop).toContain("clip-path");
+    expect(crop).not.toMatch(/(^|;)\s*filter:/);
     const lg = /--privacy-blur-img-lg:\s*(\d+)px/.exec(noComments);
     expect(Number(lg?.[1])).toBeGreaterThanOrEqual(18);
   });
@@ -421,10 +426,21 @@ describe("privacy.css", () => {
       ".aip-q",
       ".aip-reasoning",
       ".aia-grp-q",
-      // 回答下方来源块的动态标题 / 网页标题、正文里的大图
+      // D03 过程：计划条目、运行中带下的推理句、「交给 AI 的内容」的节标题（行标签带搜索词 / 动态标题）
+      ".aip-plan li",
+      ".aip-live-reason",
+      ".aip-given-h",
+      // 面板里每次调用一节的节标题里「这次的说法」（搜索词、动态标题；合并的截图文字行有几十节）
+      ".aip-ctx-page-l",
+      // 来源 Day One 行的动态标题 / 摘要、网页标题、正文里的大图（焦点裁切也是 .aim-fig-img）
       ".aim-src-seg-t",
+      ".aim-src-seg-s",
       ".aim-src-web-t",
       ".aim-fig .frame-thumbnail.aim-fig-img",
+      // 时刻 chip 的悬停预览卡：OCR 那一行、窗口标题、裁切图
+      ".aim-pv-ocr",
+      ".aim-pv-win",
+      ".aim-pv .frame-thumbnail.aim-crop-img",
       // 附件缩略图 / 大图（Lightbox）、生成图缩略图 / 大图、附件文件名提示、文件条的文件名
       ".aui-attachment-tile-image",
       ".aui-attachment-preview img",
@@ -460,16 +476,21 @@ describe("privacy.css", () => {
     // 段落里的应用名、时间、图表还原回来
     const reset = rules.find(([, d]) => d.includes("-webkit-text-fill-color: currentColor"));
     expect(reset?.[1]).toContain("text-shadow: none");
-    for (const s of [".aim-app", ".aim-tl-time", ".aim-ev:not(.aim-web)", ".aim-chart", ".aim-figs", ".aim-table-more", ".dy-flags .fi time"]) {
+    // D03：时刻 / 动态 chip、议程的日期列和时段、裸时间也还原（它们在 .aim-md 里，跟着正文一起被糊）；动态页的那几项原样保留
+    for (const s of [".aim-tc", ".aim-ag-d", ".aim-ag-t", ".aim-bt", ".aim-app", ".aim-chart", ".aim-figs", ".aim-table-more", ".dy-flags .fi time", ".dy-st-b .lb .fl", ".dy-og-p > b > span", ".dy-why > b"]) {
       expect(reset?.[0], s).toContain(s);
     }
+    // 句子高亮包的是正文本身，不还原；D03 删掉的旧类名不再出现
+    for (const s of [".aim-sent", ".aim-tl-time", ".aim-ev:not(.aim-web)", ".aim-seg"]) expect(reset?.[0], s).not.toContain(s);
   });
 
   it("要保留的应用名 / 应用图标 / 计数不在任何模糊规则里，也没有裸 img", () => {
     const blurSelectors = rules
       .filter(([s, d]) => s !== ":root" && !d.includes("-webkit-text-fill-color: currentColor"))
       .map(([s]) => s.replace(/:not\([^()]*\)/g, ""));
-    const keep = [".fc-app", ".fc-appicon", ".fc-time", ".tw-icon", ".hm-appicon", ".aim-appic", ".aim-share-ic", ".sh-cmd-cnt", ".dy-sharelg", ".ap-name", ".sc-tip"];
+    const keep = [".fc-app", ".fc-appicon", ".fc-time", ".tw-icon", ".hm-appicon", ".aim-appic", ".aim-share-ic", ".sh-cmd-cnt", ".dy-sharelg", ".ap-name", ".sc-tip",
+      // D03：时间带（图例的应用名、刻度日期、周标签）、来源 Day One 行的日期块 / meta、活标题的进度和用时、交给 AI 的内容的计数摘要
+      ".aim-ts-legend", ".aim-ts-tick", ".aim-ts-wk", ".aim-src-seg-m", ".aim-src-seg-d", ".aip-line-meta", ".aip-given-sum"];
     for (const sel of blurSelectors) {
       for (const k of keep) expect(sel, k).not.toMatch(new RegExp(`${k.replace(/\./g, "\\.")}(?![\\w-])`));
       // 每个 img 前面都得有限定它的祖先或类名（`, img` / `( img` 这种裸的不行）

@@ -95,8 +95,61 @@ describe("列：数字列 / 时间列 / 证据列 / 第一列", () => {
     expect(headerKinds(md)).toEqual([["dataFirst"], ["dataEv"], []]);
   });
 
+  it("一整列「1.5 / 2.25 / 0.75」（小时）是数字列，不是时间列；夹着一个明确日期的「11.14」列照旧是时间列", () => {
+    const hours = table(["| 应用 | 时长(小时) |", "|---|---|", "| A | 1.5 |", "| B | 2.25 |", "| C | 0.75 |"]);
+    expect(headerKinds(hours)).toEqual([["dataFirst"], ["dataNum"]]);
+    const first = table(["| 时长 | 应用 |", "|---|---|", "| 1.5 | A |", "| 2.25 | B |"]);
+    expect(analyzeTableColumns(find(hastOf(first), "table")[0] as any)[0]).toEqual({ first: true });
+    const dates = table(["| 日期 | 次数 |", "|---|---|", "| 11.14 | 3 |", "| 11/15 | 5 |"]);
+    expect(analyzeTableColumns(find(hastOf(dates), "table")[0] as any)[0]).toEqual({ first: true, time: true });
+  });
+
   it("analyzeTableColumns 直接用在 hast 表格上", () => {
     const md = table(["| 日期 | 次数 |", "|---|---|", "| 11/14 | 3 |", "| 11/15 | 5 |"]);
     expect(analyzeTableColumns(find(hastOf(md), "table")[0] as any)).toEqual([{ first: true, time: true }, { num: true }]);
+  });
+});
+
+describe("D03 三线表：<colgroup> 稳定列宽", () => {
+  const CONV4 = table([
+    "| 应用 | 截图时点 | 今日 | 近 7 天 | 证据 |",
+    "|---|---|---:|---:|---|",
+    "| Claude | 11/14 17:25 | 24 分钟 | 5 小时 54 分 | [frame:14538] |",
+    "| ScreenMemo（Electron） | 11/14 16:55 | 31 分钟 | 4 小时 30 分 | [frame:14381] |",
+  ]);
+  const colsOf = (md: string) => {
+    const t = find(hastOf(md), "table")[0];
+    const group = (t.children ?? []).find((c) => c.type === "element" && c.tagName === "colgroup");
+    return { table: t, group, widths: (group?.children ?? []).map((c) => (c.properties?.style as string | undefined) ?? null) };
+  };
+
+  it("数字列 / 时间列 / 证据列按最长内容给宽（中日韩字记 2），第一列和文字列不给；colgroup 是 table 的第一个子节点", () => {
+    const { table: t, group, widths } = colsOf(CONV4);
+    expect(t.children?.[0]).toBe(group);
+    expect(widths).toEqual([
+      null,
+      "width: calc(11ch + 14px)", // 「11/14 17:25」
+      "width: calc(7ch + 14px)", // 「24 分钟」：2 位数字 + 1 个空格 + 2 个汉字（各记 2）
+      "width: calc(12ch + 14px)", // 「5 小时 54 分」
+      "width: calc(9ch + 14px)", // 同行有带日期的时间列：chip 省日期「[图标] 17:25」
+    ]);
+  });
+
+  it("列数 ≤ 6 且有列给了宽度：table 加 data-layout=fixed；全是文字列时不加", () => {
+    expect(colsOf(CONV4).table.properties?.dataLayout).toBe("fixed");
+    const text = colsOf(table(["| 名称 | 说明 |", "|---|---|", "| A | 写代码 |", "| B | 看视频 |"]));
+    expect(text.widths).toEqual([null, null]);
+    expect(text.table.properties?.dataLayout).toBeUndefined();
+    const wide = colsOf(table(["| a | b | c | d | e | f | g |", "|---|---|---|---|---|---|---|", "| x | 1 次 | 2 次 | 3 次 | 4 次 | 5 次 | 6 次 |", "| y | 1 次 | 2 次 | 3 次 | 4 次 | 5 次 | 6 次 |"]));
+    expect(wide.table.properties?.dataLayout).toBeUndefined();
+  });
+
+  it("没有带日期的时间列：证据列的 chip 带日期，给宽一些；多帧 chip 加「2 张」", () => {
+    const { widths } = colsOf(table(["| 应用 | 时长 | 证据 |", "|---|---|---|", "| A | 24 分钟 | [frame:1, 2] |", "| B | 31 分钟 | [frame:3] |"]));
+    expect(widths[2]).toBe("width: calc(18ch + 14px)");
+  });
+
+  it("不给 th / td 加新的 data* 属性（表头属性和以前一样）", () => {
+    expect(headerKinds(CONV4)).toEqual([["dataFirst"], ["dataTime"], ["dataNum"], ["dataNum"], ["dataEv"]]);
   });
 });

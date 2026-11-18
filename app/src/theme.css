@@ -159,6 +159,8 @@
      bar / rest / ghost 改了要同步 src/timeline/appColor.ts 的 SCRUB_A（appColor.test.ts 会核对） */
   --scrub-a-bar: .36; --scrub-a-in: .86; --scrub-a-ghost: .15; --scrub-a-band: .055;
   --scrub-a-rest: .24;
+  /* D03 AI 页：时间带的引用钉 / 运行中前沿（珊瑚，只做指示）；三线表的规则线墨色占比（见 C 段 --rule） */
+  --pin: #D97757; --a-rule: .42;
   /* 分段控件选中块：亮色就是卡片奶油纸 */
   --bg-segment-active: var(--bg-surface);
   --border-segment-active: var(--border);
@@ -194,6 +196,7 @@
 
   --scrub-a-bar: .30; --scrub-a-in: .88; --scrub-a-ghost: .15; --scrub-a-band: .07;
   --scrub-a-rest: .22;
+  --pin: #EC9270; --a-rule: .38;
   /* 暗色下卡片纸 #1C1B19 比凸起面 #262523 还暗：选中块在槽上再提一档暖墨 */
   --bg-segment-active: color-mix(in srgb, rgb(var(--ink)) 9%, var(--bg-raised));
   --border-segment-active: rgb(var(--ink) / .10);
@@ -222,6 +225,7 @@
   --border-strong:  rgb(var(--ink) / var(--a-line-strong));
   --border-control: rgb(var(--ink) / .32);    /* 输入框边界，需 ≥3:1 时用 */
   --separator:      rgb(var(--ink) / .098);
+  --rule:           rgb(var(--ink) / var(--a-rule));   /* 三线表上下规则线（D03） */
   --hairline:        0 0 0 var(--hairline-w) var(--border);
   --hairline-strong: 0 0 0 var(--hairline-w) var(--border-strong);
 

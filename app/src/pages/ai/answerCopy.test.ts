@@ -14,7 +14,7 @@ vi.stubGlobal("localStorage", {
 });
 
 const i18n = await import("../../i18n");
-const { buildTurnModel, presentTool, presentGroup, summarizeTurn, toolSummaryText } = await import("./toolPresenter");
+const { buildTurnModel, summarizeTurn } = await import("./toolPresenter");
 const { isNoAnswerTurn } = await import("./AnswerFooter");
 const { AppGlyph, evidenceRange, evidenceStamp, frameStamp } = await import("./EvidencePreview");
 const { fmtSpan, fmtWhen } = await import("./SourcesPanel");
@@ -46,21 +46,6 @@ describe("英文：数到 1 用单数", () => {
     // 多个照旧是复数
     expect(summarizeTurn(done([tool("search_segments", {}, { count: 4 }), tool("search_segments", {}, { count: 2 })]))).toBe("Checked 6 Moments");
     expect(summarizeTurn(done([tool("get_images", { ids: [1, 2] }, { count: 2 })]))).toBe("Looked at 2 screenshots");
-  });
-
-  it("步骤里的命中数、进行中的说法、合并的一行、工具调用的一句摘要", () => {
-    i18n.setLangPref("en");
-    expect(presentTool("get_segment_samples", { segment_id: 1 }, { count: 1 }).detail).toBe("1 screenshot");
-    expect(presentTool("get_segment_samples", { segment_id: 1 }, { count: 3 }).detail).toBe("3 screenshots");
-    expect(presentTool("get_images", { ids: [9] }, undefined).running).toBe("Looking at 1 screenshot");
-    const frames = [1, 2, 3].map(() => {
-      const part = tool("get_frame_text", { ids: [1] }, { count: 0 });
-      return { kind: "frameText", label: "", part } as any;
-    });
-    frames[0].part.output.count = 1;
-    expect(presentGroup(frames).label).toBe("Read text in 1 screenshot");
-    expect(toolSummaryText(tool("get_frame_text", { ids: [5] }, { count: 1 }))).toBe("#5 · 1 frame");
-    expect(toolSummaryText(tool("update_todos", { items: [{}] }, { count: 1 }))).toBe("1 item");
   });
 
   it("中文不受影响", () => {
@@ -155,11 +140,13 @@ describe("首页和输入框", () => {
   });
 });
 
-describe("正文大图、表格、来源块、对比图的新文案都有英文", () => {
-  it("编号、表格折叠、来源块、对比图", () => {
+describe("正文的图、chip、表格、来源块、对比图的新文案都有英文", () => {
+  it("焦点裁切图、chip、表格折叠、来源块、对比图", () => {
     i18n.setLangPref("en");
-    expect(i18n.tf("图 {n}", { n: 1 })).toBe("Fig. 1");
-    expect(i18n.tf("图 {list}", { list: `4–5` })).toBe("Figs. 4–5");
+    expect(i18n.tf("{n} 张", { n: 2 })).toBe("2 images");
+    expect(i18n.t("在当天的位置")).toBe("Time of day");
+    expect(i18n.t("打开这段动态")).toBe("Open this Moment");
+    expect(i18n.tf("截图 {time} · {app}", { time: "Nov 14 17:25", app: "Claude" })).toBe("Screenshot Nov 14 17:25 · Claude");
     expect(i18n.tf("显示全部 {n} 行", { n: 12 })).toBe("Show all 12 rows");
     expect(i18n.tf("只显示前 {n} 行", { n: 10 })).toBe("Show first 10 rows");
     expect(i18n.tf("还有 {n} 张 · 逐张查看", { n: 2 })).toBe("2 more · View one by one");
@@ -177,8 +164,12 @@ describe("正文大图、表格、来源块、对比图的新文案都有英文"
       "截图",
       "本回答的来源",
       "{range}：{d}",
-      "图 {n} · 截图 {time} · {app}",
-      "图 {n} · 截图 {time}",
+      "截图 {time}",
+      "截图已删除",
+      "截图不可用",
+      "截图预览",
+      "动态 {time}",
+      "在时间线中定位",
       "和 {range} 持平",
       "比 {range} 少 {d}",
     ];

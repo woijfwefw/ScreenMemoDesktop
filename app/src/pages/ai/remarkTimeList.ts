@@ -5,12 +5,16 @@
  *   那个 segRef 节点从正文里拿掉（不重复显示）；
  * - 没有时间开头的普通列表照常渲染；时间列表里个别不以时间开头的项也照常（没有时间槽）。
  *
- * 认的写法：13:05、9:05、13:05:30、1:05 PM、13:05–14:20 / 13:05-14:20 / 13:05 ~ 14:20 / 13:05 至 14:20 / 1 PM to 2 PM 不认（要有分钟），
- * 前面可以带日期（11/15、2026-11-15、11月15日，后面可跟「周日」或括号里的星期），也可以整个包在 **加粗** 里。
+ * 认的写法（timeSyntax.ts 共用一份）：13:05、9:05、13:05:30、1:05 PM、13:05–14:20 / 13:05-14:20 / 13:05 ~ 14:20 / 13:05 至 14:20 /
+ * 1 PM to 2 PM 不认（要有分钟），前面可以带日期（11/15、2026-11-15、11月15日、Nov 15、15 Nov，后面可跟「周日」或括号里的星期），
+ * 也可以整个包在 **加粗** 里——模型常把动态引用一起写进加粗「**11/12 17:46–19:49 [seg:207]**」：加粗整个拿掉之前先把里面的
+ * [seg:] 取出来（D03 F1：以前连同引用一起丢了，议程行链不到动态）。
  * 时间后面的分隔（空格、·、|、：、:、—、-、，）一起去掉。
  *
+ * mdast 输出（timeSlot 节点、aim-tl 类、data-start/end/date/seg）是契约；议程行的 hast 结构由后面的 rehypeAgenda 调整。
  * 必须排在 remarkEvidence 之后（要用它产出的 segRef 节点）。
  */
+import { CLOCK, DATE, DATE_CLOCK_SEP, RANGE_SEP, WEEKDAY, WORD_CHARS } from "./timeSyntax";
 
 export type TimeListData = { timeList: true };
 
@@ -28,15 +32,14 @@ export const TIME_LIST_CLASS = "aim-tl";
 
 type AnyNode = { type: string; value?: string; children?: AnyNode[]; data?: any; [key: string]: unknown };
 
-const CLOCK = String.raw`(?:[01]?\d|2[0-3])[:：][0-5]\d(?:[:：][0-5]\d)?(?:\s?[AaPp]\.?[Mm]\.?(?![\p{L}\p{N}]))?`;
-const DATE = String.raw`(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[/.]\d{1,2}|\d{1,2}月\d{1,2}日)`;
-const WEEKDAY = String.raw`(?:\s*(?:周[一二三四五六日天]|星期[一二三四五六日天]|[(（][^)）\n]{1,8}[)）]|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.?,?))?`;
-const RANGE_SEP = String.raw`\s*(?:–|—|-|~|～|〜|至|到|to)\s*`;
-/** 结尾：后面是空白、分隔符或结束 */
-const AFTER = String.raw`(?=$|[\s·•|｜:：—–\-,，、)])`;
+/**
+ * 结尾：后面是结束，或者不是拉丁 / 希腊 / 西里尔字母、数字、「/」（WORD_CHARS）。汉字可以紧贴：「14:55–15:00在微信里聊天」整段是时间槽，
+ * 不能退回只认「14:55」、把「15:00在…」留给正文
+ */
+const AFTER = String.raw`(?=$|[^${WORD_CHARS}/])`;
 
 const TIME_HEAD = new RegExp(
-  String.raw`^\s*(?:(${DATE})${WEEKDAY}\s+)?(${CLOCK})(?:${RANGE_SEP}(${CLOCK}))?${AFTER}`,
+  String.raw`^\s*(?:(${DATE})${WEEKDAY}${DATE_CLOCK_SEP})?(${CLOCK})(?:${RANGE_SEP}(${CLOCK}))?${AFTER}`,
   "u",
 );
 /** 时间后面要一起去掉的分隔 */
@@ -151,11 +154,13 @@ function convertItem(item: AnyNode, head: TimeHead) {
   const p = firstParagraph(item)!;
   const kids = p.children!;
   const first = kids[0];
+  let inBold: number | undefined;
   if (first.type === "text") {
     first.value = String(first.value ?? "").slice(head.length);
     if (!first.value) kids.shift();
   } else {
-    // 加粗的时间：整个拿掉，再去掉后面文字开头的分隔
+    // 加粗的时间：先把加粗里面的动态引用取出来（F1），再整个拿掉，去掉后面文字开头的分隔
+    inBold = takeSegRef(first);
     kids.shift();
     const next = kids[0];
     if (next?.type === "text") {
@@ -164,7 +169,7 @@ function convertItem(item: AnyNode, head: TimeHead) {
       if (!next.value) kids.shift();
     }
   }
-  const segmentId = takeSegRef(p);
+  const segmentId = inBold ?? takeSegRef(p);
   // 拿掉动态引用后开头可能剩下分隔符（「13:05–14:20 [seg:88] · Coursera」）
   const lead = kids[0];
   if (lead?.type === "text") {

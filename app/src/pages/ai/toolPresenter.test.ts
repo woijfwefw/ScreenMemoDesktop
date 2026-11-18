@@ -1,14 +1,21 @@
+/**
+ * toolPresenter.ts：一次调用的一句话（presentTool，D03 文案表）、时间段的叫法（rangeName）、看过的截图、脱敏、报错说法、hasContext、旧接口。
+ * 周起始按系统区域：认「本周 / 上周」的用例把区域钉住（withLocale）。日期不补零（shortDate：「11/9」）。
+ */
 import { describe, expect, it, vi } from "vitest";
 
 // i18n 在模块加载时读 localStorage（node 环境里没有）：先打桩再动态导入
 vi.stubGlobal("localStorage", { getItem: () => "zh", setItem: () => {}, removeItem: () => {} });
+vi.stubGlobal("navigator", { language: "en-US" });
+const { setLangPref } = await import("../../i18n");
 const {
   buildTurnModel,
+  callRange,
   displayToolOutput,
   maskUrl,
   mcpNames,
-  presentGroup,
   presentTool,
+  rangeName,
   redactToolInput,
   stepErrorText,
   toolKind,
@@ -19,33 +26,65 @@ const {
   viewedFrameIds,
 } = await import("./toolPresenter");
 
-describe("工具 → 一句话（规格 §5.3 表 / 附录 A.4）", () => {
-  it("搜索动态：有词写词，没词写时间段，命中数单独一段", () => {
+const at = (y: number, m: number, d: number, h = 0, min = 0, s = 0) => new Date(y, m - 1, d, h, min, s).getTime();
+/** 这一轮开始于 2026-11-17（周二）16:24:53 */
+const STARTED = at(2026, 11, 17, 16, 24, 53);
+const realResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+/** 把「系统区域」钉成 locale（weekStartDay() 读 Intl.DateTimeFormat().resolvedOptions().locale） */
+function withLocale<T>(locale: string, fn: () => T): T {
+  const spy = vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementation(function (this: Intl.DateTimeFormat) {
+    return { ...realResolved.call(this), locale };
+  });
+  try {
+    return fn();
+  } finally {
+    spy.mockRestore();
+  }
+}
+/** Intl 的区间写法用细空格（U+2009）：比较时统一成普通空格 */
+const plain = (value: string) => value.replace(/[   ]/g, " ");
+
+describe("工具 → 一句话（D03 §3.3 文案表）", () => {
+  it("搜索动态：有词写词；没词按时间段写整句（翻 … 的动态）；命中数单独一段", () => {
     expect(presentTool("search_segments", { query: "课程 / course" }, { count: 23 })).toEqual({
       label: "搜索动态「课程 / course」",
       detail: "23 段",
       running: "正在搜索动态「课程 / course」",
-      short: "「课程 / course」",
     });
-    expect(presentTool("search_segments", { start_local: "2026-11-09", end_local: "2026-11-15" }, { count: 4 }).label).toBe("搜索了 11/09–11/15 的动态");
-    expect(presentTool("search_segments", { start_local: "2026-11-15 12:00", end_local: "2026-11-15 18:00" }, null).label).toBe("搜索了 11/15 的动态");
+    const opts = { startedAt: STARTED };
+    expect(presentTool("search_segments", { start_local: "2026-11-01", end_local: "2026-11-07" }, { count: 4 }, opts)).toEqual({
+      label: "翻 11/1–11/7 的动态",
+      detail: "4 段",
+      running: "正在翻 11/1–11/7 的动态",
+    });
+    expect(presentTool("search_segments", { start_local: "2026-11-15 12:00", end_local: "2026-11-15 18:00" }, null, opts).label).toBe("翻 11/15 的动态");
+    // 没写起点：不带范围的整句
+    expect(presentTool("search_segments", { end_local: "2026-11-15" }, null, opts).label).toBe("翻动态");
     // 还没结果：不写命中数
     expect(presentTool("search_segments", {}, undefined).detail).toBeUndefined();
+    // 数字按界面语言分组
+    expect(presentTool("search_segments", { query: "a" }, { count: 1317 }).detail).toBe("1,317 段");
   });
 
-  it("打开动态：v2 结果里有标题就写标题；摘要被守卫拦下（summary_withheld）时不写", () => {
+  it("动态总结：v2 结果里有标题就写标题；摘要被守卫拦下（summary_withheld）时不写；动态样本写张数", () => {
     const output = { sample_count: 8, structured_json: '{"v":2,"title":"Linear Algebra · Week 3","overall_summary":"…' };
-    expect(presentTool("get_segment_result", { segment_id: 1 }, output)).toMatchObject({ label: "打开动态「Linear Algebra · Week 3」", detail: "8 张截图" });
-    expect(presentTool("get_segment_result", { segment_id: 1 }, { ...output, summary_withheld: true }).label).toBe("打开了一段动态");
-    expect(presentTool("get_segment_samples", { segment_id: 1 }, { count: 5 }).detail).toBe("5 张截图");
+    expect(presentTool("get_segment_result", { segment_id: 1 }, output)).toEqual({
+      label: "读了动态「Linear Algebra · Week 3」的完整总结",
+      running: "正在读动态「Linear Algebra · Week 3」的完整总结",
+    });
+    expect(presentTool("get_segment_result", { segment_id: 1 }, { ...output, summary_withheld: true }).label).toBe("读了一段动态的完整总结");
+    expect(presentTool("get_segment_samples", { segment_id: 1 }, { count: 5 }).label).toBe("看了一段动态的 5 张截图");
+    expect(presentTool("get_segment_samples", { segment_id: 1 }, { count: 1 }, { segTitle: "周报" }).label).toBe("看了动态「周报」的 1 张截图");
+    expect(presentTool("get_segment_samples", { segment_id: 1 }, undefined, { segTitle: "周报" }).running).toBe("正在看动态「周报」的截图");
   });
 
   it("截图文字 / 画面内容 / 查看截图 / 细读 / 生成图片", () => {
     expect(presentTool("search_screenshots_ocr", { query: "预算" }, { count: 3 })).toMatchObject({ label: "在截图文字里找「预算」", detail: "3 处" });
     expect(presentTool("search_ai_image_meta", { query: "海报" }, { count: 2 })).toMatchObject({ label: "按画面内容找「海报」", detail: "2 张" });
-    expect(presentTool("get_images", { ids: [1, 2, 3] }, undefined).running).toBe("正在查看截图 3 张");
-    expect(presentTool("get_images", { ids: [1, 2, 3] }, { count: 2 })).toMatchObject({ label: "查看截图", detail: "2 张" });
-    expect(presentTool("get_frame_text", { ids: [1] }, { count: 1 })).toMatchObject({ label: "细读截图里的文字", detail: "1 张" });
+    expect(presentTool("get_images", { ids: [1, 2, 3] }, undefined).running).toBe("正在看 3 张截图");
+    expect(presentTool("get_images", { ids: [1, 2, 3] }, { count: 2 })).toMatchObject({ label: "看了 2 张截图" });
+    expect(presentTool("get_frame_text", { ids: [1] }, { count: 1 })).toEqual({ label: "细读了 1 张截图里的文字", running: "正在细读 1 张截图里的文字" });
+    expect(presentTool("get_frame_text", { ids: [1, 2] }, undefined).running).toBe("正在细读 2 张截图里的文字");
     expect(presentTool("generate_image", { prompt: "x" }, { count: 2, images: [] })).toMatchObject({ label: "生成了图片", detail: "2 张" });
   });
 
@@ -57,41 +96,35 @@ describe("工具 → 一句话（规格 §5.3 表 / 附录 A.4）", () => {
     expect(mcpNames("mcp__srv__a__b")).toEqual({ server: "srv", tool: "a__b" });
   });
 
-  it("截图文字：没有搜索词但有时间段 =「列出 … 的截图」；限定了应用的写应用名", () => {
+  it("截图文字：没有搜索词 = 按时间列出截图（认得出本周就说本周）；限定了应用的写应用名", () => {
     const range = { start_local: "2026-11-16 00:00", end_local: "2026-11-17 16:24" };
-    expect(presentTool("search_screenshots_ocr", { query: "", ...range }, { count: 12 })).toMatchObject({
+    expect(presentTool("search_screenshots_ocr", { query: "", ...range }, { count: 12 })).toEqual({
       label: "列出 11/16–11/17 的截图",
       detail: "12 张",
       running: "正在列出 11/16–11/17 的截图",
     });
+    expect(withLocale("zh-CN", () => presentTool("search_screenshots_ocr", { query: "", ...range }, { count: 12 }, { startedAt: STARTED }).label)).toBe("列出本周的截图");
     expect(presentTool("search_screenshots_ocr", { query: "近7天", app: "Electron", ...range }, { count: 4 })).toMatchObject({
       label: "在 Electron 的截图文字里找「近7天」",
       detail: "4 处",
       running: "正在 Electron 的截图文字里找「近7天」",
     });
-    // 什么都没给：照旧
-    expect(presentTool("search_screenshots_ocr", {}, undefined).label).toBe("在截图文字里找了找");
+    // 什么都没给：列出截图
+    expect(presentTool("search_screenshots_ocr", {}, undefined).label).toBe("列出截图");
   });
 
-  it("合并组子步骤的短说法 / 范围（short / scope）", () => {
-    const range = { start_local: "2026-11-09 00:00", end_local: "2026-11-15" };
-    expect(presentTool("search_screenshots_ocr", { query: "近7天", app: "Electron", ...range }, { count: 4 })).toMatchObject({ short: "「近7天」", scope: "11/09–11/15 · Electron" });
-    // 没有搜索词：短说法就是时间段，范围不再重复时间段
-    const listed = presentTool("search_segments", { ...range }, { count: 4 });
-    expect([listed.short, listed.scope]).toEqual(["11/09–11/15", undefined]);
-    expect(presentTool("search_screenshots_ocr", { app: "Figma", ...range }, { count: 1 }).scope).toBe("Figma");
-    // 都没有：子步骤退回 label
-    const bare = presentTool("get_segment_result", { segment_id: 1 }, {});
-    expect([bare.short, bare.scope]).toEqual([undefined, undefined]);
-  });
-
-  it("应用用时（get_app_usage）有自己的一句话", () => {
+  it("应用用时（get_app_usage）：优先用结果里规范化后的起止；不写命中数", () => {
     expect(toolKind("get_app_usage")).toBe("usage");
-    expect(presentTool("get_app_usage", { start_local: "2026-11-16", end_local: "2026-11-17" }, { count: 6 })).toMatchObject({
+    expect(presentTool("get_app_usage", { start_local: "2026-11-16", end_local: "2026-11-17" }, { count: 6 })).toEqual({
       label: "统计了 11/16–11/17 的应用用时",
-      detail: "6 个应用",
-      running: "正在统计应用用时",
+      running: "正在统计 11/16–11/17 的应用用时",
     });
+    expect(presentTool("get_app_usage", {}, { start_local: "2026-11-03 00:00", end_local: "2026-11-05 00:00" }).label).toBe("统计了 11/3–11/4 的应用用时");
+    expect(presentTool("get_app_usage", {}, undefined).label).toBe("统计了应用用时");
+  });
+
+  it("计划：定了 N 步计划", () => {
+    expect(presentTool("update_todos", { items: [{ text: "a" }, { text: "b" }] }, { count: 2, items: [{ text: "a" }, { text: "b" }] }).label).toBe("定了 2 步计划");
   });
 
   it("不认识的工具也有一句话", () => {
@@ -99,24 +132,58 @@ describe("工具 → 一句话（规格 §5.3 表 / 附录 A.4）", () => {
     expect(toolKind("current_time")).toBe("time");
     expect(toolKind("update_todos")).toBe("todos");
   });
+});
 
-  it("合并组的一句话", () => {
-    const step = (name: string, output: any) => ({
-      type: "tool" as const,
-      key: name,
-      name,
-      kind: toolKind(name),
-      status: "done" as const,
-      label: "x",
-      running: "x",
-      frameIds: [],
-      hasContext: true,
-      part: { type: `tool-${name}`, state: "output-available", output },
+describe("rangeName：时间段的叫法", () => {
+  const range = (start: number, end: number) => ({ start, end });
+  const thisWeekMon = range(at(2026, 11, 16), at(2026, 11, 17, 16, 24));
+  const lastWeekMon = range(at(2026, 11, 9), at(2026, 11, 16));
+
+  it("周一起：本周 / 上周 / 今天 / 昨天；结束写成纯日期（次日零点）的「本周」也认", () => {
+    withLocale("de-DE", () => {
+      expect(rangeName(thisWeekMon, STARTED)?.preset).toBe("thisWeek");
+      expect(rangeName(range(at(2026, 11, 16), at(2026, 11, 18)), STARTED)?.preset).toBe("thisWeek");
+      expect(rangeName(lastWeekMon, STARTED)?.preset).toBe("lastWeek");
+      expect(rangeName(range(at(2026, 11, 17), STARTED), STARTED)?.preset).toBe("today");
+      expect(rangeName(range(at(2026, 11, 16), at(2026, 11, 17)), STARTED)?.preset).toBe("yesterday");
+      expect(rangeName(range(at(2026, 11, 2), at(2026, 11, 8)), STARTED)).toEqual({ preset: null, text: "11/2–11/7" });
     });
-    expect(presentGroup([step("get_frame_text", { count: 2 }), step("get_frame_text", { count: 3 }), step("get_frame_text", { count: 0 })])).toEqual({
-      label: "细读 5 张截图的文字",
+  });
+
+  it("周日起：本周从 11/15 开始，同一个 11/16 起的区间就只是日期区间", () => {
+    withLocale("en-US", () => {
+      expect(rangeName(thisWeekMon, STARTED)).toEqual({ preset: null, text: "11/16–11/17" });
+      expect(rangeName(range(at(2026, 11, 15), at(2026, 11, 17, 16, 24)), STARTED)?.preset).toBe("thisWeek");
+      expect(rangeName(range(at(2026, 11, 8), at(2026, 11, 15)), STARTED)?.preset).toBe("lastWeek");
     });
-    expect(presentGroup([step("mcp__a__b", {}), step("mcp__a__b", {}), step("mcp__a__b", {})])).toEqual({ label: "x", detail: "3 次" });
+  });
+
+  it("用这一轮开始的时刻，不用现在；没给开始时刻不认预设", () => {
+    const spy = vi.spyOn(Date, "now").mockReturnValue(at(2026, 11, 30, 10));
+    try {
+      expect(withLocale("zh-CN", () => rangeName(thisWeekMon, STARTED)?.preset)).toBe("thisWeek");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(withLocale("zh-CN", () => rangeName(thisWeekMon, null))?.preset).toBeNull();
+    expect(rangeName(null, STARTED)).toBeNull();
+  });
+
+  it("英文：区间按 Intl 写（不是 3/4 这种会被读反的写法）", () => {
+    setLangPref("en");
+    try {
+      expect(plain(rangeName(range(at(2026, 11, 2), at(2026, 11, 8)), STARTED)!.text)).toBe("Nov 2 – 7");
+    } finally {
+      setLangPref("zh");
+    }
+  });
+
+  it("callRange：parseLocal 口径（纯日期的结束取次日零点；没写结束到这一轮开始；没写 / 读不懂起点 → null）", () => {
+    expect(callRange("search_segments", { start_local: "2026-11-09", end_local: "2026-11-15" }, null, STARTED)).toEqual(range(at(2026, 11, 9), at(2026, 11, 16)));
+    expect(callRange("search_segments", { start_local: "2026-11-17 00:00" }, null, STARTED)).toEqual(range(at(2026, 11, 17), STARTED));
+    expect(callRange("search_segments", { end_local: "2026-11-15" }, null, STARTED)).toBeNull();
+    expect(callRange("search_segments", { start_local: "上周" }, null, STARTED)).toBeNull();
+    expect(callRange("search_segments", { start_local: "2026-11-17 00:00" }, null, null)).toBeNull();
   });
 });
 

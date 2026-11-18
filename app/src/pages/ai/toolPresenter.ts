@@ -1,16 +1,20 @@
 /**
- * M3 Process：工具调用 → 界面上的一句话（规格 §5.3「工具 → 一句话」表），以及过程行用的纯逻辑（无 React，单测在 turnProcess.test.ts）：
- * - presentTool：一次调用的一句话（完成 / 进行中两种说法）+ 命中数
- * - buildTurnModel：一条 assistant 消息（可能是几条 UIMessage concat 起来的）的全部 part → 过程步骤
- *   （工具步骤、推理步骤、工具之间的说明文字、计划里还没做的 ○ 步骤、正文是否已开始）。依次整理：
- *   接上被切开的推理（id 去掉 #n 相同）→ 失败后同名重试成功的折进成功那一行（retries）→ 同一次查询翻的多页合成一行（pages）
- *   → 同类连续 ≥3 次合并成一组（推理 / 说明会打断合并）
- * - stepErrorText：步骤上的报错说法（参数没通过校验 →「参数不对，没有执行」，原句留给「交给 AI 的内容」）
+ * M3 Process / D03：工具调用 → 界面上的一句话，以及过程区用的纯逻辑（无 React，单测在 turnProcess.test.ts / turnModel.conv4.test.ts）：
+ * - presentTool：一次调用的一句话（完成 / 进行中两种说法）+ 命中数；带时间段的按 rangeName 写整句
+ *   （「翻本周的动态」「列出 11/9–11/15 的截图」：和这一轮开始的时刻比认得出本周 / 上周 / 今天 / 昨天就用预设，否则写日期区间）
+ * - buildTurnModel：一条 assistant 消息（可能是几条 UIMessage concat 起来的）的全部 part → 过程列表（D03 §3.3）：
+ *   接上被切开的推理（id 去掉 #n 相同）；工具调用按「桶」合成一行（截图文字有搜索词的、细读、查看截图各整轮一行；
+ *   搜索动态 / 画面内容 / 应用用时按参数签名，翻页自然合在一起；动态总结按段；动态样本只合相邻的；外部 MCP 同名连续 ≥3 次才合；
+ *   update_todos 是一行「定了 N 步计划」）；失败并进之后第一个同名成功的那一行（「参数不对，已重试」），再没有同名的才自成一行；
+ *   每行放在它第一次成功的位置，推理和说明原位不动、不打断合并。行上带范围条的时间段和帧刻度、翻页读数、关键词表、缩略图 id
+ * - givenSummary / givenSummaryText：「看交给 AI 的内容」后面的摘要（AI 真正收到的条数）
+ * - stepErrorText：步骤上的报错说法（参数没通过校验 →「参数不对，没有执行」，原句留给「看交给 AI 的内容」）
  * - summarizeTurn：同类计数的摘要「查了 6 段动态，细读 2 张截图」（完成后过程行只写用时，这句放在过程行的悬停提示里）
+ * - autoExpanded：运行中要不要自动展开步骤列表（有时间带时不展开）
  * - compactionBoundary：压缩分隔线放在哪条消息前 / 后
  * - formatDuration / turnElapsed：计时（只读 startedAt / finishedAt）
  * - redactToolInput / displayToolOutput：工具参数的脱敏（MCP 请求头、URL 查询参数）和结果去内部字段（界面上已经不显示原始调用，目前只有单测在用）
- * - ToolStep.hasContext：步骤标签能不能展开「交给 AI 的内容」（内容在 toolContext.ts，和它的 stepContext 不为 null 一致）
+ * - ToolStep.hasContext：这次调用在「看交给 AI 的内容」里有没有东西（内容在 toolContext.ts，和它的 stepContext 不为 null 一致）
  * - partSignature / layoutMessageParts：一条消息里哪些 part 进正文、哪些是卡片（AiAssistantMessage）
  *
  * 下面这几个是契约，签名不改：
@@ -23,8 +27,11 @@
  */
 import { currentLang, t, tf } from "../../i18n";
 import { chatErrorText, toolResultForDisplay } from "../../ai/chatErrors";
-import { PAGE_DEFAULT } from "../../ai/toolArgs";
+import { PAGE_DEFAULT, parseLocal } from "../../ai/toolArgs";
 import { modelVisibleOutput } from "../../ai/toolPayload";
+import { dateRangeText, rangePreset, type RangePreset } from "./dateFormat";
+// turnTimeline 也 import 这里（toolNameOf 等）：两边都只在函数里用对方，循环引用不影响模块初始化
+import { frameTimesOf, RANGED_TOOLS, toolRangeOf, type TimeRange } from "./turnTimeline";
 
 /* =====================================================================
    旧接口（契约）
@@ -198,7 +205,7 @@ export function toolErrorOf(part: any): string | null {
 }
 
 /* =====================================================================
-   工具 → 一句话（§5.3 表 + 附录 A.4）
+   工具 → 一句话（D03 §3.3 文案表）
    ===================================================================== */
 
 export type ToolKind =
@@ -270,25 +277,94 @@ export function mcpNames(name: string, resolve?: McpNameResolver): { server: str
 
 const num = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 const str = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+const objectOf = (value: unknown): Record<string, any> | null =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, any>) : null;
 
-/** 「2026-11-09 08:00」→「11/09」；同一天的起止只写一次 */
-function shortDay(local: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(local);
-  return m ? `${m[2]}/${m[3]}` : local;
+/** 数字按界面语言分组「1,317」（同 SourcesPanel.fmtInt；这里是纯逻辑模块，不 import 组件文件） */
+export const fmtCount = (n: number): string => new Intl.NumberFormat(currentLang() === "zh" ? "zh-CN" : "en-US").format(Math.round(n));
+
+/** 数到 1 用单数那一句（同 counted），其余数字按 fmtCount 分组；vars 是其余占位符 */
+function plural(n: number, one: string, many: string, vars: Record<string, string | number> = {}, key = "count"): string {
+  return n === 1 ? tf(one, vars) : tf(many, { ...vars, [key]: fmtCount(n) });
 }
-function rangeText(startLocal: unknown, endLocal: unknown): string {
-  const a = str(startLocal);
-  const b = str(endLocal);
-  if (!a && !b) return "";
-  if (a && b) {
-    const da = shortDay(a);
-    const db = shortDay(b);
-    return da === db ? da : `${da}–${db}`;
+
+/* ---------- 时间段的叫法（rangeName） ---------- */
+
+/**
+ * 一次调用查的时间段（行文案用）：和 turnTimeline.toolRangeOf 同一个口径（parseLocal，纯日期的结束取次日零点；
+ * 没写结束 = 这一轮开始的时刻；get_app_usage 优先用结果里规范化后的起止），但失败的调用也按它的参数算（没恢复的失败那一行照样说「列出 … 的截图」）。
+ * 没写起点 / 读不懂 / 结束不晚于起点 → null（文案用不带范围的整句）
+ */
+export function callRange(name: string, input: Record<string, any>, output: unknown, startedAt: number | null): TimeRange | null {
+  let startRaw = str(input.start_local);
+  let endRaw = str(input.end_local);
+  const o = objectOf(output);
+  if (name === "get_app_usage" && o) {
+    startRaw = str(o.start_local) || startRaw;
+    endRaw = str(o.end_local) || endRaw;
   }
-  return shortDay(a || b);
+  const start = startRaw ? parseLocal(startRaw) : null;
+  if (start == null) return null;
+  const end = endRaw ? parseLocal(endRaw, true) : startedAt;
+  if (end == null || !Number.isFinite(end) || end <= start) return null;
+  return { start, end };
 }
 
-/** 动态 v2 的标题（get_segment_result 的 structured_json 可能被截断，不整段解析，只找 title 字段） */
+/**
+ * 时间段 → 叫法：和这一轮开始时刻（startedAt）比认得出「今天 / 昨天 / 本周 / 上周」就给预设（dateFormat.rangePreset，周起始跟随区域），
+ * 否则只有日期区间（dateRangeText：zh「11/9–11/15」、en「Nov 9 – 15」）。startedAt 不给时不认预设（重开历史时「本周」不能变成「上周」，
+ * 所以绝不拿 Date.now() 当「现在」）
+ */
+export function rangeName(range: TimeRange | null, startedAt?: number | null): { preset: RangePreset | null; text: string } | null {
+  if (!range || !Number.isFinite(range.start) || !Number.isFinite(range.end)) return null;
+  const preset = startedAt != null ? rangePreset(range, startedAt) : null;
+  return { preset, text: dateRangeText(range.start, range.end, startedAt ?? undefined) };
+}
+
+type Phrase = { done: string; running: string };
+/** 带时间段的整句：每个预设一条整句词条（英文不把「This week」拼进句子），区间一条，没有范围一条 */
+type RangePhrases = Record<RangePreset | "range" | "none", Phrase>;
+
+const SEG_SCAN: RangePhrases = {
+  thisWeek: { done: "翻本周的动态", running: "正在翻本周的动态" },
+  lastWeek: { done: "翻上周的动态", running: "正在翻上周的动态" },
+  today: { done: "翻今天的动态", running: "正在翻今天的动态" },
+  yesterday: { done: "翻昨天的动态", running: "正在翻昨天的动态" },
+  range: { done: "翻 {range} 的动态", running: "正在翻 {range} 的动态" },
+  none: { done: "翻动态", running: "正在翻动态" },
+};
+const SHOT_LIST: RangePhrases = {
+  thisWeek: { done: "列出本周的截图", running: "正在列出本周的截图" },
+  lastWeek: { done: "列出上周的截图", running: "正在列出上周的截图" },
+  today: { done: "列出今天的截图", running: "正在列出今天的截图" },
+  yesterday: { done: "列出昨天的截图", running: "正在列出昨天的截图" },
+  range: { done: "列出 {range} 的截图", running: "正在列出 {range} 的截图" },
+  none: { done: "列出截图", running: "正在列出截图" },
+};
+const META_SCAN: RangePhrases = {
+  thisWeek: { done: "按画面内容找本周的截图", running: "正在按画面内容找本周的截图" },
+  lastWeek: { done: "按画面内容找上周的截图", running: "正在按画面内容找上周的截图" },
+  today: { done: "按画面内容找今天的截图", running: "正在按画面内容找今天的截图" },
+  yesterday: { done: "按画面内容找昨天的截图", running: "正在按画面内容找昨天的截图" },
+  range: { done: "按画面内容找 {range} 的截图", running: "正在按画面内容找 {range} 的截图" },
+  none: { done: "按画面内容找截图", running: "正在按画面内容找截图" },
+};
+const USAGE_SUM: RangePhrases = {
+  thisWeek: { done: "统计了本周的应用用时", running: "正在统计本周的应用用时" },
+  lastWeek: { done: "统计了上周的应用用时", running: "正在统计上周的应用用时" },
+  today: { done: "统计了今天的应用用时", running: "正在统计今天的应用用时" },
+  yesterday: { done: "统计了昨天的应用用时", running: "正在统计昨天的应用用时" },
+  range: { done: "统计了 {range} 的应用用时", running: "正在统计 {range} 的应用用时" },
+  none: { done: "统计了应用用时", running: "正在统计应用用时" },
+};
+
+function rangePhrase(table: RangePhrases, words: ReturnType<typeof rangeName>): { label: string; running: string } {
+  const phrase = words == null ? table.none : words.preset ? table[words.preset] : table.range;
+  const vars = { range: words?.text ?? "" };
+  return { label: tf(phrase.done, vars), running: tf(phrase.running, vars) };
+}
+
+/** 动态 v2 的标题（get_segment_result 的 structured_json 可能被截断，不整段解析，只找 title 字段）；摘要被守卫拦下时不写 */
 function segmentTitle(output: any): string {
   if (!output || output.summary_withheld) return "";
   const raw = typeof output.structured_json === "string" ? output.structured_json : "";
@@ -304,57 +380,59 @@ function segmentTitle(output: any): string {
 export type ToolPresentation = {
   /** 完成后的一句话（不含命中数） */
   label: string;
-  /** 命中数 / 补充（「6 段」「3 张截图」），没有为 undefined */
+  /** 命中数 / 补充（「6 段」「3 张」），没有为 undefined */
   detail?: string;
-  /** 进行中的说法（第一层「正在…」和运行中的步骤用） */
+  /** 进行中的说法（活标题「正在…」用） */
   running: string;
-  /** 合并组里子步骤的短说法：有搜索词写「{q}」，没有写时间段；都没有为 undefined（子步骤退回 label） */
-  short?: string;
-  /** 合并组里子步骤的范围：时间段 · 应用（short 已经是时间段时只写应用）；都没有为 undefined */
-  scope?: string;
+};
+
+export type PresentOptions = {
+  mcpName?: McpNameResolver;
+  /** 这一轮开始的时刻：rangeName 认「本周 / 上周 / 今天 / 昨天」的「现在」；不给时只写日期区间 */
+  startedAt?: number | null;
+  /** get_segment_samples：同一轮 get_segment_result 给过的这段动态的标题（守卫拦下的不给） */
+  segTitle?: string;
 };
 
 /** 一次工具调用 → 一句话。count 类数字只在有结果时给（筛查后的条数：AI 实际看到的） */
-export function presentTool(name: string, input: any, output: any, opts: { mcpName?: McpNameResolver } = {}): ToolPresentation {
-  const i = input && typeof input === "object" ? input : {};
+export function presentTool(name: string, input: any, output: any, opts: PresentOptions = {}): ToolPresentation {
+  const i = objectOf(input) ?? {};
+  const o = objectOf(output);
   const q = str(i.query);
-  const range = rangeText(i.start_local, i.end_local);
-  const app = str(i.app);
-  const base = presentBase(name, i, output, opts);
-  const short = q ? tf("「{q}」", { q }) : range || undefined;
-  const scope = (q ? [range, app] : [app]).filter(Boolean).join(" · ") || undefined;
-  return { ...base, ...(short ? { short } : {}), ...(scope ? { scope } : {}) };
-}
-
-function presentBase(name: string, i: Record<string, any>, output: any, opts: { mcpName?: McpNameResolver }): ToolPresentation {
-  const o = output && typeof output === "object" ? output : null;
-  const q = str(i.query);
+  const startedAt = opts.startedAt ?? null;
+  const words = () => rangeName(callRange(name, i, o, startedAt), startedAt);
   /** one = 数到 1 时的单数说法（英文要分单复数的才给） */
   const count = (value: unknown, key: string, one?: string) => {
     const n = num(value);
-    return n == null ? undefined : one ? counted(n, one, key) : tf(key, { count: n });
+    return n == null ? undefined : one ? plural(n, one, key) : tf(key, { count: fmtCount(n) });
   };
+  const askedIds = Array.isArray(i.ids) ? i.ids.length : null;
   switch (toolKind(name)) {
-    case "segSearch": {
-      const range = rangeText(i.start_local, i.end_local);
-      return {
-        label: q ? tf("搜索动态「{q}」", { q }) : range ? tf("搜索了 {range} 的动态", { range }) : t("搜索了动态"),
-        detail: count(o?.count, "{count} 段"),
-        running: q ? tf("正在搜索动态「{q}」", { q }) : t("正在搜索动态"),
-      };
-    }
+    case "segSearch":
+      if (q) return { label: tf("搜索动态「{q}」", { q }), detail: count(o?.count, "{count} 段"), running: tf("正在搜索动态「{q}」", { q }) };
+      return { ...rangePhrase(SEG_SCAN, words()), detail: count(o?.count, "{count} 段") };
     case "segOpen": {
-      const title = segmentTitle(o);
-      const shots = name === "get_segment_samples" ? o?.count : o?.sample_count;
+      if (name === "get_segment_samples") {
+        const title = opts.segTitle ?? "";
+        const n = num(o?.count);
+        const label =
+          n == null
+            ? title
+              ? tf("看了动态「{title}」的截图", { title })
+              : t("看了一段动态的截图")
+            : title
+              ? plural(n, "看了动态「{title}」的 1 张截图", "看了动态「{title}」的 {count} 张截图", { title })
+              : plural(n, "看了一段动态的 1 张截图", "看了一段动态的 {count} 张截图");
+        return { label, running: title ? tf("正在看动态「{title}」的截图", { title }) : t("正在看一段动态的截图") };
+      }
+      const title = segmentTitle(o) || opts.segTitle || "";
       return {
-        label: title ? tf("打开动态「{title}」", { title }) : t("打开了一段动态"),
-        detail: count(shots, "{count} 张截图", "1 张截图"),
-        running: t("正在打开动态"),
+        label: title ? tf("读了动态「{title}」的完整总结", { title }) : t("读了一段动态的完整总结"),
+        running: title ? tf("正在读动态「{title}」的完整总结", { title }) : t("正在读一段动态的完整总结"),
       };
     }
     case "ocr": {
       const app = str(i.app);
-      const range = rangeText(i.start_local, i.end_local);
       if (q) {
         return {
           label: app ? tf("在 {app} 的截图文字里找「{q}」", { app, q }) : tf("在截图文字里找「{q}」", { q }),
@@ -363,33 +441,27 @@ function presentBase(name: string, i: Record<string, any>, output: any, opts: { 
         };
       }
       // 没有搜索词 = 按时间列出那段时间的截图（结果是截图，不是「处」）
-      if (range) return { label: tf("列出 {range} 的截图", { range }), detail: count(o?.count, "{count} 张"), running: tf("正在列出 {range} 的截图", { range }) };
-      return { label: t("在截图文字里找了找"), detail: count(o?.count, "{count} 处"), running: t("正在截图文字里找") };
+      return { ...rangePhrase(SHOT_LIST, words()), detail: count(o?.count, "{count} 张") };
     }
-    case "usage": {
-      const range = rangeText(i.start_local, i.end_local);
-      return {
-        label: range ? tf("统计了 {range} 的应用用时", { range }) : t("统计了应用用时"),
-        detail: count(o?.count, "{count} 个应用", "1 个应用"),
-        running: t("正在统计应用用时"),
-      };
-    }
+    case "usage":
+      return rangePhrase(USAGE_SUM, words());
     case "meta":
-      return {
-        label: q ? tf("按画面内容找「{q}」", { q }) : t("按画面内容查找"),
-        detail: count(o?.count, "{count} 张"),
-        running: q ? tf("正在按画面内容找「{q}」", { q }) : t("正在按画面内容查找"),
-      };
+      if (q) return { label: tf("按画面内容找「{q}」", { q }), detail: count(o?.count, "{count} 张"), running: tf("正在按画面内容找「{q}」", { q }) };
+      return { ...rangePhrase(META_SCAN, words()), detail: count(o?.count, "{count} 张") };
     case "images": {
-      const asked = Array.isArray(i.ids) ? i.ids.length : null;
+      const n = num(o?.count) ?? (Array.isArray(o?.frame_ids) ? o.frame_ids.length : null) ?? askedIds;
       return {
-        label: t("查看截图"),
-        detail: count(o?.count, "{count} 张"),
-        running: asked ? counted(asked, "正在查看截图 1 张", "正在查看截图 {count} 张") : t("正在查看截图"),
+        label: n == null ? t("查看截图") : plural(n, "看了 1 张截图", "看了 {count} 张截图"),
+        running: askedIds ? plural(askedIds, "正在看 1 张截图", "正在看 {count} 张截图") : t("正在查看截图"),
       };
     }
-    case "frameText":
-      return { label: t("细读截图里的文字"), detail: count(o?.count, "{count} 张"), running: t("正在细读截图里的文字") };
+    case "frameText": {
+      const n = num(o?.count) ?? askedIds;
+      return {
+        label: n == null ? t("细读截图里的文字") : plural(n, "细读了 1 张截图里的文字", "细读了 {count} 张截图里的文字"),
+        running: askedIds ? plural(askedIds, "正在细读 1 张截图里的文字", "正在细读 {count} 张截图里的文字") : t("正在细读截图里的文字"),
+      };
+    }
     case "generate":
       return {
         label: t("生成了图片"),
@@ -430,8 +502,11 @@ function presentBase(name: string, i: Record<string, any>, output: any, opts: { 
       const label = counted(n, "1 个助手分头查找", "{count} 个助手分头查找");
       return { label, running: label };
     }
-    case "todos":
-      return { label: t("列了计划"), running: t("正在列计划") };
+    case "todos": {
+      const items = Array.isArray(o?.items) ? o.items : Array.isArray(i.items) ? i.items : [];
+      const label = plural(items.length, "定了 1 步计划", "定了 {count} 步计划");
+      return { label, running: label };
+    }
     case "time":
       return { label: t("看了下时间"), running: t("正在看时间") };
     default:
@@ -448,7 +523,7 @@ export function viewedFrameIds(name: string, input: any, output: any): number[] 
       ? output.frame_ids
       : output && Array.isArray(output.frames)
         ? output.frames.map((frame: any) => frame?.id)
-        : // 还在跑：先按请求的 id 找缓存里有的（缓存只收守卫放行的帧）
+        : // 还在跑：先按请求的 id（缩略图只放守卫放行、缓存里有的帧）
           output == null && Array.isArray(input?.ids)
           ? input.ids
           : [];
@@ -463,6 +538,7 @@ export type StepStatus = "running" | "done" | "error" | "waiting" | "denied" | "
 
 export type SubagentRow = { key: string; name: string; status: StepStatus; durationMs?: number; error?: string };
 
+/** 一次工具调用（行里的成员；「看交给 AI 的内容」按它逐次列出） */
 export type ToolStep = {
   type: "tool";
   key: string;
@@ -474,58 +550,65 @@ export type ToolStep = {
   running: string;
   /** 界面上的报错说法（stepErrorText：参数没通过校验 →「参数不对，没有执行」，其余按界面语言重说） */
   error?: string;
-  /** 工具自己量的执行时长（timed() 的 duration_ms，落库，重开也在）；翻页合成的一行是各页之和 */
+  /** 工具自己量的执行时长（timed() 的 duration_ms，落库，重开也在） */
   durationMs?: number;
   frameIds: number[];
   subagents?: SubagentRow[];
   /**
-   * 能展开「交给 AI 的内容」：完成或失败（失败的展开后看 AI 收到的报错原句），而且不是有自己卡片的 configure_mcp_server。
-   * 完成的和 toolContext.ts stepContext 不为 null 一致
+   * 「看交给 AI 的内容」里有东西：完成的（和 toolContext.ts stepContext 不为 null 一致）或失败的（列 AI 收到的报错原句），
+   * 改 MCP 设置（有自己的卡片）、计划、看时间除外
    */
   hasContext: boolean;
   part: RawPart;
-  /** 合并组里子步骤的短说法 / 范围（presentTool 的 short / scope） */
-  short?: string;
-  scope?: string;
-  /** 报错原句（AI 收到的那句，「交给 AI 的内容」里显示） */
+  /** 报错原句（AI 收到的那句，只在「看交给 AI 的内容」里显示） */
   rawError?: string;
-  /** 这一行之前失败、随后同名重试的那几次（按先后） */
-  retries?: ToolStep[];
-  /** 同一次查询翻的多页合成这一行时的各页（按先后，含第一页自己） */
-  pages?: ToolStep[];
 };
 
 export type ReasoningStep = { type: "reasoning"; key: string; text: string; status: "running" | "done" };
 export type NoteItem = { type: "note"; key: string; text: string };
-export type GroupStep = {
-  type: "group";
+
+/** 过程列表里的一行：一个桶（§3.3 分组规则）里的全部调用，含并进来的失败 */
+export type ProcessRow = {
+  type: "row";
   key: string;
-  kind: ToolKind;
+  kind: ToolKind | "plan";
   name: string;
   status: StepStatus;
   label: string;
+  running: string;
   detail?: string;
+  /** 桶里每一次（含失败），按调用先后；「看交给 AI 的内容」逐次列出 */
+  members: ToolStep[];
+  /** 失败后同名重试成功的次数；invalid = 全是参数没通过校验 */
+  retry?: { count: number; invalid: boolean };
+  /** 没恢复的失败那一句（人话；原句在「看交给 AI 的内容」里） */
+  error?: string;
+  /** Σ duration_ms（≥1000 才显示） */
   durationMs?: number;
-  /** 组里依次的工具步骤（推理和说明会打断合并，不再收进组里；类型沿用原来的联合） */
-  items: (ToolStep | ReasoningStep | NoteItem)[];
-  /** 组里各行的搜索词：去掉空的、去重，按出现顺序 */
-  queries: string[];
-  /** 组里各行的重试次数之和 */
-  retryCount: number;
-  /** 组里没恢复的失败有几行 */
-  failedCount: number;
+  /** 范围条：这一行查的时间段（没写起点的是 start: -Infinity，axis.x() 夹到 0） */
+  ranges: TimeRange[];
+  /** 范围条上的帧刻度；时刻是工具结果里的 time_local，查不到为 null（组件再查证据缓存，都没有就不画） */
+  ticks: { id: number; at: number | null }[];
+  /** 截图文字整轮聚合那一行的关键词表：calls = 成功次数（含翻页），hits = 各签名 total_count 之和，given = AI 收到的条数 */
+  queries?: { q: string; calls: number; hits: number; given: number }[];
+  /** 细读 / 查看截图那一行的缩略图（各次结果的帧 id 并集，按出现先后） */
+  frameIds?: number[];
+  /** 计划那一行的条目（最新一次 update_todos） */
+  planItems?: string[];
+  /** 翻页读数：pages 页数、read 各页 count 之和、total 最后一个成功页的 total_count、done 最后一页 has_more === false */
+  paging?: { pages: number; read: number; total: number | null; done: boolean };
 };
-export type ProcessItem = ToolStep | ReasoningStep | NoteItem | GroupStep;
 
-export type PlanStep = { key: string; text: string; status: "pending" | "in_progress" };
+export type ProcessItem = ProcessRow | ReasoningStep | NoteItem;
+
+/** 「看交给 AI 的内容」的摘要：全部是 AI 真正收到的条数（count），不是命中总数 */
+export type GivenSummary = { segments: number; ocr: number; fullText: number; summaries: number; samples: number; descriptions: number };
 
 export type TurnModel = {
-  /** 合并后的步骤（不含 update_todos / current_time） */
+  /** 过程列表：行（工具调用按桶合并）、推理、工具之间的说明，按位置排好 */
   items: ProcessItem[];
-  /** 合并前的工具步骤（摘要、计数用） */
+  /** 每一次工具调用（合并前；不含 update_todos / current_time）：摘要、计数用 */
   tools: ToolStep[];
-  /** 本轮最新 update_todos 里还没做完的项（○） */
-  plan: PlanStep[];
   /** configure_mcp_server 的调用（消息里另有审批 / 结果卡） */
   approvals: RawPart[];
   /** generate_image 的调用（图跟着这一步） */
@@ -536,8 +619,10 @@ export type TurnModel = {
   answerStarted: boolean;
   /** 有工具或推理步骤 */
   hasProcess: boolean;
-  /** 最后一个还在跑 / 等确认的步骤（第一层「正在…」） */
-  current: ToolStep | ReasoningStep | null;
+  /** 最后一个还在跑 / 等确认的行，或正在想的推理（活标题「正在…」） */
+  current: ProcessRow | ReasoningStep | null;
+  /** 「看交给 AI 的内容」的摘要 */
+  given: GivenSummary;
 };
 
 export type BuildOptions = {
@@ -546,17 +631,17 @@ export type BuildOptions = {
   mcpName?: McpNameResolver;
   /** part 的稳定 key 前缀（消息 id） */
   keyPrefix?: string;
+  /** 这一轮开始的时刻（turnStartOf）：认「本周 / 上周」、没写结束的区间算到这里。不给时只写日期区间 */
+  startedAt?: number | null;
 };
 
 /** 正文开始的门槛：工具之间那种一句话的说明不算（「我先看看使用时长」），够长或换行了才算开始写回答 */
 export const ANSWER_START_CHARS = 40;
 
-/** 同一类工具连续 ≥ 这么多次合并成一行 */
+/** 外部 MCP / 其它工具同名连续 ≥ 这么多次合并成一行 */
 export const MERGE_MIN = 3;
 
-const MERGEABLE: ReadonlySet<ToolKind> = new Set<ToolKind>(["segSearch", "segOpen", "ocr", "meta", "images", "frameText", "usage", "mcp", "mcpAdmin", "skill", "other"]);
-
-/** 失败后不当作「重试」折叠的：改 MCP 设置（有自己的卡片）、子代理和生成图片（每次各做各的） */
+/** 失败后不并进后面重试的：改 MCP 设置（有自己的卡片）、子代理和生成图片（每次各做各的） */
 const NO_RETRY_FOLD: ReadonlySet<ToolKind> = new Set<ToolKind>(["mcpConfig", "subagents", "generate"]);
 
 /** 参数没通过校验：本机 CLI（cliTools.ts「Invalid input for 工具: …」）和 AI SDK（「Invalid input for tool 工具: …」） */
@@ -564,7 +649,7 @@ const INVALID_INPUT = /^Invalid input for (?:tool )?[\w-]+:/;
 
 /**
  * 步骤上的报错说法。参数没通过校验的不照搬校验器的英文原句（也不写工具名），只说「参数不对，没有执行」；
- * 原句留给「交给 AI 的内容」（ToolStep.rawError）。其余按界面语言重说（chatErrorText）
+ * 原句留给「看交给 AI 的内容」（ToolStep.rawError）。其余按界面语言重说（chatErrorText）
  */
 export function stepErrorText(raw: string): string {
   return INVALID_INPUT.test(raw) ? t("参数不对，没有执行") : chatErrorText(raw);
@@ -576,13 +661,8 @@ function inputOf(part: RawPart): Record<string, any> {
   return input && typeof input === "object" && !Array.isArray(input) ? input : {};
 }
 
-/** 这一次调用返回的条数（翻页合计、合并组合计用） */
-function countOf(step: ToolStep): number | null {
-  return (step.pages ?? [step]).reduce<number | null>((total, page) => {
-    const n = num(page.part.state === "output-available" ? page.part.output?.count : null);
-    return n == null ? total : (total ?? 0) + n;
-  }, null);
-}
+/** 完成的调用的结果（失败 / 还在跑的没有） */
+const outputOf = (step: ToolStep): Record<string, any> | null => (step.status === "done" ? objectOf(step.part.output) : null);
 
 /** 这一页是第几页（从 1 开始）：offset / limit，没写 limit 时按工具的默认每页条数 */
 export function pageNoOf(part: RawPart): number {
@@ -590,11 +670,6 @@ export function pageNoOf(part: RawPart): number {
   const offset = num(input.offset) ?? 0;
   const limit = num(input.limit) ?? PAGE_DEFAULT;
   return limit > 0 ? Math.floor(offset / limit) + 1 : 1;
-}
-
-function groupKey(step: ToolStep): string {
-  // 外部 MCP / 其它工具按名字分；查截图 / 动态按类分（get_segment_result 和 get_segment_samples 算同一类）
-  return step.kind === "mcp" || step.kind === "other" || step.kind === "mcpAdmin" ? `${step.kind}:${step.name}` : step.kind;
 }
 
 function toolStatus(part: RawPart, running: boolean): StepStatus {
@@ -633,12 +708,15 @@ function subagentRows(part: RawPart, status: StepStatus): SubagentRow[] {
   }));
 }
 
-function toToolStep(part: RawPart, key: string, running: boolean, opts: BuildOptions): ToolStep {
+/** 「看交给 AI 的内容」里没有东西的种类（计划、看时间：stepContext 是 null） */
+const NO_CONTEXT: ReadonlySet<ToolKind> = new Set<ToolKind>(["mcpConfig", "todos", "time"]);
+
+function toToolStep(part: RawPart, key: string, opts: BuildOptions, segTitle: string | undefined): ToolStep {
   const name = toolNameOf(part);
   const kind = toolKind(name);
-  const status = toolStatus(part, running);
+  const status = toolStatus(part, opts.running);
   const output = part.state === "output-available" ? part.output : undefined;
-  const p = presentTool(name, inputOf(part), output, { mcpName: opts.mcpName });
+  const p = presentTool(name, inputOf(part), output, { mcpName: opts.mcpName, startedAt: opts.startedAt, segTitle });
   const rawError = status === "error" ? (toolErrorOf(part) ?? "") : "";
   const error = rawError ? stepErrorText(rawError) : "";
   const step: ToolStep = {
@@ -653,11 +731,9 @@ function toToolStep(part: RawPart, key: string, running: boolean, opts: BuildOpt
     error: error || undefined,
     durationMs: num(output?.duration_ms) ?? undefined,
     frameIds: viewedFrameIds(name, part.input, output),
-    hasContext: (status === "done" || status === "error") && kind !== "mcpConfig",
+    hasContext: (status === "done" && !NO_CONTEXT.has(kind)) || (status === "error" && kind !== "mcpConfig"),
     part,
   };
-  if (p.short) step.short = p.short;
-  if (p.scope) step.scope = p.scope;
   if (rawError) step.rawError = rawError;
   if (kind === "subagents") step.subagents = subagentRows(part, status);
   if (kind === "mcpConfig") {
@@ -679,42 +755,16 @@ function sumOf(values: (number | null | undefined)[]): number | null {
   return any ? total : null;
 }
 
-/** 组的状态：有在跑的就是在跑；组里全部失败才是失败（有一两次没成功不把整组变成警告） */
-function groupStatus(steps: ToolStep[]): StepStatus {
-  if (steps.some((s) => s.status === "running")) return "running";
-  if (steps.some((s) => s.status === "waiting")) return "waiting";
-  if (steps.every((s) => s.status === "error")) return "error";
-  if (steps.every((s) => s.status === "stopped")) return "stopped";
+/** 行的状态：有在跑的就是在跑；其次等确认；全部失败才是失败；（不算并进来的失败）全部停止才是停止 */
+function rowStatus(members: readonly ToolStep[]): StepStatus {
+  const live = members.filter((s) => s.status !== "error");
+  if (live.length === 0) return "error";
+  if (live.some((s) => s.status === "running")) return "running";
+  if (live.some((s) => s.status === "waiting")) return "waiting";
+  if (live.every((s) => s.status === "stopped")) return "stopped";
+  if (live.every((s) => s.status === "denied")) return "denied";
   return "done";
 }
-
-/** ≥3 次的同类调用合并后的一句话（「细读 5 张截图的文字」）。次数 = 行数（翻页合成的一行算一次，重试不另算） */
-export function presentGroup(steps: ToolStep[]): { label: string; detail?: string } {
-  const first = steps[0];
-  const times = steps.length;
-  const total = () => sumOf(steps.map(countOf));
-  const countText = (n: number | null, key: string) => (n == null ? undefined : tf(key, { count: n }));
-  switch (first.kind) {
-    case "segSearch":
-      return { label: tf("搜索动态 {times} 次", { times }), detail: countText(total(), "{count} 段") };
-    case "segOpen":
-      return { label: tf("打开 {times} 段动态", { times }) };
-    case "ocr":
-      return { label: tf("在截图文字里找了 {times} 次", { times }), detail: countText(total(), "{count} 处") };
-    case "meta":
-      return { label: tf("按画面内容找了 {times} 次", { times }), detail: countText(total(), "{count} 张") };
-    case "images":
-      return { label: t("查看截图"), detail: countText(total(), "{count} 张") };
-    case "frameText": {
-      const n = total();
-      return n == null ? { label: t("细读截图里的文字"), detail: tf("{times} 次", { times }) } : { label: counted(n, "细读 1 张截图的文字", "细读 {count} 张截图的文字") };
-    }
-    default:
-      return { label: first.label, detail: tf("{times} 次", { times }) };
-  }
-}
-
-type FlatItem = ToolStep | ReasoningStep | NoteItem;
 
 /** 参与比较的参数（翻页认同一次查询）：去掉 offset / limit，键排序后的 JSON */
 function stableJson(value: unknown): string {
@@ -734,105 +784,348 @@ function querySignature(step: ToolStep): string {
   return `${step.name}|${stableJson(rest)}`;
 }
 
-/**
- * 重试折叠：失败的一步 E 后面的下一个工具步骤（中间只隔推理 / 说明）和它同名 → E 挂到那一步的 retries 上、从列表里去掉；
- * 那一步也失败就接着往后找（一串失败最后落在第一个成功、或者后面不再同名的那一步上：整串最后一次的状态就是这一行的状态）。
- * 下一个工具不同名：E 留在原位（没恢复的失败）。改 MCP 设置、子代理、生成图片不折。
- * 不改传进来的步骤（model.tools 里是折叠前的原样）：挂了 retries 的那一步换成新对象
- */
-function foldRetries(list: readonly FlatItem[]): FlatItem[] {
-  const out: FlatItem[] = [...list];
-  const removed = new Set<number>();
-  for (let i = 0; i < out.length; i += 1) {
-    const failed = out[i];
-    if (failed.type !== "tool" || failed.status !== "error" || NO_RETRY_FOLD.has(failed.kind)) continue;
-    let j = i + 1;
-    while (j < out.length && out[j].type !== "tool") j += 1;
-    const next = out[j];
-    if (!next || next.type !== "tool" || next.name !== failed.name) continue;
-    const { retries: earlier, ...bare } = failed;
-    out[j] = { ...next, retries: [...(earlier ?? []), bare, ...(next.retries ?? [])] };
-    removed.add(i);
-  }
-  return out.filter((_, index) => !removed.has(index));
-}
-
-/** 翻页合成的一行：位置、key、标签用第一页的，状态用最后一页的，用时 / 条数相加，看过的截图取并集 */
-function pagedStep(pages: ToolStep[], opts: BuildOptions): ToolStep {
-  const head = pages[0];
-  const tail = pages[pages.length - 1];
-  const n = pages.length;
-  const from = pageNoOf(head.part);
-  const total = sumOf(pages.map(countOf));
-  const tailOutput = tail.part.state === "output-available" && tail.part.output && typeof tail.part.output === "object" ? tail.part.output : {};
-  const countText = total == null ? undefined : presentTool(head.name, inputOf(head.part), { ...tailOutput, count: total }, { mcpName: opts.mcpName }).detail;
-  const pagesText = from === 1 ? tf("共 {count} 页", { count: n }) : tf("第 {from}–{to} 页", { from, to: from + n - 1 });
-  const retries = pages.flatMap((page) => page.retries ?? []);
-  const { error: _error, rawError: _rawError, retries: _retries, ...rest } = head;
-  return {
-    ...rest,
-    status: tail.status,
-    running: tail.running,
-    detail: [pagesText, countText].filter(Boolean).join(" · "),
-    durationMs: sumOf(pages.map((page) => page.durationMs)) ?? undefined,
-    frameIds: [...new Set(pages.flatMap((page) => page.frameIds))],
-    hasContext: tail.hasContext,
-    pages,
-    ...(tail.error ? { error: tail.error } : {}),
-    ...(tail.rawError ? { rawError: tail.rawError } : {}),
-    ...(retries.length > 0 ? { retries } : {}),
-  };
-}
-
-/**
- * 翻页折叠：两次同名调用 A、B，去掉 offset / limit 后参数完全一样，B 的 offset 正好接在 A 这一串最后一页后面
- * （next_offset，没有时 offset + count），而且这一串最后一页和 B 之间没有推理或说明（隔着别的工具没关系）→ B 并进 A 那一行。
- * 参与的调用都要已完成，只有最后一页可以还在跑
- */
-function foldPages(list: readonly FlatItem[], opts: BuildOptions): FlatItem[] {
-  const out: FlatItem[] = [];
-  /** 还能接下一页的串：在 out 里的位置、参数签名、已有的各页 */
-  let open: { index: number; sig: string; pages: ToolStep[] }[] = [];
-  for (const item of list) {
-    if (item.type !== "tool") {
-      open = [];
-      out.push(item);
-      continue;
-    }
-    const offset = num(inputOf(item.part).offset);
-    const sig = querySignature(item);
-    if (offset != null && offset > 0 && (item.status === "done" || item.status === "running")) {
-      const chain = open.find((c) => {
-        const last = c.pages[c.pages.length - 1];
-        if (c.sig !== sig || last.status !== "done") return false;
-        const lastOffset = num(inputOf(last.part).offset) ?? 0;
-        const output = last.part.state === "output-available" ? last.part.output : null;
-        const expected = num(output?.next_offset) ?? lastOffset + (num(output?.count) ?? 0);
-        return expected > lastOffset && expected === offset;
-      });
-      if (chain) {
-        chain.pages.push(item);
-        out[chain.index] = pagedStep(chain.pages, opts);
-        continue;
-      }
-    }
-    if (item.status === "done") open.push({ index: out.length, sig, pages: [item] });
-    out.push(item);
+/** 合并若干时间段（重叠或首尾相接的并成一段），按起点排序 */
+function unionRanges(ranges: readonly TimeRange[]): TimeRange[] {
+  const sorted = [...ranges].sort((a, b) => a.start - b.start);
+  const out: TimeRange[] = [];
+  for (const range of sorted) {
+    const last = out[out.length - 1];
+    if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+    else out.push({ ...range });
   }
   return out;
 }
 
 /**
- * 一条 assistant 消息的全部 part → 过程模型。
+ * 范围条用的时间段：toolRangeOf（失败的不算）；没写起点（不限）的调用画成开放起点 { start: -Infinity, end }（§2.4），
+ * 结束没写时到这一轮开始的时刻。写了起点但读不懂的不画
+ */
+function barRangeOf(step: ToolStep, startedAt: number | null): TimeRange | null {
+  const range = toolRangeOf(step.part, startedAt);
+  if (range) return range;
+  if (step.status === "error" || !RANGED_TOOLS.has(step.name)) return null;
+  const input = inputOf(step.part);
+  if (str(input.start_local)) return null;
+  const output = objectOf(step.part.output);
+  if (step.name === "get_app_usage" && str(output?.start_local)) return null;
+  const end = str(input.end_local) ? parseLocal(str(input.end_local), true) : startedAt;
+  return end != null && Number.isFinite(end) ? { start: -Infinity, end } : null;
+}
+
+/** 这一轮里动态的起止（search_segments 的 segments[]、get_segment_result 的结果）和标题（get_segment_result，守卫拦下的不取） */
+type SegFacts = { spans: Map<number, TimeRange>; titles: Map<number, string> };
+
+function segFactsOf(parts: readonly RawPart[]): SegFacts {
+  const spans = new Map<number, TimeRange>();
+  const titles = new Map<number, string>();
+  const span = (id: unknown, startRaw: unknown, endRaw: unknown) => {
+    const segId = Number(id);
+    if (!Number.isInteger(segId) || spans.has(segId)) return;
+    const start = str(startRaw) ? parseLocal(str(startRaw)) : null;
+    if (start == null) return;
+    const end = str(endRaw) ? parseLocal(str(endRaw), true) : null;
+    spans.set(segId, { start, end: end != null && end > start ? end : start });
+  };
+  for (const part of parts) {
+    if (!isToolPart(part) || part.state !== "output-available" || toolErrorOf(part)) continue;
+    const output = objectOf(part.output);
+    if (!output) continue;
+    const name = toolNameOf(part);
+    if (name === "search_segments" && Array.isArray(output.segments)) {
+      for (const seg of output.segments) span(seg?.segment_id, seg?.start_local, seg?.end_local);
+    } else if (name === "get_segment_result") {
+      const id = Number(output.segment_id ?? inputOf(part).segment_id);
+      span(id, output.start_local, output.end_local);
+      const title = segmentTitle(output);
+      if (Number.isInteger(id) && title && !titles.has(id)) titles.set(id, title);
+    }
+  }
+  return { spans, titles };
+}
+
+const segIdOf = (step: ToolStep): number | null => {
+  const id = Number(inputOf(step.part).segment_id ?? objectOf(step.part.output)?.segment_id);
+  return Number.isInteger(id) ? id : null;
+};
+
+/** 一次调用结果里的帧 id（样本 / 细读 / 查看截图）；还在跑的细读 / 查看截图先用请求的 id */
+function framesOfStep(step: ToolStep): number[] {
+  if (step.kind === "images" || step.kind === "frameText") return step.frameIds;
+  const frames = outputOf(step)?.frames;
+  if (!Array.isArray(frames)) return [];
+  return [...new Set(frames.map((f: any) => Number(f?.id)).filter((id) => Number.isInteger(id)))];
+}
+
+/** 翻页读数（同一个签名的几页；重复的 offset 只算一次） */
+function pagingOf(members: readonly ToolStep[]): ProcessRow["paging"] {
+  const pages = new Map<number, Record<string, any>>();
+  let last: Record<string, any> | null = null;
+  for (const step of members) {
+    const output = outputOf(step);
+    if (!output) continue;
+    const offset = num(inputOf(step.part).offset) ?? 0;
+    if (!pages.has(offset)) pages.set(offset, output);
+    last = output;
+  }
+  if (!last || pages.size === 0) return undefined;
+  const read = sumOf([...pages.values()].map((o) => num(o.count))) ?? 0;
+  const done = last.has_more === false || (last.has_more == null && last.next_offset == null);
+  return { pages: pages.size, read, total: num(last.total_count), done };
+}
+
+/** 翻页读数的说法：只有一页「30 段」；读完「8 页，共 379 段」；还没读完「4 页，200 / 379 段」 */
+export function pagingText(paging: NonNullable<ProcessRow["paging"]>): string {
+  if (paging.pages === 1) return tf("{count} 段", { count: fmtCount(paging.read) });
+  if (paging.done) return tf("{n} 页，共 {total} 段", { n: paging.pages, total: fmtCount(paging.total ?? paging.read) });
+  if (paging.total != null) return tf("{n} 页，{read} / {total} 段", { n: paging.pages, read: fmtCount(paging.read), total: fmtCount(paging.total) });
+  return tf("{n} 页，{read} 段", { n: paging.pages, read: fmtCount(paging.read) });
+}
+
+/** 重试那一句：全是参数没通过校验「参数不对，已重试」/「2 次参数不对，已重试」；有别的错「出错 2 次，已重试」 */
+export function retryText(retry: NonNullable<ProcessRow["retry"]>): string {
+  return retry.invalid
+    ? plural(retry.count, "参数不对，已重试", "{count} 次参数不对，已重试")
+    : plural(retry.count, "出错 1 次，已重试", "出错 {count} 次，已重试");
+}
+
+type RowCtx = { opts: BuildOptions; startedAt: number | null; facts: SegFacts; frameTimes: ReadonlyMap<number, number> };
+
+/** 截图文字整轮聚合：各签名的命中（同一串翻页只算一次 total_count）、关键词表、各签名区间的并集 */
+function ocrAggregate(live: readonly ToolStep[], ctx: RowCtx) {
+  const sigs = new Map<string, { q: string; total: number | null; count: number; calls: number }>();
+  const ranges: TimeRange[] = [];
+  for (const step of live) {
+    const sig = querySignature(step);
+    let entry = sigs.get(sig);
+    if (!entry) {
+      entry = { q: str(inputOf(step.part).query), total: null, count: 0, calls: 0 };
+      sigs.set(sig, entry);
+      const range = barRangeOf(step, ctx.startedAt);
+      if (range) ranges.push(range);
+    }
+    const output = outputOf(step);
+    if (!output) continue;
+    entry.calls += 1;
+    entry.count += num(output.count) ?? 0;
+    entry.total = num(output.total_count) ?? entry.total;
+  }
+  const byQuery = new Map<string, { q: string; calls: number; hits: number; given: number }>();
+  let hits = 0;
+  for (const entry of sigs.values()) {
+    if (entry.calls === 0) continue;
+    const h = entry.total ?? entry.count;
+    hits += h;
+    const row = byQuery.get(entry.q) ?? { q: entry.q, calls: 0, hits: 0, given: 0 };
+    row.calls += entry.calls;
+    row.hits += h;
+    row.given += entry.count;
+    byQuery.set(entry.q, row);
+  }
+  // 命中多的在前；一样多时按先后（sort 是稳定的）
+  const queries = [...byQuery.values()].sort((a, b) => b.hits - a.hits);
+  return { hits, queries, ranges: unionRanges(ranges) };
+}
+
+/** 一个桶 → 一行（文案、读数、范围条、缩略图）。members 按调用先后，含并进来的失败 */
+function buildRow(bucket: string, members: ToolStep[], ctx: RowCtx): ProcessRow {
+  const live = members.filter((s) => s.status !== "error");
+  const failures = members.filter((s) => s.status === "error");
+  const head = live[0] ?? members[0];
+  const status = rowStatus(members);
+  const runningStep = [...live].reverse().find((s) => s.status === "running" || s.status === "waiting");
+  const row: ProcessRow = {
+    type: "row",
+    key: members[0].key,
+    kind: head.kind,
+    name: head.name,
+    status,
+    label: head.label,
+    running: (runningStep ?? head).running,
+    detail: head.detail,
+    members,
+    durationMs: sumOf(members.map((s) => s.durationMs)) ?? undefined,
+    ranges: [],
+    ticks: [],
+  };
+  // 没恢复的失败（后面再没有同名成功的）：自成一行，一句人话
+  if (live.length === 0) {
+    row.error = head.error;
+    return row;
+  }
+  if (failures.length > 0) row.retry = { count: failures.length, invalid: failures.every((s) => INVALID_INPUT.test(s.rawError ?? "")) };
+  const tick = (id: number) => ({ id, at: ctx.frameTimes.get(id) ?? null });
+  const countSum = () => sumOf(live.map((s) => num(outputOf(s)?.count)));
+
+  if (bucket === "plan") {
+    // 计划：最新一次 update_todos 的条目，编号列出，不标完成
+    const latest = [...live].reverse().find((s) => Array.isArray(objectOf(s.part.output)?.items) || Array.isArray(inputOf(s.part).items));
+    const list: any[] = latest ? (objectOf(latest.part.output)?.items ?? inputOf(latest.part).items ?? []) : [];
+    const items = list.map((entry) => str(entry?.text) || str(entry?.title)).filter(Boolean);
+    const label = plural(items.length, "定了 1 步计划", "定了 {count} 步计划");
+    return { ...row, kind: "plan", label, running: label, detail: undefined, planItems: items };
+  }
+
+  switch (head.kind) {
+    case "segSearch": {
+      row.paging = pagingOf(live);
+      row.detail = row.paging ? pagingText(row.paging) : undefined;
+      const range = barRangeOf(head, ctx.startedAt);
+      if (range) row.ranges = [range];
+      break;
+    }
+    case "ocr": {
+      if (bucket === "ocr" && live.length > 1) {
+        const agg = ocrAggregate(live, ctx);
+        row.label = tf("在截图文字里搜了 {times} 次", { times: members.length });
+        row.detail = plural(agg.hits, "找到 1 处", "找到 {count} 处");
+        row.queries = agg.queries;
+        row.ranges = agg.ranges;
+        break;
+      }
+      // 单次搜索、按时间列出截图（翻页的几页合计）
+      const n = countSum();
+      if (live.length > 1 && n != null) row.detail = tf(str(inputOf(head.part).query) ? "{count} 处" : "{count} 张", { count: fmtCount(n) });
+      const range = barRangeOf(head, ctx.startedAt);
+      if (range) row.ranges = [range];
+      break;
+    }
+    case "meta": {
+      const n = countSum();
+      if (live.length > 1 && n != null) row.detail = tf("{count} 张", { count: fmtCount(n) });
+      const range = barRangeOf(head, ctx.startedAt);
+      if (range) row.ranges = [range];
+      break;
+    }
+    case "usage": {
+      row.detail = undefined;
+      const range = barRangeOf(head, ctx.startedAt);
+      if (range) row.ranges = [range];
+      break;
+    }
+    case "segOpen": {
+      const segIds = [...new Set(live.map(segIdOf).filter((id): id is number => id != null))];
+      const frameIds = [...new Set(live.flatMap(framesOfStep))];
+      if (head.name === "get_segment_samples") {
+        if (segIds.length > 1) {
+          row.label = tf("看了 {k} 段动态的截图", { k: segIds.length });
+          const n = countSum();
+          row.detail = n != null ? tf("{count} 张", { count: fmtCount(n) }) : undefined;
+        } else if (live.length > 1) {
+          // 同一段看了几次：按一次说，张数相加
+          const n = countSum();
+          const title = segIds[0] != null ? ctx.facts.titles.get(segIds[0]) : undefined;
+          if (n != null) row.label = presentTool(head.name, inputOf(head.part), { count: n }, { segTitle: title }).label;
+        }
+        row.ticks = frameIds.map(tick);
+      }
+      for (const id of segIds) {
+        const span = ctx.facts.spans.get(id);
+        if (span) {
+          row.ranges.push(span);
+          continue;
+        }
+        // 这一轮没给过这段的起止：用样本帧时刻的最早..最晚
+        const times = live
+          .filter((s) => segIdOf(s) === id)
+          .flatMap(framesOfStep)
+          .map((frameId) => ctx.frameTimes.get(frameId))
+          .filter((at): at is number => at != null);
+        if (times.length > 0) row.ranges.push({ start: Math.min(...times), end: Math.max(...times) });
+      }
+      break;
+    }
+    case "frameText":
+    case "images": {
+      // 各次结果的帧 id 并集（运行中只有请求的 id 的也先放进来）；张数 = 各次结果的 count 之和
+      const frameIds = [...new Set(live.flatMap(framesOfStep))];
+      row.frameIds = frameIds;
+      row.ticks = frameIds.map(tick);
+      if (live.length > 1) {
+        const n = countSum() ?? frameIds.length;
+        row.label =
+          head.kind === "frameText"
+            ? plural(n, "细读了 1 张截图里的文字", "细读了 {count} 张截图里的文字")
+            : plural(n, "看了 1 张截图", "看了 {count} 张截图");
+      }
+      break;
+    }
+    default:
+      // 外部 MCP / 其它工具同名连续合并、同名技能用了几次：第一次的说法 + 次数
+      if (live.length > 1) row.detail = tf("{times} 次", { times: members.length });
+  }
+  return row;
+}
+
+/**
+ * 每次调用归哪个桶（§3.3 分组规则 1）：
+ * - 截图文字有搜索词 → 整轮一个桶；没有（按时间列出截图）→ 按参数签名；细读、查看截图各整轮一个桶；
+ * - 搜索动态、按画面内容找、应用用时 → 按参数签名（翻页、完全重复的调用自然合并）；
+ * - get_segment_result 按 segment_id；get_segment_samples 只把相邻的几次合成一桶（中间隔了别的工具调用就断，推理 / 说明不算隔断）；
+ * - 技能按名字；外部 MCP / 其它工具按名字、同名连续 ≥ MERGE_MIN 次才合；子代理、生成图片、改 MCP 设置每次一行；
+ * - update_todos → 唯一的计划桶。
+ * 失败的调用这里不定（null），之后按「并进后面第一个同名成功的」定
+ */
+function naturalBuckets(calls: readonly ToolStep[]): (string | null)[] {
+  const keys: (string | null)[] = calls.map(() => null);
+  let samplesRun: string | null = null;
+  calls.forEach((step, index) => {
+    if (step.name !== "get_segment_samples") samplesRun = null;
+    else samplesRun ??= `samples:${step.key}`;
+    const failed = step.status === "error" && !NO_RETRY_FOLD.has(step.kind);
+    if (failed) return;
+    switch (step.kind) {
+      case "todos":
+        keys[index] = "plan";
+        return;
+      case "segSearch":
+      case "meta":
+      case "usage":
+        keys[index] = `sig:${querySignature(step)}`;
+        return;
+      case "ocr":
+        keys[index] = str(inputOf(step.part).query) ? "ocr" : `sig:${querySignature(step)}`;
+        return;
+      case "frameText":
+      case "images":
+        keys[index] = step.kind;
+        return;
+      case "segOpen":
+        keys[index] = step.name === "get_segment_samples" ? samplesRun : `result:${segIdOf(step) ?? step.key}`;
+        return;
+      case "skill":
+        keys[index] = `skill:${str(inputOf(step.part).name) || str(objectOf(step.part.output)?.name) || step.key}`;
+        return;
+      default:
+        keys[index] = `one:${step.key}`;
+    }
+  });
+  // 外部 MCP / 其它工具：同名连续（按调用先后，不看状态）≥ MERGE_MIN 次合成一桶
+  for (let i = 0; i < calls.length; ) {
+    const step = calls[i];
+    if (step.kind !== "mcp" && step.kind !== "mcpAdmin" && step.kind !== "other") {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < calls.length && calls[j].name === step.name) j += 1;
+    if (j - i >= MERGE_MIN) for (let k = i; k < j; k += 1) if (keys[k] != null) keys[k] = `run:${step.key}`;
+    i = j;
+  }
+  return keys;
+}
+
+/**
+ * 一条 assistant 消息的全部 part → 过程模型（§3.3）。
  * - 文字：最后一个工具 / 推理之后的是正文；之前的（非空）是步骤之间的灰色说明（不进正文）
- * - update_todos 不单独成步：最新一次里还没做完的项变成 ○ 计划步骤；current_time 不成步（过程里不列「理解问题」）
- * - 被切开的推理（id 去掉结尾的 #n 后相同）接成一段，放在第一段的位置
- * - 失败后同名重试的折进重试那一行（retries）；同一次查询翻的多页合成一行（pages）
- * - 同类工具连续 ≥3 次合并（推理 / 说明会打断合并）
+ * - 被切开的推理（id 去掉结尾的 #n 后相同）接成一段，放在第一段的位置；current_time 不成步
+ * - 工具调用按桶合成行（naturalBuckets）；失败并进之后第一个同名、没失败的调用所在的行（不要求相邻，按工具名认、不按签名认），
+ *   记进 retry；之后再没有同名的 → 自成一行没恢复的失败
+ * - 每行放在它第一次没失败的调用的位置（都失败的放在第一次调用处）；推理和说明原位不动，不打断合并
  * - 同一个 toolCallId 出现多次（concat 合并的几条消息）时保留第一次的位置、最后一次的状态
  */
 export function buildTurnModel(rawParts: readonly RawPart[], opts: BuildOptions): TurnModel {
   const prefix = opts.keyPrefix ? `${opts.keyPrefix}:` : "";
+  const startedAt = opts.startedAt ?? null;
   // 去掉 step-start / data / file / source，工具按 toolCallId 去重
   const parts: RawPart[] = [];
   const toolIndex = new Map<string, number>();
@@ -856,19 +1149,18 @@ export function buildTurnModel(rawParts: readonly RawPart[], opts: BuildOptions)
     if (part.type === "reasoning" || isToolPart(part)) lastStep = index;
   });
 
-  const flat: FlatItem[] = [];
+  const facts = segFactsOf(parts);
+  const frameTimes = frameTimesOf(parts);
+  /** 排好的条目：推理 / 说明原样，工具调用先占位（calls 里的下标） */
+  const flat: (ReasoningStep | NoteItem | { type: "call"; index: number })[] = [];
+  const calls: ToolStep[] = [];
   const tools: ToolStep[] = [];
   const approvals: RawPart[] = [];
   const generated: RawPart[] = [];
   /** 被切开的推理：id 去掉结尾的 #n 后相同的接到第一段上（Codex 会把一段推理切成 X、X#2） */
   const reasoningById = new Map<string, ReasoningStep>();
   // 在回调里改：放进一个对象，免得 TS 把 let 收窄成初值
-  const acc: { latestTodos: RawPart | null; sawTime: boolean; answerText: string; current: ToolStep | ReasoningStep | null } = {
-    latestTodos: null,
-    sawTime: false,
-    answerText: "",
-    current: null,
-  };
+  const acc: { sawTime: boolean; answerText: string; current: ReasoningStep | number | null } = { sawTime: false, answerText: "", current: null };
 
   parts.forEach((part, index) => {
     if (part.type === "text") {
@@ -899,93 +1191,153 @@ export function buildTurnModel(rawParts: readonly RawPart[], opts: BuildOptions)
     }
     const name = toolNameOf(part);
     const kind = toolKind(name);
-    const key = `${prefix}t${typeof part.toolCallId === "string" ? part.toolCallId : index}`;
-    if (kind === "todos") {
-      acc.latestTodos = part;
-      return;
-    }
     if (kind === "time") {
       acc.sawTime = true;
       return;
     }
-    const step = toToolStep(part, key, opts.running, opts);
+    const key = `${prefix}t${typeof part.toolCallId === "string" ? part.toolCallId : index}`;
+    const segId = Number(inputOf(part).segment_id);
+    const step = toToolStep(part, key, opts, name === "get_segment_samples" && Number.isInteger(segId) ? facts.titles.get(segId) : undefined);
     if (kind === "mcpConfig") approvals.push(part);
     if (kind === "generate") generated.push(part);
-    tools.push(step);
-    flat.push(step);
-    if (step.status === "running" || step.status === "waiting") acc.current = step;
+    if (kind !== "todos") tools.push(step);
+    flat.push({ type: "call", index: calls.length });
+    calls.push(step);
+    if (step.status === "running" || step.status === "waiting") acc.current = calls.length - 1;
   });
 
-  // 重试折叠 → 翻页折叠 → 同类工具连续 ≥ MERGE_MIN 次合并（推理 / 说明打断合并）
-  const folded = foldPages(foldRetries(flat), opts);
+  // 分桶：先定没失败的，失败的并进之后第一个同名、没失败的调用所在的桶（retry）；之后再没有同名的自成一行
+  const buckets = naturalBuckets(calls);
+  calls.forEach((step, index) => {
+    if (buckets[index] != null) return;
+    let target = -1;
+    for (let j = index + 1; j < calls.length; j += 1) {
+      if (calls[j].name === step.name && calls[j].status !== "error") {
+        target = j;
+        break;
+      }
+    }
+    buckets[index] = target >= 0 && buckets[target] != null ? buckets[target] : `fail:${step.key}`;
+  });
+  const members = new Map<string, number[]>();
+  buckets.forEach((bucket, index) => {
+    const list = members.get(bucket!) ?? [];
+    list.push(index);
+    members.set(bucket!, list);
+  });
+  // 每行放在它第一次没失败的调用的位置；都失败的放在第一次调用处
+  const anchorOf = new Map<string, number>();
+  for (const [bucket, list] of members) anchorOf.set(bucket, list.find((index) => calls[index].status !== "error") ?? list[0]);
+  const ctx: RowCtx = { opts, startedAt, facts, frameTimes };
+  const rowOf = new Map<string, ProcessRow>();
   const items: ProcessItem[] = [];
-  for (let i = 0; i < folded.length; ) {
-    const item = folded[i];
-    if (item.type !== "tool" || !MERGEABLE.has(item.kind)) {
-      items.push(item);
-      i += 1;
+  for (const entry of flat) {
+    if (entry.type !== "call") {
+      items.push(entry);
       continue;
     }
-    const key = groupKey(item);
-    const run: ToolStep[] = [item];
-    for (let j = i + 1; j < folded.length; j += 1) {
-      const next = folded[j];
-      if (next.type !== "tool" || !MERGEABLE.has(next.kind) || groupKey(next) !== key) break;
-      run.push(next);
-    }
-    if (run.length >= MERGE_MIN) {
-      const presented = presentGroup(run);
-      items.push({
-        type: "group",
-        key: `${item.key}:g`,
-        kind: item.kind,
-        name: item.name,
-        status: groupStatus(run),
-        label: presented.label,
-        detail: presented.detail,
-        durationMs: sumOf(run.map((s) => s.durationMs)) ?? undefined,
-        items: run,
-        queries: [...new Set(run.map((s) => str(inputOf(s.part).query)).filter(Boolean))],
-        retryCount: run.reduce((total, s) => total + (s.retries?.length ?? 0), 0),
-        failedCount: run.filter((s) => s.status === "error").length,
-      });
-      i += run.length;
-    } else {
-      items.push(item);
-      i += 1;
-    }
-  }
-
-  // 计划：最新一次 update_todos 里还没做完的（做完的已经由真实步骤表示）
-  const plan: PlanStep[] = [];
-  const todos = acc.latestTodos;
-  if (todos) {
-    const list: any[] = Array.isArray(todos.output?.items) ? todos.output.items : Array.isArray(todos.input?.items) ? todos.input.items : [];
-    list.forEach((entry, index) => {
-      const raw = String(entry?.status ?? "pending");
-      const text = str(entry?.text) || str(entry?.title);
-      if (!text) return;
-      if (raw === "pending" || raw === "in_progress" || raw === "in-progress") {
-        plan.push({ key: `${prefix}p${index}`, text, status: raw === "pending" ? "pending" : "in_progress" });
-      }
-    });
+    const bucket = buckets[entry.index]!;
+    if (anchorOf.get(bucket) !== entry.index) continue;
+    const row = buildRow(
+      bucket,
+      members.get(bucket)!.map((index) => calls[index]),
+      ctx,
+    );
+    if (bucket === "plan") row.key = `${prefix}plan`;
+    rowOf.set(bucket, row);
+    items.push(row);
   }
 
   const answerText = acc.answerText;
   const trailing = answerText.trim();
-  const hasProcess = flat.some((item) => item.type !== "note") || plan.length > 0 || acc.sawTime;
+  const hasProcess = items.some((item) => item.type !== "note") || acc.sawTime;
   const answerStarted = hasProcess
     ? trailing.length >= ANSWER_START_CHARS || trailing.includes("\n") || (!opts.running && trailing.length > 0)
     : trailing.length > 0;
+  const currentRaw = typeof acc.current === "number" ? (rowOf.get(buckets[acc.current]!) ?? null) : acc.current;
   // 正文已经在写（最后一个步骤之后有字）：第一层不再说「正在想」
-  const current = acc.current && trailing.length > 0 && acc.current.type === "reasoning" ? null : acc.current;
+  const current = currentRaw && trailing.length > 0 && currentRaw.type === "reasoning" ? null : currentRaw;
 
-  return { items, tools, plan, approvals, generated, answerText, answerStarted, hasProcess, current };
+  return { items, tools, approvals, generated, answerText, answerStarted, hasProcess, current, given: givenSummary(calls) };
 }
 
-/** 自动展开：运行中（或等确认）且正文还没开始；正文一开始就收起，之后不再自动展开（latched）；用户手动开合过的以用户为准 */
-export function autoExpanded(state: { running: boolean; waiting: boolean; answerStartedOnce: boolean }): boolean {
-  return (state.running || state.waiting) && !state.answerStartedOnce;
+/** 「看交给 AI 的内容」的摘要数字：AI 真正收到的条数（各次结果的 count 之和；动态总结按读了几次） */
+export function givenSummary(calls: readonly ToolStep[]): GivenSummary {
+  const given: GivenSummary = { segments: 0, ocr: 0, fullText: 0, summaries: 0, samples: 0, descriptions: 0 };
+  for (const step of calls) {
+    const output = outputOf(step);
+    if (!output) continue;
+    const n = num(output.count) ?? 0;
+    switch (step.name) {
+      case "search_segments":
+        given.segments += n;
+        break;
+      case "search_screenshots_ocr":
+        given.ocr += n;
+        break;
+      case "get_frame_text":
+        given.fullText += n;
+        break;
+      case "get_segment_result":
+        given.summaries += 1;
+        break;
+      case "get_segment_samples":
+        given.samples += n;
+        break;
+      case "search_ai_image_meta":
+        given.descriptions += n;
+        break;
+    }
+  }
+  return given;
+}
+
+/** 摘要那一行：非 0 的前 4 项，顺序 动态 · 截图文字 · 截图全文 · 动态总结 · 样本截图 · 画面描述（「动态 409 段 · 截图文字 357 处 · …」） */
+export function givenSummaryText(given: GivenSummary): string {
+  const parts = [
+    given.segments > 0 ? plural(given.segments, "动态 1 段", "动态 {n} 段", {}, "n") : "",
+    given.ocr > 0 ? plural(given.ocr, "截图文字 1 处", "截图文字 {n} 处", {}, "n") : "",
+    given.fullText > 0 ? plural(given.fullText, "1 张截图全文", "{n} 张截图全文", {}, "n") : "",
+    given.summaries > 0 ? plural(given.summaries, "1 段动态总结", "{n} 段动态总结", {}, "n") : "",
+    given.samples > 0 ? plural(given.samples, "1 张样本截图", "{n} 张样本截图", {}, "n") : "",
+    given.descriptions > 0 ? plural(given.descriptions, "1 条画面描述", "{n} 条画面描述", {}, "n") : "",
+  ].filter(Boolean);
+  return parts.slice(0, 4).join(" · ");
+}
+
+/** 列表里有工具行（计划行不算：对话 4 第 2 步就是计划，算了就会在第一次检索之前先展开） */
+export const hasToolRow = (model: Pick<TurnModel, "items">): boolean => model.items.some((item) => item.type === "row" && item.kind !== "plan");
+
+/**
+ * 带时间段的调用、但区间还不知道：参数还在流（API 模型的 tool-input-start / delta 先到，part 是 input-streaming），
+ * 或者失败了（参数不可信，toolRangeOf 不认）。这时时间带还没有窗口，不能据此判断「没有时间带」
+ */
+const unsettledRanged = (step: ToolStep): boolean => RANGED_TOOLS.has(step.name) && (step.part.state === "input-streaming" || step.status === "error");
+
+/**
+ * 运行中自动展开用的「有工具行」：比 hasToolRow 更严——只由带时间段的调用组成、区间还没定下来的行（参数在流 / 失败了）不算，
+ * 免得在时间带出现之前那一刻就把列表展开、之后一直锁着开（§3.3：有时间带时不自动展开）。
+ * 不带时间段的工具（任何状态）、带时间段且参数已经齐了的调用（哪怕没写起点、永远出不了时间带）照常算
+ */
+export const hasExpandingToolRow = (model: Pick<TurnModel, "items">): boolean =>
+  model.items.some((item) => item.type === "row" && item.kind !== "plan" && item.members.some((step) => !unsettledRanged(step)));
+
+/**
+ * 运行中要不要自动展开步骤列表（§3.3）：等确认总是展开；运行中、正文还没开始时——这一轮已经自动展开过就保持，
+ * 否则只有「有工具行、又没有时间带」才展开（有时间带时带子就是进度；只有计划 / 只有推理时也不展开，推理句在带下显示）。
+ * 正文一开始就收起，之后不再自动展开（latched）；用户手动开合过的以用户为准（组件里）
+ */
+export function autoExpanded(state: {
+  running: boolean;
+  waiting: boolean;
+  answerStartedOnce: boolean;
+  autoOpenedOnce?: boolean;
+  hasToolRow?: boolean;
+  hasStrip?: boolean;
+}): boolean {
+  if (state.waiting) return true;
+  if (!state.running || state.answerStartedOnce) return false;
+  return !!state.autoOpenedOnce || (!!state.hasToolRow && !state.hasStrip);
 }
 
 /* =====================================================================
@@ -1102,7 +1454,7 @@ export function summarizeTurn(model: Pick<TurnModel, "tools" | "items">): string
     })
     .filter(Boolean);
   if (clauses.length === 0) {
-    const thought = model.items.some((item) => item.type === "reasoning" || (item.type === "group" && item.items.some((x) => x.type === "reasoning")));
+    const thought = model.items.some((item) => item.type === "reasoning");
     return thought ? t("想了想") : t("写回答");
   }
   const en = currentLang() === "en";
@@ -1128,6 +1480,9 @@ export function formatDuration(ms: number, opts: { sub?: boolean } = {}): string
   const min = Math.floor((total % 3600) / 60);
   return tf("{hr} 小时 {min} 分", { hr, min });
 }
+
+/** 「用时 …」里的时长：至少写 1 秒（过程行、来源说明行同一个写法，不出「用时 0 秒」） */
+export const formatTook = (ms: number): string => formatDuration(Math.max(1000, ms));
 
 /** 本轮用时：运行中 = 现在 − startedAt；完成 = finishedAt − startedAt；没有 startedAt / finishedAt 为 null */
 export function turnElapsed(timing: { startedAt: number | null; finishedAt: number | null; running: boolean }, now: number): number | null {

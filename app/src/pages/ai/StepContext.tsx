@@ -1,5 +1,5 @@
 /**
- * M3 Process：步骤标签展开后的「交给 AI 的内容」（TurnProcess.tsx 的 ToolRow 在调用完成后才挂上它）。
+ * M3 Process / D03：「看交给 AI 的内容」里每一行的内容（GivenPanel.tsx 按过程列表的行分节，每节渲染这里的 RowContext）。
  *
  * 内容来自 toolContext.ts 的 stepContext：这次调用在它那一轮发给模型的那一份（和 agent.ts toModelOutput 同一个函数），按工具写成好读的条目，
  * 再加几行按数字字段写的说明（筛掉了什么、CLI 之后的轮次拿不到、排除规则后来改过……）。
@@ -13,8 +13,8 @@
  * - 截图文字在「隐私模式 / 敏感内容保护」下命中敏感词时先遮住，点「仍然显示」才露出来（和输入框里的截图卡同一个判断）。
  * 交给模型的说明原句（skipped_note 等）从不显示。
  *
- * 面板顶上一行是「交给 AI 的内容」和「收起」。这一行之前失败过（重试折进来的）或者本身没恢复的失败：先列「AI 收到的报错」，
- * 每次失败一条原句（就是模型收到的那句，步骤行上只写人话）。翻页合成的一行按页分节，默认只展开第一页。
+ * 一行里有失败的调用（重试前的、没恢复的）：先列「AI 收到的报错」，每次失败一条原句（就是模型收到的那句，过程行上只写人话）。
+ * 一行合了几次调用（翻页、整轮聚合的截图文字、相邻的几次动态样本……）：每次一节，标题是这次的说法（翻页的写「第 n 页」），默认只展开第一节。
  * 截图条目：左边 128×72 的缩略图（点开查看器），右边「时刻 · 应用」、截图文字（先折成 3 行）。
  */
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FC, type ReactNode } from "react";
@@ -88,39 +88,44 @@ function spanText(startLocal: string, endLocal: string): string {
   return fmtSpan(start, end ?? start);
 }
 
-/** 面板要知道的这一行的折叠信息（重试、翻页、没恢复的失败原句） */
-export type StepContextStep = Pick<ToolStep, "status" | "rawError" | "retries" | "pages">;
+/**
+ * 一节的标题：翻页的「第 n 页 · 50 段」；其它「这次的说法 · 命中数」（同一次查询翻到后面的页带上「第 n 页」）。
+ * label = 这次的说法（step.label：带搜索词 / 动态标题，隐私模糊时要糊，单独一个 .aip-ctx-page-l）；rest = 页码和计数（不糊）
+ */
+function memberHeading(step: ToolStep, paged: boolean): { label: string; rest: string } {
+  const page = pageNoOf(step.part);
+  if (paged) return { label: "", rest: [tf("第 {n} 页", { n: page }), step.detail].filter(Boolean).join(" · ") };
+  return { label: step.label, rest: [page > 1 ? tf("第 {n} 页", { n: page }) : null, step.detail].filter(Boolean).join(" · ") };
+}
 
-export const StepContextPanel: FC<{ id: string; part: RawPart; page: AiPageValue; step?: StepContextStep; onClose?: () => void }> = ({
-  id,
-  part,
-  page,
-  step,
-  onClose,
-}) => {
-  useT();
-  // AI 收到的报错：先前失败、随后重试的那几次，加上这一行本身没恢复的失败
-  const attempts = [...(step?.retries ?? []), ...(step?.status === "error" ? [step] : [])].filter((s) => !!s.rawError);
-  const pages = step?.pages && step.pages.length > 1 ? step.pages : null;
-  const [openPages, setOpenPages] = useState<ReadonlySet<number>>(() => new Set([0]));
+/** 节标题的文字：说法（.aip-ctx-page-l，隐私模糊）+「 · 」+ 页码 / 计数 */
+const MemberHeading: FC<{ step: ToolStep; paged: boolean }> = ({ step, paged }) => {
+  const { label, rest } = memberHeading(step, paged);
   return (
-    <div className="aip-ctx" id={id} role="group" aria-label={t("交给 AI 的内容")}>
-      <div className="aip-ctx-top">
-        <div className="aip-ctx-cap" aria-hidden>
-          {t("交给 AI 的内容")}
-        </div>
-        {onClose && (
-          <button type="button" className="aip-textbtn aip-ctx-close" onClick={onClose}>
-            {t("收起")}
-          </button>
-        )}
-      </div>
+    <span>
+      {label ? <span className="aip-ctx-page-l">{label}</span> : null}
+      {label && rest ? ` · ${rest}` : rest || null}
+    </span>
+  );
+};
+
+/**
+ * 一行（过程列表里的一个桶）交给 AI 的内容：先列 AI 收到的报错（失败的那几次），再列每次成功调用的条目。
+ * 只有一次时直接列；几次时每次一节（可开合，默认只展开第一节）。paged = 这一行是同一次查询翻的几页
+ */
+export const RowContext: FC<{ members: readonly ToolStep[]; page: AiPageValue; paged?: boolean }> = ({ members, page, paged = false }) => {
+  useT();
+  const attempts = members.filter((step) => step.status === "error" && !!step.rawError);
+  const shown = members.filter((step) => step.status !== "error" && step.hasContext);
+  const [openSections, setOpenSections] = useState<ReadonlySet<number>>(() => new Set([0]));
+  return (
+    <>
       {attempts.length > 0 && (
         <section className="aip-ctx-sec aip-ctx-errs">
           <div className="aip-ctx-h">{t("AI 收到的报错")}</div>
           <ol className="aip-ctx-errlist">
             {attempts.map((attempt, index) => (
-              <li key={index} className="aip-ctx-err">
+              <li key={attempt.key} className="aip-ctx-err">
                 <span className="aip-ctx-n">{tf("第 {n} 次", { n: index + 1 })}</span>
                 <span className="aip-ctx-text aip-ctx-raw">{attempt.rawError}</span>
               </li>
@@ -128,28 +133,28 @@ export const StepContextPanel: FC<{ id: string; part: RawPart; page: AiPageValue
           </ol>
         </section>
       )}
-      {pages ? (
-        pages.map((pageStep, index) => {
-          const open = openPages.has(index);
+      {shown.length === 1 ? (
+        <CtxBody part={shown[0].part} page={page} />
+      ) : (
+        shown.map((step, index) => {
+          const open = openSections.has(index);
           return (
-            <section key={pageStep.key} className="aip-ctx-sec aip-ctx-page">
+            <section key={step.key} className="aip-ctx-sec aip-ctx-page">
               <button
                 type="button"
                 className="aip-textbtn aip-ctx-page-h"
                 aria-expanded={open}
-                onClick={() => setOpenPages((prev) => flip(prev, index))}
+                onClick={() => setOpenSections((prev) => flip(prev, index))}
               >
-                <span>{[tf("第 {n} 页", { n: pageNoOf(pageStep.part) }), pageStep.detail].filter(Boolean).join(" · ")}</span>
+                <MemberHeading step={step} paged={paged} />
                 {open ? <ChevronUp size={14} aria-hidden /> : <ChevronDown size={14} aria-hidden />}
               </button>
-              {open && <CtxBody part={pageStep.part} page={page} />}
+              {open && <CtxBody part={step.part} page={page} />}
             </section>
           );
         })
-      ) : (
-        <CtxBody part={part} page={page} />
       )}
-    </div>
+    </>
   );
 };
 
@@ -277,7 +282,7 @@ const CtxBody: FC<{ part: RawPart; page: AiPageValue }> = ({ part, page }) => {
           title={label}
           onClick={() => page.nav.openViewer(frame, list, highlight ? { highlight } : undefined)}
         >
-          <FrameThumbnail frame={frame} maxDim={256} />
+          <FrameThumbnail frame={frame} maxDim={256} className="ai-shot" />
         </button>
         <div className="aip-ctx-fbody">
           <div className="aip-ctx-meta">{[when, f.app].filter(Boolean).join(" · ")}</div>
@@ -330,10 +335,12 @@ const CtxBody: FC<{ part: RawPart; page: AiPageValue }> = ({ part, page }) => {
       frames.length > 0 ? (
         <div className="aip-ctx-shots">
           {frames.map((frame) => {
-            const label = tf("截图 {time} · {app}", { time: fmtWhen(frame.capturedAt), app: page.appName(frame.appId) });
+            // 没有应用 id 的帧不写「未知」（F34）
+            const time = fmtWhen(frame.capturedAt);
+            const label = frame.appId ? tf("截图 {time} · {app}", { time, app: page.appName(frame.appId) }) : tf("截图 {time}", { time });
             return (
               <button key={frame.id} type="button" className="aip-ctx-thumb" aria-label={label} title={label} onClick={() => page.nav.openViewer(frame, sorted)}>
-                <FrameThumbnail frame={frame} maxDim={256} />
+                <FrameThumbnail frame={frame} maxDim={256} className="ai-shot" />
               </button>
             );
           })}

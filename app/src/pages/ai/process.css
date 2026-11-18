@@ -1,11 +1,12 @@
 /* =====================================================================
-   M3 Process：assistant 消息骨架、过程行（TurnProcess 三层）、交给 AI 的内容（StepContext）、审批 / 结果卡、压缩分隔线、错误卡。
-   前缀 .aip-；字号 / 字重 / 间距 / 圆角只用 theme.css 的 token；焦点环只写 :focus-visible。
-   状态只用文字、勾、转圈和 --accent-fill 小点表示：卡片不加彩色左竖条，也不给标题区染色（规格 §5.7、§12）。
+   M3 Process / D03：assistant 消息骨架、过程区（TurnProcess：一句话 / 活标题、步骤列表、看交给 AI 的内容）、审批 / 结果卡、压缩分隔线、错误卡。
+   前缀 .aip-；字号 / 字重 / 间距 / 圆角只用 theme.css 的 token（稿子里的非栅格值 5 / 6 / 7 / 10 / 26 / 28 / 40 / 64 / 148 直接写 px，旁边注明出处）；
+   焦点环只写 :focus-visible。步骤列表左边一条 1px 中性竖线（图标垫页面底色把它截开）；状态只用文字、图标和珊瑚 / 琥珀小记号表示：
+   卡片不加彩色左竖条，也不给标题区染色（规格 §5.7、§12）。
    ===================================================================== */
 
 /* 只做按钮基线（零优先级），后面每个类自己的样式一定压得住 */
-:where(.aip-line, .aip-textbtn, button.aip-step-row, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more) {
+:where(.aip-line, .aip-line-btn, .aip-stop, .aip-textbtn, .aip-thumb, .aip-given-btn, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more) {
   appearance: none;
   margin: 0;
   padding: 0;
@@ -85,7 +86,7 @@
 }
 .aip-textbtn:hover { color: var(--accent); background: var(--bg-hover); }
 
-:is(.aip-line, .aip-textbtn, .aip-step-row, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more, .aip-ctx-text):focus-visible {
+:is(.aip-line, .aip-line-btn, .aip-stop, .aip-textbtn, .aip-thumb, .aip-given-btn, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more, .aip-ctx-text):focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 3px var(--accent-soft);
 }
@@ -107,9 +108,30 @@
 .aip-ic-warn { color: var(--warn); }
 
 /* =====================================================================
-   过程行 · 第一层（一句话，唯一计时）
+   扫描字形（活标题、运行中的步骤和推理）：15×11，5 列 × 3 行小格；每列 500ms steps(1) 循环、依次错开 100ms，
+   当前列珊瑚色、上一列半透明，其余 20% 墨色。减弱动效时不动，第 4 列常亮
    ===================================================================== */
-.aip-process { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.aip-scan { display: block; flex: none; width: 15px; height: 11px; overflow: visible; }
+.aip-scan-col { fill: rgb(var(--ink) / .2); animation: aip-scan 500ms steps(1) infinite; }
+.aip-scan-col:nth-child(2) { animation-delay: 100ms; }
+.aip-scan-col:nth-child(3) { animation-delay: 200ms; }
+.aip-scan-col:nth-child(4) { animation-delay: 300ms; }
+.aip-scan-col:nth-child(5) { animation-delay: 400ms; }
+@keyframes aip-scan {
+  0% { fill: var(--accent-fill); opacity: 1; }
+  20% { fill: var(--accent-fill); opacity: .45; }
+  40%, 100% { fill: rgb(var(--ink) / .2); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .aip-scan-col { animation: none; }
+  .aip-scan-col:nth-child(4) { fill: var(--accent-fill); }
+}
+
+/* =====================================================================
+   过程区 · 第一层（唯一计时）
+   完成「用时 3 分 11 秒 ›」：13px 弱化色、没有图标，悬停浅底 + 次级色，展开时次级色（稿子 .took：高 26、左 6 右 8、间距 7）
+   ===================================================================== */
+.aip-process { display: flex; flex-direction: column; min-width: 0; }
 .aip-line-wrap {
   display: flex;
   align-items: center;
@@ -119,128 +141,274 @@
 .aip-line {
   display: inline-flex;
   align-items: center;
-  gap: calc(var(--sp-1) + var(--sp-h));
+  gap: 7px;
   min-width: 0;
-  max-width: calc(100% + var(--sp-2));
-  height: var(--ctl-md);
-  margin-left: calc(-1 * var(--sp-2));
-  padding: 0 var(--sp-2);
+  max-width: calc(100% + 6px);
+  height: 26px;
+  margin-left: -6px;
+  padding: 0 var(--sp-2) 0 6px;
   border-radius: var(--r-2);
   font-size: var(--fs-4);
   line-height: var(--lh-tight);
-  color: var(--text-secondary);
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
-button.aip-line:hover { background: var(--bg-hover); color: var(--text-primary); }
+button.aip-line:hover { background: var(--bg-hover); color: var(--text-secondary); }
+button.aip-line[aria-expanded="true"] { color: var(--text-secondary); }
 .aip-line.is-static { cursor: default; }
+/* 等你确认：小圆点 + 主色（隐私遮挡按 .aip-line[data-live] 认这一句） */
 .aip-line[data-live] { color: var(--text-primary); }
 .aip-line-ic { display: inline-grid; place-items: center; flex: none; width: 16px; height: 16px; color: var(--text-muted); }
 .aip-line-ic[data-kind="error"] { color: var(--warn); }
 .aip-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.aip-time { flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-.aip-line-chev { flex: none; color: var(--text-muted); }
-.aip-process[data-kind="error"] .aip-line-text { color: var(--warn); }
+.aip-line-chev { flex: none; }
 
-/* =====================================================================
-   过程行 · 第二层（步骤）：贴边的活动列表——不画边框卡片、不画竖线；下面一条分隔线和正文隔开。
-   一行一个动作：16px 图标 | 一句话 · meta | 用时 ⌄。整行是按钮（能展开时），悬停整行浅底
-   ===================================================================== */
-.aip-steps {
-  margin-top: var(--sp-1);
-  padding-bottom: var(--sp-3);
-  border-bottom: 1px solid var(--separator);
-  font-size: var(--fs-4);
-  line-height: 20px;
+/* 运行中的活标题（LiveTitle.tsx）：左半边是开合列表的按钮（扫描字形 +「正在…」+ 进度），右边用时和停止键（稿子 .live：间距 10、右侧间距 12） */
+.aip-line.aip-live {
+  display: flex;
+  gap: var(--sp-3);
+  width: 100%;
+  max-width: none;
+  margin-left: 0;
+  padding: 0;
+  border-radius: 0;
+  overflow: visible;
+  cursor: default;
 }
-.aip-step { position: relative; min-width: 0; }
-.aip-step-row {
-  display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) auto;
-  column-gap: 10px;
+.aip-line-btn {
+  display: flex;
   align-items: center;
-  width: calc(100% + 2 * var(--sp-2));
-  min-height: var(--ctl-md);
-  margin-inline: calc(-1 * var(--sp-2));
-  padding: var(--sp-1) var(--sp-2);
-  border-radius: var(--r-2);
-  color: var(--text-secondary);
-  text-align: start;
-  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
-}
-button.aip-step-row:hover { background: var(--bg-hover); color: var(--text-primary); }
-.aip-step-ic { display: grid; place-items: center; width: 16px; height: 20px; color: var(--text-muted); }
-.aip-step-txt { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; white-space: nowrap; }
-/* 长句（CLI 原因）换行，不截断 */
-.aip-step-txt.is-wrap { white-space: normal; }
-.aip-step-txt.is-wrap .aip-step-label { overflow-wrap: anywhere; }
-.aip-step-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.aip-step-meta {
-  flex: 0 1 auto;
+  gap: 10px;
   min-width: 0;
+  height: 26px;
+  margin-left: -6px;
+  padding: 0 var(--sp-2) 0 6px;
+  border-radius: var(--r-2);
+  font-size: var(--fs-4);
+  line-height: var(--lh-tight);
+  color: var(--text-primary);
+  white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  transition: background-color var(--dur-1) var(--ease);
+}
+button.aip-line-btn:hover { background: var(--bg-hover); }
+.aip-line-btn.is-static { cursor: default; }
+.aip-line-say { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.aip-line-meta { flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.aip-line-end {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--sp-3);
+  margin-left: auto;
   font-size: var(--fs-3);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-/* 标签只在放不下时让位：先省略 meta，再省略标签 */
-.aip-step-label { flex: 0 1 auto; }
-.aip-q { color: var(--text-secondary); }
-.aip-step-end { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--sp-1); min-width: 14px; }
-.aip-step-mt { font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.aip-chev { flex: none; color: var(--text-muted); opacity: 0; transition: opacity var(--dur-1) var(--ease); }
-.aip-step-row:hover .aip-chev,
-.aip-step-row:focus-visible .aip-chev,
-.aip-step-row[aria-expanded="true"] .aip-chev,
-.aip-group > .aip-step-row .aip-chev { opacity: 1; }
-.aip-step-body { padding-inline-start: 26px; } /* 16 + 10：对齐文字那一列 */
-.aip-step-body:empty { display: none; }
-.aip-step-body > * + * { margin-top: var(--sp-1); }
-.aip-step-body:has(> .aip-ctx) { padding-bottom: var(--sp-2); }
-.aip-step[data-status="running"] > .aip-step-row { color: var(--text-primary); }
-.aip-step[data-status="running"] > .aip-step-row .aip-step-ic { color: var(--info); }
-.aip-step[data-status="error"] > .aip-step-row .aip-step-ic { color: var(--warn); }
+.aip-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-2);
+  color: var(--text-muted);
+  white-space: nowrap;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.aip-stop:hover { background: var(--bg-hover); color: var(--text-primary); }
+.aip-stop > svg { flex: none; }
+.aip-stop kbd {
+  padding: 0 var(--sp-1);
+  border-radius: 3px; /* 稿子 kbd */
+  background: var(--bg-hover);
+  font: inherit;
+  font-size: var(--fs-2);
+  line-height: 16px;
+  color: var(--text-muted);
+}
+
+/* 运行中、步骤列表收起时时间带下面那一行最新的推理（TurnLiveReason）。
+   和上一块的距离 = --sp-2（.aip-message-body 的间距是 --sp-3） */
+.aip-live-reason {
+  margin-top: calc(var(--sp-2) - var(--sp-3));
+  font-size: var(--fs-4);
+  line-height: 21px;
+  color: var(--text-muted);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+
+/* =====================================================================
+   过程区 · 第二层（步骤）：左边一条 1px 中性竖线（在 16px 图标列正中），图标和圆点垫页面底色把线截开。
+   一行一个动作：16px 图标 | 一句话 · 命中数（下面重试句 / 计划 / 关键词表 / 缩略图）| 范围条 + 用时。行不是按钮、没有箭头
+   ===================================================================== */
+.aip-steps {
+  position: relative;
+  margin: 6px 0 var(--sp-1);
+  font-size: var(--fs-4);
+  line-height: 20px;
+}
+.aip-steps::before {
+  content: "";
+  position: absolute;
+  left: 7.5px;
+  top: 14px;
+  bottom: 14px;
+  width: 1px;
+  background: var(--separator);
+}
+.aip-step { position: relative; min-width: 0; }
+.aip-tool,
+.aip-cli-reason {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  column-gap: var(--sp-3);
+  align-items: start;
+  padding: 5px 0;
+}
+.aip-step-ic {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 20px;
+  background: var(--bg-window);
+  color: var(--text-muted);
+}
+.aip-step-main { min-width: 0; }
+/* 一句话 · 命中数：放不下时先省略标签，命中数留着 */
+.aip-step-head { display: flex; align-items: baseline; min-width: 0; white-space: nowrap; }
+.aip-step-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary); }
+.aip-step-label.is-wrap { white-space: normal; overflow-wrap: anywhere; color: var(--text-secondary); }
+.aip-step-detail { flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.aip-step-detail > .aip-d { margin: 0 .3em; }
+.aip-step-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-3);
+  height: 20px;
+}
+/* 用时列：宽 40、右对齐（稿子 .dur），不到 1 秒是空的；各行的范围条因此对齐 */
+.aip-dur {
+  width: 40px;
+  text-align: right;
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@container ai-main (max-width: 480px) {
+  .aip-step-end .aip-rb { display: none; }
+}
+.aip-step[data-status="error"] > .aip-step-ic { color: var(--warn); }
+
+/* 失败并进重试成功的那一行：「参数不对，已重试」，琥珀色重试图标 */
+.aip-retry-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px; /* 稿子 .warn */
+  margin-top: var(--sp-h);
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-muted);
+}
+.aip-retry-note > svg { flex: none; color: var(--warn); }
+/* 没恢复的失败：一句人话（原句在「看交给 AI 的内容」里） */
 .aip-step-ds {
+  margin-top: var(--sp-h);
   font-size: var(--fs-3);
   line-height: 18px;
   color: var(--text-secondary);
   text-wrap: pretty;
   overflow-wrap: anywhere;
 }
-.aip-step-ds.is-error { font-size: var(--fs-3); line-height: 18px; color: var(--text-secondary); }
-.aip-step-body > .aip-step-ds:first-child { margin-top: calc(-1 * var(--sp-h)); }
 
-/* 合并组展开后的子步骤：对齐在文字列下面，行矮一点；完成的只是一个小圆点 */
-.aip-substeps .aip-step-row { min-height: 24px; padding-block: var(--sp-h); }
-.aip-substeps .aip-step-label { color: var(--text-secondary); }
-.aip-sub-dot { width: 4px; height: 4px; border-radius: var(--r-full); background: var(--text-faint); }
-
-/* 计划里还没做的 ○ */
-.aip-todo-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: var(--r-full);
-  box-shadow: inset 0 0 0 1.5px var(--border-strong);
+/* 计划：编号列表（最新一次的条目，不标完成） */
+.aip-plan {
+  margin: 3px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-3);
+  line-height: 19px;
+  color: var(--text-muted);
 }
-.aip-step.is-todo .aip-step-label { color: var(--text-muted); }
+.aip-plan > li { overflow-wrap: anywhere; }
+.aip-plan > li::before {
+  content: counter(list-item);
+  display: inline-block;
+  width: 14px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
 
-/* 旁白：推理和工具之间的说明，13px 次要色；完成后超过 4 行先折起来 */
+/* 截图文字整轮聚合的关键词表：三列，关键词 | ×次数 | 命中数（右对齐、等宽）；0 处整格变淡；没有底框和引号（稿子 .qgrid：列宽 148、列距 28） */
+.aip-qgrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 148px));
+  column-gap: 28px;
+  row-gap: 1px;
+  margin-top: 6px;
+  font-size: var(--fs-3);
+  line-height: 20px;
+}
+@container ai-main (max-width: 560px) {
+  .aip-qgrid { grid-template-columns: repeat(2, minmax(0, 148px)); }
+}
+.aip-qi { display: flex; align-items: baseline; min-width: 0; white-space: nowrap; }
+.aip-q { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); }
+.aip-qx { flex: none; margin-left: var(--sp-1); font-size: var(--fs-2); color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.aip-qn { flex: none; margin-left: auto; padding-left: var(--sp-2); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.aip-qi.is-zero :is(.aip-q, .aip-qn) { color: var(--text-faint); }
+
+/* 细读 / 查看截图那一行的 64×36 缩略图；被正文引用的左上角一根珊瑚钉（纸色描边） */
+.aip-thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--sp-2); }
+.aip-thumb {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 64px;
+  height: 36px;
+  border-radius: var(--r-1);
+  overflow: hidden;
+  background: var(--bg-raised);
+  box-shadow: var(--hairline);
+  cursor: zoom-in;
+}
+.aip-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+button.aip-thumb:hover { box-shadow: var(--hairline-strong); }
+.aip-thumb.is-pending { cursor: default; }
+.aip-thumb.is-cited::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 2px;
+  height: 8px;
+  border-radius: 1px;
+  background: var(--pin);
+  box-shadow: 0 0 0 1.5px rgb(var(--paper) / .9);
+}
+
+/* 旁白：推理和工具之间的说明，13px 次要色，前面一个空心小圆点；完成后超过 4 行先折起来 */
 .aip-narr {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr);
-  column-gap: 10px;
-  margin-block: var(--sp-1);
+  column-gap: var(--sp-3);
+  padding: 7px 0 9px;
 }
-.aip-narr > :is(.aip-reasoning, .aip-note-text, .aip-narr-label) { grid-column: 2; }
-.aip-narr > .aip-step-ic { color: var(--info); }
-.aip-narr-label { color: var(--text-secondary); }
+.aip-narr > :is(.aip-reasoning, .aip-note-text, .aip-narr-label, .aip-narr-more) { grid-column: 2; }
+.aip-narr > .aip-step-ic { height: 22px; }
+.aip-narr-dot { width: 5px; height: 5px; border-radius: var(--r-full); box-shadow: inset 0 0 0 1.2px rgb(var(--ink) / .38); }
+.aip-narr-label { color: var(--text-secondary); line-height: 22px; }
 .aip-reasoning,
 .aip-note-text {
   min-width: 0;
   font-size: var(--fs-4);
-  line-height: var(--lh-text);
+  line-height: 22px;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
@@ -254,9 +422,48 @@ button.aip-step-row:hover { background: var(--bg-hover); color: var(--text-prima
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.aip-narr-more { grid-column: 2; justify-self: start; margin-inline-start: calc(-1 * var(--sp-1)); }
+.aip-narr-more { justify-self: start; margin-inline-start: calc(-1 * var(--sp-1)); }
 
-/* 交给 AI 的内容（步骤展开）：嵌入底色、--r-2；不另开滚动区（条数靠「先列 8 条」控制）；条目之间是分隔线，不是彩色竖条 */
+/* =====================================================================
+   看交给 AI 的内容（GivenPanel.tsx）：列表最后，往里缩到文字那一列（16 + 12）；
+   按钮 + 摘要一行，点开在下面就地展开只读面板（不另开滚动区）
+   ===================================================================== */
+.aip-given {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--sp-2);
+  margin: 6px 0 var(--sp-4) 28px;
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+}
+.aip-given-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  margin-left: calc(-1 * var(--sp-2));
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-2);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.aip-given-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.aip-given-btn > svg { flex: none; }
+.aip-given-sum { min-width: 0; font-variant-numeric: tabular-nums; }
+.aip-given-panel { flex: 1 0 100%; margin-top: var(--sp-2); }
+.aip-given-h {
+  margin-bottom: var(--sp-1);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  line-height: 20px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.aip-given-close { margin-top: var(--sp-2); margin-inline-start: calc(-1 * var(--sp-1)); }
+
+/* 交给 AI 的内容（面板 .aip-given-panel 和每一行的内容 StepContext.tsx）：嵌入底色、--r-2；不另开滚动区（条数靠「先列 8 条」控制）；条目之间是分隔线，不是彩色竖条 */
 .aip-ctx {
   padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-2);
@@ -265,9 +472,6 @@ button.aip-step-row:hover { background: var(--bg-hover); color: var(--text-prima
   line-height: var(--lh-ui);
   color: var(--text-secondary);
 }
-.aip-ctx-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); min-height: var(--ctl-sm); margin-bottom: var(--sp-1); }
-.aip-ctx-cap { font-size: var(--fs-3); font-weight: var(--fw-medium); color: var(--text-muted); }
-.aip-ctx-close { margin-inline-end: calc(-1 * var(--sp-1)); }
 /* 一节（AI 收到的报错、翻页的每一页）：节与节之间一条分隔线 */
 .aip-ctx-sec + .aip-ctx-sec,
 .aip-ctx-errs + :is(.aip-ctx-list, .aip-ctx-notes, .aip-ctx-sub, .aip-ctx-shots, .aip-ctx-steps) {
@@ -370,14 +574,14 @@ button.aip-step-row:hover { background: var(--bg-hover); color: var(--text-prima
   text-wrap: pretty;
 }
 /* 只有说明（没有条目）时不要上面那条分隔线 */
-.aip-ctx-top + .aip-ctx-notes { margin-top: 0; padding-top: 0; border-top: 0; }
+.aip-given-h + .aip-ctx-notes { margin-top: 0; padding-top: 0; border-top: 0; }
 .aip-ctx-page-h + .aip-ctx-notes { padding-top: 0; border-top: 0; }
 
 /* 子代理：缩进列出每个助手的进度 */
 .aip-sub { list-style: none; margin: var(--sp-1) 0 0; padding: 0; display: grid; gap: var(--sp-h); }
 .aip-sub-row {
   display: grid;
-  grid-template-columns: 14px minmax(0, 1fr) auto;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
   column-gap: var(--sp-2);
   align-items: center;
   font-size: var(--fs-3);

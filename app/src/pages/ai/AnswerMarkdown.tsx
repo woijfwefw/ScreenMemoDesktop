@@ -8,9 +8,13 @@
  * - ```followups-v1（跟进建议）不显示：交给 FollowUps。
  * - Markdown 结果按文字 memo：流式时只有这条回答重新解析；chip 等从 AnswerTurnContext 取这一轮的证据。
  * - GFM 脚注那一节的标题只给读屏、文字走 t()（markdownOptions.ts）。
- * - 正文（figures）：引用的截图在引用它的那一块（段落 / 列表 / 表格）后面出大图（remarkFigures → <sm-figs> → AnswerFigures），
- *   行内引用写成「▣ 图 N」（编号按整轮正文第一次出现的顺序）；推理、压缩摘要里保持小图 + 时刻。
- * - 表格：rehypeTableCols 认出数字列 / 时间列 / 证据列；卡片外框、只留横线、超过 12 行默认只显示前 10 行。
+ * - D03：[frame:…] 是时刻 chip、[seg:…] 是动态 chip（TimeChip.tsx）；时间开头的列表排成议程（remarkTimeList → rehypeAgenda →
+ *   AgendaItem / AgendaTime）；查询窗口里的裸时间点状下划线（remarkBareTimes → <sm-when> → BareTime）；含引用的句子可被高亮
+ *   （remarkSentences → span.aim-sent）。
+ * - 正文（figures）：表格后、单独一行的引用处出焦点裁切图（remarkFigures → <sm-figs data-anchors> → AnswerFigures）；
+ *   推理、压缩摘要里只有 chip。
+ * - 表格：rehypeTableCols 认出数字列 / 时间列 / 证据列并插 <colgroup> 稳定列宽；三线表；表格行把时间列的日期交给同行的 chip
+ *   （TableRow），首列是纯日期时追加星期（TableCell）；超过 12 行默认只显示前 10 行。
  *
  * 导出契约：
  * - AnswerText：AiAssistantMessage 的正文（无 props，读当前 text part；figures 开）
@@ -29,10 +33,14 @@ import { Chart, ChartSkeleton, parseChart, sniffChartType } from "../../ai/rende
 import { useAiPage } from "./context";
 import { APP_TAG, EVIDENCE_TAG, SEG_TAG, WEB_TAG, remarkEvidence, remarkFenceState } from "./remarkEvidence";
 import { TIME_TAG, remarkTimeList } from "./remarkTimeList";
+import { WHEN_TAG, remarkBareTimes } from "./remarkBareTimes";
+import { remarkSentences } from "./remarkSentences";
 import { FIGS_TAG, remarkFigures } from "./remarkFigures";
+import { rehypeAgenda } from "./rehypeAgenda";
 import { rehypeTableCols } from "./rehypeTableCols";
 import { FigureGroup } from "./AnswerFigures";
-import { AppMark, EvidenceChip, SegmentRef, TimeSlot, WebChip } from "./EvidenceChip";
+import { AppMark, WebChip } from "./EvidenceChip";
+import { AgendaItem, AgendaTime, BareTime, SegChip, TableCell, TableRow, TimeChip } from "./TimeChip";
 import { AnswerTurnContext, citedIds, useAnswerTurn, useFrameStatuses, useTurnEvidence } from "./useEvidence";
 import { CodeBlock } from "./CodeBlock";
 import { toCodeLanguage } from "./codeHighlight";
@@ -115,12 +123,12 @@ const numberList = (value: unknown): number[] =>
 
 function EvidenceNodeView(props: any) {
   const turn = useAnswerTurn();
-  return <EvidenceChip messageId={turn?.turnId ?? ""} frameIds={numberList(props["data-ids"])} />;
+  return <TimeChip messageId={turn?.turnId ?? ""} frameIds={numberList(props["data-ids"])} />;
 }
 function SegNodeView(props: any) {
   const turn = useAnswerTurn();
   const id = Number(props["data-id"]);
-  return Number.isSafeInteger(id) ? <SegmentRef messageId={turn?.turnId ?? ""} segmentId={id} /> : null;
+  return Number.isSafeInteger(id) ? <SegChip messageId={turn?.turnId ?? ""} segmentId={id} /> : null;
 }
 function WebNodeView(props: any) {
   const turn = useAnswerTurn();
@@ -131,16 +139,49 @@ function AppNodeView(props: any) {
   const name = String(props["data-name"] ?? "");
   return name ? <AppMark name={name} appId={props["data-app"] ? String(props["data-app"]) : undefined} /> : null;
 }
+const optStr = (value: unknown): string | undefined => (value == null || value === "" ? undefined : String(value));
+const optId = (value: unknown): number | undefined => {
+  if (value == null || value === "") return undefined;
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : undefined;
+};
+
 function TimeNodeView(props: any) {
-  const seg = Number(props["data-seg"]);
   return (
-    <TimeSlot
+    <AgendaTime
       start={String(props["data-start"] ?? "")}
-      end={props["data-end"] ? String(props["data-end"]) : undefined}
-      date={props["data-date"] ? String(props["data-date"]) : undefined}
-      segmentId={props["data-seg"] != null && Number.isSafeInteger(seg) ? seg : undefined}
+      end={optStr(props["data-end"])}
+      date={optStr(props["data-date"])}
+      segmentId={optId(props["data-seg"])}
+      prevDate={optStr(props["data-prev-date"])}
+      prevSeg={optId(props["data-prev-seg"])}
     />
   );
+}
+function WhenNodeView(props: any) {
+  return (
+    <BareTime
+      text={String(props["data-text"] ?? "")}
+      date={optStr(props["data-date"])}
+      start={String(props["data-start"] ?? "")}
+      end={optStr(props["data-end"])}
+      endDate={optStr(props["data-end-date"])}
+      ctxDate={optStr(props["data-ctx-date"])}
+    >
+      {props.children}
+    </BareTime>
+  );
+}
+/** 列表项：议程行（li.aim-ag）把那一天交给行里的 chip；其它照常 */
+function LiView({ node, ...props }: any) {
+  if (/(?:^|\s)aim-ag(?:\s|$)/.test(String(props.className ?? ""))) return <AgendaItem node={node} {...props} />;
+  return <li {...props} />;
+}
+function TrView(props: any) {
+  return <TableRow {...props} />;
+}
+function TdView(props: any) {
+  return <TableCell {...props} />;
 }
 
 /** 表体超过 TABLE_CLAMP 行时默认只显示前 TABLE_SHOWN 行 */
@@ -176,9 +217,29 @@ function TableView({ node, ...props }: any) {
   );
 }
 
+/** data-anchors：{ [id]: string[] }（remarkFigures 写的 JSON）；读不懂就当没有 */
+function anchorsOf(value: unknown): Record<string, string[]> | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const out: Record<string, string[]> = {};
+    for (const [id, terms] of Object.entries(parsed)) if (Array.isArray(terms)) out[id] = terms.filter((x): x is string => typeof x === "string");
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
 function FigsNodeView(props: any) {
   const standalone = props["data-standalone"];
-  return <FigureGroup ids={numberList(props["data-ids"])} standalone={standalone === "1" || standalone === 1 || standalone === true} />;
+  return (
+    <FigureGroup
+      ids={numberList(props["data-ids"])}
+      standalone={standalone === "1" || standalone === 1 || standalone === true}
+      anchors={anchorsOf(props["data-anchors"])}
+    />
+  );
 }
 
 export const AI_MARKDOWN_COMPONENTS = {
@@ -187,19 +248,30 @@ export const AI_MARKDOWN_COMPONENTS = {
   code: CodeView,
   a: LinkView,
   table: TableView,
+  li: LiView,
+  tr: TrView,
+  td: TdView,
   [EVIDENCE_TAG]: EvidenceNodeView,
   [SEG_TAG]: SegNodeView,
   [WEB_TAG]: WebNodeView,
   [APP_TAG]: AppNodeView,
   [TIME_TAG]: TimeNodeView,
+  [WHEN_TAG]: WhenNodeView,
   [FIGS_TAG]: FigsNodeView,
 } as Record<string, any>;
 
-// 三组静态插件数组（引用稳定）：普通（推理、摘要）、正文出图（完成）、正文出图（流式中：最后一块先不插图组）
-const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkEvidence, remarkTimeList, remarkFenceState];
-const REMARK_PLUGINS_FIGS = [remarkGfm, remarkMath, remarkEvidence, remarkTimeList, [remarkFigures, { running: false }], remarkFenceState];
-const REMARK_PLUGINS_FIGS_RUNNING = [remarkGfm, remarkMath, remarkEvidence, remarkTimeList, [remarkFigures, { running: true }], remarkFenceState];
-const REHYPE_PLUGINS = [rehypeKatex, rehypeTableCols];
+// 三组静态插件数组（引用稳定）：普通（推理、摘要）、正文出图（完成）、正文出图（流式中：最后一块先不插图组）。
+// 顺序：引用 → 时间列表 → 裸时间 →（出图：要在包句子之前认「单独一行的引用」）→ 句子 → 围栏状态
+const BASE_PLUGINS = [remarkGfm, remarkMath, remarkEvidence, remarkTimeList, remarkBareTimes];
+const REMARK_PLUGINS = [...BASE_PLUGINS, remarkSentences, remarkFenceState];
+const REMARK_PLUGINS_FIGS = [...BASE_PLUGINS, [remarkFigures, { running: false }], remarkSentences, remarkFenceState];
+const REMARK_PLUGINS_FIGS_RUNNING = [...BASE_PLUGINS, [remarkFigures, { running: true }], remarkSentences, remarkFenceState];
+const REHYPE_PLUGINS = [rehypeKatex, rehypeAgenda, rehypeTableCols];
+
+/** 插件组（单测按同一套插件渲染） */
+export function answerPlugins(figures: boolean, running: boolean) {
+  return { remarkPlugins: figures ? (running ? REMARK_PLUGINS_FIGS_RUNNING : REMARK_PLUGINS_FIGS) : REMARK_PLUGINS, rehypePlugins: REHYPE_PLUGINS };
+}
 
 /* ---------------- 导出 ---------------- */
 
@@ -209,7 +281,7 @@ export type AnswerMarkdownProps = {
   messageId?: string;
   /** 这段正文还在流式输出（不给就看当前消息的状态） */
   running?: boolean;
-  /** 正文：引用的截图在段后出大图、行内写「图 N」（推理、摘要不开） */
+  /** 正文：表格后 / 单独一行的引用出焦点裁切图（推理、摘要不开） */
   figures?: boolean;
 };
 
@@ -235,7 +307,7 @@ export function AnswerMarkdown({ text, messageId, running, figures = false }: An
   // 脚注那一节的读屏标题跟着界面语言走（answerRehypeOptions）：语言变了也要重新渲染
   useT();
   const lang = currentLang();
-  const remarkPlugins = figures ? (isRunning ? REMARK_PLUGINS_FIGS_RUNNING : REMARK_PLUGINS_FIGS) : REMARK_PLUGINS;
+  const { remarkPlugins } = answerPlugins(figures, isRunning);
   const body = useMemo(
     () => (
       <ReactMarkdown

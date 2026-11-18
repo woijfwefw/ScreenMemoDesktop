@@ -1549,6 +1549,157 @@ function segmentSamplesAll({ segmentId }: any): FrameRow[] {
     WHERE sm.segment_id=?1 ORDER BY sm.position_index ASC`, [segmentId]).map(frameRow);
 }
 
+/** ai_segment_rows 一次最多取几段（正文引用的动态一般几段；多的截掉） */
+const AI_SEGMENT_ROWS_MAX = 50;
+/** 被合并的段顺着 merged_into_id 往上找还在的根段，最多走几步（坏数据成环时也停得下来） */
+const ROOT_HOPS = 8;
+
+/** ids 去重、只留正的安全整数（数字或纯数字字符串），保持请求的顺序，截到 AI_SEGMENT_ROWS_MAX 个 */
+function segmentRowIds(raw: unknown): number[] {
+  const out: number[] = [];
+  if (!Array.isArray(raw)) return out;
+  for (const value of raw) {
+    const n = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : NaN;
+    if (!Number.isSafeInteger(n) || n <= 0 || out.includes(n)) continue;
+    out.push(n);
+    if (out.length >= AI_SEGMENT_ROWS_MAX) break;
+  }
+  return out;
+}
+
+/** 一段的完整行（daySegments({ activity: true }) 给动态页的同一形状：样本、用量、帧数、各应用帧数、窗口 / 网页标题） */
+function fullSegmentRow(db: DatabaseSync, id: number): SegmentRow | null {
+  const hit = get(db, `SELECT ${SEGMENT_COLS}
+    FROM segments s LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id = ?1`, [id]);
+  if (!hit) return null;
+  const rows = [segmentRow(hit)];
+  fillSegmentSamples(db, rows, UI_SAMPLE_LIMIT);
+  fillSegmentActivity(db, rows);
+  return rows[0];
+}
+
+/**
+ * AI 页（D03）的动态行：来源里的 Day One 行、正文动态 chip / 议程时段的应用图标、页内动态抽屉。只读，不改表结构。
+ * args：{ ids: number[]; full?: boolean; titles?: boolean }。返回 { rows }，按请求的顺序，库里没有的 id 不返回：
+ * - 每行：id（请求的）、rootId（被合并进了还在的根段时是根段，否则是自己；不加 ROOT_SEGMENT_WHERE——正文引用的老 id
+ *   合并之后也要能打开）、这一段自己的起止、apps（真 app id，按帧数降序；排除的应用和 null / 空串不列）、
+ *   frameCount（[start, end) 里全部设备、全部应用的帧数，和 fillSegmentActivity 给动态页抽屉头部的帧数同一个口径）、
+ *   thumbId（样本里按 position_index 第一张不是排除应用的帧；自己没有样本时用根段的）。
+ * - full: true（只给页内抽屉，一次一个 id）：再带上根段的完整行 row（= daySegments({ activity: true }) 里同一段的形状）。
+ * - titles: true（来源 Day One 行的短标题，一批最多 50 个）：只给 id / rootId / 起止，和这一段**自己**的轻量行 row
+ *   （segmentRow：状态、归纳结果；没有样本、窗口标题、各应用帧数）——只在 rootId === id 时给（被合并进别的段的，
+ *   根段的标题概括的是合并后的整段，不拿）；不数应用帧数、不找代表帧。标题只要 status / result（toEventVM）。
+ * 每段一条 GROUP BY：`device_id IN (SELECT id FROM devices)` 让它走 idx_screenshots_time（同 fillSegmentActivity），
+ * app_id 要回表——最多 50 段、每段几百到几千帧，可以接受。用完关掉连接（不等 GC：Windows 上开着的句柄会挡住改名 / 删库）。
+ */
+function aiSegmentRows(args: any = {}) {
+  const ids = segmentRowIds(args?.ids);
+  if (ids.length === 0) return { rows: [] };
+  const full = args?.full === true;
+  const titlesOnly = !full && args?.titles === true;
+  let excluded: Set<string>;
+  try {
+    excluded = excludedAppSet(readConfig());
+  } catch {
+    excluded = new Set();
+  }
+  const db = openDatabase();
+  try {
+    return { rows: titlesOnly ? segmentTitleRows(db, ids) : segmentRowsOf(db, ids, excluded, full) };
+  } finally {
+    db.close();
+  }
+}
+
+/** ids → 库里有的那些段的 { id, start_time, end_time, merged_into_id }，和沿着 merged_into_id 找还在的根段 */
+function segmentRoots(db: DatabaseSync, ids: readonly number[]) {
+  const known = new Map<number, DbRow>();
+  for (const row of all(db, `SELECT s.id, s.start_time, s.end_time, s.merged_into_id FROM segments s
+    WHERE s.id IN (SELECT value FROM json_each(?1))`, [JSON.stringify(ids)])) known.set(Number(row.id), row);
+  const segmentById = (id: number): DbRow | undefined => {
+    const hit = known.get(id);
+    if (hit) return hit;
+    const row = get(db, 'SELECT id, start_time, end_time, merged_into_id FROM segments WHERE id = ?1', [id]);
+    if (row) known.set(id, row);
+    return row;
+  };
+  const rootOf = (id: number): number => {
+    let current = id;
+    const seen = new Set([id]);
+    for (let hop = 0; hop < ROOT_HOPS; hop += 1) {
+      const next = Number(segmentById(current)?.merged_into_id ?? 0);
+      if (!Number.isSafeInteger(next) || next <= 0 || seen.has(next) || !segmentById(next)) break;
+      seen.add(next);
+      current = next;
+    }
+    return current;
+  };
+  return { known, rootOf };
+}
+
+/** titles: true 的行：起止 + rootId + 自己的轻量行（只在自己就是根段时） */
+function segmentTitleRows(db: DatabaseSync, ids: readonly number[]): Record<string, unknown>[] {
+  const { known, rootOf } = segmentRoots(db, ids);
+  const rows: Record<string, unknown>[] = [];
+  for (const id of ids) {
+    const seg = known.get(id);
+    if (!seg) continue;
+    const rootId = rootOf(id);
+    const out: Record<string, unknown> = { id, rootId, startTime: Number(seg.start_time), endTime: Number(seg.end_time) };
+    if (rootId === id) {
+      const hit = get(db, `SELECT ${SEGMENT_COLS}
+        FROM segments s LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id = ?1`, [id]);
+      if (hit) out.row = segmentRow(hit);
+    }
+    rows.push(out);
+  }
+  return rows;
+}
+
+/** 普通的行（和 full 的完整行） */
+function segmentRowsOf(db: DatabaseSync, ids: readonly number[], excluded: ReadonlySet<string>, full: boolean): Record<string, unknown>[] {
+  const { known, rootOf } = segmentRoots(db, ids);
+  const thumbOf = (segmentId: number): number | null => {
+    for (const sample of all(db, `SELECT sm.screenshot_id AS id, sc.app_id AS app
+      FROM segment_samples sm JOIN screenshots sc ON sc.id = sm.screenshot_id
+      WHERE sm.segment_id = ?1 ORDER BY sm.position_index`, [segmentId])) {
+      const app = typeof sample.app === 'string' ? sample.app : '';
+      if (app && excluded.has(app.toLowerCase())) continue;
+      return Number(sample.id);
+    }
+    return null;
+  };
+  const fullRows = new Map<number, SegmentRow | null>();
+  const rows: Record<string, unknown>[] = [];
+  for (const id of ids) {
+    const seg = known.get(id);
+    if (!seg) continue;
+    const startTime = Number(seg.start_time);
+    const endTime = Number(seg.end_time);
+    const rootId = rootOf(id);
+    let frameCount = 0;
+    const apps: [string, number][] = [];
+    for (const row of all(db, `SELECT app_id, count(*) AS n FROM screenshots
+      WHERE device_id IN (SELECT id FROM devices) AND captured_at >= ?1 AND captured_at < ?2
+      GROUP BY app_id`, [startTime, endTime])) {
+      const n = Number(row.n);
+      frameCount += n;
+      const app = typeof row.app_id === 'string' ? row.app_id : '';
+      if (app && !excluded.has(app.toLowerCase())) apps.push([app, n]);
+    }
+    apps.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const thumbId = thumbOf(id) ?? (rootId !== id ? thumbOf(rootId) : null);
+    const out: Record<string, unknown> = { id, rootId, startTime, endTime, apps: apps.map(([app]) => app), frameCount, thumbId };
+    if (full) {
+      if (!fullRows.has(rootId)) fullRows.set(rootId, fullSegmentRow(db, rootId));
+      const row = fullRows.get(rootId);
+      if (row) out.row = row;
+    }
+    rows.push(out);
+  }
+  return rows;
+}
+
 function parseImageReference(value: any): number | null {
   if (typeof value !== 'string') return null;
   const raw = value.trim().replace(/^#+/, '');
@@ -1834,6 +1985,7 @@ export const segmentCommands: Record<string, (args: any) => any> = {
   ai_segment_result: aiSegmentResult,
   ai_segment_samples: aiSegmentSamples,
   segment_samples: segmentSamplesAll,
+  ai_segment_rows: aiSegmentRows,
   frame_page: framePage,
   segment_browser_context: segmentBrowserContext,
   ai_search_image_meta: aiSearchImageMeta,

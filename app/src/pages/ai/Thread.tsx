@@ -11,6 +11,7 @@
  * - 停止：发送 / 停止是两个按钮，按运行状态换着挂，停下来时停止键被卸掉。点了停止就把焦点放回输入框，
  *   不让它掉到 <body> 上（键盘用户按完停止接着打字，读屏也不丢位置）。
  * - 布局样式在 ai.css（Ai.tsx 引入；「线程」「输入框」「附件」几节）。
+ * - D03：<ThreadRoot/> 旁边挂页内动态抽屉 SegmentDrawerHost（于是它在 .ai-main 里、是 .aui-thread-root 的兄弟）。
  */
 import {
   createContext,
@@ -29,6 +30,7 @@ import { useT } from "../../i18n";
 import { cx } from "../../ui/cx";
 import { IconButton } from "../../ui/IconButton";
 import { ComposerAttachments } from "./Attachments";
+import { SegmentDrawerHost } from "./SegmentDrawerHost";
 
 /** 线程的插槽：消息两个必填，其余可选 */
 export type ThreadComponents = {
@@ -81,6 +83,8 @@ export const Thread: FC<ThreadProps> = ({ components, autoFocus = true, onCompos
   return (
     <ThreadContext.Provider value={{ components, onComposerKeyDown }}>
       <ThreadRoot isEmpty={isEmpty} autoFocus={autoFocus} />
+      {/* D03：页内动态抽屉（.aim-segdr 绝对定位在 .ai-main 右侧，见 SegmentDrawerHost） */}
+      <SegmentDrawerHost />
     </ThreadContext.Provider>
   );
 };

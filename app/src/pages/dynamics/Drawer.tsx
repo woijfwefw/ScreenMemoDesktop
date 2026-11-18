@@ -299,6 +299,11 @@ export type DrawerProps = {
   onLocate: () => void;
   /** 可选「问 AI」（头部，归纳中 / 排队中以外的段都有）：Dynamics 用 segmentAskContext 拼上下文交给 App */
   onAskAi?: (seg: SegmentRow) => void;
+  /**
+   * 只读（AI 页内的抽屉，D03）：不出删除、立即归纳 / 重试 / 重新归纳此段、强制合并、配置 AI——那些动作只有动态页接得住。
+   * 只做隐藏，样式和别的行为不变；动态页不传
+   */
+  readOnly?: boolean;
 };
 
 export function Drawer(p: DrawerProps) {
@@ -462,7 +467,8 @@ export function Drawer(p: DrawerProps) {
               {tf("敏感操作 {n}", { n: vm.flags.length })}
             </span>
           )}
-          {vm?.legacy && <span className="dy-tag legacy">{t("旧格式 · 可重新归纳")}</span>}
+          {/* 只读（AI 页里打开）时没有「重新归纳」这个动作，签上只说是旧格式 */}
+          {vm?.legacy && <span className="dy-tag legacy">{t(p.readOnly ? "旧格式" : "旧格式 · 可重新归纳")}</span>}
           {/* 标题已经是状态字（失败 / 空摘要 / 待归纳）时不再重复；归纳中给一个转圈的签 */}
           {state === "running" && (
             <span className="dy-tag st">
@@ -496,6 +502,7 @@ function DrawerContent({
   mergeText,
   ctx,
   actions,
+  readOnly,
 }: DrawerProps & { vm: EventVM | null }) {
   const { appName } = ctx;
   const samples = useAllSamples(seg);
@@ -564,17 +571,19 @@ function DrawerContent({
           <b>{state === "failed" ? t("归纳失败") : t("空摘要")}</b>
           {state === "failed" ? (err ? t(firstLine(err)) : t("失败")) : t("归纳完成了，但模型没有返回任何正文。")}
         </p>
-        <button type="button" className="dy-btn" disabled={ctx.busy} title={ctx.busy ? t("正在归纳，稍后再试") : undefined} onClick={() => actions.onRetry(seg)}>
-          <RotateCcw size={13} strokeWidth={2} aria-hidden />
-          {t("重试")}
-        </button>
+        {!readOnly && (
+          <button type="button" className="dy-btn" disabled={ctx.busy} title={ctx.busy ? t("正在归纳，稍后再试") : undefined} onClick={() => actions.onRetry(seg)}>
+            <RotateCcw size={13} strokeWidth={2} aria-hidden />
+            {t("重试")}
+          </button>
+        )}
       </div>
     );
   } else {
     lead = (
       <div className="dy-sec dy-callout">
         <p>{ctx.aiReady ? t("等待自动归纳 · 也可以现在归纳这一段") : t("这一段还没有归纳 · 配置 AI 后会归纳出标题、正文、经过和逐图描述")}</p>
-        {ctx.aiReady ? (
+        {readOnly ? null : ctx.aiReady ? (
           <button type="button" className="dy-btn primary" disabled={ctx.busy} onClick={() => actions.onGenerate([seg])}>
             {t("立即归纳")}
           </button>
@@ -833,7 +842,7 @@ function DrawerContent({
         </b>
         {t(dec.reason)}
       </p>
-      {dec.canForce && (
+      {dec.canForce && !readOnly && (
         <button
           type="button"
           className="dy-btn line"
@@ -943,7 +952,7 @@ function DrawerContent({
         </div>
       )}
       <div className="dy-acts">
-        {vm?.legacy && (
+        {vm?.legacy && !readOnly && (
           <button
             type="button"
             className="dy-btn line"
@@ -966,13 +975,13 @@ function DrawerContent({
             {t("复制文本")}
           </button>
         )}
-        {state !== "running" && state !== "merging" && state !== "queued" && !confirm && (
+        {state !== "running" && state !== "merging" && state !== "queued" && !confirm && !readOnly && (
           <button type="button" className="dy-btn line danger" onClick={() => setConfirm(true)}>
             <Trash2 size={13} strokeWidth={1.75} aria-hidden />
             {t("删除")}
           </button>
         )}
-        {confirm && <ConfirmPill inline start={seg.startTime} onCancel={() => setConfirm(false)} onConfirm={() => actions.onDelete(seg)} />}
+        {confirm && !readOnly && <ConfirmPill inline start={seg.startTime} onCancel={() => setConfirm(false)} onConfirm={() => actions.onDelete(seg)} />}
       </div>
     </footer>
   );

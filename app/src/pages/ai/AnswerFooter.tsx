@@ -1,10 +1,9 @@
 /**
- * M4 Answer：回答页脚（规格 §5.6）、原地来源条（SourceStrip）、跟进建议（§5.8 FollowUps）。
- * - 左：[▤ 7 张截图 · 4 段动态 · 1 条网页]（ghost）：右栏开着 → 切到「来源」、滚到本轮那一组并闪一下
- *   （layout.requestFocusSources）；右栏关着 → 页脚下原地展开 SourceStrip：贴边的分节列表（不套卡片）——
- *   截图（3 列网格，704 宽时每张 229×129，图注「图 n · 时刻 · 应用」，顺序同 figureList：先按编号、再按时间；先显示 9 张）、
- *   动态（一段一行：时间段 · 去掉开头重复时间的标题（两行）· 应用图标）、网页记录（域名 · 标题 · 停留时长）。
- *   P1 的「用到 N 条记得的事」不做。
+ * M4 Answer：回答页脚（规格 §5.6；D03 §3.5）、跟进建议（§5.8 FollowUps）。
+ * - 左：「来源 **5 张截图 · 4 段动态** ›」（ghost）：右栏开着 → 切到「来源」、滚到本轮那一组并闪一下
+ *   （layout.requestFocusSources）；右栏关着 → 回答顶部时间带那里原地展开来源（TurnAnchor + SourcesSection：
+ *   时间带加高到 48px、动态 Day One 行、截图网格、说明行），并把它滚进视口；键盘触发的把焦点移到来源头的标题。
+ *   完成态点时间带、焦点在回答上按 S 都是同一个动作（useToggleAnswerSources）。
  * - 右：只在最后一条常驻，其他回答悬停 / 键盘聚焦时才出现：复制 · 重新回答 · ⋯（导出这条为 Markdown / 存为快捷任务 / 本条详情）。
  *   「定时运行这个问题…」是 P2，不做。token 统计不常驻（本条详情里看）。
  *   工具没能启动、没有回答的那一轮（本机 CLI，isNoAnswerTurn）不出页脚：只留过程行的「重试 ›」。
@@ -12,39 +11,25 @@
  *   点了直接发（composer.send），按住 Alt 点击只填进输入框。来源：回答末尾的 followups-v1 块（落库了，重开也在），
  *   runtime suggestions 作补充。
  *
- * 导出契约：AnswerFooter（无 props，读当前消息）、SourceStrip、FollowUps、extractFollowUps。
- * 另外导出 useToggleAnswerSources / sourceStripStore（M3 的 S 键：和点页脚按钮同一个动作）。
+ * 导出契约：AnswerFooter（无 props，读当前消息）、FollowUps、extractFollowUps、parseFollowUps、cleanAnswerText、sourcesLabel、
+ * isNoAnswerTurn。另外导出 useToggleAnswerSources / sourceStripStore / setSourceStripOpen（页脚按钮、S 键、完成态点时间带共用的开合）、
+ * sourcesRevealStore（展开之后滚进视口 / 移焦点，TurnAnchor 消费）、SourcesButton、originalsOf；
+ * sourcesPresentStore / useHasSources（这一轮有没有来源可看：页脚发布，S 键和完成态点时间带只在有时才动）、isTurnBusy（运行中 / 等确认）。
+ * D03：原来页脚下的原地来源块（SourceStrip）由回答顶部的 SourcesSection 取代，已删。
  */
 import { useEffect, useRef, useState, type FC, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { getExternalStoreMessages, useAui, useAuiState } from "@assistant-ui/react";
-import {
-  ArrowRight,
-  BookmarkPlus,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  ChevronUp,
-  Copy,
-  Download,
-  Globe,
-  Info,
-  Layers,
-  Maximize2,
-  MoreHorizontal,
-  RefreshCw,
-} from "lucide-react";
-import type { FrameRow } from "../../types";
-import { FrameThumbnail } from "../../ui/FrameThumbnail";
+import { ArrowRight, BookmarkPlus, Check, ChevronRight, ChevronUp, Copy, Download, Info, MoreHorizontal, RefreshCw } from "lucide-react";
 import { t, tf, useT } from "../../i18n";
 import type { ChatMessageMeta } from "./types";
 import { createStore, useAiPage, useEscapeLayer, useStoreSelector, type LayoutApi } from "./context";
-import { evidenceKey } from "./types";
-import { AppGlyph, evidenceRange, evidenceStamp } from "./EvidencePreview";
-import { useHoverLink, useTurnEvidence, type TurnContextValue } from "./useEvidence";
+import { useTurnEvidence } from "./useEvidence";
 import { readQueryContext } from "./queryContext";
 import { saveTemplate } from "./templates";
 import { formatDuration as formatElapsed } from "./toolPresenter";
 import "./answer.css";
+// 页脚 / 来源 / 跟进建议的样式（D03：P0 从 answer.css 原样搬出，层叠顺序不变；之后归来源这一块）
+import "./sources.css";
 
 /* =====================================================================
    跟进建议：解析
@@ -141,11 +126,18 @@ const fileStamp = (ms: number) => {
 };
 
 /* =====================================================================
-   来源条开合（页脚按钮和 M3 的 S 键共用）
+   来源开合（页脚按钮、M3 的 S 键、完成态点时间带共用）
    ===================================================================== */
 
-/** 哪些回答下面展开了来源条（turnId → true） */
+/** 哪些回答原地展开了来源（turnId → true）：TurnAnchor 读它，时间带加高、来源头和列表出现 */
 export const sourceStripStore = createStore<Readonly<Record<string, boolean>>>({});
+
+/**
+ * 刚原地展开了来源、要 TurnAnchor 做的事：把 .aim-anchor 滚进视口（页脚在回答末尾，来源在回答顶部）；
+ * focus = 键盘触发的（页脚按钮按 Enter / 空格、S 键），焦点移到来源头的标题。TurnAnchor 做完就清掉
+ */
+export const sourcesRevealStore = createStore<{ turnId: string; focus: boolean; seq: number } | null>(null);
+let revealSeq = 0;
 
 export function setSourceStripOpen(turnId: string, open: boolean) {
   sourceStripStore.set((prev) => {
@@ -157,22 +149,61 @@ export function setSourceStripOpen(turnId: string, open: boolean) {
   });
 }
 
-function toggleSources(layout: LayoutApi, turnId: string) {
+export type ToggleSourcesOptions = {
+  /** 键盘触发的：展开后焦点移到来源头的标题 */
+  focus?: boolean;
+};
+
+/**
+ * 运行中或等确认（requires-action：configure_mcp_server 等用户批准）：来源不展开、页脚不出「来源 ›」、S 键不响应。
+ * TurnAnchor、时间带模型（useTurnStrip 的 running）、页脚、S 键同一个口径——等确认时按了也展不开，批准之后才突然弹出来
+ */
+export const isTurnBusy = (type: string | null | undefined): boolean => type === "running" || type === "requires-action";
+
+/**
+ * 哪些回答有来源可看（turnId → true）：页脚算出来的「来源 N 张截图 · N 段动态」不为空、跑完了、不是没回答的那一轮。
+ * 页脚按钮、S 键、完成态点时间带用同一个条件：页脚不出「来源 ›」时，另外两个入口也不展开一个空的来源区
+ */
+export const sourcesPresentStore = createStore<Readonly<Record<string, boolean>>>({});
+
+export function setSourcesPresent(turnId: string, present: boolean) {
+  if (!turnId) return;
+  sourcesPresentStore.set((prev) => {
+    if (!!prev[turnId] === present) return prev;
+    const next = { ...prev };
+    if (present) next[turnId] = true;
+    else delete next[turnId];
+    return next;
+  });
+}
+
+/** 这一轮有没有来源可看（页脚发布的 sourcesPresentStore） */
+export function useHasSources(turnId: string): boolean {
+  return useStoreSelector(sourcesPresentStore, (all) => !!all[turnId]);
+}
+
+/** 开 / 关：关着时只有这一轮有来源（sourcesPresentStore）才打开；返回动了没有 */
+function toggleSources(layout: LayoutApi, turnId: string, opts: ToggleSourcesOptions = {}): boolean {
+  const open = !sourceStripStore.get()[turnId];
+  if (open && !sourcesPresentStore.get()[turnId]) return false;
   if (layout.asideOpen) {
     layout.openAside("sources");
     layout.requestFocusSources(turnId);
-    return;
+    return true;
   }
-  setSourceStripOpen(turnId, !sourceStripStore.get()[turnId]);
+  setSourceStripOpen(turnId, open);
+  if (open) sourcesRevealStore.set({ turnId, focus: !!opts.focus, seq: ++revealSeq });
+  return true;
 }
 
 /**
- * 「看本轮来源」：右栏开着 → 切到来源并闪这一轮；关着 → 开合页脚下的来源条。
- * AiAssistantMessage（M3）焦点在回答上按 S 时也调它（和点页脚按钮同一个动作）。
+ * 「看本轮来源」：右栏开着 → 切到来源并闪这一轮；关着 → 在回答顶部时间带那里原地开合来源（TurnAnchor）。
+ * AiAssistantMessage（M3）焦点在回答上按 S、完成态点时间带（TurnAnchor 传给 TurnTimeStrip 的 onOpenSources）也调它
+ * （和点页脚按钮同一个动作）。opts.focus：键盘触发，展开后焦点移到来源头的标题
  */
-export function useToggleAnswerSources(): (turnId: string) => void {
+export function useToggleAnswerSources(): (turnId: string, opts?: ToggleSourcesOptions) => boolean {
   const { layout } = useAiPage();
-  return (turnId: string) => toggleSources(layout, turnId);
+  return (turnId: string, opts?: ToggleSourcesOptions) => toggleSources(layout, turnId, opts);
 }
 
 /* =====================================================================
@@ -208,40 +239,64 @@ export const AnswerFooter: FC = () => {
   const isLast = useAuiState((s: any) => !!s.optional?.message?.isLast);
   const stripOpen = useStoreSelector(sourceStripStore, (open) => !!open[turn.turnId]);
   const noAnswer = useAuiState((s: any) => isNoAnswerTurn(originalsOf(s.optional?.message)));
+  const busy = useAuiState((s: any) => isTurnBusy(s.optional?.message?.status?.type));
   const asideOpen = page.layout.asideOpen;
-  // 右栏开了以后来源在右栏里看：收起原地的来源条
+  // 右栏开了以后来源在右栏里看：收起原地展开的来源
   useEffect(() => {
     if (asideOpen && stripOpen) setSourceStripOpen(turn.turnId, false);
   }, [asideOpen, stripOpen, turn.turnId]);
 
-  if (turn.running || noAnswer) return null;
   const counts = { frames: turn.frames.length + turn.pendingFrameIds.length, segments: turn.segments.length, web: turn.web.length };
   const label = sourcesLabel(counts);
+  // 有没有来源可看：发布给 S 键和完成态的时间带（和下面这个按钮同一个条件）
+  const present = !!label && !busy && !noAnswer;
+  useEffect(() => {
+    setSourcesPresent(turn.turnId, present);
+  }, [turn.turnId, present]);
+  useEffect(() => () => setSourcesPresent(turn.turnId, false), [turn.turnId]);
+
+  if (turn.running || noAnswer) return null;
   const expanded = stripOpen && !asideOpen;
   return (
     <div className="aim-foot-wrap">
       <div className="aim-foot">
-        {label && (
-          <button
-            type="button"
-            className={`aim-q${expanded ? " is-on" : ""}`}
-            title={asideOpen ? t("在右栏「来源」里看本轮") : expanded ? t("收起来源") : t("在这里展开来源")}
-            aria-expanded={asideOpen ? undefined : expanded}
-            onClick={() => toggleSources(page.layout, turn.turnId)}
-          >
-            <Layers size={14} aria-hidden />
-            <span className="aim-q-text">{label}</span>
-            {!asideOpen && (expanded ? <ChevronUp size={14} aria-hidden /> : <ChevronDown size={14} aria-hidden />)}
-          </button>
+        {present && (
+          <SourcesButton
+            label={label}
+            expanded={expanded}
+            asideOpen={asideOpen}
+            // 键盘（Enter / 空格）按的：click 的 detail 是 0 → 展开后焦点移到来源头的标题
+            onClick={(event) => toggleSources(page.layout, turn.turnId, { focus: event.detail === 0 })}
+          />
         )}
         <span className="aim-sp" />
         <AnswerActions pinned={isLast} />
       </div>
-      {expanded && <SourceStrip turnId={turn.turnId} onClose={() => setSourceStripOpen(turn.turnId, false)} />}
       <FollowUps />
     </div>
   );
 };
+
+/** 页脚「来源 **5 张截图 · 4 段动态** ›」（原地展开着时 ⌃）。导出给单测 */
+export const SourcesButton: FC<{ label: string; expanded: boolean; asideOpen: boolean; onClick(event: ReactMouseEvent<HTMLButtonElement>): void }> = ({
+  label,
+  expanded,
+  asideOpen,
+  onClick,
+}) => (
+  <button
+    type="button"
+    className={`aim-q${expanded ? " is-on" : ""}`}
+    title={asideOpen ? t("在右栏「来源」里看本轮") : expanded ? t("收起来源") : t("在这里展开来源")}
+    aria-expanded={asideOpen ? undefined : expanded}
+    onClick={onClick}
+  >
+    <span className="aim-q-text">
+      {t("来源")} <b>{label}</b>
+    </span>
+    {expanded ? <ChevronUp size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+  </button>
+);
 
 /* ---------------- 右侧操作 ---------------- */
 
@@ -381,7 +436,7 @@ function previousUserMessage(aui: any): any | null {
 }
 
 /** 线程消息背后的原始 UIMessage（读 data part / metadata 用） */
-function originalsOf(message: any): any[] {
+export function originalsOf(message: any): any[] {
   try {
     return message ? [...getExternalStoreMessages<any>(message)] : [];
   } catch {
@@ -439,213 +494,6 @@ function AnswerDetails({ up }: { up: boolean }) {
         </dd>
       </dl>
     </div>
-  );
-}
-
-/* =====================================================================
-   原地来源块（右栏关着时）
-   ===================================================================== */
-
-/** 截图先显示几张（更多的点「显示全部 n 张」）：704 宽的正文栏下是两行，每行 4 张 */
-const SRC_SHOTS = 8;
-/** 动态行最多画几个应用图标（多的写 +N） */
-const SRC_APPS = 3;
-
-/** 右栏关着时页脚下原地展开的来源块（导出名不变） */
-export const SourceStrip: FC<{ turnId: string; onClose?: () => void }> = ({ turnId, onClose }) => {
-  useT();
-  const page = useAiPage();
-  const turn = useTurnEvidence(turnId);
-  const [allShots, setAllShots] = useState(false);
-  const linkEnabled = !turn.running;
-  // 和正文的大图、查看器同一份列表：先有编号的（按编号），再按时间
-  const frames = turn.figureList.length > 0 ? turn.figureList : turn.frames;
-  const open = (frame: FrameRow) => page.nav.openViewer(frame, frames, turn.highlight ? { highlight: turn.highlight } : undefined);
-  const hiddenCount = turn.missingFrameIds.length;
-  const shotCount = frames.length + turn.pendingFrameIds.length;
-  const visible = allShots ? frames : frames.slice(0, SRC_SHOTS);
-  // 还在确认的帧：同尺寸占位格（不加载像素），排在能显示的后面
-  const pending = allShots ? turn.pendingFrameIds : turn.pendingFrameIds.slice(0, Math.max(0, SRC_SHOTS - visible.length));
-  return (
-    <section className="aim-src" aria-label={t("本回答的来源")}>
-      {(shotCount > 0 || hiddenCount > 0) && (
-        <div className="aim-src-sec">
-          <div className="aim-src-h">
-            <span className="aim-src-lab">{t("截图")}</span>
-            <span className="aim-src-n">{shotCount}</span>
-            <span className="aim-sp" />
-            {frames.length > 0 && (
-              <button type="button" className="aim-link" onClick={() => open(frames[0])}>
-                <Maximize2 size={14} aria-hidden />
-                {t("逐张查看")}
-              </button>
-            )}
-          </div>
-          {shotCount > 0 && (
-            <div className="aim-src-shots">
-              {visible.map((frame) => (
-                <SrcShot key={frame.id} turn={turn} frame={frame} linkEnabled={linkEnabled} onOpen={open} />
-              ))}
-              {pending.map((id) => (
-                <div key={`p${id}`} className="aim-src-shot is-pending" aria-hidden>
-                  <span className="aim-src-img" />
-                  <span className="aim-src-cap">{t("正在确认截图…")}</span>
-                </div>
-              ))}
-            </div>
-          )}
-          {!allShots && shotCount > SRC_SHOTS && (
-            <button type="button" className="aim-link aim-src-all" onClick={() => setAllShots(true)}>
-              {tf("显示全部 {n} 张", { n: shotCount })}
-            </button>
-          )}
-          {hiddenCount > 0 && <div className="aim-src-note">{tf("{n} 张截图已删除或不显示", { n: hiddenCount })}</div>}
-        </div>
-      )}
-      {turn.segments.length > 0 && (
-        <div className="aim-src-sec">
-          <div className="aim-src-h">
-            <span className="aim-src-lab">{t("动态")}</span>
-            <span className="aim-src-n">{turn.segments.length}</span>
-          </div>
-          <ul className="aim-src-segs">
-            {turn.segments.map((segment) => (
-              <li key={segment.id}>
-                <SrcSegment turnId={turn.turnId} segment={segment} linkEnabled={linkEnabled} />
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {turn.web.length > 0 && (
-        <div className="aim-src-sec">
-          <div className="aim-src-h">
-            <span className="aim-src-lab">{t("网页记录")}</span>
-            <span className="aim-src-n">{turn.web.length}</span>
-          </div>
-          <ul className="aim-src-segs">
-            {turn.web.map((item) => (
-              <li key={item.id}>
-                <SrcWeb turnId={turn.turnId} item={item} linkEnabled={linkEnabled} />
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {!page.layout.asideOpen && (
-        <div className="aim-src-ft">
-          <button
-            type="button"
-            className="aim-link"
-            onClick={() => {
-              page.layout.openAside("sources");
-              page.layout.requestFocusSources(turn.turnId);
-              onClose?.();
-            }}
-          >
-            {t("在右栏查看 ›").replace(/\s*›$/, "")}
-            <ChevronRight size={14} aria-hidden />
-          </button>
-        </div>
-      )}
-    </section>
-  );
-};
-
-function SrcShot({ turn, frame, linkEnabled, onOpen }: { turn: TurnContextValue; frame: FrameRow; linkEnabled: boolean; onOpen: (frame: FrameRow) => void }) {
-  const page = useAiPage();
-  const { hovered, bind } = useHoverLink(evidenceKey(turn.turnId, "frame", frame.id), { enabled: linkEnabled });
-  const app = page.appName(frame.appId);
-  // 和正文的大图、右栏「来源」同一种写法：今天的只写「16:21」，别的日子带日期「11/14 16:21」
-  const time = evidenceStamp(frame.capturedAt);
-  const no = turn.figureNo(frame.id);
-  const label =
-    no != null
-      ? app
-        ? tf("图 {n} · 截图 {time} · {app}", { n: no, time, app })
-        : tf("图 {n} · 截图 {time}", { n: no, time })
-      : app
-        ? tf("截图 {time} · {app}", { time, app })
-        : tf("截图 {time}", { time });
-  return (
-    <button type="button" className={`aim-src-shot${hovered ? " is-linked" : ""}`} aria-label={label} title={label} onClick={() => onOpen(frame)} {...bind}>
-      <FrameThumbnail frame={frame} maxDim={480} className="aim-src-img" />
-      {/* 小卡（约 170 宽）：编号 + 时刻，应用只放图标靠尾（应用名在 title / 读屏标签里，不截成「Electr…」） */}
-      <span className="aim-src-cap">
-        {no != null && <span className="aim-src-no">{tf("图 {n}", { n: no })}</span>}
-        <span className="aim-src-time">{time}</span>
-        {app && (
-          <span className="aim-src-app" aria-hidden>
-            <AppGlyph icon={frame.appId ? page.icons[frame.appId] : undefined} name={app} size={14} />
-          </span>
-        )}
-      </span>
-    </button>
-  );
-}
-
-function SrcSegment({ turnId, segment, linkEnabled }: { turnId: string; segment: TurnContextValue["segments"][number]; linkEnabled: boolean }) {
-  const page = useAiPage();
-  const { hovered, bind } = useHoverLink(evidenceKey(turnId, "seg", segment.id), { enabled: linkEnabled });
-  const { requestIcons } = page;
-  const apps = segment.appIds ?? [];
-  const missing = apps.slice(0, SRC_APPS).filter((id) => !page.icons[id]);
-  const missingKey = missing.join(",");
-  useEffect(() => {
-    if (missingKey) requestIcons?.(missingKey.split(","));
-  }, [missingKey, requestIcons]);
-  // 别的日子的动态带日期（同证据标记的写法）
-  const range = evidenceRange(segment.startTime, segment.endTime);
-  return (
-    <button
-      type="button"
-      className={`aim-src-seg${hovered ? " is-linked" : ""}`}
-      title={t("在动态里打开这一段")}
-      onClick={() => page.nav.openSegment(segment.day, segment.id)}
-      {...bind}
-    >
-      <span className="aim-src-seg-time">{range}</span>
-      {segment.title ? (
-        <span className="aim-src-seg-t" title={segment.title}>
-          {segment.title}
-        </span>
-      ) : (
-        <span className="aim-src-seg-none">{t("这段动态的标题不显示")}</span>
-      )}
-      {apps.length > 0 && (
-        <span className="aim-src-seg-apps">
-          {/* 16px：没有图标时是首字母方块（比一排一样的窗口图标好认） */}
-          {apps.slice(0, SRC_APPS).map((id) => (
-            <span key={id} title={page.appName(id) || undefined} className="aim-src-seg-app">
-              <AppGlyph icon={page.icons[id]} name={page.appName(id) || id} size={16} />
-            </span>
-          ))}
-          {apps.length > SRC_APPS && <span className="aim-src-more">+{apps.length - SRC_APPS}</span>}
-        </span>
-      )}
-    </button>
-  );
-}
-
-function SrcWeb({ turnId, item, linkEnabled }: { turnId: string; item: TurnContextValue["web"][number]; linkEnabled: boolean }) {
-  const { hovered, bind } = useHoverLink(evidenceKey(turnId, "web", item.id), { enabled: linkEnabled });
-  const minutes = item.dwellMs ? Math.max(1, Math.round(item.dwellMs / 60_000)) : 0;
-  const web = /^https?:\/\//i.test(item.url);
-  const body = (
-    <>
-      <Globe size={14} aria-hidden className="aim-src-globe" />
-      <span className="aim-src-web-t">{[item.domain, item.title].filter(Boolean).join(" · ")}</span>
-      {minutes > 0 ? <span className="aim-src-web-m">{tf("停留 {n} 分钟", { n: minutes })}</span> : <span />}
-    </>
-  );
-  return web ? (
-    <a className={`aim-src-web${hovered ? " is-linked" : ""}`} href={item.url} target="_blank" rel="noopener noreferrer" title={t("用默认浏览器打开")} {...bind}>
-      {body}
-    </a>
-  ) : (
-    <span className={`aim-src-web${hovered ? " is-linked" : ""}`} {...bind}>
-      {body}
-    </span>
   );
 }
 

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import { readBrowserPolicy } from "../shared/browser-policy.js";
 import { domainMatches, normalizeDomainRule } from "../shared/browser-url.js";
 import { readConfig } from "../shared/config.js";
@@ -1016,6 +1016,146 @@ function aiScopeStats(db: DatabaseSync, args: any) {
   }
 }
 
+/* ---------------- AI 助手页 D03：时间带的覆盖数据 ---------------- */
+
+/** 让语句逐行返回数组（node:sqlite 的 setReturnArrays；比逐行建对象快几倍）；运行时没有这个方法 → false（按对象读） */
+function returnArrays(stmt: StatementSync): boolean {
+  const s = stmt as unknown as { setReturnArrays?: (enabled: boolean) => void };
+  if (typeof s.setReturnArrays !== "function") return false;
+  s.setReturnArrays(true);
+  return true;
+}
+
+/**
+ * 一次覆盖查询最多逐帧走这么多帧：超过就只数不走（tooMany），渲染端不画时间带。
+ * 逐帧那一遍是这里唯一贵的部分；数据 worker 是单队列（dispatch.ts），不能让一次覆盖查询堵住时间线 / 动态页的命令
+ */
+export const COVERAGE_FRAME_CAP = 300_000;
+/** 覆盖查询最长的时间范围（渲染端超过就不画时间带） */
+const COVERAGE_MAX_SPAN_MS = 62 * DAY_MS;
+let coverageFrameCap = COVERAGE_FRAME_CAP;
+/** 测试用：临时把上限调小（不传 = 还原成 COVERAGE_FRAME_CAP），免得为了测 tooMany 造 30 万帧 */
+export function setCoverageFrameCap(cap?: number): void {
+  coverageFrameCap = cap ?? COVERAGE_FRAME_CAP;
+}
+
+/**
+ * ai_time_coverage：{ start, end, bucketMs?, now? }（本地毫秒 [start, end)）→ 这段时间按桶、按应用的帧数和估算停留时长，
+ * AI 页时间带用来画「哪段时间有记录、主要在用哪个应用」。只有 app id 和数字，没有标题 / 文字。
+ * - apps：区间里出现过的应用（排除的应用不列，名字不出现在 AI 页上）；
+ * - cells：扁平四元组 [bucketIndex, appIndex, frames, ms]*，按 bucket、app 排序；appIndex -1 = 没有应用 / 排除的应用
+ *   （算「有记录」，渲染端画成「其他」灰，不会出现假的「没有记录」）；
+ * - 每帧记到它自己所在的桶 floor((at − start) / bucketMs)；ms 同 ai_scope_stats：到同一设备的下一帧为止，单次封顶
+ *   USAGE_GAP_CAP_MS，不超过 min(end, now)，最后一帧算到区间后第一帧（没有算到 now）。一帧的 ms 可以大于桶宽，只用来比谁占主导；
+ * - firstAt / lastAt：区间里第一帧 / 最后一帧；
+ * - 帧数超过 COVERAGE_FRAME_CAP：只数不走，apps / cells 为空、tooMany: true。
+ * 全走覆盖索引（idx_screenshots_app_time、idx_screenshots_time），不读带 OCR 全文的表本身。
+ * node:sqlite 把 JS 数字绑成 REAL：桶号在 JS 里算，不在 SQL 里 GROUP BY。
+ */
+function aiTimeCoverage(db: DatabaseSync, args: any) {
+  const start = Number(args?.start);
+  const end = Number(args?.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) throw new Error("时间范围不对");
+  if (end - start > COVERAGE_MAX_SPAN_MS) throw new Error("时间范围太长");
+  const now = Number.isFinite(Number(args?.now)) && args?.now != null ? Number(args.now) : Date.now();
+  const bucketMs = Math.max(1000, Math.ceil((end - start) / 20_000), Math.trunc(Number(args?.bucketMs) || 60_000));
+  const excluded = excludedAppSet(readConfig());
+  db.exec("BEGIN");
+  try {
+    // 先只数（同 aiScopeStats：不带 id，便宜）；超过上限直接返回，不做逐帧那一遍
+    const total = appFramesInRange(db, start, end, false).reduce((sum, span) => sum + span.frames, 0);
+    if (total > coverageFrameCap) return { start, end, bucketMs, apps: [], cells: [], firstAt: null, lastAt: null, tooMany: true as const };
+
+    // 帧 id → 应用下标（覆盖索引 idx_screenshots_app_time）；排除的应用、null / 空串 = -1（默认值，不用取它们的 id）。
+    // 逐行返回数组、owner 用定长的 Int32Array（id 不太稀疏时）：30 万帧时把这一步和下面逐帧那一遍从约 0.9s 压到约 0.2s
+    // ——数据 worker 是单队列，AI 自己的检索排在它后面
+    const apps: string[] = [];
+    const lists: { index: number; ids: number[] }[] = [];
+    let minId = Infinity;
+    let maxId = -Infinity;
+    let listed = 0;
+    const firstApp = db.prepare("SELECT app_id FROM screenshots WHERE app_id IS NOT NULL ORDER BY app_id LIMIT 1");
+    const nextApp = db.prepare("SELECT app_id FROM screenshots WHERE app_id > ? ORDER BY app_id LIMIT 1");
+    const idsOf = db.prepare("SELECT id FROM screenshots WHERE app_id = ? AND captured_at >= ? AND captured_at < ?");
+    const idArrays = returnArrays(idsOf);
+    for (let row = firstApp.get(), guard = 0; row && guard < 100_000; row = nextApp.get(String(row.app_id)), guard++) {
+      const appId = String(row.app_id);
+      if (!appId || excluded.has(appId.toLowerCase())) continue;
+      const ids: number[] = [];
+      for (const r of idsOf.all(appId, start, end) as unknown[]) {
+        const id = Number(idArrays ? (r as unknown[])[0] : (r as { id: unknown }).id);
+        ids.push(id);
+        if (id < minId) minId = id;
+        if (id > maxId) maxId = id;
+      }
+      if (ids.length === 0) continue;
+      lists.push({ index: apps.push(appId) - 1, ids });
+      listed += ids.length;
+    }
+    const span = listed > 0 ? maxId - minId + 1 : 0;
+    let ownerOf: (id: number) => number;
+    if (listed > 0 && span <= 4 * listed + 1024) {
+      const table = new Int32Array(span).fill(-1);
+      for (const { index, ids } of lists) for (const id of ids) table[id - minId] = index;
+      ownerOf = (id) => (id >= minId && id <= maxId ? table[id - minId] : -1);
+    } else {
+      // id 太稀疏（跨了很多被删掉的帧）：退回 Map
+      const map = new Map<number, number>();
+      for (const { index, ids } of lists) for (const id of ids) map.set(id, index);
+      ownerOf = (id) => map.get(id) ?? -1;
+    }
+
+    // 逐设备按时间走一遍（idx_screenshots_time 覆盖，同 fillDurations 的语句），累加到 (桶, 应用)
+    const stride = apps.length + 1;
+    const acc = new Map<number, [number, number]>();
+    const add = (at: number, app: number, ms: number) => {
+      const key = Math.floor((at - start) / bucketMs) * stride + (app + 1);
+      const slot = acc.get(key);
+      if (slot) {
+        slot[0] += 1;
+        slot[1] += ms;
+      } else {
+        acc.set(key, [1, ms]);
+      }
+    };
+    const frames = db.prepare("SELECT id, captured_at FROM screenshots WHERE device_id = ? AND captured_at >= ? AND captured_at < ? ORDER BY captured_at, id");
+    const frameArrays = returnArrays(frames);
+    const after = db.prepare("SELECT captured_at FROM screenshots WHERE device_id = ? AND captured_at >= ? ORDER BY captured_at LIMIT 1");
+    const stop = Math.min(end, Math.max(start, now));
+    const credit = (at: number, next: number) => Math.min(USAGE_GAP_CAP_MS, Math.max(0, Math.min(next, stop) - at));
+    let firstAt: number | null = null;
+    let lastAt: number | null = null;
+    for (const device of deviceList(db)) {
+      let prevAt = 0;
+      let prevApp = -1;
+      let has = false;
+      for (const row of frames.all(device, start, end) as unknown[]) {
+        const at = Number(frameArrays ? (row as unknown[])[1] : (row as { captured_at: unknown }).captured_at);
+        const id = Number(frameArrays ? (row as unknown[])[0] : (row as { id: unknown }).id);
+        if (has) add(prevAt, prevApp, credit(prevAt, at));
+        prevAt = at;
+        prevApp = ownerOf(id);
+        has = true;
+        if (firstAt === null || at < firstAt) firstAt = at;
+        if (lastAt === null || at > lastAt) lastAt = at;
+      }
+      if (has) {
+        const next = after.get(device, end);
+        add(prevAt, prevApp, credit(prevAt, next ? Number(next.captured_at) : now));
+      }
+    }
+
+    const cells: number[] = [];
+    for (const key of [...acc.keys()].sort((a, b) => a - b)) {
+      const [count, ms] = acc.get(key)!;
+      cells.push(Math.floor(key / stride), (key % stride) - 1, count, Math.round(ms));
+    }
+    return { start, end, bucketMs, apps, cells, firstAt, lastAt };
+  } finally {
+    db.exec("COMMIT");
+  }
+}
+
 /* ---------------- AI 对话 search_screenshots_ocr 的一页 ---------------- */
 
 /** 一页最多几帧（同渲染进程 src/ai/toolArgs.ts PAGE_MAX） */
@@ -1327,6 +1467,9 @@ export const queryCommands: Record<string, (args: any) => any> = {
 
   // { start, end, apps? } → 这段时间的截图数、已归纳的动态数，按应用细分（排除的应用不列）
   ai_scope_stats: (args = {}) => withDatabase((db) => aiScopeStats(db, args)),
+
+  // { start, end, bucketMs?, now? } → 时间带的覆盖：按桶、按应用的帧数和估算停留时长（排除的应用不列名，D03）
+  ai_time_coverage: (args = {}) => withDatabase((db) => aiTimeCoverage(db, args)),
 
   // source（可选）：对话从哪来，"ask:timeline" 这类短标记；别的写法当手动开的
   create_conversation: (args = {}) => withDatabase((db) => {

@@ -1,6 +1,7 @@
 /**
- * 正文截图编号（图 1、图 2…）：正文文字和过程模型的 answerText 同一个规则；删了的 / 不显示的不编号；
- * 查看器 / 标记 / 大图 / 来源块共用的 figureList 顺序；「图 4–5」「图 4、6」写法；动态标题去掉开头重复的时间段。
+ * 正文截图的顺序（查看器、正文图、来源块共用）：正文文字和过程模型的 answerText 同一个规则；删了的 / 不显示的不编号；
+ * 查看器 / chip / 图 / 来源块共用的 figureList 顺序；动态标题去掉开头重复的时间段。
+ * （D03 起正文不再写「图 N」：编号只决定顺序和第 9 张起不出图。）
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -15,7 +16,6 @@ vi.stubGlobal("localStorage", {
 const i18n = await import("../../i18n");
 const { bodyTextOf, cleanSegTitle, figureIdsOf, figureListOf, messageRefs } = await import("./useEvidence");
 const { buildTurnModel } = await import("./toolPresenter");
-const { figureMarkText, figureNumbersText } = await import("./EvidenceChip");
 
 afterEach(() => i18n.setLangPref("zh"));
 
@@ -76,18 +76,6 @@ describe("编号和查看器列表", () => {
     const list = figureListOf([50, 30, 20], [frames.get(7)!, frames.get(30)!, frames.get(8)!, frames.get(50)!], (id) => frames.get(id), status);
     // 50（图 1）、30（图 2）；20 还在确认不进列表；其余按时间：8、7
     expect(list.map((f) => f.id)).toEqual([50, 30, 8, 7]);
-  });
-
-  it("「图 4–5」「图 4、6」「图 3–5、8」；英文 Fig. / Figs.", () => {
-    expect(figureMarkText([1])).toBe("图 1");
-    expect(figureMarkText([5, 4])).toBe("图 4–5");
-    expect(figureMarkText([4, 6])).toBe("图 4、6");
-    expect(figureNumbersText([3, 4, 5, 8])).toBe("3–5、8");
-    i18n.setLangPref("en");
-    expect(figureMarkText([1])).toBe("Fig. 1");
-    expect(figureMarkText([4, 5])).toBe("Figs. 4–5");
-    expect(figureMarkText([4, 6])).toBe("Figs. 4, 6");
-    expect(i18n.tf("图 {n} · 截图 {time} · {app}", { n: 2, time: "17:25", app: "Claude" })).toBe("Figure 2 · Screenshot 17:25 · Claude");
   });
 });
 

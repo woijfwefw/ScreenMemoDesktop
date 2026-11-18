@@ -9,7 +9,9 @@
  * 稳定 key：`${turnId}:${kind}:${id}`（types.ts 的 evidenceKey），正文 chip、页脚、来源条、右栏共用。
  * 截图编号（图 1、图 2…）：正文文字（bodyTextOf，和过程模型的 answerText 同一个规则）里按第一次出现的顺序，
  * 删了的 / 不显示的不编号；figureList = 有编号的按编号 + 其余能显示的按时间，查看器 / 标记 / 大图 / 来源块共用。
- * 动态标题去掉开头重复的时间段（cleanSegTitle），最长 120 字。
+ * 动态标题去掉开头重复的时间段（cleanSegTitle），最长 120 字；摘要第一句（blurb，D03 来源行）和标题走同一个守卫。
+ * D03 给一轮加了：startedAt（这一轮开始）、window（这一轮工具查的时间窗口）、queries（全部截图文字检索词，焦点裁切用）、
+ * singleDay（引用的帧和动态都在同一天时那天 0 点：chip 省日期）、segApps（动态的真 app id，ai_segment_rows）。
  *
  * 守卫（brief §2.8：截图 / 动态只能走现有守卫路径，拿不准就不显示）：
  * - 帧：缓存里没有的先 frames_by_ids 补水（数据层没有 = 截图已删除），再按现在的排除规则 rescreenIds
@@ -26,11 +28,15 @@
 import { createContext, useCallback, useContext, useEffect, useMemo } from "react";
 import { getExternalStoreMessages, useAuiState } from "@assistant-ui/react";
 import { invoke } from "../../platform";
+import { currentLang } from "../../i18n";
 import { exclusionKey, readBrowserPolicy, rescreenIds } from "../../ai/browserExclusion";
 import type { FrameRow } from "../../types";
 import { assistantTurns, createStore, useAiChat, useAiPage, useIsEvidenceHovered, useStoreSelector, type EvidenceApi, type Store } from "./context";
 import { splitEvidence } from "./remarkEvidence";
 import { isToolPart } from "./toolPresenter";
+import { queryWindowOf, turnStartOf, type TimeRange } from "./turnTimeline";
+import { dayStartOf, enLocale } from "./dateFormat";
+import { useSegmentRows } from "./segmentRows";
 import type { EvidenceKey, MessageEvidence, SegmentEvidence, WebEvidence } from "./types";
 
 /* =====================================================================
@@ -138,6 +144,90 @@ const firstLine = (value: unknown, max = 120): string => {
   return line.length > max ? `${line.slice(0, max)}…` : line;
 };
 
+/** blurbOf 的结果（null = 没有）：最近用过的放最后，超了丢最早的 */
+const blurbCache = new Map<string, string | null>();
+const BLURB_CACHE_MAX = 2000;
+
+/** 切句器按语言复用（new Intl.Segmenter 很贵：流式时每 40ms 要给几百段摘要各切一次） */
+const sentenceSegmenters = new Map<string, Intl.Segmenter>();
+function sentenceSegmenter(locale: string): Intl.Segmenter | null {
+  const Seg = (Intl as unknown as { Segmenter?: typeof Intl.Segmenter }).Segmenter;
+  if (typeof Seg !== "function") return null;
+  let seg = sentenceSegmenters.get(locale);
+  if (!seg) {
+    seg = new Seg(locale, { granularity: "sentence" });
+    sentenceSegmenters.set(locale, seg);
+  }
+  return seg;
+}
+
+/** 一段文字的第一句（Intl.Segmenter 按界面语言切句；没有时按句末标点） */
+function firstSentence(text: string, locale: string): string {
+  if (typeof (Intl as unknown as { Segmenter?: unknown }).Segmenter === "function") {
+    try {
+      const seg = sentenceSegmenter(locale)!;
+      for (const piece of seg.segment(text)) {
+        const sentence = piece.segment.trim();
+        if (sentence) return sentence;
+      }
+      return "";
+    } catch {
+      /* 老环境：退回按标点切 */
+    }
+  }
+  const m = /^[\s\S]*?(?:[。！？!?]+|\.(?=\s|$))/u.exec(text);
+  return (m ? m[0] : text).trim();
+}
+
+/**
+ * 摘要第一句（D03 来源行的一句话简介）：去掉第一条非空行（就是标题，firstLine 取的那一行）、Markdown 记号（#、**、- ）和
+ * 开头重复的时间段，取第一句，超过 max 个字截断加「…」；没有就不给。
+ * 标题之后的小节标题行（「## 关键操作」）整行跳过——它不是句子，留着会和下一条并成「关键操作 查看…」；
+ * 开头的括注（「（约45分钟），主要在…」）去掉——那是时长之类的旁注，不是这段在做什么。
+ */
+export function blurbOf(value: unknown, max = 120): string | undefined {
+  if (typeof value !== "string") return undefined;
+  // 流式时 messageRefs 每批 token 都对这一轮全部的工具结果重跑一遍（消息对象每次都是新的）：同一段摘要按原文记住结果
+  const locale = currentLang() === "zh" ? "zh" : enLocale();
+  const key = `${locale}\u0000${max}\u0000${value}`;
+  const hit = blurbCache.get(key);
+  if (hit !== undefined) {
+    blurbCache.delete(key);
+    blurbCache.set(key, hit);
+    return hit ?? undefined;
+  }
+  const out = computeBlurb(value, max, locale);
+  blurbCache.set(key, out ?? null);
+  if (blurbCache.size > BLURB_CACHE_MAX) blurbCache.delete(blurbCache.keys().next().value as string);
+  return out;
+}
+
+function computeBlurb(value: string, max: number, locale: string): string | undefined {
+  const lines = value.split(/\r?\n/);
+  const first = lines.findIndex((line) => line.trim());
+  if (first < 0) return undefined;
+  const joined = lines
+    .slice(first + 1)
+    .filter((line) => !/^\s*#{1,6}\s/.test(line))
+    .map((line) =>
+      cleanSegTitle(
+        line
+          .replace(/^\s*#+\s*/, "")
+          .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")
+          .replace(/\*\*|__/g, "")
+          .trim(),
+      ).trim(),
+    )
+    .filter(Boolean)
+    .join(" ");
+  const rest = joined.replace(/^[（(][^（）()]{1,24}[）)]\s*[，,、:：;；]?\s*/u, "").trim();
+  if (!rest) return undefined;
+  const sentence = firstSentence(rest, locale);
+  if (!sentence) return undefined;
+  const chars = [...sentence];
+  return chars.length > max ? `${chars.slice(0, max).join("")}…` : sentence;
+}
+
 const numList = (value: unknown): number[] =>
   Array.isArray(value) ? value.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0) : [];
 
@@ -153,7 +243,7 @@ const domainOf = (url: string): string => {
 
 function segInfo(
   raw: { segment_id?: unknown; start_local?: unknown; end_local?: unknown; apps?: unknown },
-  extra: { title?: string; withheld?: boolean; check?: SegInfo["check"] } = {},
+  extra: { title?: string; blurb?: string; withheld?: boolean; check?: SegInfo["check"] } = {},
 ): SegInfo | null {
   const id = Number(raw.segment_id);
   if (!Number.isSafeInteger(id) || id <= 0) return null;
@@ -166,6 +256,7 @@ function segInfo(
     startTime: start ?? 0,
     endTime: end ?? start ?? 0,
     appIds: strList(raw.apps),
+    ...(extra.blurb ? { blurb: extra.blurb } : {}),
     withheld: !!extra.withheld,
     check: extra.check ?? null,
   };
@@ -232,6 +323,7 @@ export function messageRefs(message: any): MessageRefs {
           const hasSummary = typeof s?.summary === "string" && s.summary.trim() !== "";
           const info = segInfo(s, {
             title: hasSummary && !s.summary_withheld ? firstLine(s.summary) : "",
+            blurb: hasSummary && !s.summary_withheld ? blurbOf(s.summary) : undefined,
             withheld: !!s?.summary_withheld,
             check: Array.isArray(ids) ? { key: output.exclusion_key, ids: numList(ids) } : null,
           });
@@ -246,6 +338,7 @@ export function messageRefs(message: any): MessageRefs {
         const withheld = !!output.summary_withheld;
         const info = segInfo(output, {
           title: withheld ? "" : resultTitle(output),
+          blurb: withheld ? undefined : blurbOf(output.output_text),
           withheld,
           check: Array.isArray(output.exclusion_check) ? { key: output.exclusion_key, ids: numList(output.exclusion_check) } : null,
         });
@@ -365,8 +458,9 @@ export function figureIdsOf(bodyText: string, status: (id: number) => FrameStatu
 }
 
 /**
- * 查看器 / 正文标记 / 大图 / 来源块共用的截图列表：先放有编号的（按编号），再放这一轮其余能显示的（按时间）。
- * 这样查看器里的「3 / 5」和图注上的「图 3」对得上
+ * 正文的大图、时刻 chip 打开查看器用的截图列表（figureList）：先放正文引用的（按在正文里出现的先后），再放这一轮其余能显示的（按时间）。
+ * 查看器里 ← → 先走正文提到的那几张。来源的截图网格按拍摄时间排，打开的查看器用网格那一份（SourcesSection）。
+ * （D03 起正文没有「图 N」编号了，这里的「编号」只是出现的先后）
  */
 export function figureListOf(
   figureIds: readonly number[],
@@ -399,7 +493,7 @@ const EMPTY_INDEX: EvidenceIndex = Object.freeze({ segments: new Map(), web: new
 /** 同样内容的 SegInfo 用同一个对象（索引重建时下游 memo 不失效） */
 const internTable = new Map<string, SegInfo>();
 function intern(info: SegInfo): SegInfo {
-  const sig = JSON.stringify([info.id, info.day, info.startTime, info.endTime, info.title, info.appIds, info.withheld, info.check]);
+  const sig = JSON.stringify([info.id, info.day, info.startTime, info.endTime, info.title, info.blurb ?? null, info.appIds, info.withheld, info.check]);
   const hit = internTable.get(sig);
   if (hit) return hit;
   internTable.set(sig, info);
@@ -412,12 +506,14 @@ function mergeSeg(a: SegInfo, b: SegInfo): SegInfo {
   const withheld = a.withheld || b.withheld;
   const titled = a.title && a.check ? a : b.title && b.check ? b : a.title ? a : b;
   const timed = a.day ? a : b;
+  const blurb = withheld ? undefined : (a.blurb ?? b.blurb);
   return {
     id: a.id,
     day: timed.day,
     startTime: timed.startTime,
     endTime: timed.endTime,
     appIds: a.appIds.length ? a.appIds : b.appIds,
+    ...(blurb ? { blurb } : {}),
     title: withheld ? "" : titled.title,
     withheld,
     check: withheld ? null : titled.check,
@@ -460,8 +556,15 @@ let lastConversationIndex: EvidenceIndex = EMPTY_INDEX;
  */
 export function conversationIndexOf(messages: readonly any[]): EvidenceIndex {
   const next = evidenceIndexOf(messages);
-  if (!sameIndex(next, lastConversationIndex)) lastConversationIndex = next;
-  return lastConversationIndex;
+  if (next === lastConversationIndex) return next;
+  if (sameIndex(next, lastConversationIndex)) {
+    // 内容没变：这个线程数组以后直接拿到上一次的对象（每个订阅者都跑一遍选择器：第二个起不再逐段比一遍）。
+    // sameIndex 按引用比 intern 过的 SegInfo / WebEvidence，两份索引等价
+    indexCache.set(messages, lastConversationIndex);
+    return lastConversationIndex;
+  }
+  lastConversationIndex = next;
+  return next;
 }
 
 /* =====================================================================
@@ -763,14 +866,19 @@ export type CollectOptions = {
   titleOk?: (id: number) => boolean;
 };
 
-const toSegment = (info: SegInfo, titleOk?: (id: number) => boolean): SegmentEvidence => ({
-  id: info.id,
-  day: info.day,
-  title: info.title && titleOk?.(info.id) ? info.title : "",
-  startTime: info.startTime,
-  endTime: info.endTime,
-  appIds: info.appIds,
-});
+const toSegment = (info: SegInfo, titleOk?: (id: number) => boolean): SegmentEvidence => {
+  const ok = !!info.title && !!titleOk?.(info.id);
+  return {
+    id: info.id,
+    day: info.day,
+    title: ok ? info.title : "",
+    startTime: info.startTime,
+    endTime: info.endTime,
+    appIds: info.appIds,
+    // 摘要第一句和标题同一个守卫：标题不显示时也不显示
+    ...(ok && info.blurb ? { blurb: info.blurb } : {}),
+  };
+};
 
 /** 一轮的证据（纯函数）：turnId + 这一轮的 assistant UIMessage + 帧缓存 */
 export function collectTurnEvidence(
@@ -900,7 +1008,31 @@ export type TurnContextValue = TurnEvidence & {
   figureNo(id: number): number | undefined;
   /** 查看器 / 标记 / 大图 / 来源块共用的列表：有编号的按编号，其余能显示的按时间 */
   figureList: FrameRow[];
+  /** 这一轮开始（turnStartOf(originals)）：parseAnswerDate / dateRangeText 的 now */
+  startedAt: number | null;
+  /** 这一轮工具查的时间窗口（queryWindowOf）；没有带时间段的调用 → null */
+  window: TimeRange | null;
+  /** 本轮全部截图文字检索词（焦点裁切的退路） */
+  queries: string[];
+  /** 引用的帧和动态都在同一天 → 那天 0 点（chip 省日期）；否则 null */
+  singleDay: number | null;
+  /** 动态的真 app id（ai_segment_rows，按帧数降序，已滤排除应用）；还没回来 / 老后端 → [] */
+  segApps(id: number): string[];
 };
+
+const NO_APPS: string[] = [];
+
+/** 引用的帧和动态都在同一天 → 那天 0 点 */
+export function singleDayOf(turn: Pick<TurnEvidence, "cited" | "frames" | "segments">): number | null {
+  if (!turn.cited) return null;
+  const days = new Set<number>();
+  for (const frame of turn.frames) days.add(dayStartOf(frame.capturedAt));
+  for (const seg of turn.segments) {
+    days.add(dayStartOf(seg.startTime));
+    if (seg.endTime > seg.startTime) days.add(dayStartOf(seg.endTime - 1));
+  }
+  return days.size === 1 ? [...days][0] : null;
+}
 
 /**
  * 当前 assistant 消息（assistant-ui 的 message 作用域）这一轮的证据。正文、页脚、来源条用。
@@ -920,6 +1052,23 @@ export function useTurnEvidence(turnIdOverride?: string): TurnContextValue {
   useEffect(revalidateEvidence, []);
   const status = useFrameStatuses(allFrameIds, evidence);
   const titleOk = useSegTitles(wanted.segs);
+  // D03：这一轮的开始、查询窗口、检索词、引用动态的真 app id
+  const startedAt = useMemo(() => turnStartOf(messages), [messages]);
+  const windowKey = useMemo(() => {
+    const parts = messages.flatMap((m) => (Array.isArray(m?.parts) ? m.parts : []));
+    const range = queryWindowOf(parts, startedAt);
+    return range ? `${range.start}|${range.end}` : "";
+  }, [messages, startedAt]);
+  const queryWindow = useMemo<TimeRange | null>(() => {
+    if (!windowKey) return null;
+    const [start, end] = windowKey.split("|").map(Number);
+    return { start, end };
+  }, [windowKey]);
+  const queries = useMemo(() => [...new Set(refs.queries)], [refs]);
+  // segApps 只给正文引用的动态（动态 chip、议程时段）；没引用的一轮（含还在流、还没写到引用的）不问——
+  // 来源列表打开时自己问列出来的那几段（规格 §2.13：segApps = 引用的动态）
+  const segRowIds = useMemo(() => refs.segIds.slice(0, 50), [refs]);
+  const segRows = useSegmentRows(segRowIds);
   return useMemo(() => {
     const turn = collectTurnEvidence(turnId, messages, evidence.getFrame, { status, index, titleOk });
     const own = evidenceIndexOf(messages);
@@ -939,15 +1088,20 @@ export function useTurnEvidence(turnIdOverride?: string): TurnContextValue {
       figureIds,
       figureNo: (id: number) => numbers.get(id),
       figureList: figureListOf(figureIds, turn.frames, evidence.getFrame, status),
+      startedAt,
+      window: queryWindow,
+      queries,
+      singleDay: singleDayOf(turn),
+      segApps: (id: number) => segRows.get(id)?.apps ?? NO_APPS,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- framesVersion：帧缓存补水后重算
-  }, [turnId, messages, index, status, titleOk, running, allFrameIds, evidence.framesVersion]);
+  }, [turnId, messages, index, status, titleOk, running, allFrameIds, evidence.framesVersion, startedAt, queryWindow, queries, segRows]);
 }
 
 /**
  * AnswerMarkdown 给正文里的 chip / 时间槽提供这一轮的证据（chip 不各自订阅消息）。
- * linkEnabled = 回答已完成（流式时不联动，免得闪）；numbered = 这是正文（截图引用写成「图 N」并在段后出大图），
- * 推理、压缩摘要里的 chip 保持小图 + 时刻
+ * linkEnabled = 回答已完成（流式时不联动，免得闪）；numbered = 这是正文（表格后 / 单独一行的引用出焦点裁切图）；
+ * 推理、压缩摘要里只有时刻 chip
  */
 export type AnswerTurnValue = TurnContextValue & { linkEnabled: boolean; numbered?: boolean };
 export const AnswerTurnContext = createContext<AnswerTurnValue | null>(null);

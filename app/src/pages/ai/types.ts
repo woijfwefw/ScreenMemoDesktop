@@ -150,8 +150,9 @@ export type ScopeConflict = {
 
 /* ---------------- 证据 ---------------- */
 
-export type EvidenceKind = "frame" | "seg" | "web";
-/** 稳定 key：`${messageId}:${kind}:${id}`（联动高亮、右栏条目、chip 共用） */
+/** time = 正文里的裸时间 / 时间段（D03：`${messageId}:time:${start}-${end}`，见 anchors.ts） */
+export type EvidenceKind = "frame" | "seg" | "web" | "time";
+/** 稳定 key：`${messageId}:${kind}:${id}`（联动高亮、右栏条目、chip 共用）；多 id / 时间段的写法和匹配规则在 anchors.ts */
 export type EvidenceKey = string;
 export const evidenceKey = (messageId: string, kind: EvidenceKind, id: number | string): EvidenceKey =>
   `${messageId}:${kind}:${id}`;
@@ -163,6 +164,8 @@ export type SegmentEvidence = {
   startTime: number;
   endTime: number;
   appIds: string[];
+  /** 摘要第一句（D03 来源行用；useEvidence 填，和标题同一个守卫：标题不显示时也不给） */
+  blurb?: string;
 };
 
 export type WebEvidence = {

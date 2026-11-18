@@ -7,6 +7,12 @@ type ThumbFrame = Pick<FrameRow, "id" | "absPath"> & Partial<Pick<FrameRow, "ocr
 type ThumbProps = Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> & {
   frame: ThumbFrame;
   maxDim?: number;
+  /**
+   * thumb（默认）= frame_thumbnail_path 的落盘缩略图；original = 直接读原图（convertFileSrc(absPath)，不进缩略图队列、
+   * 也不进内存缓存：每次挂载都等进视口才给地址）。AI 页的焦点裁切要按 OCR 坐标从原图取一块（原图尺寸用透传的 onLoad 读
+   * naturalWidth / naturalHeight）。两种都进视口才加载、都带 frame-thumbnail / frame-private / frame-nsfw 类（隐私模糊管线不变）。
+   */
+  source?: "thumb" | "original";
 };
 
 /**
@@ -61,8 +67,14 @@ function pumpQueue() {
   }
 }
 
-function loadThumbnail(frame: ThumbFrame, maxDim: number): Promise<string> {
-  const key = `${frame.id}:${maxDim}`;
+/** 缓存 key：缩略图按尺寸分档，原图单独一档 */
+const cacheKey = (id: number, maxDim: number, source: "thumb" | "original") => (source === "original" ? `${id}:original` : `${id}:${maxDim}`);
+
+function loadThumbnail(frame: ThumbFrame, maxDim: number, source: "thumb" | "original" = "thumb"): Promise<string> {
+  const key = cacheKey(frame.id, maxDim, source);
+  // 原图不进内存 LRU：地址是现成的（不用排队等 Rust 降采样），记进去只会挤掉时间线的缩略图，
+  // 还会让重挂载的原图跳过 IntersectionObserver、视口外的也一起读进来解码
+  if (source === "original") return Promise.resolve(convertFileSrc(frame.absPath));
   const cached = thumbCache.get(key);
   if (cached) {
     // 触碰后移到 Map 末尾，维持简单 LRU 顺序。
@@ -79,8 +91,8 @@ function loadThumbnail(frame: ThumbFrame, maxDim: number): Promise<string> {
   return promise;
 }
 
-export function FrameThumbnail({ frame, maxDim = 480, className, alt = "", ...props }: ThumbProps) {
-  const key = `${frame.id}:${maxDim}`;
+export function FrameThumbnail({ frame, maxDim = 480, source = "thumb", className, alt = "", ...props }: ThumbProps) {
+  const key = cacheKey(frame.id, maxDim, source);
   const nodeRef = useRef<HTMLImageElement | null>(null);
   const [src, setSrc] = useState(() => thumbCache.get(key) ?? "");
 
@@ -93,7 +105,7 @@ export function FrameThumbnail({ frame, maxDim = 480, className, alt = "", ...pr
     const start = () => {
       observer?.disconnect();
       observer = null;
-      void loadThumbnail(frame, maxDim).then((next) => live && setSrc(next));
+      void loadThumbnail(frame, maxDim, source).then((next) => live && setSrc(next));
     };
 
     if (cached) return () => {
@@ -117,7 +129,7 @@ export function FrameThumbnail({ frame, maxDim = 480, className, alt = "", ...pr
       live = false;
       observer?.disconnect();
     };
-  }, [frame.id, frame.absPath, key, maxDim]);
+  }, [frame.id, frame.absPath, key, maxDim, source]);
 
   return (
     <img

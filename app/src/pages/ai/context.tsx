@@ -8,7 +8,7 @@
  *
  * 改这里的形状 = 改契约。builder 只读不改；需要新东西时在自己文件里写 `// INTEGRATE(<模块>): …`。
  */
-import { createContext, useContext, useEffect, useRef, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { FrameRow } from "../../types";
 import type { AiSettings, ResolvedContext } from "../../ai/provider";
 import type { AiIntegrations } from "../../ai/integrations";
@@ -32,6 +32,7 @@ import type {
   TurnTiming,
 } from "./types";
 import type { UserEditStore } from "./userEdit";
+import { anchorsMatch, parseAnchor, type Anchor } from "./anchors";
 
 /* =====================================================================
    小 store（useSyncExternalStore）
@@ -363,9 +364,18 @@ export const useAiNav = () => useAiPage().nav;
 export function useEvidenceHover(): EvidenceKey | null {
   return useStore(useAiPage().evidence.hover);
 }
-/** 某个 key 是否正被悬停（只在这个布尔值变化时重渲染） */
+/**
+ * 某个 key 是否正被悬停（只在这个布尔值变化时重渲染）。按 anchors.ts 的规则配：相等，或同一轮同一类 id 有交集
+ * （多帧 chip ↔ 单根钉子），time 与 time 区间相交
+ */
 export function useIsEvidenceHovered(key: EvidenceKey): boolean {
-  return useStoreSelector(useAiPage().evidence.hover, (value) => value === key);
+  return useStoreSelector(useAiPage().evidence.hover, (value) => anchorsMatch(value, key));
+}
+
+/** 这一轮当前悬停的锚点（时间带一次订阅，不必每颗钉子各订一次）；不是这一轮 → null。只在 key 变时重渲染 */
+export function useHoveredAnchor(turnId: string): Anchor | null {
+  const key = useStoreSelector(useAiPage().evidence.hover, (value) => (value != null && parseAnchor(value)?.turnId === turnId ? value : null));
+  return useMemo(() => parseAnchor(key), [key]);
 }
 
 /** 打开时注册一个 Esc 关闭层（最后打开的先关）；关上 / 卸载时自动注销 */
@@ -463,6 +473,18 @@ export function turnTiming(message: { metadata?: unknown } | undefined, opts: { 
   const meta = (message?.metadata ?? {}) as ChatMessageMeta;
   const startedAt = meta.startedAt ?? (opts.running ? opts.pendingSince : null);
   return { startedAt: startedAt ?? null, finishedAt: meta.finishedAt ?? null, running: opts.running && !meta.finishedAt };
+}
+
+/**
+ * 一轮（assistant-ui 合并的一串 UIMessage）的计时：最后一条的计时（turnTiming），开始时刻取它和第一条的 startedAt 里早的那个。
+ * 过程行（TurnProcess）和来源说明行（TurnAnchor）的「用时」都用它，不各算各的
+ */
+export function turnTimingOf(originals: readonly any[], opts: { running: boolean; pendingSince: number | null }): TurnTiming {
+  const first = originals[0];
+  const timing = turnTiming(originals[originals.length - 1], opts);
+  const firstStarted = typeof first?.metadata?.startedAt === "number" ? (first.metadata.startedAt as number) : null;
+  const startedAt = firstStarted != null && (timing.startedAt == null || firstStarted < timing.startedAt) ? firstStarted : timing.startedAt;
+  return { ...timing, startedAt };
 }
 
 /**

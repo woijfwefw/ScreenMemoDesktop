@@ -1,65 +1,70 @@
 /**
- * 回答正文里引用的截图（remarkFigures 在引用它的那一块后面插 <sm-figs>，这里画）。
+ * 回答正文里引用的截图（remarkFigures 在表格后 / 单独一行的引用处插 <sm-figs>，这里画）。D03：焦点裁切（规格 §3.4）。
  *
- * - 编号按整轮正文第一次出现的顺序（useEvidence 的 figureNo），图注「图 1 · 11/14 17:25 · [图标] Electron」，
- *   正文里的引用标记写「图 1」（EvidenceChip），查看器、来源块用同一份 figureList，「3 / 5」和「图 3」对得上。
- * - 过滤：删了的 / 不显示的不出图，组底计数；编号 > FIG_MAX 的不出大图（正文标记、来源块里还在）；
- *   剩下的前 3 张出图，第 4 张起写「还有 n 张 · 逐张查看」，不在截图上叠「+N」。
- *   一张都没得出：单独一行的（它替换掉了原来的段落）退回成「图 N」/「截图已删除」标记，其他的不出东西（正文里的标记已经写了）。
- * - 排法（answer.css .aim-figs）：和正文同一栏、同样的边距，从不伸出正文栏；上下间距和段落一样。
- *   1 张按原图比例（读 naturalWidth / naturalHeight，[1.2, 2.4] 之外用 16:9），高不超过 300、靠左；2 张两列；3 张三列（16:9）。
- *   图只要认得出是哪一屏，不为了「看全」放大：看清靠点开查看器。
- * - 清晰度：现有的 frame_thumbnail_path（maxDim 夹在 256–2048，按 {id}_{maxDim}.jpg 缓存）；单张的 1024（高分屏 1600），
- *   并排的 640（高分屏 1024）。FrameThumbnail 进视口才加载、最多 8 路并发。
- * - 守卫还没结论：同比例的骨架，不加载任何像素、不能点（aria-busy）；文件读不出来：「截图读不出来」，不能点。
- * - 点图：timeline 的查看器（原图、缩放、← →、OCR、隐私遮挡都接好了）；悬停联动：图和正文标记、右栏条目互相高亮（回答完成后）。
+ * - 一组最多 2 张（FIGS_SHOWN）：两张并排、间距 --sp-3、各占半栏（704 栏 = 346×196，比例 354:200）；一张时整栏宽、高 ≤ 300。
+ *   第三张起写「还有 n 张 · 逐张查看」，不在截图上叠「+N」。
+ * - 每张是焦点裁切（FocusCrop）：以引用它的那一行 / 那一句的锚点词（data-anchors，remarkFigures 写的）在截图文字里的位置为中心，
+ *   原图约 1:1.5–1:1.8 缩小，「5 小时 54 分」在栏里直接读得清；构图从命中上方的标题（应用名那一行）排起，上下边落在两行字之间。
+ *   没有 OCR 框、压缩过的文件、锚点没有强命中（focusCrop.isStrongHit；本轮的截图文字检索词不算）→ 整张图 contain（单张按原图比例、
+ *   高 ≤ 300；两张并排时同一个 354:200 的框）。裁切的读原图（FrameThumbnail source="original"），整张图读够用的缩略图（FocusCrop），
+ *   带 ai-shot（暗色压暗走 --media-* 管线）。
+ * - 整张图（button.aim-fig-media）是打开查看器的按钮、键盘入口；右上角常驻的放大键 .aim-fig-zoom 是它的兄弟节点（按钮里不套按钮），
+ *   只给指针用（tabIndex -1、aria-hidden）。
+ * - 图注：40×4 的当天位置刻度（珊瑚竖线 = 这张图在当天的哪个时刻）+ 时间 + 12px 应用图标 + 应用名。没有「图 N」、没有「在时间线中定位」
+ *   （时间带和刻度承担定位）。没有应用 id 的帧只写时间，不写「未知」。
+ * - 过滤：删了的 / 不显示的不出图，组底计数；正文第 9 张起（编号 > FIG_MAX）不出图（正文 chip、来源里还在）。
+ *   一张都没得出：单独一行的（它替换掉了原来的段落）退回成时刻 chip（「截图已删除」），其他的不出东西（正文里的 chip 已经写了）。
+ * - 守卫还没结论：同尺寸的骨架，不加载任何像素、不能点（aria-busy）；文件读不出来：「截图读不出来」，不能点。
+ * - 点图：timeline 的查看器（原图、缩放、← →、OCR、隐私遮挡都接好了），列表 = figureList；悬停联动：图、正文 chip、时间带钉子、
+ *   右栏条目互相高亮（回答完成后）。
  */
-import { useState, type FC, type SyntheticEvent } from "react";
-import { ImageOff, LocateFixed, Maximize2 } from "lucide-react";
+import { useState, type FC } from "react";
+import { ImageOff, Maximize2 } from "lucide-react";
 import type { FrameRow } from "../../types";
-import { FrameThumbnail } from "../../ui/FrameThumbnail";
 import { t, tf, useT } from "../../i18n";
 import { useAiPage } from "./context";
-import { evidenceKey } from "./types";
-import { AppGlyph, evidenceStamp } from "./EvidencePreview";
-import { EvidenceChip } from "./EvidenceChip";
+import { anchorKey } from "./anchors";
+import { AppGlyph } from "./EvidencePreview";
+import { dayStartOf, evidenceStamp, frameStamp } from "./dateFormat";
+import type { Size } from "./focusCrop";
+import { FocusCrop, frameShapeOf, wantsCrop } from "./FocusCrop.tsx";
+import { TimeChip } from "./TimeChip";
 import { FIG_MAX } from "./remarkFigures";
+import { goneShotsText } from "./SourcesSection";
 import { useAnswerTurn, useHoverLink, type AnswerTurnValue, type FrameStatus } from "./useEvidence";
 import "./answer.css";
 
-/** 一组最多出几张图（其余写「还有 n 张」）：一行放得下，整组不比一张单图高 */
-export const FIGS_SHOWN = 3;
+/** 一组最多出几张图（其余写「还有 n 张」）：两张并排 */
+export const FIGS_SHOWN = 2;
+/** 量不到外框时用的尺寸：两张并排（704 栏的一半减间距）、一张整栏 */
+const PAIR_SIZE: Size = { w: 346, h: 196 };
+const WIDE_SIZE: Size = { w: 704, h: 300 };
 const WIDE = 16 / 9;
-/** 原图比例（按帧缓存，组件重挂载时直接用，不先按 16:9 占位再跳） */
-const ratioCache = new Map<number, number>();
+const DAY_MS = 24 * 3600_000;
+const EMPTY: readonly string[] = [];
 
 type Fig = { id: number; no: number | undefined; frame: FrameRow | undefined; status: FrameStatus | undefined };
 
 const isGone = (status: FrameStatus | undefined) => status === "deleted" || status === "hidden";
-
-/** 清晰度：单张（≤ 正文栏宽 × 300 高）/ 并排的图（≤ 半栏宽） */
-function maxDimFor(wide: boolean): number {
-  const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1;
-  if (wide) return dpr >= 1.5 ? 1600 : 1024;
-  return dpr >= 1.5 ? 1024 : 640;
-}
 
 export type FigureGroupProps = {
   /** 这一块里第一次出现的帧 id（按出现顺序） */
   ids: number[];
   /** 替换掉了原来的段落（单独一行的引用） */
   standalone?: boolean;
+  /** 每张图的锚点词（引用它的那一行 / 那一句；remarkFigures 的 data-anchors） */
+  anchors?: Readonly<Record<string, readonly string[]>>;
 };
 
-/** 一组大图（<sm-figs>） */
-export const FigureGroup: FC<FigureGroupProps> = ({ ids, standalone }) => {
+/** 一组图（<sm-figs>） */
+export const FigureGroup: FC<FigureGroupProps> = ({ ids, standalone, anchors }) => {
   useT();
   const page = useAiPage();
   const turn = useAnswerTurn();
   if (!turn || ids.length === 0) return standalone ? <StandaloneChip ids={ids} /> : null;
   const all: Fig[] = ids.map((id) => ({ id, no: turn.figureNo(id), frame: page.evidence.getFrame(id), status: turn.status(id) }));
   const gone = all.filter((fig) => isGone(fig.status));
-  // 编号超过上限的不出大图、也不计数（正文标记和来源块里还在）
+  // 正文第 9 张起不出图、也不计数（正文 chip 和来源里还在）
   const candidates = all.filter((fig) => !isGone(fig.status) && fig.no != null && fig.no <= FIG_MAX);
   const shown = candidates.slice(0, FIGS_SHOWN);
   const more = candidates.slice(FIGS_SHOWN);
@@ -74,11 +79,9 @@ export const FigureGroup: FC<FigureGroupProps> = ({ ids, standalone }) => {
   const n = shown.length;
   return (
     <div className="aim-figs" data-n={n} role="group" aria-label={t("本段引用的截图")}>
-      {shown.map((fig) => {
-        // 只有 1 张时按原图比例、用更清楚的图；并排的统一 16:9
-        const wide = n === 1;
-        return <Figure key={fig.id} fig={fig} turn={turn} wide={wide} locate={wide} onOpen={open} />;
-      })}
+      {shown.map((fig) => (
+        <Figure key={fig.id} fig={fig} turn={turn} single={n === 1} anchors={anchors?.[fig.id] ?? EMPTY} onOpen={open} />
+      ))}
       {(more.length > 0 || gone.length > 0) && (
         <div className="aim-figs-foot">
           {more.length > 0 && (
@@ -86,43 +89,56 @@ export const FigureGroup: FC<FigureGroupProps> = ({ ids, standalone }) => {
               {tf("还有 {n} 张 · 逐张查看", { n: more.length })}
             </button>
           )}
-          {gone.length > 0 && <span>{tf("{n} 张截图已删除或不显示", { n: gone.length })}</span>}
+          {gone.length > 0 && <span>{goneShotsText(gone.length)}</span>}
         </div>
       )}
     </div>
   );
 };
 
-/** 单独一行的引用、一张图都出不了：退回成正文标记（读者能看到「截图已删除」） */
+/** 单独一行的引用、一张图都出不了：退回成正文 chip（读者能看到「截图已删除」） */
 function StandaloneChip({ ids }: { ids: number[] }) {
   const turn = useAnswerTurn();
   return (
     <p>
-      <EvidenceChip messageId={turn?.turnId ?? ""} frameIds={ids} />
+      <TimeChip messageId={turn?.turnId ?? ""} frameIds={ids} />
     </p>
   );
 }
 
-function Figure({ fig, turn, wide, locate, onOpen }: { fig: Fig; turn: AnswerTurnValue; wide: boolean; locate: boolean; onOpen: (frame: FrameRow) => void }) {
+/** 当天位置刻度：40 宽的轨上，这一刻在 [0, 24h) 里的位置（竖线 2 宽，居中对齐那一刻） */
+function DayPos({ ms }: { ms: number }) {
+  const left = Math.min(38, Math.max(0, ((ms - dayStartOf(ms)) / DAY_MS) * 40 - 1));
+  return (
+    <span className="aim-fig-pos" title={t("在当天的位置")}>
+      <i style={{ left: `${Math.round(left * 10) / 10}px` }} />
+    </span>
+  );
+}
+
+function Figure({ fig, turn, single, anchors, onOpen }: { fig: Fig; turn: AnswerTurnValue; single: boolean; anchors: readonly string[]; onOpen: (frame: FrameRow) => void }) {
   const page = useAiPage();
-  const { hovered, bind } = useHoverLink(evidenceKey(turn.turnId, "frame", fig.id), { enabled: turn.linkEnabled });
+  const { hovered, bind } = useHoverLink(anchorKey(turn.turnId, "frame", [fig.id]), { enabled: turn.linkEnabled });
   const [broken, setBroken] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-  // 只用来在读到原图比例后重渲染一次；比例本身在模块级缓存里（重挂载 / 组里张数变了也不用重新读）
-  const [, setMeasured] = useState(0);
+  const [natural, setNatural] = useState<Size | null>(() => frameShapeOf(fig.id));
   const frame = fig.frame;
   const ready = fig.status === "ok" && !!frame;
-  const no = tf("图 {n}", { n: fig.no ?? "" });
-  const ratio = wide ? ratioCache.get(fig.id) ?? WIDE : WIDE;
-  const style = { "--ar": String(Math.round(ratio * 1000) / 1000) } as Record<string, string>;
+  // 引用它的那一行 / 那一句在截图文字里有强命中就按裁切排，否则整张图（单张按原图比例）。
+  // 帧在缓存里、守卫还没结论时也按同样的判断占位：结论出来时单张图的版式不跳。
+  // 每次重渲染（流式 token、帧补水、整段对话的索引变了）都要判断：强命中的结果按 region 数组 + 锚点缓存（focusCrop.findHits）
+  const crop = !!frame && wantsCrop(frame, anchors);
+  const ratio = !crop && single && natural ? clampRatio(natural.w / natural.h) : WIDE;
+  const style = single && !crop ? ({ "--ar": String(Math.round(ratio * 1000) / 1000) } as Record<string, string>) : undefined;
+  const mode = crop ? " is-crop" : " is-whole";
 
   if (!ready) {
-    // 守卫还没结论：占好比例的骨架，不加载像素、不能点
+    // 守卫还没结论：占好尺寸的骨架，不加载像素、不能点
     return (
-      <figure className="aim-fig is-pending" style={style}>
-        <div className="aim-fig-media" data-fig-id={fig.id} aria-busy="true" />
+      <figure className={`aim-fig${mode} is-pending`} style={style}>
+        <div className="aim-fig-box">
+          <div className="aim-fig-media" data-fig-id={fig.id} aria-busy="true" />
+        </div>
         <figcaption className="aim-fig-cap">
-          <span className="aim-fig-no">{no}</span>
           <span className="aim-fig-time">{t("正在确认截图…")}</span>
         </figcaption>
       </figure>
@@ -130,42 +146,29 @@ function Figure({ fig, turn, wide, locate, onOpen }: { fig: Fig; turn: AnswerTur
   }
 
   const time = evidenceStamp(frame.capturedAt);
-  const app = page.appName(frame.appId);
-  const label = app ? tf("图 {n} · 截图 {time} · {app}", { n: fig.no ?? "", time, app }) : tf("图 {n} · 截图 {time}", { n: fig.no ?? "", time });
-  const onLoad = (e: SyntheticEvent<HTMLImageElement>) => {
-    const img = e.currentTarget;
-    setLoaded(true);
-    if (!img.naturalWidth || !img.naturalHeight) return;
-    const r = img.naturalWidth / img.naturalHeight;
-    const next = r >= 1.2 && r <= 2.4 ? r : WIDE;
-    ratioCache.set(fig.id, next);
-    if (wide && Math.abs(next - ratio) > 0.001) setMeasured((v) => v + 1);
-  };
+  const app = frame.appId ? page.appName(frame.appId) : "";
+  const label = app ? tf("截图 {time} · {app}", { time: frameStamp(frame.capturedAt), app }) : tf("截图 {time}", { time: frameStamp(frame.capturedAt) });
   const caption = (
     <figcaption className="aim-fig-cap">
-      <span className="aim-fig-no">{no}</span>
+      <DayPos ms={frame.capturedAt} />
       <span className="aim-fig-time">{time}</span>
       {app && (
         <span className="aim-fig-app">
-          <AppGlyph icon={frame.appId ? page.icons[frame.appId] : undefined} name={app} size={14} />
+          <AppGlyph icon={frame.appId ? page.icons[frame.appId] : undefined} name={app} size={12} />
           <span className="aim-fig-app-t">{app}</span>
         </span>
-      )}
-      {locate && (
-        <button type="button" className="aim-link aim-fig-loc" onClick={() => page.nav.locateInTimeline(frame.capturedAt)}>
-          <LocateFixed size={12} aria-hidden />
-          {t("在时间线中定位")}
-        </button>
       )}
     </figcaption>
   );
 
   if (broken) {
     return (
-      <figure className="aim-fig is-missing" style={style}>
-        <div className="aim-fig-media" data-fig-id={fig.id}>
-          <ImageOff size={20} aria-hidden />
-          <span>{t("截图读不出来")}</span>
+      <figure className={`aim-fig${mode} is-missing`} style={style}>
+        <div className="aim-fig-box">
+          <div className="aim-fig-media" data-fig-id={fig.id}>
+            <ImageOff size={20} aria-hidden />
+            <span>{t("截图读不出来")}</span>
+          </div>
         </div>
         {caption}
       </figure>
@@ -173,28 +176,27 @@ function Figure({ fig, turn, wide, locate, onOpen }: { fig: Fig; turn: AnswerTur
   }
 
   return (
-    <figure className={`aim-fig${hovered ? " is-linked" : ""}`} style={style}>
-      <button
-        type="button"
-        className="aim-fig-media"
-        data-fig-id={fig.id}
-        aria-label={label}
-        title={t("打开大图")}
-        onClick={() => onOpen(frame)}
-        {...bind}
-      >
-        <FrameThumbnail
-          frame={frame}
-          maxDim={maxDimFor(wide)}
-          className={`aim-fig-img${loaded ? " is-loaded" : ""}`}
-          onLoad={onLoad}
-          onError={() => setBroken(true)}
-        />
-        <span className="aim-fig-zoom" aria-hidden>
-          <Maximize2 size={14} />
-        </span>
-      </button>
+    <figure className={`aim-fig${mode}${hovered ? " is-linked" : ""}`} style={style}>
+      <div className="aim-fig-box">
+        <button type="button" className="aim-fig-media" data-fig-id={fig.id} aria-label={label} title={t("打开大图")} onClick={() => onOpen(frame)} {...bind}>
+          <FocusCrop
+            frame={frame}
+            anchors={anchors}
+            size={single ? WIDE_SIZE : PAIR_SIZE}
+            imgClassName="aim-fig-img"
+            onError={() => setBroken(true)}
+            onShape={(size) => setNatural((prev) => (prev && prev.w === size.w && prev.h === size.h ? prev : size))}
+          />
+        </button>
+        {/* 放大键只给指针：整张图本身就是打开查看器的按钮（按钮里不能再套按钮） */}
+        <button type="button" className="aim-fig-zoom" tabIndex={-1} aria-hidden="true" title={t("打开大图")} onClick={() => onOpen(frame)}>
+          <Maximize2 size={14} aria-hidden />
+        </button>
+      </div>
       {caption}
     </figure>
   );
 }
+
+/** 整张图按原图比例时：太窄 / 太宽的（竖屏、带鱼屏）用 16:9 */
+const clampRatio = (r: number) => (r >= 1.2 && r <= 2.4 ? r : WIDE);

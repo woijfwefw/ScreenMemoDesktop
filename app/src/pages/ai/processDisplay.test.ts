@@ -1,10 +1,14 @@
 /**
- * 过程区的显示约定（用户反馈 2026-11-17）：
- * - 推理文字直接摊开在那一步里，不再套一层「正在想… ⌄ / 想了想 ⌄」要点开才看得到；推理是 13px 次要色，不是正文的 15px 黑字；
+ * 过程区的显示约定（用户反馈 2026-11-17 + D03 §3.3）：
+ * - 完成行只有「用时 X ›」：没有图标；
+ * - 推理文字直接摊开在那一步里（空心小圆点），不再套一层「正在想… ⌄ / 想了想 ⌄」要点开才看得到；推理是 13px 次要色，不是正文的 15px 黑字；
  * - 「调用日志 ›」「全部原始调用 ›」、每步的「原始调用」这类调试入口都不显示；
- * - 步骤是贴边的活动列表：没有边框卡片、没有竖线；一行一个动作，图标按工具种类区分；步骤行里不放缩略图；
+ * - 步骤列表左边一条 1px 中性竖线（不画边框卡片、不加底色、下面不再画分隔线）；一行一个动作，15px 图标按工具种类区分；行不是按钮、没有箭头；
+ * - 细读那一行下面放 64×36 缩略图（引用的带珊瑚钉），别的行不放；
+ * - 失败并进重试成功的那一行：「参数不对，已重试」+ 琥珀色重试图标；截图文字聚合那一行下面是三列关键词表；
+ * - 范围条（A 的 RangeBar）接在行尾：这里换成把 props 写进 data-* 的假组件，只断言传过去的 ranges / ticks；
  * - 不到 1 秒的步骤不写用时（也不写「<1 秒」）；「交给 AI 的内容」不另开滚动区；
- * - 隐私遮挡用 .aip-tool 认工具步骤，合并组那一行的搜索词是 .aip-q。
+ * - 隐私遮挡用 .aip-tool 认工具步骤，关键词表里的关键词是 .aip-q；活标题的进度和用时不念（aria-hidden）。
  */
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
@@ -22,15 +26,32 @@ vi.mock("./AnswerMarkdown", async () => {
   const { createElement } = await import("react");
   return { AnswerMarkdown: ({ text }: { text: string }) => createElement("div", { className: "aim-md" }, text) };
 });
+vi.mock("../../platform", () => ({ invoke: vi.fn(async () => null), convertFileSrc: (p: string) => p, Channel: class {} }));
+// 范围条是 A 的组件：换成把 props 写进 data-* 的假组件（不断言 SVG）
+vi.mock("./RangeBar", async () => {
+  const { createElement } = await import("react");
+  return {
+    RangeBar: ({ ranges, ticks }: { ranges: { start: number; end: number }[]; ticks: { at: number; cited: boolean }[] }) =>
+      createElement("span", { className: "aip-rb", "data-ranges": JSON.stringify(ranges.map((r) => [r.start, r.end])), "data-ticks": JSON.stringify(ticks.map((k) => [k.at, k.cited])) }),
+  };
+});
 
 const { createElement: h } = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
-const { GroupRow, ReasoningRow, ToolRow } = await import("./TurnProcess");
+const { ProcessLineView, ReasoningRow, ToolRow } = await import("./TurnProcess");
+const { LiveTitleView, LiveReasonLine } = await import("./LiveTitle");
 const { buildTurnModel } = await import("./toolPresenter");
+const { frameStatusStore } = await import("./useEvidence");
+
+type FrameRow = import("../../types").FrameRow;
+type AiPageValue = import("./context").AiPageValue;
+type ProcessRow = import("./toolPresenter").ProcessRow;
+type TimeAxis = import("./timeAxis").TimeAxis;
 
 const src = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const env = { now: Date.now(), messageId: "m1" };
-const rowEnv = { ...env, page: null, running: false, expanded: new Set<string>(), toggleExpanded: () => {}, onPreview: () => {} };
+type RowEnv = import("./TurnProcess").RowEnv;
+const rowEnv: RowEnv = { ...env, page: null, running: false, cited: new Set<number>(), axis: null, timeOf: () => null, onPreview: () => {} };
 /** 选择器正好是 selector 的那条规则的内容 */
 const ruleOf = (css: string, selector: string) => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -45,14 +66,82 @@ const tool = (name: string, input: any = {}, output?: any) => ({
   input,
   ...(output === undefined ? {} : { output }),
 });
-const stepOf = (part: any) => {
-  const item = buildTurnModel([part], { running: false }).items[0];
-  if (item.type !== "tool") throw new Error("not a tool step");
-  return item;
-};
+const rowsOf = (parts: any[]) => buildTurnModel(parts, { running: false }).items.filter((item): item is ProcessRow => item.type === "row");
+const rowOf = (part: any) => rowsOf([part])[0];
+const renderRow = (row: ProcessRow, extra: Partial<RowEnv> = {}) => renderToStaticMarkup(h(ToolRow, { row, env: { ...rowEnv, ...extra } }));
+
+describe("第一层：完成行只有「用时 X ›」", () => {
+  const view = (kind: any, text: string, extra: Record<string, unknown> = {}) =>
+    renderToStaticMarkup(h(ProcessLineView, { kind, text, expanded: false, toggleable: true, title: "展开每一步", onToggle: () => {}, ...extra }));
+
+  it("完成 / 停止 / 出错：没有图标，末尾 14px 箭头（收起朝右、展开朝下）", () => {
+    for (const [kind, text] of [
+      ["done", "用时 3 分 11 秒"],
+      ["stopped", "已停止 · 12 秒"],
+      ["error", "未完成"],
+    ]) {
+      const html = view(kind, text);
+      expect(html).toContain(`<span class="aip-line-text">${text}</span>`);
+      expect(html).not.toContain("aip-line-ic");
+      expect(html).toContain("lucide-chevron-right");
+      expect(html).not.toMatch(/lucide-(circle-check|triangle-alert|circle-stop|loader)/);
+    }
+    expect(view("done", "用时 3 分 11 秒", { expanded: true, controlsId: "steps-1" })).toMatch(/aria-expanded="true" aria-controls="steps-1"[\s\S]*lucide-chevron-down/);
+  });
+
+  it("等你确认：小圆点 + 主色（data-live）；工具没能启动：提醒图标 +「重试 ›」", () => {
+    expect(view("waiting", "等你确认 · 修改外部 MCP 设置")).toMatch(/data-live="true"[\s\S]*class="aip-dot"/);
+    const off = view("off", "工具没能启动，这一轮没有回答", { onRetry: () => {} });
+    expect(off).toContain("lucide-triangle-alert");
+    expect(off).toContain("重试 ›");
+  });
+
+  it("CSS：高 26、弱化色，悬停浅底 + 次级色，展开时次级色", () => {
+    const css = src("./process.css");
+    const line = ruleOf(css, ".aip-line") ?? "";
+    expect(line).toMatch(/height:\s*26px/);
+    expect(line).toMatch(/color:\s*var\(--text-muted\)/);
+    expect(ruleOf(css, "button.aip-line:hover")).toMatch(/background:\s*var\(--bg-hover\);\s*color:\s*var\(--text-secondary\)/);
+    expect(ruleOf(css, 'button.aip-line[aria-expanded="true"]')).toMatch(/color:\s*var\(--text-secondary\)/);
+  });
+});
+
+describe("运行中的活标题", () => {
+  it("扫描字形 +「正在…」（读屏只念这一句）+ 进度和用时（aria-hidden）+ 停止键「停止 Esc」", () => {
+    const html = renderToStaticMarkup(
+      h(LiveTitleView, { text: "正在翻上周的动态", meta: "200 / 379 段", elapsed: "41 秒", onStop: () => {}, expanded: false, onToggle: () => {}, controlsId: "s" }),
+    );
+    expect(html).toMatch(/^<div class="aip-line aip-live" data-live="true">/);
+    expect(html).toContain('<svg class="aip-scan"');
+    expect((html.match(/class="aip-scan-col"/g) ?? []).length).toBe(5);
+    const scan = html.match(/<svg class="aip-scan"[\s\S]*?<\/svg>/)?.[0] ?? "";
+    expect((scan.match(/<rect /g) ?? []).length).toBe(15);
+    expect(html).toContain('<span class="aip-line-say" role="status" aria-live="polite"><span class="aip-line-text">正在翻上周的动态</span></span>');
+    expect(html).toContain('<span class="aip-line-meta" aria-hidden="true">200 / 379 段</span>');
+    expect(html).toContain('<span class="aip-line-time" aria-hidden="true">41 秒</span>');
+    expect(html).toMatch(/<button type="button" class="aip-stop">.*lucide-square.*停止<kbd aria-hidden="true">Esc<\/kbd><\/button>/);
+    // 开合按钮和停止键是两个独立的按钮（不嵌套）
+    expect(html).toMatch(/<\/button><span class="aip-line-end">/);
+    // 不是最后一条：不出停止键；还在连接、没有可开合的：左半边不是按钮
+    const plain = renderToStaticMarkup(h(LiveTitleView, { text: "正在连接…", elapsed: "", expanded: false, onToggle: () => {}, toggleable: false }));
+    expect(plain).not.toContain("aip-stop");
+    expect(plain).not.toContain("<button");
+  });
+
+  it("扫描字形：纯 CSS（每列 500ms steps(1)、错开 100ms），减弱动效时不动、第 4 列常亮", () => {
+    const css = src("./process.css");
+    expect(ruleOf(css, ".aip-scan-col")).toMatch(/animation:\s*aip-scan 500ms steps\(1\) infinite/);
+    expect(css).toMatch(/\.aip-scan-col:nth-child\(5\)\s*\{\s*animation-delay:\s*400ms/);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.aip-scan-col\s*\{\s*animation:\s*none;\s*\}\s*\.aip-scan-col:nth-child\(4\)\s*\{\s*fill:\s*var\(--accent-fill\)/);
+  });
+
+  it("带下最新一整句推理：.aip-live-reason", () => {
+    expect(renderToStaticMarkup(h(LiveReasonLine, { text: "我会按周统计。" }))).toBe('<div class="aip-live-reason">我会按周统计。</div>');
+  });
+});
 
 describe("推理：文字直接摊开", () => {
-  it("有文字：默认就显示正文，没有可点开的「正在想 / 想了想」那一层", () => {
+  it("有文字：默认就显示正文（前面一个空心圆点；还在想时扫描字形），没有可点开的「正在想 / 想了想」那一层", () => {
     for (const status of ["running", "done"] as const) {
       const html = renderToStaticMarkup(
         h(ReasoningRow, { step: { type: "reasoning", key: `k-${status}`, text: "我会按周一到周日统计，先查看本周的应用用时。", status }, env }),
@@ -60,12 +149,13 @@ describe("推理：文字直接摊开", () => {
       expect(html).toContain('class="aip-reasoning"');
       expect(html).toContain("aip-narr");
       expect(html).toContain("我会按周一到周日统计");
+      expect(html).toContain(status === "running" ? "aip-scan" : '<span class="aip-narr-dot"></span>');
       expect(html).not.toContain("aip-step-toggle");
       expect(html).not.toContain("aria-expanded");
       expect(html).not.toContain("正在想");
       expect(html).not.toContain("想了想");
       // 旁白行不写用时
-      expect(html).not.toContain("aip-step-mt");
+      expect(html).not.toContain("aip-dur");
     }
   });
 
@@ -85,18 +175,25 @@ describe("推理：文字直接摊开", () => {
     const md = ruleOf(css, ".aip-reasoning .aim-md") ?? "";
     expect(md).toMatch(/font-size:\s*inherit/);
     expect(md).toMatch(/color:\s*inherit/);
+    // 空心小圆点；推理行的图标不再是蓝色
+    expect(ruleOf(css, ".aip-narr-dot")).toMatch(/box-shadow:\s*inset 0 0 0 1\.2px rgb\(var\(--ink\) \/ \.38\)/);
+    expect(css).not.toMatch(/\.aip-narr > \.aip-step-ic\s*\{\s*color:\s*var\(--info\)/);
   });
 });
 
-describe("步骤列表：贴边、无竖线、一行一个动作", () => {
+describe("步骤列表：一条 1px 中性竖线、一行一个动作", () => {
   const css = src("./process.css");
 
-  it("列表没有边框卡片和底色；没有竖线（.aip-step::before）", () => {
+  it("列表没有边框卡片、底色、下面的分隔线；左边一条 1px --separator 竖线（不是彩色）", () => {
     const steps = ruleOf(css, ".aip-steps") ?? "";
     expect(steps).not.toBe("");
-    expect(steps).not.toMatch(/background|border-radius|border:/);
-    expect(steps).toMatch(/border-bottom:\s*1px solid var\(--separator\)/);
-    expect(css).not.toMatch(/\.aip-step::before/);
+    expect(steps).not.toMatch(/background|border-radius|border:|border-bottom/);
+    const line = ruleOf(css, ".aip-steps::before") ?? "";
+    expect(line).toMatch(/left:\s*7\.5px/);
+    expect(line).toMatch(/width:\s*1px/);
+    expect(line).toMatch(/background:\s*var\(--separator\)/);
+    // 图标垫页面底色把线截开
+    expect(ruleOf(css, ".aip-step-ic")).toMatch(/background:\s*var\(--bg-window\)/);
   });
 
   it("「交给 AI 的内容」不另开滚动区", () => {
@@ -105,62 +202,159 @@ describe("步骤列表：贴边、无竖线、一行一个动作", () => {
     expect(ctx).not.toMatch(/max-height|overflow:\s*auto/);
   });
 
-  it("工具步骤根节点带 .aip-tool；图标按工具种类；步骤行里不放缩略图", () => {
+  it("工具行根节点带 .aip-tool；15px 图标按工具种类；行不是按钮、没有箭头；只有细读 / 查看截图那一行放缩略图", () => {
     const cases: [any, string][] = [
-      [tool("search_segments", { query: "a" }, { count: 2 }), "lucide-activity"],
-      [tool("get_segment_result", { segment_id: 1 }, {}), "lucide-book-open-text"],
+      [tool("search_segments", { query: "a" }, { count: 2 }), "lucide-layers"],
+      [tool("get_segment_result", { segment_id: 1 }, {}), "lucide-panel-right"],
+      [tool("get_segment_samples", { segment_id: 1 }, { count: 2 }), "lucide-panel-right"],
       [tool("search_screenshots_ocr", { query: "a" }, { count: 2 }), "lucide-text-search"],
-      [tool("search_ai_image_meta", { query: "a" }, { count: 2 }), "lucide-scan-search"],
-      [tool("get_images", { ids: [1] }, { count: 1, frame_ids: [1] }), "lucide-eye"],
-      [tool("get_frame_text", { ids: [1] }, { count: 1, frames: [{ id: 1 }] }), "lucide-scan-text"],
+      [tool("search_ai_image_meta", { query: "a" }, { count: 2 }), "lucide-image"],
+      [tool("get_images", { ids: [1] }, { count: 1, frame_ids: [1] }), "lucide-images"],
+      [tool("get_frame_text", { ids: [1] }, { count: 1, frames: [{ id: 1 }] }), "lucide-file-text"],
+      [tool("update_todos", { items: [{ text: "x" }] }, { count: 1, items: [{ text: "x" }] }), "lucide-list"],
       [tool("use_skill", { name: "x" }, { name: "x" }), "lucide-puzzle"],
       [tool("mcp__srv__do", {}, { ok: true }), "lucide-plug"],
       [tool("something_new", {}, {}), "lucide-wrench"],
     ];
     for (const [part, icon] of cases) {
-      const html = renderToStaticMarkup(h(ToolRow, { step: stepOf(part), env: rowEnv }));
+      const html = renderRow(rowOf(part));
       expect(html, part.type).toMatch(/^<div class="aip-step aip-tool" data-kind="\w+" data-status="done">/);
-      expect(html, part.type).toContain(icon);
+      expect(html, part.type).toContain(`lucide ${icon}`);
+      expect(html, part.type).toContain('width="15" height="15"');
+      expect(html, part.type).not.toMatch(/<button|aria-expanded|aip-chev|lucide-chevron/);
       expect(html, part.type).not.toMatch(/aip-thumb|frame-thumbnail/);
     }
-    expect(src("./TurnProcess.tsx")).not.toMatch(/<Thumbs\b/);
+    expect(src("./TurnProcess.tsx")).toContain('className="aip-step aip-tool"');
+    expect(css).not.toMatch(/\.aip-chev\b|\.aip-step-row\b|\.is-todo\b/);
   });
 
-  it("失败：三角图标 + 一句人话，没有校验器原句", () => {
+  it("没恢复的失败：三角图标 + 一句人话，没有校验器原句", () => {
     const part = { type: "tool-search_segments", toolCallId: "e1", state: "output-error", rawInput: { limit: 100 }, errorText: "Invalid input for search_segments: limit: Too big" };
-    const html = renderToStaticMarkup(h(ToolRow, { step: stepOf(part), env: rowEnv }));
+    const html = renderRow(rowOf(part));
     expect(html).toContain('data-status="error"');
     expect(html).toContain("lucide-triangle-alert");
     expect(html).toContain('<div class="aip-step-ds is-error">参数不对，没有执行</div>');
     expect(html).not.toMatch(/Invalid input|Too big/);
   });
 
-  it("不到 1 秒的步骤不写用时，≥1 秒写", () => {
-    const fast = renderToStaticMarkup(h(ToolRow, { step: stepOf(tool("search_segments", {}, { count: 2, duration_ms: 300 })), env: rowEnv }));
-    expect(fast).not.toContain("aip-step-mt");
+  it("不到 1 秒的步骤不写用时，≥1 秒写在右边 40px 的用时列", () => {
+    const fast = renderRow(rowOf(tool("search_segments", {}, { count: 2, duration_ms: 300 })));
+    expect(fast).toContain('<span class="aip-dur"></span>');
     expect(fast).not.toContain("<1");
-    const slow = renderToStaticMarkup(h(ToolRow, { step: stepOf(tool("search_segments", {}, { count: 2, duration_ms: 3_740 })), env: rowEnv }));
-    expect(slow).toContain('<span class="aip-step-mt">3 秒</span>');
+    const slow = renderRow(rowOf(tool("search_segments", {}, { count: 2, duration_ms: 3_740 })));
+    expect(slow).toContain('<span class="aip-dur">3 秒</span>');
+    expect(ruleOf(css, ".aip-dur")).toMatch(/width:\s*40px;\s*text-align:\s*right/);
   });
 
-  it("重试写在 meta 里；合并组的搜索词是 .aip-q（隐私遮挡用），组的 ⌄ 一直在", () => {
-    const retried = buildTurnModel(
-      [{ type: "tool-search_segments", toolCallId: "e2", state: "output-error", rawInput: { limit: 100 }, errorText: "Invalid input for search_segments: x" }, tool("search_segments", { limit: 50 }, { count: 30 })],
-      { running: false },
-    ).items[0];
-    if (retried.type !== "tool") throw new Error("not a tool");
-    expect(renderToStaticMarkup(h(ToolRow, { step: retried, env: rowEnv }))).toContain('<span class="aip-retry">重试 1 次</span>');
-    const group = buildTurnModel(
-      ["本周", "上周", "近7天", "本周", "时长"].map((q) => tool("search_screenshots_ocr", { query: q }, { count: 1 })),
-      { running: false },
-    ).items[0];
-    if (group.type !== "group") throw new Error("not a group");
-    const html = renderToStaticMarkup(h(GroupRow, { group, env: rowEnv }));
-    expect(html).toMatch(/^<div class="aip-step aip-group" data-kind="ocr" data-status="done">/);
-    expect(html).toContain('<span class="aip-q">「本周」</span><span class="aip-q">「上周」</span><span class="aip-q">「近7天」</span> +1');
-    expect(html).toContain("aip-chev");
-    // 组这一行不是 .aip-tool（标签里没有搜索词）
-    expect(html).not.toContain("aip-tool");
+  it("一句话 · 命中数：命中数是弱化色、前面一个不念的「·」", () => {
+    const html = renderRow(rowOf(tool("search_segments", { query: "耳机" }, { count: 6 })));
+    expect(html).toContain('<span class="aip-step-label">搜索动态「耳机」</span><span class="aip-step-detail"><span class="aip-d" aria-hidden="true">·</span>6 段</span>');
+  });
+
+  it("重试：「参数不对，已重试」+ 琥珀色 RotateCw；没有「重试 N 次」的 meta", () => {
+    const [row] = rowsOf([
+      { type: "tool-search_segments", toolCallId: "e2", state: "output-error", rawInput: { limit: 100 }, errorText: "Invalid input for search_segments: x" },
+      tool("search_segments", { limit: 50 }, { count: 30 }),
+    ]);
+    const html = renderRow(row);
+    expect(html).toMatch(/<div class="aip-retry-note"><svg[^>]*class="lucide lucide-rotate-cw"[^>]*>.*<\/svg>参数不对，已重试<\/div>/);
+    expect(html).not.toMatch(/aip-retry"|重试 1 次/);
+    expect(ruleOf(css, ".aip-retry-note > svg")).toMatch(/color:\s*var\(--warn\)/);
+  });
+
+  it("截图文字聚合那一行：三列关键词表（.aip-q 关键词、×n 只有多次才写、命中数；0 处整格变淡），没有引号", () => {
+    const [row] = rowsOf([
+      tool("search_screenshots_ocr", { query: "本周" }, { count: 20, total_count: 62 }),
+      tool("search_screenshots_ocr", { query: "本周", app: "Figma" }, { count: 2, total_count: 2 }),
+      tool("search_screenshots_ocr", { query: "占全部记录" }, { count: 0, total_count: 0 }),
+      tool("search_screenshots_ocr", { query: "近7天" }, { count: 1, total_count: 1317 }),
+    ]);
+    const html = renderRow(row);
+    expect(html).toContain('<span class="aip-step-label">在截图文字里搜了 4 次</span>');
+    expect(html).toContain(
+      '<div class="aip-qgrid"><span class="aip-qi"><span class="aip-q">近7天</span><span class="aip-qn">1,317</span></span>' +
+        '<span class="aip-qi"><span class="aip-q">本周</span><span class="aip-qx">×2</span><span class="aip-qn">64</span></span>' +
+        '<span class="aip-qi is-zero"><span class="aip-q">占全部记录</span><span class="aip-qn">0</span></span></div>',
+    );
+    expect(html).not.toContain("「");
+    expect(ruleOf(css, ".aip-qgrid")).toMatch(/grid-template-columns:\s*repeat\(3, minmax\(0, 148px\)\)/);
+  });
+
+  it("计划：编号列表 .aip-plan（不标完成）", () => {
+    const html = renderRow(rowOf(tool("update_todos", { items: [{ text: "核对", status: "completed" }, { text: "汇总" }] }, { count: 2, items: [{ text: "核对", status: "completed" }, { text: "汇总" }] })));
+    expect(html).toContain('<span class="aip-step-label">定了 2 步计划</span>');
+    expect(html).toContain('<ol class="aip-plan"><li>核对</li><li>汇总</li></ol>');
+  });
+});
+
+describe("细读那一行的缩略图", () => {
+  const T0 = new Date(2026, 10, 14, 16, 55, 15).getTime();
+  const frameRow = (id: number, appId: string | null): FrameRow => ({
+    id,
+    capturedAt: T0 + (id - 1) * 60_000,
+    absPath: `/f/${id}.jpg`,
+    appId,
+    ocrText: null,
+    deviceId: "d",
+    starred: false,
+    note: null,
+    ocrRegions: null,
+    fileSize: 1,
+  });
+  const cache = new Map<number, FrameRow>([
+    [1, frameRow(1, "chrome.exe")],
+    [2, frameRow(2, null)],
+  ]);
+  const page = {
+    evidence: { getFrame: (id: number) => cache.get(id), collectFrames: () => {}, framesVersion: 0 },
+    appName: (id: string | null) => (id === "chrome.exe" ? "Google Chrome" : "未知"),
+    nav: { openViewer: vi.fn() },
+  } as unknown as AiPageValue;
+
+  it("64×36、守卫放行的才放（确认中留占位，排除 / 删掉的不放）；引用的带珊瑚钉；读屏只写「截图 时刻 · 应用」", () => {
+    frameStatusStore.set({ key: "k", map: new Map([[1, "ok"], [2, "ok"], [4, "deleted"]]) });
+    try {
+      const row = rowOf(tool("get_frame_text", { ids: [1, 2, 3, 4] }, { count: 4, frames: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }] }));
+      const html = renderRow(row, { page, cited: new Set([2]) });
+      expect((html.match(/<button type="button" class="aip-thumb/g) ?? []).length).toBe(2);
+      expect(html).toMatch(/<button type="button" class="aip-thumb" aria-label="截图 [^"]*16:55 · Google Chrome" title="截图 [^"]*16:55 · Google Chrome">/);
+      // 没有应用 id：不写「未知」
+      expect(html).toMatch(/<button type="button" class="aip-thumb is-cited" aria-label="截图 [^"·]*16:56" title="截图 [^"·]*16:56">/);
+      expect(html).not.toContain("未知");
+      expect(html).toContain('<span class="aip-thumb is-pending" aria-hidden="true"></span>');
+      expect(html).toContain("frame-thumbnail");
+      expect(html).toContain("ai-shot");
+      const css = src("./process.css");
+      expect(ruleOf(css, ".aip-thumb")).toMatch(/width:\s*64px;\s*height:\s*36px/);
+      expect(ruleOf(css, ".aip-thumb.is-cited::after")).toMatch(/background:\s*var\(--pin\)/);
+    } finally {
+      frameStatusStore.set({ key: null, map: new Map() });
+    }
+  });
+});
+
+describe("范围条（A 的 RangeBar；这里只看传过去的 ranges / ticks）", () => {
+  const axis = { width: 704 } as unknown as TimeAxis;
+  const at = (h: number, m: number) => new Date(2026, 10, 14, h, m).getTime();
+
+  it("有轴才画；刻度的时刻先用工具结果的、再查证据缓存，都没有的不画；被正文引用的标出来", () => {
+    const row = rowOf(
+      tool("get_frame_text", { ids: [1, 2, 3] }, { count: 3, frames: [{ id: 1, time_local: "2026-11-14 16:55:00" }, { id: 2 }, { id: 3 }] }),
+    );
+    expect(renderRow(row)).not.toContain("aip-rb");
+    const html = renderRow(row, { axis, cited: new Set([1]), timeOf: (id: number) => (id === 2 ? at(17, 25) : null) });
+    expect(html).toContain(`<span class="aip-rb" data-ranges="[]" data-ticks="[[${at(16, 55)},true],[${at(17, 25)},false]]"></span>`);
+    // 范围条在用时那一列前面
+    expect(html).toMatch(/<span class="aip-step-end"><span class="aip-rb"[^>]*><\/span><span class="aip-dur">/);
+  });
+
+  it("没有时间段、没有帧的行（技能、外部 MCP、计划）不画", () => {
+    expect(renderRow(rowOf(tool("use_skill", { name: "x" }, { name: "x" })), { axis })).not.toContain("aip-rb");
+    expect(renderRow(rowOf(tool("update_todos", { items: [] }, { count: 0, items: [] })), { axis })).not.toContain("aip-rb");
+  });
+
+  it("窄栏（容器 ≤480px）只留用时", () => {
+    expect(src("./process.css")).toMatch(/@container ai-main \(max-width: 480px\)\s*\{\s*\.aip-step-end \.aip-rb\s*\{\s*display:\s*none;/);
   });
 });
 
@@ -177,16 +371,17 @@ describe("不列「理解问题」（用户反馈 2026-11-17：范围已经在�
 });
 
 describe("调试入口都不显示", () => {
-  it("过程区没有调用日志、原始调用", () => {
+  it("过程区没有调用日志、原始调用、JSON", () => {
     const tp = src("./TurnProcess.tsx");
     // 注释里会提到它们被删了，只看代码里的 t("…") 和组件
     expect(tp).not.toMatch(/t\("(?:调用日志 ›|全部原始调用 ›|收起原始调用|原始调用)"\)/);
-    expect(tp).not.toMatch(/\bRawCall\b|\bopenCallLog\b|aip-raw-toggle|aip-steps-foot/);
+    expect(tp).not.toMatch(/\bRawCall\b|\bopenCallLog\b|aip-raw-toggle|aip-steps-foot|JSON\.stringify/);
+    expect(src("./GivenPanel.tsx")).not.toMatch(/JSON\.stringify|<pre\b/);
     expect(existsSync(new URL("./StepRaw.tsx", import.meta.url))).toBe(false);
     expect(src("./process.css")).not.toMatch(/\.aip-raw|\.aip-steps-foot|\.aip-link\b/);
   });
 
-  it("隐私遮挡用 .aip-tool 认工具步骤，工具步骤的根节点带这个类；合并组的搜索词另外遮", () => {
+  it("隐私遮挡用 .aip-tool 认工具步骤，工具行的根节点带这个类；关键词表的关键词是 .aip-q", () => {
     expect(src("./TurnProcess.tsx")).toContain('className="aip-step aip-tool"');
     const privacy = src("../../privacy.css");
     expect(privacy).toContain(".aip-tool .aip-step-label");

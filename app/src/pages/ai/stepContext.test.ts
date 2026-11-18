@@ -1,5 +1,5 @@
 /**
- * 「交给 AI 的内容」面板（StepContext.tsx）的静态渲染（node 环境，renderToStaticMarkup）：
+ * 「看交给 AI 的内容」（GivenPanel.tsx 的入口和面板，每一行的内容是 StepContext.tsx 的 RowContext）的静态渲染（node 环境，renderToStaticMarkup）：
  * 按现在的守卫再过一遍才显示（截图、动态文字）；还没结论的只占一行；不再显示的只写个数字；长文字先折起来；
  * 隐私模式下敏感的截图文字先遮住。
  */
@@ -30,7 +30,9 @@ vi.mock("../../platform", () => ({ invoke: vi.fn(async () => null), convertFileS
 
 const { createElement } = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
-const { StepContextPanel } = await import("./StepContext");
+const { RowContext } = await import("./StepContext");
+const { GivenEntry, GivenPanel } = await import("./GivenPanel");
+const { buildTurnModel } = await import("./toolPresenter");
 const { checkSig, frameStatusStore, requestSegChecks, segCheckStore, segTitleStore } = await import("./useEvidence");
 
 type FrameRow = import("../../types").FrameRow;
@@ -58,7 +60,11 @@ const page = {
 } as unknown as AiPageValue;
 
 const part = (name: string, output: unknown, input: unknown = {}) => ({ type: `tool-${name}`, toolCallId: `call-${name}`, state: "output-available", input, output });
-const render = (p: ReturnType<typeof part>, id = "ctx-1") => renderToStaticMarkup(createElement(StepContextPanel, { id, part: p as any, page }));
+type ProcessRow = import("./toolPresenter").ProcessRow;
+/** 一组调用 → 过程列表的行（buildTurnModel 的分组） */
+const rowsOf = (parts: any[]) => buildTurnModel(parts, { running: false }).items.filter((item): item is ProcessRow => item.type === "row");
+/** 一次调用在面板里的内容（RowContext：只有一次时直接列条目） */
+const render = (p: ReturnType<typeof part>) => renderToStaticMarkup(createElement(RowContext, { members: rowsOf([p])[0].members, page }));
 const brief = (id: number, excerpt: string) => ({ id, time_local: "2026-11-16 13:05:00", app: "Chrome", excerpt });
 /** 正常显示的条目数（不算「正在确认」「不再显示」那几行） */
 const shownItems = (html: string) => (html.match(/class="aip-ctx-item"/g) ?? []).length;
@@ -72,10 +78,26 @@ afterEach(() => {
 });
 
 describe("「交给 AI 的内容」面板", () => {
-  it("根节点是带名字的 group，id 是开关的 aria-controls", () => {
-    const html = render(part("get_frame_text", { count: 0, frames: [] }), "step-ctx-42");
-    expect(html).toMatch(/^<div class="aip-ctx" id="step-ctx-42" role="group" aria-label="交给 AI 的内容">/);
+  it("入口：列表最后「看交给 AI 的内容」按钮（aria-expanded）+ 摘要；面板根节点是带名字的 group，id 是按钮的 aria-controls，按行分节", () => {
+    const parts = [
+      part("get_frame_text", { count: 0, frames: [] }, { ids: [1] }),
+      { ...part("search_segments", { count: 4, segments: [] }), toolCallId: "s1" },
+      { ...part("update_todos", { count: 1, items: [{ text: "x" }] }), toolCallId: "todo" },
+    ];
+    const model = buildTurnModel(parts as any[], { running: false });
+    const rows = model.items.filter((item): item is ProcessRow => item.type === "row");
+    const entry = renderToStaticMarkup(createElement(GivenEntry, { rows, summary: model.given, page }));
+    expect(entry).toMatch(/^<div class="aip-given"><button type="button" class="aip-given-btn" aria-expanded="false"><svg[^>]*lucide-eye[\s\S]*<\/svg>看交给 AI 的内容<\/button>/);
+    expect(entry).toContain('<span class="aip-given-sum">动态 4 段</span>');
+    const html = renderToStaticMarkup(createElement(GivenPanel, { id: "given-42", rows, page }));
+    expect(html).toMatch(/^<div class="aip-ctx aip-given-panel" id="given-42" role="group" aria-label="交给 AI 的内容">/);
+    // 节标题 = 行的说法；计划那一行没有内容，不列
+    expect(html).toContain('<section class="aip-ctx-sec aip-given-sec"><div class="aip-given-h">细读了 0 张截图里的文字</div>');
+    expect(html).toContain('<div class="aip-given-h">翻动态</div>');
+    expect(html).not.toContain("定了 1 步计划");
     expect(html).toContain("这次没有结果，AI 拿到的是空列表");
+    // 没有 JSON / 调用日志
+    expect(html).not.toMatch(/\{"|toolCallId|exec-/);
   });
 
   it("截图：现在能看的显示文字；排除 / 删了的不列，只写个数；还没结论的只占一行", () => {
@@ -226,16 +248,17 @@ describe("「交给 AI 的内容」面板", () => {
     const raw = "Invalid input for search_segments: limit: Too big: expected number to be at most 50";
     const failed = { type: "tool-search_segments", toolCallId: "f1", state: "output-error", rawInput: { limit: 100 }, errorText: raw };
     const ok = part("search_segments", { count: 0, segments: [] });
-    // 重试成功的一行：报错 + 成功那次的内容
-    const retried = renderToStaticMarkup(
-      createElement(StepContextPanel, { id: "c", part: ok as any, page, step: { status: "done", retries: [{ rawError: raw } as any] }, onClose: () => {} }),
-    );
+    // 重试成功的一行（失败并进了后面同名成功的那一次）：报错 + 成功那次的内容
+    const [row] = rowsOf([failed, ok]);
+    expect(row.members).toHaveLength(2);
+    const retried = renderToStaticMarkup(createElement(RowContext, { members: row.members, page }));
     expect(retried).toContain('<div class="aip-ctx-h">AI 收到的报错</div>');
     expect(retried).toContain('<span class="aip-ctx-n">第 1 次</span><span class="aip-ctx-text aip-ctx-raw">' + raw + "</span>");
     expect(retried).toContain("这次没有结果，AI 拿到的是空列表");
-    expect(retried).toContain('class="aip-textbtn aip-ctx-close"');
+    // 面板最后的「收起」
+    expect(renderToStaticMarkup(createElement(GivenPanel, { id: "g", rows: [row], page, onClose: () => {} }))).toContain('class="aip-textbtn aip-given-close"');
     // 没恢复的失败：只有报错这一节（没有空列表的说法）
-    const only = renderToStaticMarkup(createElement(StepContextPanel, { id: "c", part: failed as any, page, step: { status: "error", rawError: raw } }));
+    const only = renderToStaticMarkup(createElement(RowContext, { members: rowsOf([failed])[0].members, page }));
     expect(only).toContain("AI 收到的报错");
     expect(only).toContain(raw);
     expect(only).not.toContain("空列表");
@@ -245,17 +268,31 @@ describe("「交给 AI 的内容」面板", () => {
 
   it("翻页合成的一行：按页分节，默认只展开第一页", () => {
     const seg = (id: number) => ({ segment_id: id, start_local: "2026-11-16 13:00:00", end_local: "2026-11-16 13:30:00", apps: ["Chrome"], summary_withheld: true });
-    const p1 = { ...part("search_segments", { count: 1, segments: [seg(1)] }, { limit: 50, offset: 0 }), toolCallId: "p1" };
-    const p2 = { ...part("search_segments", { count: 1, segments: [seg(2)] }, { limit: 50, offset: 50 }), toolCallId: "p2" };
-    const pages = [
-      { key: "p1", part: p1, detail: "50 段" },
-      { key: "p2", part: p2, detail: "29 段" },
-    ] as any[];
-    const html = renderToStaticMarkup(createElement(StepContextPanel, { id: "c", part: p1 as any, page, step: { status: "done", pages } }));
+    const p1 = { ...part("search_segments", { count: 50, segments: [seg(1)] }, { limit: 50, offset: 0 }), toolCallId: "p1" };
+    const p2 = { ...part("search_segments", { count: 29, segments: [seg(2)] }, { limit: 50, offset: 50 }), toolCallId: "p2" };
+    const [row] = rowsOf([p1, p2]);
+    const html = renderToStaticMarkup(createElement(RowContext, { members: row.members, page, paged: true }));
     expect(html).toContain('<button type="button" class="aip-textbtn aip-ctx-page-h" aria-expanded="true"><span>第 1 页 · 50 段</span>');
     expect(html).toContain('<button type="button" class="aip-textbtn aip-ctx-page-h" aria-expanded="false"><span>第 2 页 · 29 段</span>');
     // 第一页的条目在，第二页的收着
     expect((html.match(/摘要没有发给 AI，只发了时间和应用/g) ?? []).length).toBe(1);
+  });
+
+  it("整轮聚合的几次（截图文字搜了几个词）：每次一节，标题是这次的说法 · 命中数（同一次查询翻到后面的页带上「第 n 页」）", () => {
+    const a = { ...part("search_screenshots_ocr", { count: 0, frames: [] }, { query: "预算", limit: 20, offset: 0 }), toolCallId: "o1" };
+    const b = { ...part("search_screenshots_ocr", { count: 0, frames: [] }, { query: "预算", limit: 20, offset: 20 }), toolCallId: "o2" };
+    const c = { ...part("search_screenshots_ocr", { count: 0, frames: [] }, { query: "发票" }), toolCallId: "o3" };
+    const [row] = rowsOf([a, b, c]);
+    const html = renderToStaticMarkup(createElement(RowContext, { members: row.members, page }));
+    // 「这次的说法」（带搜索词）单独一个 .aip-ctx-page-l：隐私模糊糊它，页码 / 计数不糊
+    expect(html).toContain('<span><span class="aip-ctx-page-l">在截图文字里找「预算」</span> · 0 处</span>');
+    expect(html).toContain('<span><span class="aip-ctx-page-l">在截图文字里找「预算」</span> · 第 2 页 · 0 处</span>');
+    expect(html).toContain('<span><span class="aip-ctx-page-l">在截图文字里找「发票」</span> · 0 处</span>');
+    expect((html.match(/aria-expanded="true"/g) ?? []).length).toBe(1);
+    // 节标题里的搜索词全在 .aip-ctx-page-l 里（privacy.css 糊它）
+    const headings = [...html.matchAll(/class="aip-textbtn aip-ctx-page-h"[^>]*>(<span>.*?<\/span>)<svg/g)].map((m) => m[1]);
+    expect(headings.length).toBe(3);
+    for (const h of headings) expect(h.replace(/<span class="aip-ctx-page-l">[^<]*<\/span>/, "")).not.toMatch(/预算|发票/);
   });
 
   it("文字类（技能、外部 MCP）不过守卫，直接显示", () => {

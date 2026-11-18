@@ -137,6 +137,34 @@ describe("remarkTimeList：时间开头的列表", () => {
     expect(all(items[3], "timeSlot")).toEqual([]);
   });
 
+  it("F1：动态引用写在加粗里（「**11/12 17:46–19:49 [seg:207]**」）也拿得到，正文里不重复", () => {
+    const md = [
+      "- **11/12 17:46–19:49 [seg:207]** 在 Codex 跟进 [frame:1]",
+      "- **11/13 13:19–14:03 [seg:357]** 用 Telegram",
+      "- **11/14 14:24–15:10** [seg:375] 加粗外面的也照旧",
+    ].join("\n");
+    const tree = run(md, true);
+    const slots = all(tree, "timeSlot");
+    expect(slots.map((s) => [s.date, s.start, s.end, s.segmentId])).toEqual([
+      ["11/12", "17:46", "19:49", 207],
+      ["11/13", "13:19", "14:03", 357],
+      ["11/14", "14:24", "15:10", 375],
+    ]);
+    expect(all(tree, "segRef")).toEqual([]);
+    expect(all(tree, "strong")).toEqual([]);
+    const items = all(tree, "listItem");
+    expect(text(items[0]).startsWith("在 Codex 跟进")).toBe(true);
+    expect(all(items[0], "evidence").map((n) => n.frameIds)).toEqual([[1]]);
+  });
+
+  it("英文月份的日期也认（Nov 12 17:46–19:49、12 Nov、Thu, Nov 12）", () => {
+    const md = ["- **Nov 12 17:46–19:49 [seg:207]** Codex", "- Nov 13 13:19–14:03 [seg:357] Telegram"].join("\n");
+    expect(all(run(md, true), "timeSlot").map((s) => [s.date, s.start, s.end, s.segmentId])).toEqual([
+      ["Nov 12", "17:46", "19:49", 207],
+      ["Nov 13", "13:19", "14:03", 357],
+    ]);
+  });
+
   it("只有 1 项以时间开头、普通列表：不变", () => {
     const tree = run("- 16:35 一件事\n- 另一件事", true);
     expect(all(tree, "timeSlot")).toEqual([]);
@@ -151,6 +179,22 @@ describe("remarkTimeList：时间开头的列表", () => {
     expect(matchTimeHead("13:05pm2")).toBeNull();
     expect(matchTimeHead("版本 13:05")).toBeNull();
     expect(matchTimeHead("25:00 不是时间")).toBeNull();
+    // 英文月份（面向全球用户）
+    expect(matchTimeHead("Nov 12 17:46–19:49 · Codex")).toMatchObject({ date: "Nov 12", start: "17:46", end: "19:49" });
+    expect(matchTimeHead("12 Nov 17:46 Codex")).toMatchObject({ date: "12 Nov", start: "17:46" });
+    expect(matchTimeHead("Thu, Nov 12 9:05 AM standup")).toMatchObject({ date: "Thu, Nov 12", start: "9:05 AM" });
+    expect(matchTimeHead("November 12, 2026 17:46: notes")).toMatchObject({ date: "November 12, 2026", start: "17:46" });
+    expect(matchTimeHead("Novel 12 17:46")).toBeNull();
+  });
+
+  it("matchTimeHead：时间紧贴汉字（中文回答不留空格）——整段时段进时间槽，不退回只认开始、把「15:00在…」留给正文", () => {
+    expect(matchTimeHead("14:55–15:00在微信里聊天")).toEqual({ start: "14:55", end: "15:00", length: "14:55–15:00".length });
+    expect(matchTimeHead("14:55在微信")).toEqual({ start: "14:55", length: 5 });
+    expect(matchTimeHead("11月14日17:25 在微信")).toMatchObject({ date: "11月14日", start: "17:25" });
+    expect(matchTimeHead("1:05–2:10 PM：讲座")).toMatchObject({ start: "1:05", end: "2:10 PM" });
+    // 空格分词的文字照旧要边界
+    expect(matchTimeHead("13:05abc")).toBeNull();
+    expect(matchTimeHead("13:05/14:00")).toBeNull();
   });
 });
 
@@ -173,7 +217,8 @@ describe("remarkFenceState：chart-v1 围栏", () => {
 
 // i18n 在模块加载时读 localStorage（node 环境里没有）：先打桩再动态导入
 vi.stubGlobal("localStorage", { getItem: () => "zh", setItem: () => {}, removeItem: () => {} });
-const { citedIds, collectTurnEvidence, evidenceIndexOf, messageRefs } = await import("./useEvidence");
+const { blurbOf, citedIds, collectTurnEvidence, evidenceIndexOf, messageRefs } = await import("./useEvidence");
+const { setLangPref } = await import("../../i18n");
 const { cleanAnswerText, extractFollowUps, parseFollowUps, sourcesLabel } = await import("./AnswerFooter");
 const { prepareAnswerText } = await import("./AnswerMarkdown");
 
@@ -235,6 +280,53 @@ describe("证据登记表", () => {
     expect(refs.sources).toEqual([{ id: -1, url: "https://www.taobao.com/item/1", domain: "taobao.com", title: "Sony WH-1000XM5" }]);
     // 同一个消息对象只算一次
     expect(messageRefs(assistantMessage)).toBe(refs);
+  });
+
+  it("messageRefs：摘要第一句（blurb）——标题行之后的第一句；只有标题行 / 摘要没发时没有", () => {
+    const message = {
+      id: "b1",
+      role: "assistant",
+      parts: [
+        toolPart(
+          "search_segments",
+          {},
+          {
+            segments: [
+              { segment_id: 1, start_local: "2026-11-12 17:46:00", end_local: "2026-11-12 19:49:00", summary: "# 跟进研究\n17:46–19:49，**主要**在看文档。然后回了消息。" },
+              { segment_id: 2, start_local: "2026-11-12 20:00:00", end_local: "2026-11-12 21:00:00", summary: "只有一行标题" },
+              { segment_id: 3, start_local: "2026-11-12 21:00:00", end_local: "2026-11-12 22:00:00", summary: "标题\n正文", summary_withheld: true },
+            ],
+          },
+        ),
+        { ...toolPart("get_segment_result", { segment_id: 4 }, { segment_id: 4, start_local: "2026-11-13 09:00:00", end_local: "2026-11-13 10:00:00", output_text: "Weekly review\n- Read the report. Then replied to two emails." }), toolCallId: "r4" },
+      ],
+    };
+    const refs = messageRefs(message);
+    expect(refs.segments.map((s) => [s.id, s.blurb])).toEqual([
+      [1, "主要在看文档。"],
+      [2, undefined],
+      [3, undefined],
+      [4, "Read the report."],
+    ]);
+    expect(blurbOf("标题\n" + "很长".repeat(80) + "。")).toBe(`${"很长".repeat(60)}…`);
+    expect(blurbOf("")).toBeUndefined();
+    // 小节标题行整行跳过（不和下一条并成「关键操作 查看…」）；开头的括注（时长旁注）去掉
+    expect(blurbOf("17:46-19:49，主要跟进研究\n\n## 关键操作\n- 17:46:36-17:59:02：查看并复看消息。\n- 再做别的。")).toBe("查看并复看消息。");
+    expect(blurbOf("观看讲解\n（约45分钟），主要在浏览器里看视频。后来回到开发。")).toBe("主要在浏览器里看视频。");
+    expect(blurbOf("Title\n(about 45 min) Watched a talk. Then coded.")).toBe("Watched a talk.");
+    // 英文界面按英文切句
+    setLangPref("en");
+    try {
+      expect(blurbOf("Title\nWorked on the slides for Mr. Lee. Then lunch.")).toMatch(/^Worked on the slides for Mr\./);
+    } finally {
+      setLangPref("zh");
+    }
+    // 和标题同一个守卫：标题不显示时也不显示
+    const shown = collectTurnEvidence("b1", [{ ...message, parts: [...message.parts, { type: "text", text: "[seg:1] [seg:4]" }] }], () => undefined, { titleOk: (id) => id === 1 });
+    expect(shown.segments.map((s) => [s.id, s.blurb])).toEqual([
+      [1, "主要在看文档。"],
+      [4, undefined],
+    ]);
   });
 
   it("collectTurnEvidence：引用的帧按时间排序；删了 / 被守卫拦下的进 missing；还没确认的进 pending；动态标题要过守卫", () => {

@@ -43,10 +43,16 @@
 
 /* ---------- 截图：AI 回答正文里引用的截图（AnswerFigures，正文栏宽以内、单张高 ≤ 300） ----------
    比缩略图大得多，和查看器大图同一档：22px。优先级（0,5,0）压过「隐私模式 / NSFW」命中帧那条（0,4,0）的 14px；
-   滤镜照抄上面 .frame-thumbnail 那条（只改变量），clip-path 按图框的圆角收边 */
+   滤镜照抄上面 .frame-thumbnail 那条（只改变量），clip-path 按图框的圆角收边。
+   D03 的焦点裁切图类名是 aim-fig-img aim-crop-img，照样命中这一条 */
 :root[data-privacy="on"] .aim-fig .frame-thumbnail.aim-fig-img {
   --media-blur: var(--privacy-blur-img-lg);
   clip-path: inset(0 round var(--r-3));
+}
+/* 时刻 chip 的悬停预览卡里的焦点裁切（280×158，放大过的局部，字比缩略图大）：同一档 22px，同样（0,5,0） */
+:root[data-privacy="on"] .aim-pv .frame-thumbnail.aim-crop-img {
+  --media-blur: var(--privacy-blur-img-lg);
+  clip-path: inset(0 round var(--r-2));
 }
 
 /* ---------- 其他图片：附件大图 / 生成图（缩略图和大图）/ 回答里的 markdown 图 ----------
@@ -182,7 +188,6 @@
 :root[data-privacy="on"] :is(
   .aim-md,                                    /* 回答 / 思考过程 / 压缩摘要的 markdown（行内 chip 在下面还原） */
   .aim-ev.aim-web,                            /* 网页 chip：域名 / 网址 */
-  .aim-seg.is-inline,                         /* 行内动态引用 = 动态标题 */
   [data-slot="file-name"],
   .ai-user-bubble > p,                        /* 用户的提问 */
   .ai-user-edit textarea,                     /* 原地编辑提问 */
@@ -221,13 +226,17 @@
   --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
 }
 
-/* ---------- 文字：AI 助手 · 过程、交给 AI 的内容 ---------- */
+/* ---------- 文字：AI 助手 · 过程、交给 AI 的内容 ----------
+   不糊：活标题的进度和用时（.aip-line-meta）、「看交给 AI 的内容」后面的摘要（.aip-given-sum：只有计数）、重试句、用时、范围条 */
 :root[data-privacy="on"] :is(
-  .aip-line[data-live] .aip-line-text,        /* 运行中的一句话（带搜索词）；跑完只剩计数，不糊 */
-  .aip-tool .aip-step-label,                  /* 工具步骤的标签（带搜索词；合并组展开后的子步骤也是 .aip-tool） */
-  .aip-q,                                     /* 合并组那一行里的搜索词（在 .aip-tool 外面） */
-  .aip-step.is-todo .aip-step-label,          /* 计划条目 */
-  .aip-step-ds,                               /* 步骤下面的一句话（工具报错） */
+  .aip-line[data-live] .aip-line-text,        /* 运行中的活标题（带搜索词）；跑完只剩「用时」，不糊 */
+  .aip-tool .aip-step-label,                  /* 工具步骤的标签（带搜索词 / 动态标题） */
+  .aip-q,                                     /* OCR 关键词表里的关键词 */
+  .aip-plan li,                               /* 计划条目 */
+  .aip-live-reason,                           /* 运行中带下的最新一整句推理 */
+  .aip-given-h,                               /* 「交给 AI 的内容」面板的节标题 = 行标签（带搜索词 / 动态标题） */
+  .aip-ctx-page-l,                            /* 面板里每次调用一节的标题里「这次的说法」（带搜索词 / 动态标题；页码、计数不糊） */
+  .aip-step-ds,                               /* 没恢复的失败那一句（工具报错） */
   .aip-note-text,
   .aip-reasoning,
   .aip-compact-body,
@@ -245,10 +254,14 @@
   --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
 }
 
-/* ---------- 文字：AI 助手 · 回答下方与右栏 ---------- */
+/* ---------- 文字：AI 助手 · 回答下方与右栏、悬停预览卡 ----------
+   不糊：来源 Day One 行的日期块和「日期 · 时长 · 应用」（.aim-src-seg-d / -m）、帧数、截图图注、时间带（图例的应用名、日期、时刻） */
 :root[data-privacy="on"] :is(
-  .aim-src-seg-t,                             /* 来源块里的动态标题 */
+  .aim-src-seg-t,                             /* 来源 Day One 行的动态标题 */
+  .aim-src-seg-s,                             /* 来源 Day One 行的一句摘要 */
   .aim-src-web-t,                             /* 「域名 · 页面标题」 */
+  .aim-pv-ocr,                                /* 时刻 chip 悬停预览卡：命中那一行的屏幕文字 */
+  .aim-pv-win,                                /* 悬停预览卡：窗口标题（应用名、时刻不糊） */
   .aim-fu-t,                                  /* 追问建议 */
   .aia-grp-q,                                 /* 来源：每轮的提问 */
   .aia-web-t,
@@ -261,9 +274,11 @@
 }
 
 /* ---------- 还原：糊掉的段落里要保留的应用名、时间、计数、按钮 ----------
-   text-shadow、-webkit-text-fill-color 和两个选区变量都会继承，这里把它们原样放回 */
+   text-shadow、-webkit-text-fill-color 和两个选区变量都会继承，这里把它们原样放回。
+   D03：时刻 / 动态 chip（.aim-tc，动态标题只在 title 里，见 privacy.ts）、议程的日期列和时段（.aim-ag-d / .aim-ag-t）、
+   查询窗口里的裸时间（.aim-bt）。句子高亮 .aim-sent 不还原（句子本身是正文） */
 :root[data-privacy="on"] :is(
-  .aim-md :is(.aim-app, .aim-tl-time, .aim-ev:not(.aim-web), .aim-seg.is-muted, .aim-chart, .aim-share, .cv, .aim-figs, .aim-table-more),
+  .aim-md :is(.aim-app, .aim-tc, .aim-ag-d, .aim-ag-t, .aim-bt, .aim-chart, .aim-share, .cv, .aim-figs, .aim-table-more),
   .dy-flags .fi time,
   .dy-st-b .lb .fl,
   .dy-og-p > b > span,

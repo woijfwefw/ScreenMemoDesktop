@@ -8,6 +8,8 @@ import AI_RAIL_EN from "./pages/ai/strings/rail";
 import AI_ASIDE_EN from "./pages/ai/strings/aside";
 import AI_PROCESS_EN from "./pages/ai/strings/process";
 import AI_ANSWER_EN from "./pages/ai/strings/answer";
+import AI_STRIP_EN from "./pages/ai/strings/strip";
+import AI_SOURCES_EN from "./pages/ai/strings/sources";
 import AI_COMPOSER_EN from "./pages/ai/strings/composer";
 import AI_HOME_EN from "./pages/ai/strings/home";
 import AI_VIEWER_EN from "./pages/ai/strings/viewer";
@@ -1095,6 +1097,7 @@ const CORE_EN: Record<string, string> = {
   "敏感操作 {n}": "{n} sensitive",
   "模型返回了空摘要": "The model returned an empty summary",
   "旧格式 · 可重新归纳": "Old format · can re-summarize",
+  "旧格式": "Old format",
   "以 {lang} 生成": "Written in {lang}",
   "这一段还没有归纳 · 配置 AI 后会归纳出标题、正文、经过和逐图描述": "Not summarized yet · once AI is set up, each segment gets a title, a narrative, a timeline and per-screenshot descriptions",
   "经过": "Timeline",
@@ -1675,6 +1678,8 @@ const EN: Record<string, string> = {
   ...AI_ASIDE_EN,
   ...AI_PROCESS_EN,
   ...AI_ANSWER_EN,
+  ...AI_STRIP_EN,
+  ...AI_SOURCES_EN,
   ...AI_COMPOSER_EN,
   ...AI_HOME_EN,
   ...AI_VIEWER_EN,
