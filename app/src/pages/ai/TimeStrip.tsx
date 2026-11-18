@@ -1,7 +1,7 @@
 /**
- * D03 · 时间带（规格 §2.9 / §3.1）：过程行下面、正文上面一条按应用着色的压缩时间带。
- * - TimeStrip：纯展示（不读 assistant-ui / AiPageContext），harness 的运行中场景直接用它；
- * - TurnTimeStrip：容器，读 useTurnStrip()、useTurnEvidence()、useHoveredAnchor、palette、nav；D 的 TurnAnchor 传 mode 和完成态点带的动作。
+ * D03 · 时间带（规格 §2.9 / §3.1；fix2）：一条按应用着色的压缩时间带，画在 AI 写 ```timeline-v1 块的位置（TimelineBlock）。
+ * - TimeStrip：纯展示（不读 assistant-ui / AiPageContext）；
+ * - TurnTimeStrip：容器，读 useTurnStrip()、useTurnEvidence()、useHoveredAnchor、palette、nav；TimelineBlock 传 mode 和完成态点带的动作。
  *
  * 结构（自上而下）：周标签行 18 →（钉子道 14 → 带 20 / 来源 48 → 墨线、刻度 22）→ 图例（只在完成态，上距 12 + 固定行高）。
  * 高度只由这几个盒子的 CSS 决定、和内容无关：图例不换行，宽 ≥ 600 一行 18（应用放不下的收成「+N」），< 600 固定两行 38
@@ -9,9 +9,9 @@
  * - 带：每个 run 一颗圆角 3 的「日段」（SVG clipPath），底轨 --ts-track，格子按应用色（stripCells）；≥ 24h 的空白是 48px 斜纹块写时长，
  *   6–24h 的是 6px 断口（只有悬停提示），周界 14px；
  * - 钉子（引用的帧，带上方珊瑚竖钉）、墨线（引用的动态，带下）、刻度（每天最长那一截的起点）；悬停双向联动走页面级 evidence.hover；
- * - 运行中：没读到的格是幽灵灰，前沿竖线 +「读到 …」，正在细读的帧画成闪光晕的钉组；
- * - 完成态点带（任意处）= 展开来源（D 传 onOpenSources）；来源模式带加高到 48，聚光、滚轮缩放（1–8×）· 拖动平移，点有记录处跳时间线。
- * 读屏：根 role="img" + 「查询的时间范围：…」；钉子 / 墨线 / 刻度 aria-hidden（正文 chip、页脚「来源 ›」是它们的键盘等价物）。
+ * - 正文还在流（model.running）时不联动、不可点（和 chip 同一个口径）；没有运行中的进度带（fix2：AI 还没决定要不要画）；
+ * - 完成态点带（任意处）= 展开来源（TimelineBlock 传 onOpenSources）；来源模式带加高到 48，聚光、滚轮缩放（1–8×）· 拖动平移，点有记录处跳时间线。
+ * 读屏：根 role="img" + 「时间范围：…」；钉子 / 墨线 / 刻度 aria-hidden（正文 chip、页脚「来源 ›」是它们的键盘等价物）。
  * 样式在 strip.css（.aim-ts 前缀，只用 token / 局部变量；没有 transform）。
  */
 import {
@@ -42,7 +42,7 @@ import { useTurnEvidence } from "./useEvidence";
 import { useTurnStrip, type TurnStripModel } from "./useTurnStrip";
 import "./strip.css";
 
-export type StripMode = "running" | "done" | "sources";
+export type StripMode = "done" | "sources";
 /** 已按 4px / 15s 合组；组件只负责画。times：组里每一帧的时刻（和 ids 同序，悬停标签写「16:55 · 17:25」用；不给就都按 at） */
 export type StripPin = { ids: number[]; at: number; times?: readonly number[] };
 export type StripSegMark = { id: number; start: number; end: number };
@@ -53,18 +53,14 @@ export type TimeStripProps = {
   /** palette.color(id) ?? "var(--ts-rest)" */
   color(appId: string | null): string;
   mode: StripMode;
-  /** 完成 / 来源：引用的帧 */
+  /** 正文引用的帧 */
   pins: readonly StripPin[];
-  /** 完成 / 来源：引用的动态 */
+  /** 正文引用的动态 */
   segMarks: readonly StripSegMark[];
-  /** 运行中 */
-  front?: number | null;
-  /** 运行中正在看的帧 */
-  hot?: readonly { id: number; at: number }[];
   /** 来自 useHoveredAnchor */
   hovered?: Anchor | null;
   legend?: { apps: { appId: string; name: string }[]; rest: boolean; gaps: boolean } | null;
-  /** 运行中 false */
+  /** 正文还在流时 false（不联动、不可点） */
   linkEnabled: boolean;
   /** 完成态：点带（任意处）= 和页脚「来源 ›」同一个动作 */
   onOpenSources?(): void;
@@ -90,7 +86,7 @@ export type TimeStripProps = {
 
 /** 钉子道高（带顶 = 14） */
 const PINS = 14;
-const BAND_H: Record<StripMode, number> = { running: 20, done: 20, sources: 48 };
+const BAND_H: Record<StripMode, number> = { done: 20, sources: 48 };
 /** 钉组：屏幕 x 相差 < 4px 或时刻相差 ≤ 15 秒合成一组；组内最多画 3 根，间距 3.5px */
 const PIN_GROUP_PX = 4;
 const PIN_GROUP_MS = 15_000;
@@ -297,7 +293,7 @@ export function layoutWeekLabels(
    纯展示
    ===================================================================== */
 
-/** 纯展示：harness 的运行中场景直接用它 */
+/** 纯展示 */
 export const TimeStrip: FC<TimeStripProps> = (props) => {
   useT();
   const { turnId, axis, cells, color, mode, pins, segMarks, hovered, legend, linkEnabled, weekLabel } = props;
@@ -355,12 +351,7 @@ export const TimeStrip: FC<TimeStripProps> = (props) => {
   /* ---------- 钉子、墨线、悬停 ---------- */
   const hoverFrames = hovered?.kind === "frame" ? hovered.ids : null;
   const hoverSegs = hovered?.kind === "seg" ? hovered.ids : null;
-  const pinGroups: { pin: StripPin; hot: boolean; live: boolean }[] = [];
-  if (mode !== "running") {
-    for (const pin of pins) pinGroups.push({ pin, hot: !!hoverFrames && pin.ids.some((id) => hoverFrames.includes(id)), live: false });
-  } else if (props.hot?.length) {
-    for (const pin of groupPins(props.hot, (ms) => xs(ms))) pinGroups.push({ pin, hot: true, live: true });
-  }
+  const pinGroups = pins.map((pin) => ({ pin, hot: !!hoverFrames && pin.ids.some((id) => hoverFrames.includes(id)) }));
   const hoverEnter = (key: EvidenceKey) => () => {
     if (linkEnabled) props.onHover?.(key, true);
   };
@@ -369,7 +360,7 @@ export const TimeStrip: FC<TimeStripProps> = (props) => {
   const inView = (x: number) => x >= -2 && x <= width + 2;
   const pinEls: ReactElement[] = [];
   const labelEls: ReactElement[] = [];
-  pinGroups.forEach(({ pin, hot, live }, gi) => {
+  pinGroups.forEach(({ pin, hot }, gi) => {
     const cx = xs(pin.at);
     if (!inView(cx)) return;
     const shown = pin.ids.slice(0, PIN_MAX);
@@ -379,15 +370,15 @@ export const TimeStrip: FC<TimeStripProps> = (props) => {
       pinEls.push(
         <span
           key={`p${gi}-${id}`}
-          className={`aim-ts-pin${hot ? " is-hot" : ""}${live ? " is-live" : ""}`}
+          className={`aim-ts-pin${hot ? " is-hot" : ""}`}
           style={{ left: r2(left) }}
-          onMouseEnter={live ? undefined : hoverEnter(key)}
-          onMouseLeave={live ? undefined : hoverLeave(key)}
+          onMouseEnter={hoverEnter(key)}
+          onMouseLeave={hoverLeave(key)}
           aria-hidden="true"
         />,
       );
     });
-    if (hot) labelEls.push(<PinLabel key={`pl${gi}`} x={cx} width={width} text={pinLabel(pin, live ? null : hoverFrames)} />);
+    if (hot) labelEls.push(<PinLabel key={`pl${gi}`} x={cx} width={width} text={pinLabel(pin, hoverFrames)} />);
   });
 
   const markEls: ReactElement[] = [];
@@ -421,18 +412,6 @@ export const TimeStrip: FC<TimeStripProps> = (props) => {
         markEls.push(<span key="time" className="aim-ts-mark is-hot is-time" style={{ left: r2(left), width: r2(w) }} aria-hidden="true" />);
       }
     }
-  }
-
-  /* ---------- 前沿（运行中） ---------- */
-  let frontEls: ReactElement | null = null;
-  if (mode === "running" && props.front != null && props.front > axis.window.start && props.front <= axis.window.end) {
-    const fx = xs(props.front);
-    frontEls = (
-      <>
-        <span className="aim-ts-front" style={{ left: r2(fx - 1) }} aria-hidden="true" />
-        <PinLabel x={fx} width={width} text={tf("读到 {time}", { time: `${shortDate(props.front)} ${clockOf(props.front)}` })} kind="front" />
-      </>
-    );
   }
 
   /* ---------- 刻度 ---------- */
@@ -561,12 +540,12 @@ export const TimeStrip: FC<TimeStripProps> = (props) => {
                 {inRun.map((cell, j) => (
                   <rect
                     key={j}
-                    className={`aim-ts-c${cell.ghost ? " is-ghost" : ""}${cell.dim ? " is-dim" : ""}`}
+                    className={`aim-ts-c${cell.dim ? " is-dim" : ""}`}
                     x={r2(cell.x)}
                     y={0}
                     width={r2(cell.w + 0.3)}
                     height="100%"
-                    style={cell.ghost ? undefined : ({ fill: color(cell.app) } as CSSProperties)}
+                    style={{ fill: color(cell.app) } as CSSProperties}
                   />
                 ))}
               </g>
@@ -621,7 +600,7 @@ export const TimeStrip: FC<TimeStripProps> = (props) => {
       data-zoom={mode === "sources" && view.k > 1 ? "" : undefined}
       data-dragging={dragging ? "" : undefined}
       role="img"
-      aria-label={tf("查询的时间范围：{range}", { range: ariaRange })}
+      aria-label={tf("时间范围：{range}", { range: ariaRange })}
       style={rootStyle}
       onPointerDown={mode === "done" ? onPointerDown : undefined}
       onPointerMove={mode === "done" ? onPointerMove : undefined}
@@ -647,7 +626,6 @@ export const TimeStrip: FC<TimeStripProps> = (props) => {
         {band}
         {pinEls}
         {markEls}
-        {frontEls}
         {labelEls}
         {ticks.map((tick, i) => (
           <span key={`t${i}`} className={`aim-ts-tick${tick.miss ? " is-miss" : ""}`} style={{ left: tick.x }} aria-hidden="true">
@@ -660,13 +638,13 @@ export const TimeStrip: FC<TimeStripProps> = (props) => {
   );
 };
 
-/** 带上方的小标签（钉组时刻、来源模式悬停的时段、运行中「读到 …」）：以 x 为中心，左右不出带 */
-const PinLabel: FC<{ x: number; width: number; text: string; kind?: "pin" | "seg" | "front" }> = ({ x, width, text, kind = "pin" }) => {
+/** 带上方的小标签（钉组时刻、来源模式悬停的时段）：以 x 为中心，左右不出带 */
+const PinLabel: FC<{ x: number; width: number; text: string; kind?: "pin" | "seg" }> = ({ x, width, text, kind = "pin" }) => {
   // 估宽夹边（不用 transform 居中：零宽的 flex 盒子让文字两边等量溢出）
-  const half = textWidth(text, kind === "front" ? 12 : 11) / 2 + 4;
+  const half = textWidth(text, 11) / 2 + 4;
   const cx = clamp(x, Math.min(half, width / 2), Math.max(width - half, width / 2));
   return (
-    <span className={`aim-ts-pinlab${kind === "front" ? " is-front" : kind === "seg" ? " is-seg" : ""}`} style={{ left: r2(cx) }} aria-hidden="true">
+    <span className={`aim-ts-pinlab${kind === "seg" ? " is-seg" : ""}`} style={{ left: r2(cx) }} aria-hidden="true">
       <span>{text}</span>
     </span>
   );
@@ -892,12 +870,15 @@ function useWeekLabel(startedAt: number | null): (week: AxisWeek) => { name: str
   );
 }
 
-/** 容器：读 useTurnStrip()、useTurnEvidence()、useHoveredAnchor、palette、nav；运行中由 model.running 自己切到 running */
-export const TurnTimeStrip: FC<{ mode: "done" | "sources"; onOpenSources?(): void }> = (props) => {
+/**
+ * 容器：读 useTurnStrip()、useTurnEvidence()、useHoveredAnchor、palette、nav。没有轴、也不在占位 → 不画；
+ * 占位（围栏没闭合 / 覆盖没回来 / 还没进视口）→ 同尺寸的空壳（DoneTimeStrip 里，根节点照样量宽、进视口激活）
+ */
+export const TurnTimeStrip: FC<{ mode: StripMode; onOpenSources?(): void }> = (props) => {
   const model = useTurnStrip();
   if (!model) return null;
   if (!model.axis && !model.pending) return null;
-  return model.running ? <RunningTimeStrip model={model} /> : <DoneTimeStrip model={model} {...props} />;
+  return <DoneTimeStrip model={model} {...props} />;
 };
 
 /**
@@ -912,7 +893,7 @@ export const StripPlaceholder: FC<{ mode: StripMode; rootRef?: Ref<HTMLDivElemen
   </div>
 );
 
-/** 调色板：只用完成态格子的胜出应用（运行中变色、来源缩放时颜色不变）；颜色稳定了才 data-ready */
+/** 调色板：只用完成态格子的胜出应用（来源模式聚光、缩放时颜色不变）；颜色稳定了才 data-ready */
 function useStripPalette(model: TurnStripModel) {
   const page = useAiPage();
   const { axis, coverage } = model;
@@ -941,46 +922,6 @@ function useStripPalette(model: TurnStripModel) {
   }, [hasAxis, coverage]);
   return { doneCells, palette, color, ready: !!axis && (allColored || graceOver) };
 }
-
-const RunningTimeStrip: FC<{ model: TurnStripModel }> = ({ model }) => {
-  useT();
-  const page = useAiPage();
-  const rootRef = useStripRoot(model);
-  const { axis, coverage, timeline } = model;
-  const { color, ready } = useStripPalette(model);
-  const weekLabel = useWeekLabel(model.startedAt);
-  const cells = useMemo(() => (axis && coverage ? buildCells(axis, coverage, { readRanges: timeline.readRanges }) : []), [axis, coverage, timeline.readRanges]);
-  const hot = useMemo(() => {
-    const out: { id: number; at: number }[] = [];
-    for (const item of timeline.hot) {
-      const at = item.at ?? page.evidence.getFrame(item.id)?.capturedAt ?? null;
-      if (at != null && axis && at >= axis.window.start && at <= axis.window.end) out.push({ id: item.id, at });
-    }
-    return out;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- framesVersion：帧缓存补水后重算
-  }, [timeline.hot, axis, page.evidence.framesVersion]);
-  if (!axis || !coverage) return <StripPlaceholder mode="running" rootRef={rootRef} />;
-  return (
-    <TimeStrip
-      rootRef={rootRef}
-      turnId={model.turnId}
-      axis={axis}
-      cells={cells}
-      color={color}
-      mode="running"
-      pins={[]}
-      segMarks={[]}
-      front={timeline.front}
-      hot={hot}
-      hovered={null}
-      legend={null}
-      linkEnabled={false}
-      weekLabel={weekLabel}
-      now={model.startedAt}
-      ready={ready}
-    />
-  );
-};
 
 const DoneTimeStrip: FC<{ model: TurnStripModel; mode: "done" | "sources"; onOpenSources?(): void }> = ({ model, mode, onOpenSources }) => {
   useT();
@@ -1091,7 +1032,7 @@ const DoneTimeStrip: FC<{ model: TurnStripModel; mode: "done" | "sources"; onOpe
       segMarks={segMarks}
       hovered={hovered}
       legend={legend}
-      linkEnabled
+      linkEnabled={!model.running}
       onOpenSources={onOpenSources}
       onPickTime={onPickTime}
       onView={onView}

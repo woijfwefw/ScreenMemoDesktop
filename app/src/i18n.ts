@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 import AI_SHARED_EN from "./pages/ai/strings/shared";
 import AI_RAIL_EN from "./pages/ai/strings/rail";
 import AI_ASIDE_EN from "./pages/ai/strings/aside";
+import AI_CONTEXT_EN from "./pages/ai/strings/context";
 import AI_PROCESS_EN from "./pages/ai/strings/process";
 import AI_ANSWER_EN from "./pages/ai/strings/answer";
 import AI_STRIP_EN from "./pages/ai/strings/strip";
@@ -1562,6 +1563,7 @@ const CORE_EN: Record<string, string> = {
   "同步 MCP 工具": "Sync MCP tools",
   "更新 MCP 工具": "Update MCP tool",
   "看了下时间": "Checked the time",
+  "统计应用用时": "Count app usage",
   // AI 对话：错误横幅和工具报错里的中文原句（ai/chatErrors.ts；主进程 desktop/cli.ts、ai/cliModel.ts 看门狗、ai/agent.ts 工具）
   "CLI 没有返回任何内容（可能未登录，请先在终端运行一次该 CLI 完成登录）":
     "The CLI returned nothing (it may not be signed in; run it once in a terminal to sign in)",
@@ -1676,6 +1678,7 @@ const EN: Record<string, string> = {
   ...AI_SHARED_EN,
   ...AI_RAIL_EN,
   ...AI_ASIDE_EN,
+  ...AI_CONTEXT_EN,
   ...AI_PROCESS_EN,
   ...AI_ANSWER_EN,
   ...AI_STRIP_EN,

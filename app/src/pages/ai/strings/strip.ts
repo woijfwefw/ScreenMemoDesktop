@@ -10,10 +10,10 @@ export default {
   // 图例右侧三种标记
   "引用的截图": "Cited screenshots",
   "引用的动态": "Cited Moments",
-  // 运行中前沿竖线上方
-  "读到 {time}": "Read up to {time}",
-  // 读屏：整条时间带
-  "查询的时间范围：{range}": "Time range searched: {range}",
+  // 读屏：整条时间带（范围是 AI 在 timeline-v1 块里写的，或这一轮查过的时间段）
+  "时间范围：{range}": "Time range: {range}",
+  // 读屏：timeline-v1 块的围栏还没写完时的骨架
+  "正在画时间带…": "Drawing the timeline…",
   // 6px 断口 / 斜纹块的悬停提示
   "{range} 没有记录（{dur}）": "No records {range} ({dur})",
 } as Record<string, string>;

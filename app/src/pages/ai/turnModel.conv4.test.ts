@@ -1,7 +1,7 @@
 /**
  * 验收（D03 附录 A）：按「对话 4」的结构合成的一轮（__fixtures__/conv4Shape.ts，不带用户数据）按 D03 的分组规则排出来的过程列表：
  * 11 行（9 个动作、2 段推理），顺序和文字同稿子；失败全部并进后面同名成功的那一行（「参数不对，已重试」），没有没恢复的失败；
- * 截图文字 21 次聚合成一行（找到 1,317 处、关键词表 11 格、用时 1 分 2 秒）；「看交给 AI 的内容」摘要是 AI 真正收到的条数。
+ * 截图文字 21 次聚合成一行（找到 1,317 处、关键词表 11 格、用时 1 分 2 秒）；除计划行外每一行工具都能点开看「这一步交给 AI 的内容」。
  * 周起始钉成周一（zh-CN）：这一轮开始于 11/17（周二），11/16–11/17 是本周、11/9–11/15 是上周。
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 vi.stubGlobal("localStorage", { getItem: () => "zh", setItem: () => {}, removeItem: () => {} });
 vi.stubGlobal("navigator", { language: "en-US" });
 const { setLangPref } = await import("../../i18n");
-const { buildTurnModel, givenSummaryText, summarizeTurn } = await import("./toolPresenter");
+const { buildTurnModel, rowHasContext, summarizeTurn } = await import("./toolPresenter");
 const { lineText } = await import("./TurnProcess");
 const { CONV4_STARTED_AT, conv4Parts } = await import("./__fixtures__/conv4Shape");
 
@@ -78,7 +78,7 @@ describe("对话 4 的结构 → 过程列表（附录 A）", () => {
     const [thisWeek, lastWeek] = rowsOf(build()).filter((row) => row.kind === "segSearch");
     expect(thisWeek.paging).toEqual({ pages: 1, read: 30, total: 30, done: true });
     expect(lastWeek.paging).toEqual({ pages: 8, read: 379, total: 379, done: true });
-    // 失败的那一次也在这一行里（「看交给 AI 的内容」先列它的报错原句）
+    // 失败的那一次也在这一行里（点开这一行的「交给 AI 的内容」先列它的报错原句）
     expect(lastWeek.members).toHaveLength(9);
     expect(lastWeek.members[0].status).toBe("error");
   });
@@ -150,10 +150,12 @@ describe("对话 4 的结构 → 过程列表（附录 A）", () => {
     expect(second.type === "reasoning" && second.text).toBe("记录把多个应用合在同一时段。另外，上周同期的记录不完整，会影响比较。");
   });
 
-  it("看交给 AI 的内容：AI 真正收到的条数；摘要写前 4 项", () => {
+  it("每一行「交给 AI 的内容」（fix2 §8）：9 行工具里除计划行外都是开关；没有聚合的摘要", () => {
     const model = build();
-    expect(model.given).toEqual({ segments: 409, ocr: 357, fullText: 5, summaries: 1, samples: 7, descriptions: 3 });
-    expect(givenSummaryText(model.given)).toBe("动态 409 段 · 截图文字 357 处 · 5 张截图全文 · 1 段动态总结");
+    const rows = rowsOf(model);
+    expect(rows).toHaveLength(9);
+    expect(rows.filter((row) => !rowHasContext(row)).map((row) => row.kind)).toEqual(["plan"]);
+    expect("given" in model).toBe(false);
   });
 
   it("过程行：完成后只写用时；悬停提示里的计数摘要不变", () => {
@@ -177,7 +179,6 @@ describe("对话 4 的结构 → 过程列表（附录 A）", () => {
       expect(texts).toContain('Looked at 3 screenshots from "示例动态"');
       expect(texts).toContain("Looked at screenshots from 2 Moments · 4");
       expect(texts.join("\n").replace(/示例动态/g, "")).not.toMatch(/[一-鿿]/);
-      expect(givenSummaryText(build().given)).toBe("409 Moments · 357 text matches · Full text of 5 screenshots · 1 Moment summary");
     } finally {
       setLangPref("zh");
     }

@@ -11,6 +11,7 @@ import {
   parseCodexCache,
   parseCodexConfig,
   parseListMemo,
+  withCacheToolModes,
   withCodexDefaults,
 } from "./cliModels.js";
 
@@ -221,5 +222,32 @@ describe("上次拉到的列表（cli-models.json）", () => {
     expect(JSON.stringify([...out.values()])).not.toMatch(/secret|identity|email/);
     expect(parseListMemo("").size).toBe(0);
     expect(parseListMemo("{bad").size).toBe(0);
+  });
+});
+
+describe("Codex 的 tool_mode（「模型上下文」认 code mode，spec F1）", () => {
+  const withModes = {
+    models: [
+      { slug: "fx-sol", priority: 1, tool_mode: "code_mode_only" },
+      { slug: "fx-terra", priority: 2, tool_mode: "direct" },
+      { slug: "fx-luna", priority: 3 },
+      { slug: "fx-odd", priority: 4, tool_mode: "x".repeat(65) },
+    ],
+  };
+  it("缓存里的 tool_mode 原样带上（不认识的值也留着，太长的丢掉）；app-server 不报时按 slug 从缓存补", () => {
+    const cached = parseCodexCache(JSON.stringify(withModes))!.models;
+    expect(cached.map((m) => [m.id, m.toolMode])).toEqual([["fx-sol", "code_mode_only"], ["fx-terra", "direct"], ["fx-luna", undefined], ["fx-odd", undefined]]);
+    const listed = mapCodexModelList([{ model: "fx-sol", hidden: false }, { model: "fx-new", hidden: false, toolMode: "code_mode_only" }], cached);
+    expect(listed.map((m) => [m.id, m.toolMode])).toEqual([["fx-sol", "code_mode_only"], ["fx-new", "code_mode_only"]]);
+  });
+  it("上次拉到的列表（这个字段出现之前存的）：从缓存补，已有的不改；cli-models.json 里存的照样读回来", () => {
+    const cached = parseCodexCache(JSON.stringify(withModes))!.models;
+    const old = { models: [{ id: "fx-sol" }, { id: "fx-terra", toolMode: "kept" }, { id: "fx-x" }], source: "app-server" as const };
+    expect(withCacheToolModes(old, cached).models).toEqual([{ id: "fx-sol", toolMode: "code_mode_only" }, { id: "fx-terra", toolMode: "kept" }, { id: "fx-x" }]);
+    const unchanged = { models: [{ id: "fx-x" }], source: "app-server" as const };
+    expect(withCacheToolModes(unchanged, cached)).toBe(unchanged);
+    expect(withCacheToolModes(unchanged, undefined)).toBe(unchanged);
+    const memo = parseListMemo(JSON.stringify({ lists: { "codex|p": { at: 1, result: { source: "app-server", models: [{ id: "fx-sol", toolMode: "code_mode_only" }] } } } }));
+    expect(memo.get("codex|p")?.result.models).toEqual([{ id: "fx-sol", toolMode: "code_mode_only" }]);
   });
 });

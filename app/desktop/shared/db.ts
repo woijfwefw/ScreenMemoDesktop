@@ -6,8 +6,10 @@ import { dataDir } from "./paths.js";
 /**
  * 17：ai_conversations 加 pinned / source / deleted_at（AI 助手页的会话栏：置顶、对话从哪来、软删除 + 10 秒撤销）
  * 和两个只收这张小表的部分索引。加列不改写已有行，建索引只读这张表本行的前几列（不碰 context_json 的溢出页），不扫大表。
+ * 18：ai_context_texts（「模型上下文」的大段原文：给 AI 的说明、工具目录，同一对话按 hash 去重，跟着对话一起删）。
+ * 只建一张新表；升上来时清掉老版本删对话时留下的孤儿行（只读这张小表），不改写已有行。
  */
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 18;
 
 /** 平时等别的连接（引擎、宿主、数据 worker）放开写锁的上限 */
 const BUSY_TIMEOUT_MS = 5000;
@@ -310,7 +312,22 @@ function migrate(db: DatabaseSync, path: string): void {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ai_tool_conv ON ai_tool_calls(conversation_id, id);
+      -- 「模型上下文」的大段原文（desktop/data/queries.ts save_context_texts / load_context_texts）：给 AI 的说明、工具目录，
+      -- 以后 ScreenMemo 自己给 CLI 的基础说明。每一轮的清单（只有数字和 hash）跟着消息存在 parts_json 里，原文按 hash 引用这里。
+      -- 同一对话里按 hash 去重（UNIQUE 的索引也是按对话删、按对话查用的）；没有外键，删对话时 deleteConversations 一起删。
+      -- 压缩摘要不存这里（原文本来就在 context_json / summary 里）
+      CREATE TABLE IF NOT EXISTS ai_context_texts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL,
+        hash TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (conversation_id, hash)
+      );
     `);
+    // 老版本（17 及以前）不认识这张表，删对话时会留下孤儿行；它开库时又把版本写回 17，所以再升回来会走到这里，清掉它们
+    if (version < 18) db.exec("DELETE FROM ai_context_texts WHERE conversation_id NOT IN (SELECT id FROM ai_conversations)");
 
     if (!hasColumn(db, "ai_conversations", "context_json")) {
       db.exec("ALTER TABLE ai_conversations ADD COLUMN context_json TEXT");

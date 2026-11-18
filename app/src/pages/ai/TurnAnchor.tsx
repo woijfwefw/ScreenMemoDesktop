@@ -1,19 +1,16 @@
 /**
- * D03 · 时间带与来源的位置（规格 §2.1 / §3.5）：过程行（TurnProcess）下面、正文上面的 .aim-anchor。
+ * D03 · 来源的位置（规格 §2.1 / §3.5；fix2 §2.7 / §3.3）。
  *
- *   [来源头]（展开来源时）
- *   <TurnTimeStrip mode>（A：完成态 20px；展开来源时原地加高到 48px；运行中自己切 running）
- *   [来源列表]（展开来源时：动态 Day One 行、截图网格、网页记录、说明行）
+ * 时间带不再自动摆在这里：只有 AI 在正文里写了 ```timeline-v1 块才有时间带（TimelineBlock，画在块的位置）。来源跟着时间带走——
+ * - 这条回答的时间带真的挂在正文里（TimelineBlock 登记了 stripMountStore，含占位骨架）→ 来源头 + 48px 带 + 来源列表都在那个块里原地展开（TimelineBlock），
+ *   这里什么都不渲染；
+ * - 否则 → 来源照旧在过程行（TurnProcess）下面、正文上面的 .aim-anchor 里展开：来源头 + 来源列表（没有带、没有「滚轮缩放」提示）。
  *
- * - 三块按固定的位置排（来源头 / 列表不出时那一格是空的），展开、收起时时间带是同一个实例（不重挂，高度过渡才有）。
- * - mode = 来源开着 ? "sources" : "done"；完成态点带 = 和页脚「来源 ›」、S 键同一个动作（useToggleAnswerSources）。
- *   这一轮没有来源（页脚不出「来源 ›」，sourcesPresentStore）时带子不可点。
  * - 来源开着 = sourceStripStore[turnId] 且右栏关着（右栏开着时来源在右栏看，页脚的 effect 会把原地的收起）；运行中 / 等确认不展开
- *   （isTurnBusy；这时来的展开请求丢掉，不等跑完再滚动、抢焦点）。
- * - 时间带不显示（axis 为 null）时来源照样展开，只是没有带和「滚轮缩放」提示；
- *   没有时间带（axis == null && !pending）且来源没展开 → 整块不渲染（不留空的 .aim-anchor 和它的上下边距）。
- * - 页脚按钮 / S 键展开之后（sourcesRevealStore）：把 .aim-anchor 滚进视口（block: nearest，减弱动效时 instant），
- *   键盘触发的把焦点移到来源头的标题。
+ *   （isTurnBusy；这时来的展开请求丢掉，不等跑完再滚动、抢焦点）。来源没展开 → 整块不渲染（不留空的 .aim-anchor 和它的上下边距）。
+ * - 页脚按钮 / S 键展开之后（sourcesRevealStore）：落点那一边（useSourcesReveal，这里或 TimelineBlock）把来源滚进视口
+ *   （block: nearest，减弱动效时 instant），键盘触发的把焦点移到来源头的标题。
+ * 导出 AnchorHead / AnchorBody / useSourcesReveal 给 TimelineBlock 用（同一个夹心）。
  * 这里只订阅消息 id 和运行状态（两个都不随正文 token 变）；来源列表开着、跑完了才订阅这一轮的证据。
  */
 import { useContext, useLayoutEffect, useRef, type FC, type RefObject } from "react";
@@ -21,10 +18,9 @@ import { useAuiState } from "@assistant-ui/react";
 import { t, useT } from "../../i18n";
 import { turnElapsed } from "./toolPresenter";
 import { turnTimingOf, useAiPage, useStoreSelector } from "./context";
-import { useTurnStrip } from "./useTurnStrip";
-import { TurnTimeStrip } from "./TimeStrip";
+import { useStripMounted } from "./useTurnStrip";
 import { ProcessControlContext } from "./TurnProcess";
-import { isTurnBusy, originalsOf, sourceStripStore, sourcesLabel, sourcesRevealStore, useHasSources, useToggleAnswerSources } from "./AnswerFooter";
+import { isTurnBusy, originalsOf, sourceStripStore, sourcesLabel, sourcesRevealStore, useToggleAnswerSources } from "./AnswerFooter";
 import { useTurnEvidence } from "./useEvidence";
 import { SourcesBody, SourcesHead } from "./SourcesSection";
 import "./sources.css";
@@ -47,24 +43,22 @@ export function turnElapsedMs(message: unknown): number | null {
   return turnElapsed(turnTimingOf(list, { running: false, pendingSince: null }), Date.now());
 }
 
-export const TurnAnchor: FC = () => {
-  useT();
-  const page = useAiPage();
-  const strip = useTurnStrip();
-  const messageId = useAuiState((s: any) => String(s.message.id));
-  const running = useAuiState((s: any) => isTurnBusy(s.message.status?.type));
-  const toggleSources = useToggleAnswerSources();
-  const hasSources = useHasSources(messageId);
-  const stripOpen = useStoreSelector(sourceStripStore, (open) => !!open[messageId]);
-  const sourcesOpen = stripOpen && !page.layout.asideOpen && !running;
-  const hasStrip = !!strip && (strip.axis != null || strip.pending);
-
-  const rootRef = useRef<HTMLDivElement>(null);
-  const headingRef = useRef<HTMLHeadingElement>(null);
-  const reveal = useStoreSelector(sourcesRevealStore, (r) => (r && r.turnId === messageId ? r : null));
+/**
+ * 页脚按钮 / S 键展开来源之后要做的事（sourcesRevealStore）：落点那一边（sourcesOpen 为真）把来源滚进视口、键盘触发的把焦点移到
+ * 来源头的标题，做完清掉。运行中 / 等确认时来的（展不开）：丢掉，别等这一轮跑完才突然滚动、抢焦点。
+ * TurnAnchor 和 TimelineBlock 都挂它，同一时刻只有一边 sourcesOpen（按 stripMountStore 分），所以只有落点那一边消费
+ */
+export function useSourcesReveal(opts: {
+  turnId: string;
+  sourcesOpen: boolean;
+  running: boolean;
+  rootRef: RefObject<HTMLElement | null>;
+  headingRef: RefObject<HTMLHeadingElement | null>;
+}): void {
+  const { turnId, sourcesOpen, running, rootRef, headingRef } = opts;
+  const reveal = useStoreSelector(sourcesRevealStore, (r) => (r && r.turnId === turnId ? r : null));
   useLayoutEffect(() => {
     if (!reveal) return;
-    // 运行中 / 等确认时来的（展不开）：丢掉，别等这一轮跑完才突然滚动、抢焦点
     if (running) {
       sourcesRevealStore.set((current) => (current === reveal ? null : current));
       return;
@@ -73,28 +67,38 @@ export const TurnAnchor: FC = () => {
     sourcesRevealStore.set((current) => (current === reveal ? null : current));
     if (reveal.focus) headingRef.current?.focus({ preventScroll: true });
     revealLater(() => rootRef.current);
+    // rootRef / headingRef 是 ref（身份不变）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal, sourcesOpen, running]);
+}
 
-  if (!hasStrip && !sourcesOpen) return null;
+/** 没有时间带时的来源落点：过程行下面、正文上面的 .aim-anchor（来源头 + 来源列表） */
+export const TurnAnchor: FC = () => {
+  useT();
+  const page = useAiPage();
+  const messageId = useAuiState((s: any) => String(s.message.id));
+  const running = useAuiState((s: any) => isTurnBusy(s.message.status?.type));
+  const stripOpen = useStoreSelector(sourceStripStore, (open) => !!open[messageId]);
+  // 时间带真的挂在正文里了（或正在占位的骨架；TimelineBlock 登记的）：来源在它那里展开，这里不管。
+  // 按「挂上了没有」而不是按模型猜：模型认的块万一没画出来，来源照样在这里展开（fix2 复核 F1）
+  const inStrip = useStripMounted(messageId);
+  const sourcesOpen = !inStrip && stripOpen && !page.layout.asideOpen && !running;
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useSourcesReveal({ turnId: messageId, sourcesOpen, running, rootRef, headingRef });
+
+  if (!sourcesOpen) return null;
   return (
-    <div
-      ref={rootRef}
-      className="aim-anchor"
-      data-mode={sourcesOpen ? "sources" : running ? "running" : "done"}
-      data-running={running || undefined}
-      role={sourcesOpen ? "region" : undefined}
-      aria-label={sourcesOpen ? t("本回答的来源") : undefined}
-    >
-      {sourcesOpen ? <AnchorHead turnId={messageId} hint={!!strip?.axis} headingRef={headingRef} /> : null}
-      {/* 完成态点带 = 页脚「来源 ›」：页脚不出按钮（没有来源）时带子也不可点 */}
-      {hasStrip ? <TurnTimeStrip mode={sourcesOpen ? "sources" : "done"} onOpenSources={hasSources ? () => toggleSources(messageId) : undefined} /> : null}
-      {sourcesOpen ? <AnchorBody rootRef={rootRef} /> : null}
+    <div ref={rootRef} className="aim-anchor" data-mode="sources" role="region" aria-label={t("本回答的来源")}>
+      <AnchorHead turnId={messageId} hint={false} headingRef={headingRef} />
+      <AnchorBody rootRef={rootRef} />
     </div>
   );
 };
 
-/** 来源头：计数和页脚按钮同一份（sourcesLabel） */
-function AnchorHead({ turnId, hint, headingRef }: { turnId: string; hint: boolean; headingRef: RefObject<HTMLHeadingElement | null> }) {
+/** 来源头：计数和页脚按钮同一份（sourcesLabel）；hint = 有时间带（来源模式的「滚轮缩放 · 拖动平移」提示） */
+export function AnchorHead({ turnId, hint, headingRef }: { turnId: string; hint: boolean; headingRef: RefObject<HTMLHeadingElement | null> }) {
   const turn = useTurnEvidence();
   const toggleSources = useToggleAnswerSources();
   const label = sourcesLabel({ frames: turn.frames.length + turn.pendingFrameIds.length, segments: turn.segments.length, web: turn.web.length });
@@ -102,7 +106,7 @@ function AnchorHead({ turnId, hint, headingRef }: { turnId: string; hint: boolea
 }
 
 /** 来源列表：说明行的链接打开过程列表，并把过程行滚进视口 */
-function AnchorBody({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }) {
+export function AnchorBody({ rootRef }: { rootRef: RefObject<HTMLElement | null> }) {
   const turn = useTurnEvidence();
   const control = useContext(ProcessControlContext);
   const elapsedMs = useAuiState((s: any) => turnElapsedMs(s.optional?.message));

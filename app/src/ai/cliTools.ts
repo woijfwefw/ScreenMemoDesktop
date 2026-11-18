@@ -62,6 +62,18 @@ export interface CliUsage {
   costKind: string | null;
 }
 
+/**
+ * 同 desktop/cliEvents.ts 的 CliRequestStats：这一轮 CLI 每次模型请求的输入（累计值，requests 事件每次请求发一回）。
+ * count = 请求次数；firstInput / lastInput = 第一次 / 最近一次请求的输入 tokens（Codex tokenUsage.last.inputTokens；
+ * Claude message_start 的 input + cache_creation + cache_read）；contextWindow = CLI 报的模型上下文窗口。不知道的是 null
+ */
+export interface CliRequestStats {
+  count: number;
+  firstInput: number | null;
+  lastInput: number | null;
+  contextWindow: number | null;
+}
+
 /** cli_run 命令的 args.args */
 export interface CliRunArgs {
   kind: string;
@@ -86,6 +98,8 @@ export type CliEvent =
   | { type: "tool-call"; callId: string; name: string; input: unknown }
   | { type: "tool-cancel"; callId: string; reason: "timeout" | "cli-failed" | "cancelled" | "run-ended"; message?: string }
   | { type: "usage"; usage: CliUsage }
+  /** 每次模型请求一回（老主进程不发：「模型上下文」里 CLI 自己加了多少写「不知道」） */
+  | { type: "requests"; stats: CliRequestStats }
   | { type: "done"; ok: boolean }
   | { type: "error"; message: string; code?: "bridge_unavailable" | "max_turns" | "not_logged_in"; detail?: BridgeFailure };
 
@@ -387,6 +401,41 @@ export function toolSpecsFromCallOptions(tools: unknown, readOnly: ReadonlySet<s
     });
   }
   return out;
+}
+
+/**
+ * 工具表 + 这一轮给模型的工具名 → SDK 交给模型的 tools（同 AI SDK prepareTools 的形状：{ type: "function", name, description, inputSchema }，
+ * 顺序同工具表，schema 经 asSchema 转成 JSON Schema）。activeNames 不给 = 全部。「下一轮（预计）」用它算工具清单，
+ * 和真实发送时 SDK 交给 cliModel / 服务商的是同一份
+ */
+export async function toolCallOptions(
+  tools: Record<string, any>,
+  activeNames: readonly string[] | undefined,
+): Promise<{ type: "function"; name: string; description?: string; inputSchema: Record<string, unknown> }[]> {
+  const active = activeNames ? new Set(activeNames) : null;
+  const out: { type: "function"; name: string; description?: string; inputSchema: Record<string, unknown> }[] = [];
+  for (const name of Object.keys(tools)) {
+    if (active && !active.has(name)) continue;
+    const def = tools[name];
+    if (!def || (def.type !== undefined && def.type !== "function" && def.type !== "dynamic")) continue;
+    const inputSchema = (await asSchema(def.inputSchema).jsonSchema) as Record<string, unknown>;
+    out.push({
+      type: "function",
+      name,
+      inputSchema,
+      ...(typeof def.description === "string" ? { description: def.description } : {}),
+    });
+  }
+  return out;
+}
+
+/** 这一轮交给 CLI 的工具 specs（spec F20b）：先按 SDK 的形状转（toolCallOptions），再走 cliModel 用的同一个 toolSpecsFromCallOptions */
+export async function cliToolSpecs(
+  tools: Record<string, any>,
+  activeNames: readonly string[] | undefined,
+  readOnly: ReadonlySet<string>,
+): Promise<CliToolSpec[]> {
+  return toolSpecsFromCallOptions(await toolCallOptions(tools, activeNames), readOnly);
 }
 
 /* ---------------- cliModel 用的工具桥 ---------------- */

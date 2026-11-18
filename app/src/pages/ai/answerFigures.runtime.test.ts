@@ -33,7 +33,7 @@ const { createRoot } = await import("react-dom/client");
 const { flushSync } = await import("react-dom");
 const { AiPageContext, createStore } = await import("./context");
 const { AnswerTurnContext } = await import("./useEvidence");
-const { FIGS_SHOWN, FigureGroup } = await import("./AnswerFigures");
+const { FIGS_SHOWN, FigureGroup, figureBudget } = await import("./AnswerFigures");
 const { frameStamp } = await import("./EvidencePreview");
 
 type Status = "ok" | "deleted" | "hidden" | undefined;
@@ -57,7 +57,15 @@ let container: MiniElement;
 function mount(
   ids: number[],
   statuses: Record<number, Status>,
-  opts: { standalone?: boolean; order?: number[]; regions?: Record<number, unknown>; anchors?: Record<string, string[]>; paths?: Record<number, string>; queries?: string[] } = {},
+  opts: {
+    standalone?: boolean;
+    order?: number[];
+    regions?: Record<number, unknown>;
+    anchors?: Record<string, string[]>;
+    paths?: Record<number, string>;
+    queries?: string[];
+    before?: number[][];
+  } = {},
 ) {
   const frames = new Map(Object.keys(statuses).map((k) => [Number(k), frame(Number(k), opts.regions?.[Number(k)], opts.paths?.[Number(k)])]));
   const order = opts.order ?? Object.keys(statuses).map(Number).filter((id) => statuses[id] !== "deleted" && statuses[id] !== "hidden");
@@ -104,7 +112,7 @@ function mount(
       h(
         AiPageContext.Provider,
         { value: page as never },
-        h(AnswerTurnContext.Provider, { value: turn as never }, h(FigureGroup, { ids, standalone: opts.standalone, anchors: opts.anchors })),
+        h(AnswerTurnContext.Provider, { value: turn as never }, h(FigureGroup, { ids, standalone: opts.standalone, anchors: opts.anchors, before: opts.before })),
       ),
     ),
   );
@@ -303,11 +311,38 @@ describe("状态", () => {
     expect(container.textContent).toBe("");
   });
 
-  it("第 9 张起不出大图（正文 chip 和来源块里还在）", async () => {
-    const ids = Array.from({ length: 10 }, (_, i) => i + 1);
-    mount([9, 10], Object.fromEntries(ids.map((id) => [id, "ok"])), { order: ids });
+  it("整条回答最多 FIG_MAX 张大图，只数单独一行的引用：前面几组画满了 → 这一组退回成 chip（正文 chip 和来源块里还在）", async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => i + 1);
+    const ok = Object.fromEntries(ids.map((id) => [id, "ok" as Status]));
+    // 前面 4 组各画 2 张 = 8 张：名额用完，单独一行的退回成 chip
+    mount([9, 10], ok, { order: ids, standalone: true, before: [[1, 2], [3, 4], [5, 6], [7, 8]] });
     await settle();
     expect(q("div.aim-figs")).toBeNull();
+    expect(q("p")?.querySelector(".aim-tc")).toBeTruthy();
+  });
+
+  it("句子 / 表格里的 chip 不占大图名额：正文先在表格里引用了 9 张，单独一行的第 9 张照样出大图（F3）", async () => {
+    const ids = Array.from({ length: 9 }, (_, i) => i + 1);
+    mount([9], Object.fromEntries(ids.map((id) => [id, "ok" as Status])), { order: ids, standalone: true, before: [] });
+    await settle();
+    expect(qa("figure.aim-fig").length).toBe(1);
+  });
+
+  it("名额只剩一张：这一组画一张，其余折成「还有 n 张」；前面删了的 / 不显示的不占名额", async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => i + 1);
+    const ok = Object.fromEntries(ids.map((id) => [id, "ok" as Status]));
+    mount([9, 10], ok, { order: ids, before: [[1, 2], [3, 4], [5, 6], [7]] });
+    await settle();
+    expect(qa("figure.aim-fig").length).toBe(1);
+    expect(q("div.aim-figs-foot")?.textContent).toContain("还有 1 张");
+    flushSync(() => root!.unmount());
+    root = null;
+    mount([9, 10], { ...ok, 1: "deleted", 2: "hidden" }, { order: ids, before: [[1, 2], [3, 4], [5, 6], [7, 8]] });
+    await settle();
+    expect(qa("figure.aim-fig").length).toBe(2);
+    expect(figureBudget([[1, 2], [3, 4], [5, 6], [7, 8]], () => "ok")).toBe(0);
+    expect(figureBudget([[1, 2, 3], [4]], () => "ok")).toBe(FIGS_SHOWN);
+    expect(figureBudget([[1, 2], [3, 4], [5, 6], [7]], () => "ok")).toBe(1);
   });
 });
 

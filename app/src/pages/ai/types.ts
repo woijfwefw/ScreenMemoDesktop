@@ -5,6 +5,7 @@
 import type { FrameRow } from "../../types";
 import type { AiUsage } from "../../ai/usage";
 import type { BridgeFailure } from "../../ai/cliTools";
+import type { ContextManifest } from "../../ai/contextManifest";
 
 /* ---------------- 会话 ---------------- */
 
@@ -53,6 +54,12 @@ export type ChatMessageMeta = {
   cliToolsReason?: BridgeFailure;
   /** 主进程带来的原文（错误、状态），拼进原因那一行 */
   cliToolsMessage?: string;
+  /**
+   * 这一轮模型实际收到了什么（ai/contextManifest.ts）：transport 的 messageMetadata 在清单变了时写（每步一次、每个结果一次），
+   * 客户端深合并，跟消息一起落库；大段原文按 hash 存在 ai_context_texts。开始记录之前的老消息没有。
+   * 一轮取 turn.messages 里最后一条带它的（contextManifest.turnManifest）
+   */
+  context?: ContextManifest;
 };
 
 /** user 消息 metadata：F 在发送时写入 */

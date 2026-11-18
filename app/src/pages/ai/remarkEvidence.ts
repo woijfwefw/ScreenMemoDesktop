@@ -15,7 +15,8 @@
  * 节点带 data.hName / hProperties，remark-rehype 把它们变成 <sm-evidence data-ids> 这类自定义元素，
  * AnswerMarkdown 的 components 再映射成 React 组件。
  *
- * 另有 remarkFenceState：给 ```chart-v1 代码块标出「围栏还没闭合」（流式输出时显示骨架，不露出原始 JSON）。
+ * 另有 remarkFenceState：给 ```chart-v1 / ```timeline-v1 代码块标出「围栏还没闭合」（流式输出时显示骨架，不露出原始 JSON），
+ * timeline-v1 再按出现顺序标第几个（data-nth：一条回答只画第一个）。
  */
 
 /* ---------------- 节点类型（契约：remarkEvidence.test.ts 测它们） ---------------- */
@@ -266,26 +267,47 @@ export function remarkEvidence() {
 
 export default remarkEvidence;
 
-/* ---------------- chart-v1 围栏状态 ---------------- */
+/* ---------------- chart-v1 / timeline-v1 围栏状态 ---------------- */
 
-/** 闭合围栏：最后一行是 ``` / ~~~（可带缩进） */
-const CLOSED_FENCE = /\n[ \t]*(`{3,}|~{3,})[ \t]*$/;
+/** 围栏开头（代码节点原文的第一行）：``` / ~~~ 和它的长度 */
+const FENCE_HEAD = /^[ \t]*(`{3,}|~{3,})/;
+/** 闭合行：去掉容器前缀（引用块的「>」、列表项的缩进）之后只剩围栏字符 */
+const FENCE_TAIL = /^(?:[ \t]*>)*[ \t]*(`{3,}|~{3,})[ \t]*$/;
 
 /**
- * unified 插件：```chart-v1 代码块的围栏还没闭合（流式输出到一半）时，给代码元素加 data-open="true"，
- * AnswerMarkdown 据此画同尺寸的骨架，不露出半截 JSON。
+ * 代码节点的围栏还没闭合（流式输出到一半，或模型漏写闭合行）：看节点原文（source 按 position 截出来）的最后一行是不是
+ * 同一种、不短于开头的围栏。列表项、引用块里的块也认（最后一行前面的「> 」/ 缩进不算）。
+ * remarkFenceState（画骨架）和时间带模型（timelineFence.firstTimelineBlock）都用它：两边对「没闭合」的判断一致
+ */
+export function codeFenceOpen(node: { readonly [key: string]: unknown }, source: string): boolean {
+  const pos = node.position as { start?: { offset?: number }; end?: { offset?: number } } | undefined;
+  const start = pos?.start?.offset;
+  const end = pos?.end?.offset;
+  const raw = start != null && end != null ? source.slice(start, end) : "";
+  const lines = raw.split("\n");
+  if (lines.length < 2) return true;
+  const head = FENCE_HEAD.exec(lines[0]);
+  const tail = FENCE_TAIL.exec(lines[lines.length - 1].replace(/\r$/, ""));
+  if (!head || !tail) return true;
+  return !(tail[1][0] === head[1][0] && tail[1].length >= head[1].length);
+}
+
+/** 时间带块的语言（大小写不敏感；只认第一个词正好是它的） */
+export const isTimelineLang = (lang: unknown): boolean => typeof lang === "string" && /^timeline-v1$/i.test(lang);
+
+/**
+ * unified 插件：```chart-v1 / ```timeline-v1 代码块的围栏还没闭合（流式输出到一半）时，给代码元素加 data-open="true"，
+ * AnswerMarkdown 据此画同尺寸的骨架，不露出半截 JSON；timeline-v1 再加 data-nth（按文档顺序第几个，0 起）。
  */
 export function remarkFenceState() {
   return (tree: any, file?: any): void => {
     const source = typeof file?.value === "string" ? file.value : String(file?.value ?? "");
+    let timelines = 0;
     const visit = (node: AnyNode) => {
-      if (node.type === "code" && typeof node.lang === "string" && /^chart-v1$/i.test(node.lang)) {
-        const pos = node.position as { start?: { offset?: number }; end?: { offset?: number } } | undefined;
-        const start = pos?.start?.offset;
-        const end = pos?.end?.offset;
-        const raw = start != null && end != null ? source.slice(start, end) : "";
-        const open = !raw || !CLOSED_FENCE.test(raw);
-        node.data = { ...(node.data ?? {}), hProperties: { ...(node.data?.hProperties ?? {}), dataOpen: open ? "true" : "false" } };
+      if (node.type === "code" && typeof node.lang === "string" && /^(chart|timeline)-v1$/i.test(node.lang)) {
+        const open = codeFenceOpen(node, source);
+        const extra = isTimelineLang(node.lang) ? { dataNth: String(timelines++) } : {};
+        node.data = { ...(node.data ?? {}), hProperties: { ...(node.data?.hProperties ?? {}), dataOpen: open ? "true" : "false", ...extra } };
       }
       node.children?.forEach(visit);
     };

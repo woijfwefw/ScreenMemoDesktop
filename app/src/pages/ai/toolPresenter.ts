@@ -7,18 +7,18 @@
  *   搜索动态 / 画面内容 / 应用用时按参数签名，翻页自然合在一起；动态总结按段；动态样本只合相邻的；外部 MCP 同名连续 ≥3 次才合；
  *   update_todos 是一行「定了 N 步计划」）；失败并进之后第一个同名成功的那一行（「参数不对，已重试」），再没有同名的才自成一行；
  *   每行放在它第一次成功的位置，推理和说明原位不动、不打断合并。行上带范围条的时间段和帧刻度、翻页读数、关键词表、缩略图 id
- * - givenSummary / givenSummaryText：「看交给 AI 的内容」后面的摘要（AI 真正收到的条数）
- * - stepErrorText：步骤上的报错说法（参数没通过校验 →「参数不对，没有执行」，原句留给「看交给 AI 的内容」）
+ * - stepErrorText：步骤上的报错说法（参数没通过校验 →「参数不对，没有执行」，原句留给这一行的「交给 AI 的内容」）
  * - summarizeTurn：同类计数的摘要「查了 6 段动态，细读 2 张截图」（完成后过程行只写用时，这句放在过程行的悬停提示里）
- * - autoExpanded：运行中要不要自动展开步骤列表（有时间带时不展开）
+ * - autoExpanded：要不要自动展开步骤列表（只有等你确认；运行中不替用户展开，规格 fix2 §4）
+ * - rowHasContext：这一行能不能点开看「这一步交给 AI 的内容」（规格 fix2 §8.1）
  * - compactionBoundary：压缩分隔线放在哪条消息前 / 后
  * - formatDuration / turnElapsed：计时（只读 startedAt / finishedAt）
  * - redactToolInput / displayToolOutput：工具参数的脱敏（MCP 请求头、URL 查询参数）和结果去内部字段（界面上已经不显示原始调用，目前只有单测在用）
- * - ToolStep.hasContext：这次调用在「看交给 AI 的内容」里有没有东西（内容在 toolContext.ts，和它的 stepContext 不为 null 一致）
+ * - ToolStep.hasContext：这次调用在这一行的「交给 AI 的内容」里有没有东西（内容在 toolContext.ts，和它的 stepContext 不为 null 一致）
  * - partSignature / layoutMessageParts：一条消息里哪些 part 进正文、哪些是卡片（AiAssistantMessage）
  *
  * 下面这几个是契约，签名不改：
- * - TOOL_LABELS / toolLabel(name)：工具的原始叫法（原来给调用日志用；调用日志已从界面上去掉，目前只有单测在用）
+ * - TOOL_LABELS / toolLabel(name)：工具的人话名（「模型上下文」的工具清单用，后面跟灰色原名）
  * - toolSummary(part)：Ai.tsx 写 save_tool_call 留痕时用（存库的中文摘要）
  * - toolSummaryText(part)：一次调用的一句话摘要（报错按界面语言重说；原来给原始调用 / 调用日志用，目前只有单测在用）
  *
@@ -55,6 +55,7 @@ export const TOOL_LABELS: Record<string, string> = {
   sync_mcp_server: "同步 MCP 工具",
   set_mcp_tool_options: "更新 MCP 工具",
   current_time: "看了下时间",
+  get_app_usage: "统计应用用时",
 };
 
 export const toolLabel = (name: string) =>
@@ -538,7 +539,7 @@ export type StepStatus = "running" | "done" | "error" | "waiting" | "denied" | "
 
 export type SubagentRow = { key: string; name: string; status: StepStatus; durationMs?: number; error?: string };
 
-/** 一次工具调用（行里的成员；「看交给 AI 的内容」按它逐次列出） */
+/** 一次工具调用（行里的成员；点开这一行的「交给 AI 的内容」按它逐次列出） */
 export type ToolStep = {
   type: "tool";
   key: string;
@@ -555,12 +556,12 @@ export type ToolStep = {
   frameIds: number[];
   subagents?: SubagentRow[];
   /**
-   * 「看交给 AI 的内容」里有东西：完成的（和 toolContext.ts stepContext 不为 null 一致）或失败的（列 AI 收到的报错原句），
+   * 「交给 AI 的内容」里有东西：完成的（和 toolContext.ts stepContext 不为 null 一致）或失败的（列 AI 收到的报错原句），
    * 改 MCP 设置（有自己的卡片）、计划、看时间除外
    */
   hasContext: boolean;
   part: RawPart;
-  /** 报错原句（AI 收到的那句，只在「看交给 AI 的内容」里显示） */
+  /** 报错原句（AI 收到的那句，只在点开这一行的「交给 AI 的内容」里显示） */
   rawError?: string;
 };
 
@@ -577,11 +578,11 @@ export type ProcessRow = {
   label: string;
   running: string;
   detail?: string;
-  /** 桶里每一次（含失败），按调用先后；「看交给 AI 的内容」逐次列出 */
+  /** 桶里每一次（含失败），按调用先后；点开这一行的「交给 AI 的内容」逐次列出 */
   members: ToolStep[];
   /** 失败后同名重试成功的次数；invalid = 全是参数没通过校验 */
   retry?: { count: number; invalid: boolean };
-  /** 没恢复的失败那一句（人话；原句在「看交给 AI 的内容」里） */
+  /** 没恢复的失败那一句（人话；原句在这一行的「交给 AI 的内容」里） */
   error?: string;
   /** Σ duration_ms（≥1000 才显示） */
   durationMs?: number;
@@ -601,9 +602,6 @@ export type ProcessRow = {
 
 export type ProcessItem = ProcessRow | ReasoningStep | NoteItem;
 
-/** 「看交给 AI 的内容」的摘要：全部是 AI 真正收到的条数（count），不是命中总数 */
-export type GivenSummary = { segments: number; ocr: number; fullText: number; summaries: number; samples: number; descriptions: number };
-
 export type TurnModel = {
   /** 过程列表：行（工具调用按桶合并）、推理、工具之间的说明，按位置排好 */
   items: ProcessItem[];
@@ -615,14 +613,12 @@ export type TurnModel = {
   generated: RawPart[];
   /** 最后一个步骤之后的正文 */
   answerText: string;
-  /** 正文开始了：自动收起成第一层（§5.3） */
+  /** 正文开始了（活标题下那一句最新推理不再出；步骤列表不因此收起，fix2 §4） */
   answerStarted: boolean;
   /** 有工具或推理步骤 */
   hasProcess: boolean;
   /** 最后一个还在跑 / 等确认的行，或正在想的推理（活标题「正在…」） */
   current: ProcessRow | ReasoningStep | null;
-  /** 「看交给 AI 的内容」的摘要 */
-  given: GivenSummary;
 };
 
 export type BuildOptions = {
@@ -649,7 +645,7 @@ const INVALID_INPUT = /^Invalid input for (?:tool )?[\w-]+:/;
 
 /**
  * 步骤上的报错说法。参数没通过校验的不照搬校验器的英文原句（也不写工具名），只说「参数不对，没有执行」；
- * 原句留给「看交给 AI 的内容」（ToolStep.rawError）。其余按界面语言重说（chatErrorText）
+ * 原句留给这一行的「交给 AI 的内容」（ToolStep.rawError）。其余按界面语言重说（chatErrorText）
  */
 export function stepErrorText(raw: string): string {
   return INVALID_INPUT.test(raw) ? t("参数不对，没有执行") : chatErrorText(raw);
@@ -708,7 +704,7 @@ function subagentRows(part: RawPart, status: StepStatus): SubagentRow[] {
   }));
 }
 
-/** 「看交给 AI 的内容」里没有东西的种类（计划、看时间：stepContext 是 null） */
+/** 「交给 AI 的内容」里没有东西的种类（计划、看时间：stepContext 是 null；改 MCP 设置有自己的卡片） */
 const NO_CONTEXT: ReadonlySet<ToolKind> = new Set<ToolKind>(["mcpConfig", "todos", "time"]);
 
 function toToolStep(part: RawPart, key: string, opts: BuildOptions, segTitle: string | undefined): ToolStep {
@@ -1258,87 +1254,20 @@ export function buildTurnModel(rawParts: readonly RawPart[], opts: BuildOptions)
   // 正文已经在写（最后一个步骤之后有字）：第一层不再说「正在想」
   const current = currentRaw && trailing.length > 0 && currentRaw.type === "reasoning" ? null : currentRaw;
 
-  return { items, tools, approvals, generated, answerText, answerStarted, hasProcess, current, given: givenSummary(calls) };
+  return { items, tools, approvals, generated, answerText, answerStarted, hasProcess, current };
 }
-
-/** 「看交给 AI 的内容」的摘要数字：AI 真正收到的条数（各次结果的 count 之和；动态总结按读了几次） */
-export function givenSummary(calls: readonly ToolStep[]): GivenSummary {
-  const given: GivenSummary = { segments: 0, ocr: 0, fullText: 0, summaries: 0, samples: 0, descriptions: 0 };
-  for (const step of calls) {
-    const output = outputOf(step);
-    if (!output) continue;
-    const n = num(output.count) ?? 0;
-    switch (step.name) {
-      case "search_segments":
-        given.segments += n;
-        break;
-      case "search_screenshots_ocr":
-        given.ocr += n;
-        break;
-      case "get_frame_text":
-        given.fullText += n;
-        break;
-      case "get_segment_result":
-        given.summaries += 1;
-        break;
-      case "get_segment_samples":
-        given.samples += n;
-        break;
-      case "search_ai_image_meta":
-        given.descriptions += n;
-        break;
-    }
-  }
-  return given;
-}
-
-/** 摘要那一行：非 0 的前 4 项，顺序 动态 · 截图文字 · 截图全文 · 动态总结 · 样本截图 · 画面描述（「动态 409 段 · 截图文字 357 处 · …」） */
-export function givenSummaryText(given: GivenSummary): string {
-  const parts = [
-    given.segments > 0 ? plural(given.segments, "动态 1 段", "动态 {n} 段", {}, "n") : "",
-    given.ocr > 0 ? plural(given.ocr, "截图文字 1 处", "截图文字 {n} 处", {}, "n") : "",
-    given.fullText > 0 ? plural(given.fullText, "1 张截图全文", "{n} 张截图全文", {}, "n") : "",
-    given.summaries > 0 ? plural(given.summaries, "1 段动态总结", "{n} 段动态总结", {}, "n") : "",
-    given.samples > 0 ? plural(given.samples, "1 张样本截图", "{n} 张样本截图", {}, "n") : "",
-    given.descriptions > 0 ? plural(given.descriptions, "1 条画面描述", "{n} 条画面描述", {}, "n") : "",
-  ].filter(Boolean);
-  return parts.slice(0, 4).join(" · ");
-}
-
-/** 列表里有工具行（计划行不算：对话 4 第 2 步就是计划，算了就会在第一次检索之前先展开） */
-export const hasToolRow = (model: Pick<TurnModel, "items">): boolean => model.items.some((item) => item.type === "row" && item.kind !== "plan");
 
 /**
- * 带时间段的调用、但区间还不知道：参数还在流（API 模型的 tool-input-start / delta 先到，part 是 input-streaming），
- * 或者失败了（参数不可信，toolRangeOf 不认）。这时时间带还没有窗口，不能据此判断「没有时间带」
+ * 这一行能不能点开看「这一步交给 AI 的内容」（规格 fix2 §8.1）：至少有一次调用有东西（完成的，或失败的——列 AI 收到的报错原句）。
+ * 计划、改 MCP 设置（有自己的卡片）、整行都还在跑 / 等确认的调用没有；翻页中已完成的那几页算（是真给了 AI 的内容）
  */
-const unsettledRanged = (step: ToolStep): boolean => RANGED_TOOLS.has(step.name) && (step.part.state === "input-streaming" || step.status === "error");
+export const rowHasContext = (row: Pick<ProcessRow, "members">): boolean => row.members.some((step) => step.hasContext);
 
 /**
- * 运行中自动展开用的「有工具行」：比 hasToolRow 更严——只由带时间段的调用组成、区间还没定下来的行（参数在流 / 失败了）不算，
- * 免得在时间带出现之前那一刻就把列表展开、之后一直锁着开（§3.3：有时间带时不自动展开）。
- * 不带时间段的工具（任何状态）、带时间段且参数已经齐了的调用（哪怕没写起点、永远出不了时间带）照常算
+ * 要不要自动展开步骤列表（规格 fix2 §4 / R21）：只有等你确认（要用户动作）才展开；运行中不替用户展开——
+ * 默认收起、用户点开才开（用户手动开合过的以用户为准，在组件里）。本机 CLI「工具没能启动」那一行在组件里单独露出
  */
-export const hasExpandingToolRow = (model: Pick<TurnModel, "items">): boolean =>
-  model.items.some((item) => item.type === "row" && item.kind !== "plan" && item.members.some((step) => !unsettledRanged(step)));
-
-/**
- * 运行中要不要自动展开步骤列表（§3.3）：等确认总是展开；运行中、正文还没开始时——这一轮已经自动展开过就保持，
- * 否则只有「有工具行、又没有时间带」才展开（有时间带时带子就是进度；只有计划 / 只有推理时也不展开，推理句在带下显示）。
- * 正文一开始就收起，之后不再自动展开（latched）；用户手动开合过的以用户为准（组件里）
- */
-export function autoExpanded(state: {
-  running: boolean;
-  waiting: boolean;
-  answerStartedOnce: boolean;
-  autoOpenedOnce?: boolean;
-  hasToolRow?: boolean;
-  hasStrip?: boolean;
-}): boolean {
-  if (state.waiting) return true;
-  if (!state.running || state.answerStartedOnce) return false;
-  return !!state.autoOpenedOnce || (!!state.hasToolRow && !state.hasStrip);
-}
+export const autoExpanded = (state: { waiting: boolean }): boolean => state.waiting;
 
 /* =====================================================================
    第一层的一句话

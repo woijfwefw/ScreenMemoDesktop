@@ -1,25 +1,26 @@
 /**
  * 回答正文里哪些引用出截图（AnswerFigures.tsx 的 FigureGroup，焦点裁切）：remark 插件，排在 remarkEvidence / remarkTimeList 之后。
  *
- * D03 的出图规则（规格 §3.4「焦点裁切」）：
- * - 只在 **表格** 后面、**单独一行的引用**（段落里除了 [frame:…] 只有空白）处出图；段落 / 列表里顺带提到的只出时刻 chip
- *   （悬停看预览卡），免得每一段后面都跟一排图，把正文切碎。
- *   表格：这张表里第一次出现的 id 在表后插一个图组 <sm-figs data-ids="14538,14381">；单独一行：整段换成图组（data-standalone="1"）。
- * - 兜底：整篇回答一组都没有、但正文引用了帧 → 第一个含引用的块后面插一组（流式中不兜底，免得先出图、表格来了又收走）。
+ * 出图规则（D03 规格 §3.4「焦点裁切」；fix2 R1–R3：出不出大图由 AI 决定，界面不再替它插图）：
+ * - 只在 AI **单独写成一行的引用**（段落里除了 [frame:…] 只有空白）处出图：整段换成图组 <sm-figs data-ids="14538,14381"
+ *   data-standalone="1">。句子、列表、表格里的引用只出时刻 chip（悬停看预览卡）。
+ *   不再在表格后自动插图组、也不在「整篇一组都没有」时兜底插一组——AI 要大图就在表格下另起一行写 [frame:…]。
  * - 同一张整段正文只出一次图。
  * - 流式中（running）：最后一块可能还没写完，先不插 —— 写完（后面出现下一块）或整条回答结束才插。
- * - 图组带 data-anchors（JSON { [id]: string[] }）：引用它的那一行（表格行除证据格外的单元格文字）/ 那一句的锚点词
- *   （focusCrop.anchorTerms：数字 + 单位「5 小时 54 分」、引号里的词、≥3 字母的拉丁词），焦点裁切以它们在截图文字里的位置为中心。
- *   单独一行的引用没有自己的文字：用前一块的最后一句。
- * - 上限（FIG_MAX）、删了的 / 不显示的过滤都在组件里做：插件看不到截图状态。
+ * - 图组带 data-anchors（JSON { [id]: string[] }）：锚点词（focusCrop.anchorTerms：数字 + 单位「5 小时 54 分」、引号里的词、
+ *   ≥3 字母的拉丁词），焦点裁切以它们在截图文字里的位置为中心。单独一行的引用没有自己的文字，借**前一块**的：
+ *   前一块是表格 → 引用这几张图的那几行（除证据格外的单元格文字），和原来「表格后出图」的裁切一样；
+ *   是段落 / 列表等 → 里面引用这几张的那一句；这几个 id 一个都没取到时退回前一块的最后一句。
+ * - 上限（FIG_MAX：整条回答最多几张大图，按单独一行的引用在正文里的先后数，句子 / 表格里的 chip 不占名额）、删了的 / 不显示的过滤
+ *   都在组件里做（插件看不到截图状态）：每组带 data-before（前面几组的 id，「1,2;3」），组件据此算前面已经画了几张。
  * - 代码块（chart-v1 等）里的标记 remarkEvidence 本来就不解析，这里自然不算。
  */
 import { anchorTerms } from "./focusCrop";
 
 /** 图组的自定义元素名（AnswerMarkdown 的 components 用同一个名字） */
 export const FIGS_TAG = "sm-figs";
-/** 一条回答最多出几张大图（按正文第一次出现的顺序）：第 9 张起只在正文 chip 和来源块里 */
-export const FIG_MAX = 8;
+/** 一条回答最多画几张大图（renderLimits；按单独一行的引用在正文里的先后数，AnswerFigures 按 data-before 算还剩几张） */
+export { FIG_MAX } from "../../ai/renderLimits";
 
 type AnyNode = { type: string; value?: string; children?: AnyNode[]; data?: Record<string, unknown>; [key: string]: unknown };
 
@@ -138,7 +139,7 @@ function blockAnchors(block: AnyNode, map: Anchors) {
   block.children?.forEach((child) => blockAnchors(child, map));
 }
 
-/** 一块的最后一句（单独一行的引用借前一块的话） */
+/** 一块的最后一句（单独一行的引用借前一块的话，前一块里没引用这几张时的退路） */
 function lastSentence(block: AnyNode | undefined): string {
   if (!block) return "";
   if (block.type === "paragraph" || block.type === "heading") {
@@ -162,52 +163,51 @@ const figureGroup = (ids: number[], standalone: boolean, anchors: Anchors): AnyN
 
 export type RemarkFiguresOptions = { running?: boolean };
 
-/** unified 插件：表格后、单独一行的引用处插图组（都没有时第一处兜底） */
+/**
+ * 单独一行的引用的锚点：借前一块里引用这几张图的那一行（表格）/ 那一句；一个都没取到 → 前一块的最后一句。
+ * AI 在表格下另起一行写 [frame:14538, 14381]，裁切就和原来「表格后出图」一样以那一行的数字为中心（读得清「5 小时 54 分」）
+ */
+function standaloneAnchors(prev: AnyNode | undefined, ids: readonly number[]): Anchors {
+  const fromPrev: Anchors = new Map();
+  if (prev) blockAnchors(prev, fromPrev);
+  const anchors: Anchors = new Map();
+  for (const id of ids) {
+    const terms = fromPrev.get(id);
+    if (terms?.length) anchors.set(id, terms);
+  }
+  if (anchors.size === 0) addAnchors(anchors, ids, lastSentence(prev));
+  return anchors;
+}
+
+/** unified 插件：单独一行的引用处换成图组（不在表格后自动插、不兜底） */
 export function remarkFigures(options: RemarkFiguresOptions = {}) {
   const running = !!options.running;
   return (tree: any): void => {
     const root = tree as AnyNode;
     if (!root || !Array.isArray(root.children)) return;
     const seen = new Set<number>();
+    const before: number[][] = [];
     const kids = root.children;
     const next: AnyNode[] = [];
-    let groups = 0;
-    let firstCited: { at: number; ids: number[]; block: AnyNode } | null = null;
     kids.forEach((block, index) => {
       // 流式中最后一块还在写：原样放着，下一次解析再说
-      if (!BLOCKS.has(block.type) || (running && index === kids.length - 1)) {
-        next.push(block);
-        return;
-      }
-      const all = frameIdsIn(block);
-      if (all.length > 0 && !firstCited) firstCited = { at: next.length, ids: [...new Set(all)], block };
-      const isTable = block.type === "table";
-      const standalone = block.type === "paragraph" && isStandalone(block);
-      if (!isTable && !standalone) {
+      if (!BLOCKS.has(block.type) || (running && index === kids.length - 1) || !(block.type === "paragraph" && isStandalone(block))) {
         next.push(block);
         return;
       }
       const ids: number[] = [];
-      for (const id of all) if (!seen.has(id) && !ids.includes(id)) ids.push(id);
+      for (const id of frameIdsIn(block)) if (!seen.has(id) && !ids.includes(id)) ids.push(id);
       if (ids.length === 0) {
         next.push(block);
         return;
       }
       ids.forEach((id) => seen.add(id));
-      const anchors: Anchors = new Map();
-      if (isTable) blockAnchors(block, anchors);
-      else addAnchors(anchors, ids, lastSentence(kids[index - 1]));
-      groups += 1;
-      if (standalone) next.push(figureGroup(ids, true, anchors));
-      else next.push(block, figureGroup(ids, false, anchors));
+      const group = figureGroup(ids, true, standaloneAnchors(kids[index - 1], ids));
+      // 前面几组的 id（「1,2;3」）：整条回答最多 FIG_MAX 张大图按单独一行的引用数，组件按截图状态算前面用掉了几张
+      if (before.length > 0) (group.data!.hProperties as Record<string, unknown>).dataBefore = before.map((list) => list.join(",")).join(";");
+      before.push(ids);
+      next.push(group);
     });
-    // 兜底：一组都没有、正文引用了帧 → 第一个含引用的块后面一组（流式中不兜底）
-    const first = firstCited as { at: number; ids: number[]; block: AnyNode } | null;
-    if (groups === 0 && !running && first) {
-      const anchors: Anchors = new Map();
-      blockAnchors(first.block, anchors);
-      next.splice(first.at + 1, 0, figureGroup(first.ids, false, anchors));
-    }
     root.children = next;
   };
 }

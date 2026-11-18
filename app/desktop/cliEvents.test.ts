@@ -290,7 +290,9 @@ function runClaude(name: string, tools = true) {
 
 describe("Claude Code：stream-json → 事件", () => {
   it("A（实测 connected）：init 报工具就绪；工具前后的文字是两段（c1 / c2）；tool_use 和 assistant 行不出事件", () => {
-    const { events, inits, parser } = runClaude("claude-A-connected.jsonl");
+    const { events: all, inits, parser } = runClaude("claude-A-connected.jsonl");
+    // 每次请求的输入（requests）另有测试，这里只看文字和状态
+    const events = all.filter((e) => e.type !== "requests");
     expect(inits).toEqual([{ ok: true }]);
     expect(events[0]).toEqual({ type: "tools", state: "ready" });
     expect(events.slice(1)).toEqual([
@@ -424,6 +426,70 @@ describe("Claude Code：stream-json → 事件", () => {
     expect(quiet.push('{"type":"result","subtype":"success","is_error":false,"result":"only result"}').events).toEqual([{ type: "delta", text: "only result" }]);
     // 带工具时不是 JSON 的行丢掉（不能在工具就绪之前冒出文字）
     expect(new ClaudeChatParser({ tools: true }).push("Active code page: 65001")).toEqual({ events: [] });
+  });
+});
+
+describe("每次模型请求的输入（requests 事件，「模型上下文」用）", () => {
+  const requestEvents = (events: CliEvent[]) =>
+    events.filter((e): e is Extract<CliEvent, { type: "requests" }> => e.type === "requests").map((e) => e.stats);
+
+  it("Codex：每条 tokenUsage 通知一个 requests 事件（累计值）：次数 1→4、第一次和最近一次的输入、modelContextWindow", () => {
+    const { events, parser } = runCodex("codex-mcp-turn.jsonl", "smemo_probe");
+    const stats = requestEvents(events);
+    expect(stats.map((s) => s.count)).toEqual([1, 2, 3, 4]);
+    expect(stats.at(-1)).toEqual({ count: 4, firstInput: 19729, lastInput: 20187, contextWindow: 828400 });
+    expect(stats[0]).toEqual({ count: 1, firstInput: 19729, lastInput: 19729, contextWindow: 828400 });
+    expect(parser.requests).toEqual(stats.at(-1));
+    // 用量（费用管线）照旧：合计、最近一次
+    expect(parser.usageTotal).toMatchObject({ inputTokens: 79989 });
+  });
+
+  it("Codex：没有 last.inputTokens 也没有窗口的通知不出事件；只有窗口的只更新窗口", () => {
+    const parser = new CodexChatParser();
+    expect(parser.notification("thread/tokenUsage/updated", { tokenUsage: { total: { inputTokens: 5 } } }).events).toEqual([]);
+    expect(parser.notification("thread/tokenUsage/updated", { tokenUsage: { modelContextWindow: 1000 } }).events).toEqual([
+      { type: "requests", stats: { count: 0, firstInput: null, lastInput: null, contextWindow: 1000 } },
+    ]);
+  });
+
+  it("Claude（实测 A）：每个 message_start 一个 requests 事件，输入 = input + cache_creation + cache_read；result 的 modelUsage 带来窗口", () => {
+    const { events } = runClaude("claude-A-connected.jsonl");
+    const stats = requestEvents(events);
+    expect(stats.map((s) => s.count)).toEqual([1, 2, 3, 3]);
+    expect(stats.at(-1)).toEqual({ count: 3, firstInput: 321, lastInput: 321, contextWindow: 1_000_000 });
+    const parser = new ClaudeChatParser({ tools: true });
+    const stream = (event: unknown) => JSON.stringify({ type: "stream_event", event });
+    expect(parser.push(stream({ type: "message_start", message: { id: "m1", usage: { input_tokens: 3, cache_creation_input_tokens: 100, cache_read_input_tokens: 2000 } } })).events).toEqual([
+      { type: "requests", stats: { count: 1, firstInput: 2103, lastInput: 2103, contextWindow: null } },
+    ]);
+    // 没带 usage 的 message_start 不算
+    expect(parser.push(stream({ type: "message_start", message: { id: "m2" } })).events).toEqual([]);
+  });
+
+  it("Claude 没有 message_start（最少参数重试，没有逐字增量）：按 assistant 行的 message.usage 记，同一条消息的几行只算一次", () => {
+    const parser = new ClaudeChatParser({ tools: false });
+    const line = (id: string, content: unknown[]) => JSON.stringify({ type: "assistant", message: { id, usage: { input_tokens: 50, cache_read_input_tokens: 10 }, content } });
+    const first = parser.push(line("a1", [{ type: "text", text: "先查" }])).events;
+    expect(first[0]).toEqual({ type: "requests", stats: { count: 1, firstInput: 60, lastInput: 60, contextWindow: null } });
+    expect(first[1]).toMatchObject({ type: "delta", text: "先查" });
+    expect(parser.push(line("a1", [{ type: "tool_use", id: "t1" }])).events.filter((e) => e.type === "requests")).toEqual([]);
+    expect(parser.push(line("a2", [{ type: "text", text: "答" }])).events[0]).toEqual({
+      type: "requests",
+      stats: { count: 2, firstInput: 60, lastInput: 60, contextWindow: null },
+    });
+  });
+
+  it("出错的一轮（error_max_turns）：之前的 requests 事件照样已经发出；失败的 result 也带来窗口", () => {
+    const parser = new ClaudeChatParser({ tools: true });
+    const stream = (event: unknown) => JSON.stringify({ type: "stream_event", event });
+    const events: CliEvent[] = [];
+    events.push(...parser.push(stream({ type: "message_start", message: { id: "m1", usage: { input_tokens: 7 } } })).events);
+    events.push(...parser.push(JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: true, modelUsage: { m: { contextWindow: 200_000 } } })).events);
+    expect(parser.errorCode).toBe("max_turns");
+    expect(requestEvents(events)).toEqual([
+      { count: 1, firstInput: 7, lastInput: 7, contextWindow: null },
+      { count: 1, firstInput: 7, lastInput: 7, contextWindow: 200_000 },
+    ]);
   });
 });
 

@@ -1,6 +1,7 @@
 /**
  * TimeStrip（D03 §3.1，纯展示，renderToStaticMarkup）：类名、data-mode、钉子合组（4px / 15 秒、最多 3 根）、悬停态的标签文字、
- * 墨线最小宽、刻度间距过滤、图例项按条件出现、运行中前沿「读到 …」（中 / 英）、来源模式带高 48、完成态点带 = 展开来源（cursor: pointer）；
+ * 墨线最小宽、刻度间距过滤、图例项按条件出现、读屏「时间范围：…」（中 / 英）、来源模式带高 48、完成态点带 = 展开来源（cursor: pointer）；
+ * fix2：没有运行中模式（进度带、前沿、闪光钉都删了），正文还在流时 linkEnabled = false（不可点、不联动）；
  * strip.css 里没有 transform、没有颜色字面量、焦点只写 :focus-visible；strings/strip.ts 覆盖用到的每个 key。
  * 占位和就绪的带一样高（同样的盒子 + strip.css 里的固定尺寸；图例不换行，宽 ≥ 600 一行、< 600 两行）；窄栏（英文）刻度不挨上、不出右边。
  */
@@ -67,7 +68,7 @@ describe("TimeStrip · 结构", () => {
     const html = render({ legend: { apps: [], rest: true, gaps: true } });
     expect(html).toMatch(/^<div class="aim-ts" data-mode="done" data-ready=""/);
     expect(html).toContain('role="img"');
-    expect(html).toContain('aria-label="查询的时间范围：11/9–11/17"');
+    expect(html).toContain('aria-label="时间范围：11/9–11/17"');
     for (const cls of ["aim-ts-weeks", "aim-ts-wk", "aim-ts-body", "aim-ts-band", "aim-ts-tick", "aim-ts-legend", "aim-ts-sw"]) expect(html).toContain(cls);
     expect(html).toContain("<b>上周</b><span class=\"aim-ts-wkr\">11/9–11/15</span>");
     expect(html).toContain("<b>本周</b><span class=\"aim-ts-wkr\">11/16–11/17</span>");
@@ -82,10 +83,10 @@ describe("TimeStrip · 结构", () => {
     expect(html).not.toContain("is-dim");
   });
 
-  it("完成态点带 = 展开来源：有 onOpenSources 时根节点可点（cursor: pointer）；运行中 / 没给动作时不可点", () => {
+  it("完成态点带 = 展开来源：有 onOpenSources 时根节点可点（cursor: pointer）；正文还在流（linkEnabled = false）/ 没给动作时不可点", () => {
     expect(render({ onOpenSources: () => {} })).toMatch(/^<div class="aim-ts" data-mode="done" data-ready="" data-clickable=""/);
     expect(render()).not.toContain("data-clickable");
-    expect(render({ mode: "running", linkEnabled: false, onOpenSources: () => {} })).not.toContain("data-clickable");
+    expect(render({ linkEnabled: false, onOpenSources: () => {} })).not.toContain("data-clickable");
     const css = readFileSync(join(HERE, "strip.css"), "utf8");
     expect(css).toMatch(/\.aim-ts\[data-clickable\]\s*\{\s*cursor:\s*pointer;/);
   });
@@ -152,24 +153,10 @@ describe("TimeStrip · 钉子", () => {
     expect(anchorKey("t1", "frame", pins[2].ids)).toBe("t1:frame:14381,14538");
   });
 
-  it("运行中：没有引用钉 / 墨线 / 图例；正在细读的帧画成闪光晕的钉组 +「16:55 · 17:25」", () => {
-    const html = render({
-      mode: "running",
-      linkEnabled: false,
-      pins: [{ ids: [1], at: F1 }],
-      segMarks: [{ id: 7, start: at(11, 12, 17, 46), end: at(11, 12, 19, 49) }],
-      hot: [
-        { id: 14381, at: F4 },
-        { id: 14538, at: F5 },
-      ],
-      legend: { apps: [{ appId: "app.alpha", name: "Alpha" }], rest: true, gaps: true },
-    });
-    expect(html).toMatch(/^<div class="aim-ts" data-mode="running"/);
-    expect(count(html, /class="aim-ts-pin is-hot is-live"/g)).toBe(2);
-    expect(html).toContain("<span>16:55 · 17:25</span>");
-    expect(html).not.toContain("aim-ts-legend");
-    // 墨线只在完成 / 来源画（运行中容器不给；给了也只是墨线，没有图例项）
-    expect(html).not.toContain("引用的截图");
+  it("没有运行中的闪光钉：钉子只有引用的帧（is-hot 只来自悬停），没有 is-live", () => {
+    const html = render({ linkEnabled: false, pins: [{ ids: [1], at: F1 }] });
+    expect(count(html, /class="aim-ts-pin"/g)).toBe(1);
+    expect(html).not.toContain("is-live");
   });
 });
 
@@ -200,18 +187,12 @@ describe("TimeStrip · 墨线、前沿、刻度、图例", () => {
     expect(render({ hovered: { turnId: "t1", kind: "time", ids: [], range: [at(10, 1), at(10, 2)] } })).not.toContain("is-time");
   });
 
-  it("运行中前沿：2px 竖线 +「读到 11/12 16:04」/「Read up to Nov 12 16:04」；没有前沿不画", () => {
-    const front = at(11, 12, 16, 4);
-    const html = render({ mode: "running", linkEnabled: false, front });
-    expect(html).toContain('class="aim-ts-front"');
-    expect(html).toContain('class="aim-ts-pinlab is-front"');
-    expect(html).toContain("<span>读到 11/12 16:04</span>");
-    expect(render({ mode: "running", linkEnabled: false, front: null })).not.toContain("aim-ts-front");
-    expect(render({ front })).not.toContain("aim-ts-front");
+  it("读屏「时间范围：…」/「Time range: …」（范围是 AI 在块里写的或查过的时间段，不再一定是「查询的」）；没有前沿竖线", () => {
+    const html = render();
+    expect(html).not.toContain("aim-ts-front");
+    expect(html).not.toContain("读到");
     setLangPref("en");
-    const en = render({ mode: "running", linkEnabled: false, front });
-    expect(en).toContain("<span>Read up to Nov 12 16:04</span>");
-    expect(en.replace(/[  ]/g, " ")).toContain('aria-label="Time range searched: Nov 9 – 17"');
+    expect(render().replace(/[  ]/g, " ")).toContain('aria-label="Time range: Nov 9 – 17"');
   });
 
   it("刻度：每天最长那一截的起点；整天在斜纹块里的淡色写在斜纹块下；间距 < 34 或离右边不到 28 的丢掉", () => {
@@ -293,26 +274,26 @@ describe("TimeStrip · 占位和就绪一样高（任何语言、栏宽）", () 
 
   it("占位画和就绪的带同样的盒子（周标签行 / 带体 / 完成态的图例），根上不写死高度", () => {
     const legend = { apps: [{ appId: "app.alpha", name: "Alpha" }], rest: true, gaps: true };
-    for (const mode of ["done", "sources", "running"] as const) {
+    for (const mode of ["done", "sources"] as const) {
       const placeholder = renderToStaticMarkup(<StripPlaceholder mode={mode} />);
       expect(placeholder).toContain('data-pending=""');
       expect(placeholder).not.toContain("style=");
-      expect(boxes(placeholder), mode).toEqual(boxes(render({ mode, legend, linkEnabled: mode !== "running" })));
+      expect(boxes(placeholder), mode).toEqual(boxes(render({ mode, legend })));
     }
     expect(boxes(renderToStaticMarkup(<StripPlaceholder mode="done" />))).toEqual(["aim-ts-weeks", "aim-ts-body", "aim-ts-legend"]);
     // 高度不在 [data-pending] 上写死（写死的数会和图例实际的行数对不上）
     expect(code).not.toMatch(/\[data-pending\][^{]*\{[^}]*height/);
   });
 
-  it("这几个盒子的高度是固定的、和内容无关：完成 104（窄栏图例两行 124）、运行中 74、来源 102", () => {
+  it("这几个盒子的高度是固定的、和内容无关：完成 104（窄栏图例两行 124）、来源 102", () => {
     const sp3 = Number(/--sp-3:\s*(\d+)px/.exec(theme)?.[1]);
     expect(sp3).toBe(12);
     const root = decls(".aim-ts", code);
     expect(root).toMatch(/container:\s*aim-ts \/ inline-size;/);
     expect(root).toMatch(/overflow-x:\s*clip;/);
     const pins = px(root, "--ts-pins");
-    const bandH = { done: px(root, "--ts-h"), running: px(root, "--ts-h"), sources: px(decls('.aim-ts[data-mode="sources"]', code), "--ts-h") };
-    expect(bandH).toEqual({ done: 20, running: 20, sources: 48 });
+    const bandH = { done: px(root, "--ts-h"), sources: px(decls('.aim-ts[data-mode="sources"]', code), "--ts-h") };
+    expect(bandH).toEqual({ done: 20, sources: 48 });
     const weeks = px(decls(".aim-ts-weeks", code), "height");
     expect(decls(".aim-ts-body", code)).toMatch(/height:\s*calc\(var\(--ts-pins\) \+ var\(--ts-h\) \+ 22px\);/);
     const body = (mode: keyof typeof bandH) => pins + bandH[mode] + 22;
@@ -331,8 +312,8 @@ describe("TimeStrip · 占位和就绪一样高（任何语言、栏宽）", () 
     expect(narrowLegend).toMatch(/flex-direction:\s*column;/);
     const twoRows = px(narrowLegend, "height");
     expect(px(narrowLegend, "row-gap")).toBe(twoRows - 2 * 18);
-    const total = { done: weeks + body("done") + sp3 + oneRow, doneNarrow: weeks + body("done") + sp3 + twoRows, running: weeks + body("running"), sources: weeks + body("sources") };
-    expect(total).toEqual({ done: 104, doneNarrow: 124, running: 74, sources: 102 });
+    const total = { done: weeks + body("done") + sp3 + oneRow, doneNarrow: weeks + body("done") + sp3 + twoRows, sources: weeks + body("sources") };
+    expect(total).toEqual({ done: 104, doneNarrow: 124, sources: 102 });
   });
 
   it("legendFit：全放得下全列；否则「前 k 项 +「+N」」放得下的最大 k；至少留 1 项；量不到（宽 0）全列", () => {
@@ -443,7 +424,7 @@ describe("strip.css / 词条", () => {
   const css = readFileSync(join(HERE, "strip.css"), "utf8");
   const code = css.replace(/\/\*[\s\S]*?\*\//g, "");
 
-  it("没有 transform、没有颜色字面量（只用 token / 局部变量）、焦点只写 :focus-visible", () => {
+  it("没有 transform、没有颜色字面量（只用 token / 局部变量）、焦点只写 :focus-visible；运行中模式的规则都删了", () => {
     expect(code).not.toMatch(/transform/);
     expect(code).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(code).not.toMatch(/\brgba?\(\s*\d/);
@@ -452,6 +433,7 @@ describe("strip.css / 词条", () => {
     expect(code).toMatch(/:root\[data-theme="dark"\] \.aim-ts \{[^}]*--ts-ring: rgb\(var\(--ink\) \/ \.08\)/);
     expect(code).toMatch(/--pin/);
     expect(code).toMatch(/prefers-reduced-motion: reduce/);
+    for (const gone of ["is-ghost", "is-live", "is-front", "aim-ts-front", 'data-mode="running"', "--ts-ghost", "aim-ts-breathe"]) expect(code, gone).not.toContain(gone);
   });
 
   it("附录 B 里 A 的类名都在源码里", () => {
@@ -464,7 +446,6 @@ describe("strip.css / 词条", () => {
       "aim-ts-band",
       "aim-ts-pin",
       "aim-ts-pinlab",
-      "aim-ts-front",
       "aim-ts-mark",
       "aim-ts-tick",
       "aim-ts-legend",
@@ -480,8 +461,8 @@ describe("strip.css / 词条", () => {
     }
   });
 
-  it("英文：strings/strip.ts 和已有词典覆盖时间带 / 范围条用到的每个 t / tf key", async () => {
-    const source = ["TimeStrip.tsx", "RangeBar.tsx"].map((file) => readFileSync(join(HERE, file), "utf8")).join("\n");
+  it("英文：strings/strip.ts 和已有词典覆盖时间带 / 范围条 / timeline-v1 块用到的每个 t / tf key", async () => {
+    const source = ["TimeStrip.tsx", "RangeBar.tsx", "TimelineBlock.tsx"].map((file) => readFileSync(join(HERE, file), "utf8")).join("\n");
     const keys = [...source.matchAll(/\bt[f]?\(\s*"([^"]+)"/g)].map((m) => m[1]);
     expect(keys.length).toBeGreaterThan(5);
     const { default: STRIP_EN } = await import("./strings/strip");

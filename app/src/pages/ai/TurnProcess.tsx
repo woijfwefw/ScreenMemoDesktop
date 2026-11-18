@@ -1,5 +1,5 @@
 /**
- * M3 Process / D03：过程区——一条 assistant 消息里的全部工具调用和推理收进一个 TurnProcess，放在正文前（时间带在它下面，D 摆放）。
+ * M3 Process / D03：过程区——一条 assistant 消息里的全部工具调用和推理收进一个 TurnProcess，放在正文前。
  *
  * 三层：
  * 1. 一句话：
@@ -12,14 +12,19 @@
  *    工具没能启动的那一轮「⚠ 工具没能启动，这一轮没有回答 › · 重试 ›」，展开后一行写原因（哪一环出了问题、怎么修，不说模型不行）；
  *    工具桥之前存下的旧 CLI 消息（那时按关键词预先找截图文字）「只用了按关键词找到的截图文字」，不给按钮。
  *    计时是全页唯一的计时：只读消息 metadata 的 startedAt / finishedAt（context.tsx 的 turnTiming），切会话、重挂载不归零。
- * 2. 步骤（展开后）：左边一条 1px 中性竖线，15px 线性图标垫着页面底色把线截开；一行一个动作（行不是按钮、没有箭头）：
- *    一句话 · 命中数，右侧 120×10 范围条（和时间带同一条压缩轴：这一步查的时间段、看过的帧，被正文引用的帧用珊瑚色）+ 用时（≥1 秒才写）。
+ * 2. 步骤（展开后）：左边一条 1px 中性竖线，15px 线性图标垫着页面底色把线截开；一行一个动作：
+ *    一句话 · 命中数，右侧 120×10 范围条 + 用时（≥1 秒才写）。范围条只在这条回答画了时间带（AI 写的 timeline-v1 块）时出现，
+ *    和时间带共用一条压缩轴（这一步查的时间段、看过的帧，被正文引用的帧用珊瑚色），而且这一行至少有一段落在带的范围里（fix2 R28）。
  *    分组规则在 toolPresenter.ts 的 buildTurnModel：截图文字整轮一行（下面三列关键词表），细读整轮一行（下面 64×36 缩略图，
  *    引用的带珊瑚钉），翻页合成一行，update_todos 一行「定了 N 步计划」+ 编号列表，失败并进后面同名成功的那一行
  *    （琥珀色重试图标 +「参数不对，已重试」），推理和说明直接摊开（空心圆点，13px 次级色），不打断合并。
- *    列表最后是「看交给 AI 的内容」+ 摘要，点开就地展开只读面板（GivenPanel.tsx）。不列「理解问题」，current_time 也不成步。
- *    运行中：有时间带时不自动展开（带子就是进度，带下是最新一整句推理 TurnLiveReason）；没有时间带、出现第一条工具行时才展开，
- *    展开过就不因为后来出现的时间带收起；正文一开始就自动收起；用户手动开合过的以用户为准。
+ *    有东西可看的工具行（完成的、失败的调用：rowHasContext）整条头部是一个开关（aria-expanded、旋转箭头）：点开就在这一行下面
+ *    就地展开「这一步交给 AI 的内容」（StepContext.tsx 的 RowContext，没有自己的滚动区），再点收起；可以同时开几行，流式中不会被收起。
+ *    计划、改 MCP 设置、还在跑 / 等确认的调用不是开关。不列「理解问题」，current_time 也不成步。
+ *    右栏「模型上下文」里的「在过程里看 ›」（processReveal.ts，按 toolCallId 定位）：展开列表、展开包含这次调用的那一行，
+ *    滚进视口，那一行闪 600ms（中性底）；焦点要是跟着关掉的覆盖式右栏丢了，放到那一行的开关上。
+ *    默认收起、用户点开才开（fix2 §4：运行中不替用户展开，最新一整句推理在活标题下 TurnLiveReason）；
+ *    例外只有等你确认（要用户动作）和本机 CLI「工具没能启动」（那一行是这一轮唯一的内容）。用户手动开合过的以用户为准，正文开始也不收。
  * 3. 推理：有文字就直接摊在那一步里，超过 4 行先折起。不给原始调用、调用日志这类调试入口。
  *
  * 导出：TurnProcess（无 props，读当前消息）、GeneratedImagesFromParts（契约）、ProcessControl / ProcessControlContext
@@ -78,22 +83,23 @@ import { processStore } from "./MessageCards";
 import { AnswerMarkdown } from "./AnswerMarkdown";
 import { fmtWhen } from "./SourcesPanel";
 import { citedIds, useFrameStatuses } from "./useEvidence";
-import { useTurnStrip } from "./useTurnStrip";
+import { useStripMounted, useTurnStrip } from "./useTurnStrip";
 import { RangeBar } from "./RangeBar";
 import type { TimeAxis } from "./timeAxis";
-import { turnStartOf } from "./turnTimeline";
+import { turnStartOf, type TimeRange } from "./turnTimeline";
 import { LiveTitleView, ScanGlyph, useEscToStop, useTurnLivePublisher } from "./LiveTitle";
 import { lastSentence, liveLineOf } from "./liveText";
-import { GivenEntry } from "./GivenPanel";
+import { RowContext } from "./StepContext";
+import { clearProcessReveal, rowForToolCall, useProcessRevealConsumer, useProcessRevealRequest } from "./processReveal";
 import {
   autoExpanded,
   buildTurnModel,
   fmtCount,
   formatDuration,
   formatTook,
-  hasExpandingToolRow,
   isToolPart,
   retryText,
+  rowHasContext,
   summarizeTurn,
   turnElapsed,
   type McpNameResolver,
@@ -112,14 +118,20 @@ import "./process.css";
    生成图（契约：GeneratedImagesFromParts({ parts, active, onPreview })）
    ===================================================================== */
 
-/** 生成图：成图是可点的正方形缩略图（点开看大图）；还在生成时是同尺寸的图框 + 转圈 + 状态文字。active = 这一步还在跑 */
-export function GeneratedImagesFromParts({ parts, active, onPreview }: { parts: any[]; active: boolean; onPreview: (path: string) => void }) {
-  useT();
+/** 这几次 generate_image 的成图（有 path 的）和还在不在生成 */
+function generatedOf(parts: any[], active: boolean): { images: any[]; generating: boolean } {
   const images = parts
     .filter((part) => part?.type === "tool-generate_image")
     .flatMap((part) => (Array.isArray(part.output?.images) ? part.output.images : []))
     .filter((image: any) => typeof image?.path === "string");
   const generating = active && parts.some((part) => part?.type === "tool-generate_image" && part.state !== "output-available" && part.state !== "output-error");
+  return { images, generating };
+}
+
+/** 生成图：成图是可点的正方形缩略图（点开看大图）；还在生成时是同尺寸的图框 + 转圈 + 状态文字。active = 这一步还在跑 */
+export function GeneratedImagesFromParts({ parts, active, onPreview }: { parts: any[]; active: boolean; onPreview: (path: string) => void }) {
+  useT();
+  const { images, generating } = generatedOf(parts, active);
   if (images.length === 0 && !generating) return null;
   return (
     <div className="aip-gen">
@@ -145,6 +157,11 @@ export function GeneratedImagesFromParts({ parts, active, onPreview }: { parts: 
 /* =====================================================================
    计时
    ===================================================================== */
+
+const reducedMotion = () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** 「在过程里看 ›」那一行闪多久 */
+export const REVEAL_FLASH_MS = 600;
 
 /** 运行中每秒刷新一次的「现在」；不在运行时不起定时器 */
 function useNow(active: boolean): number {
@@ -216,6 +233,13 @@ const KIND_ICON: Record<ToolKind | "plan", LucideIcon> = {
 
 const ICON = 15;
 
+/** 没有打开的行 */
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+/** 这一行开着：这一行的 key 或它里面哪次调用的 key 被打开过（桶在流式中重新合并后 row.key 会变；导出给单测） */
+export const rowOpen = (row: ProcessRow, keys: ReadonlySet<string>): boolean =>
+  keys.size > 0 && (keys.has(row.key) || row.members.some((step) => keys.has(step.key)));
+
 /** 行首图标：运行中扫描字形、没恢复的失败三角、拒绝、停止、等确认的小点；完成的用种类图标 */
 const RowIcon: FC<{ status: StepStatus; kind: ToolKind | "plan" }> = ({ status, kind }) => {
   switch (status) {
@@ -261,7 +285,7 @@ export type RowEnv = {
   messageId: string;
   /** 正文引用的帧（范围条刻度、缩略图的珊瑚钉） */
   cited: ReadonlySet<number>;
-  /** 时间带的轴（和时间带共用）；null = 不画范围条 */
+  /** 时间带的轴（和 AI 放的时间带共用）；null = 这条回答没有时间带，不画范围条 */
   axis: TimeAxis | null;
   /** 工具结果里没有时刻的帧再查证据缓存 */
   timeOf(id: number): number | null;
@@ -320,11 +344,32 @@ const RowThumbs: FC<{ ids: readonly number[]; page: AiPageValue; cited: Readonly
 };
 
 /**
- * 一行（一个桶）：图标 | 一句话 · 命中数（下面：重试句、没恢复的失败那句人话、计划、关键词表、缩略图、子代理、生成图）| 范围条 + 用时。
- * 行不是按钮、没有箭头；这一行交给 AI 的内容在列表末尾的「看交给 AI 的内容」里
+ * 范围条画不画（fix2 R28）：这一行查的时间段 / 帧刻度至少有一个落在时间带的范围里（和 RangeBar 里每段画不画同一个判断）；
+ * 全在范围外时只剩一条空轨，没有信息量
  */
-export const ToolRow: FC<{ row: ProcessRow; env: RowEnv }> = ({ row, env }) => {
+export function barVisible(window: TimeRange, ranges: readonly TimeRange[], ticks: readonly { at: number }[]): boolean {
+  const { start: w0, end: w1 } = window;
+  return (
+    ranges.some((range) => range.end > w0 && range.start < w1 && range.end > range.start) ||
+    ticks.some((tick) => Number.isFinite(tick.at) && tick.at >= w0 && tick.at <= w1)
+  );
+}
+
+/**
+ * 一行（一个桶）：头部 = 图标 | 一句话 · 命中数 | 范围条 + 用时；头部下面：重试句、没恢复的失败那句人话、计划、关键词表、缩略图、子代理、生成图。
+ * 有东西可看的行（rowHasContext）整条头部是开关（按钮里不能套按钮：缩略图、生成图、关键词表在头部下面），
+ * 点开在这一行下面就地展开这一行交给 AI 的内容（RowContext）；没有内容的行头部是静态的一条。
+ * open / onToggle 由 TurnProcess 给（开着的行按 row.key 记，流式中稳定）；不给 onToggle 时（单测）整行静态
+ */
+export const ToolRow: FC<{ row: ProcessRow; env: RowEnv; open?: boolean; onToggle?(): void; flash?: boolean }> = ({
+  row,
+  env,
+  open = false,
+  onToggle,
+  flash = false,
+}) => {
   useT();
+  const ctxId = useId();
   const live = row.status === "running";
   const runningMember = live ? row.members.find((step) => step.status === "running") : undefined;
   const elapsed = live
@@ -336,48 +381,88 @@ export const ToolRow: FC<{ row: ProcessRow; env: RowEnv }> = ({ row, env }) => {
     const at = tick.at ?? env.timeOf(tick.id);
     return at != null && Number.isFinite(at) ? [{ at, cited: env.cited.has(tick.id) }] : [];
   });
-  const bar = env.axis && (row.ranges.length > 0 || ticks.length > 0) ? <RangeBar axis={env.axis} ranges={row.ranges} ticks={ticks} /> : null;
+  const bar = env.axis && barVisible(env.axis.window, row.ranges, ticks) ? <RangeBar axis={env.axis} ranges={row.ranges} ticks={ticks} /> : null;
   const subagents = row.kind === "subagents" ? (row.members[0]?.subagents ?? []) : [];
-  return (
-    <div className="aip-step aip-tool" data-kind={row.kind} data-status={row.status}>
+  const genParts = row.kind === "generate" ? row.members.map((step) => step.part) : [];
+  const gen = row.kind === "generate" ? generatedOf(genParts, live) : null;
+  const given = !!onToggle && env.page != null && rowHasContext(row);
+  const expanded = given && open;
+
+  const head = (
+    <>
       <span className="aip-step-ic">
         <RowIcon status={row.status} kind={row.kind} />
       </span>
-      <div className="aip-step-main">
-        <div className="aip-step-head">
-          <span className="aip-step-label">{live ? row.running : row.label}</span>
-          {row.detail && (
-            <span className="aip-step-detail">
-              <span className="aip-d" aria-hidden>
-                ·
-              </span>
-              {row.detail}
+      <span className="aip-step-head">
+        <span className="aip-step-label">{live ? row.running : row.label}</span>
+        {row.detail && (
+          <span className="aip-step-detail">
+            <span className="aip-d" aria-hidden>
+              ·
             </span>
-          )}
-        </div>
-        {row.retry && (
-          <div className="aip-retry-note">
-            <RotateCw size={12} aria-hidden />
-            {retryText(row.retry)}
-          </div>
+            {row.detail}
+          </span>
         )}
-        {row.status === "error" && row.error && <div className="aip-step-ds is-error">{row.error}</div>}
-        {row.planItems && row.planItems.length > 0 && (
-          <ol className="aip-plan">
-            {row.planItems.map((text, index) => (
-              <li key={index}>{text}</li>
-            ))}
-          </ol>
-        )}
-        {row.queries && row.queries.length > 0 && <QueryGrid queries={row.queries} />}
-        {row.frameIds && row.frameIds.length > 0 && env.page && <RowThumbs ids={row.frameIds} page={env.page} cited={env.cited} />}
-        {subagents.length > 0 && <SubagentList rows={subagents} />}
-        {row.kind === "generate" && <GeneratedImagesFromParts parts={row.members.map((step) => step.part)} active={live} onPreview={env.onPreview} />}
-      </div>
+        {given && <ChevronRight size={14} className="aip-step-chev" aria-hidden />}
+      </span>
       <span className="aip-step-end">
         {bar}
         <span className="aip-dur">{time}</span>
       </span>
+    </>
+  );
+  const sub: ReactNode[] = [
+    row.retry && (
+      <div key="retry" className="aip-retry-note">
+        <RotateCw size={12} aria-hidden />
+        {retryText(row.retry)}
+      </div>
+    ),
+    row.status === "error" && row.error && (
+      <div key="error" className="aip-step-ds is-error">
+        {row.error}
+      </div>
+    ),
+    row.planItems && row.planItems.length > 0 && (
+      <ol key="plan" className="aip-plan">
+        {row.planItems.map((text, index) => (
+          <li key={index}>{text}</li>
+        ))}
+      </ol>
+    ),
+    row.queries && row.queries.length > 0 && <QueryGrid key="queries" queries={row.queries} />,
+    row.frameIds && row.frameIds.length > 0 && env.page && <RowThumbs key="thumbs" ids={row.frameIds} page={env.page} cited={env.cited} />,
+    subagents.length > 0 && <SubagentList key="subagents" rows={subagents} />,
+    gen && (gen.images.length > 0 || gen.generating) && <GeneratedImagesFromParts key="gen" parts={genParts} active={live} onPreview={env.onPreview} />,
+  ].filter(Boolean);
+
+  return (
+    <div className="aip-step aip-tool" data-kind={row.kind} data-status={row.status} data-open={expanded || undefined} data-flash={flash || undefined}>
+      {given ? (
+        <button
+          type="button"
+          className="aip-step-tog"
+          aria-expanded={expanded}
+          aria-controls={expanded ? ctxId : undefined}
+          title={expanded ? undefined : t("查看这次交给 AI 的内容")}
+          onClick={onToggle}
+        >
+          {head}
+        </button>
+      ) : (
+        <div className="aip-step-tog is-static">{head}</div>
+      )}
+      {sub.length > 0 && <div className="aip-step-sub">{sub}</div>}
+      {expanded && env.page && (
+        <div className="aip-ctx aip-step-ctx" id={ctxId} role="group" aria-label={t("交给 AI 的内容")}>
+          <RowContext
+            members={row.members}
+            page={env.page}
+            paged={row.kind === "segSearch" && (row.paging?.pages ?? 0) > 1}
+            turnId={env.messageId}
+          />
+        </div>
+      )}
     </div>
   );
 };
@@ -455,10 +540,16 @@ const NoteRow: FC<{ note: NoteItem }> = ({ note }) => {
   );
 };
 
-const ItemRow: FC<{ item: ProcessItem; env: RowEnv }> = ({ item, env }) => {
+const ItemRow: FC<{ item: ProcessItem; env: RowEnv; open: boolean; flash: boolean; onToggleRow(row: ProcessRow): void }> = ({
+  item,
+  env,
+  open,
+  flash,
+  onToggleRow,
+}) => {
   switch (item.type) {
     case "row":
-      return <ToolRow row={item} env={env} />;
+      return <ToolRow row={item} env={env} open={open} flash={flash} onToggle={() => onToggleRow(item)} />;
     case "reasoning":
       return <ReasoningRow step={item} env={env} />;
     default:
@@ -644,6 +735,7 @@ export const TurnProcess: FC = () => {
   const strip = useTurnStrip();
   const message = useAuiState((s) => s.message);
   const messageId = String(message.id);
+  const stripMounted = useStripMounted(messageId);
   const status = message.status;
   const running = status?.type === "running";
   const waiting = status?.type === "requires-action";
@@ -699,23 +791,19 @@ export const TurnProcess: FC = () => {
   }, [aui, page]);
   useEscToStop(canStop, stop);
 
-  /* ---------- 开合 ---------- */
+  /* ---------- 开合 ----------
+     默认收起、用户点开才开（fix2 §4）：运行中出现工具行不展开，正文开始也不收（用户开过的以用户为准）。
+     例外：等你确认（要用户动作）；工具没能启动的那一轮没有正文，原因那一行默认就露出来 */
   const hasList = model.items.length > 0 || cliReason != null;
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const answerStartedOnce = useRef(false);
-  if (model.answerStarted && running) answerStartedOnce.current = true;
-  // 有时间带（画了或正在占位）时带子就是进度，不自动展开；第一条工具行出现时没有时间带才展开，展开过就不因后来的时间带收起。
-  // 「工具行」不算区间还没定下来的带时间段的调用（参数还在流 / 失败了）：那一刻时间带还没有窗口，不能据此锁开列表
-  const hasStrip = strip != null && (strip.axis != null || strip.pending);
-  const toolRow = hasExpandingToolRow(model);
-  const autoOpenedOnce = useRef(false);
-  if (running && !answerStartedOnce.current && toolRow && !hasStrip) autoOpenedOnce.current = true;
-  // 工具没能启动的那一轮没有正文：原因那一行默认就露出来（用户手动收起过的以用户为准）
-  const open =
-    hasList &&
-    (userOpen ??
-      (cliReason != null ||
-        autoExpanded({ running, waiting, answerStartedOnce: answerStartedOnce.current, autoOpenedOnce: autoOpenedOnce.current, hasToolRow: toolRow, hasStrip })));
+  // 用户开合过的状态按这条回答记（和 openRows 一样）：组件按下标复用到另一条回答（载入更早的消息、重答）时当作没动过
+  const [userOpenState, setUserOpenState] = useState<{ turnId: string; value: boolean | null }>(() => ({ turnId: messageId, value: null }));
+  const userOpen = userOpenState.turnId === messageId ? userOpenState.value : null;
+  const setUserOpen = (next: boolean | ((prev: boolean | null) => boolean | null)) =>
+    setUserOpenState((prev) => {
+      const current = prev.turnId === messageId ? prev.value : null;
+      return { turnId: messageId, value: typeof next === "function" ? next(current) : next };
+    });
+  const open = hasList && (userOpen ?? (cliReason != null || autoExpanded({ waiting })));
   const toggle = () => {
     if (hasList) setUserOpen(!open);
   };
@@ -730,10 +818,84 @@ export const TurnProcess: FC = () => {
       if (control.current === handle) control.current = null;
     };
   });
-  // 展开列表时范围条要用时间带的轴：让时间带模型去取覆盖数据（幂等）
+  // 展开列表时范围条要用时间带的轴：让时间带模型去取覆盖数据（幂等；这条回答没有时间带时轴一直是 null）
   useEffect(() => {
     if (open) strip?.activate();
   }, [open, strip]);
+
+  /* ---------- 每一行「交给 AI 的内容」的开合：按这一行里每次调用的 key 记，组件按下标复用到另一条回答时当作都收着 ----------
+     流式中桶会重新合并（第 3 次同名调用把前两行并成一行、失败的调用并进后来成功的那一桶），合并后的 row.key 是第一次调用的 key：
+     只要这一行里有哪次调用被打开过，这一行就开着，用户开着的不因为合并被收起来 */
+  const [openRows, setOpenRows] = useState<{ turnId: string; keys: ReadonlySet<string> }>(() => ({ turnId: messageId, keys: NO_KEYS }));
+  const openKeys = openRows.turnId === messageId ? openRows.keys : NO_KEYS;
+  const toggleRow = (row: ProcessRow) => {
+    setOpenRows((prev) => {
+      const keys = new Set(prev.turnId === messageId ? prev.keys : NO_KEYS);
+      const members = row.members.map((step) => step.key);
+      if (rowOpen(row, keys)) for (const key of [row.key, ...members]) keys.delete(key);
+      else for (const key of [row.key, ...members]) keys.add(key);
+      return { turnId: messageId, keys };
+    });
+    // 打开某一行 = 用户在看列表：算作手动打开过，之后等确认结束也不收起
+    setUserOpen((value) => value ?? true);
+  };
+
+  /* ---------- 「在过程里看 ›」（右栏「模型上下文」里点的，processReveal.ts）：按 toolCallId 找那一行 →
+     展开列表、展开那一行（和用户点开同一个 openRows）→ 滚进视口 → 闪 600ms。找不到那一行也清掉请求，什么都不做 ---------- */
+  useProcessRevealConsumer(messageId);
+  const revealRequest = useProcessRevealRequest(messageId);
+  const [flash, setFlash] = useState<{ toolCallId: string; seq: number } | null>(null);
+  useEffect(() => {
+    if (!revealRequest) return;
+    const row = rowForToolCall(model.items, revealRequest.toolCallId);
+    clearProcessReveal(revealRequest.seq);
+    if (!row) return;
+    setUserOpen(true);
+    if (rowHasContext(row)) {
+      setOpenRows((prev) => {
+        const keys = new Set(prev.turnId === messageId ? prev.keys : NO_KEYS);
+        for (const key of [row.key, ...row.members.map((step) => step.key)]) keys.add(key);
+        return { turnId: messageId, keys };
+      });
+    }
+    setFlash({ toolCallId: revealRequest.toolCallId, seq: revealRequest.seq });
+    // 只在新请求来时处理（model 在流式中一直变）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revealRequest]);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const flashKey = flash ? (rowForToolCall(model.items, flash.toolCallId)?.key ?? null) : null;
+  // 滚动时（两帧之后）按最新的列表找那一行：.aip-steps 的子元素和 model.items 一一对应（前面可能多一行 CLI 的原因）
+  const latestItems = useRef({ items: model.items, offset: 0 });
+  latestItems.current = { items: model.items, offset: cliReason != null ? 1 : 0 };
+  useEffect(() => {
+    if (!flash) return;
+    const find = (): HTMLElement | undefined => {
+      const { items, offset } = latestItems.current;
+      const row = rowForToolCall(items, flash.toolCallId);
+      const steps = rootRef.current?.querySelector<HTMLElement>(".aip-steps");
+      if (!row || !steps) return undefined;
+      return steps.children[items.indexOf(row) + offset] as HTMLElement | undefined;
+    };
+    // 等两帧再滚：列表刚展开、内容变高时 assistant-ui 的视口会先「贴着底部」滚一次（同 TurnAnchor 的 revealLater）
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn: FrameRequestCallback) => setTimeout(() => fn(0), 0);
+    raf(() =>
+      raf(() => {
+        const el = find();
+        // 展开后的行常常比半屏还高（一页页的动态、截图文字）：这时把那一行的开头（开关，正在闪的那一块）放到视口上方，
+        // 内容接在下面；居中整行会把开头滚出视口，闪也看不见。矮的行照旧居中
+        const vh = typeof window !== "undefined" ? window.innerHeight || 0 : 0;
+        const tall = !!el && vh > 0 && el.getBoundingClientRect().height > vh * 0.5;
+        const head = tall ? (el.querySelector<HTMLElement>("button.aip-step-tog") ?? el) : el;
+        head?.scrollIntoView?.({ block: tall ? "start" : "center", behavior: reducedMotion() ? "instant" : "smooth" });
+        // 覆盖式右栏关掉了、焦点掉到了 body 上：放到那一行的开关上（键盘用户接着从这里走）
+        const active = typeof document !== "undefined" ? document.activeElement : null;
+        if (el && (!active || active === document.body)) el.querySelector<HTMLElement>("button.aip-step-tog")?.focus({ preventScroll: true });
+      }),
+    );
+    const timer = setTimeout(() => setFlash((current) => (current?.seq === flash.seq ? null : current)), REVEAL_FLASH_MS);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flash]);
 
   /* ---------- 带下那一行（TurnLiveReason）：列表收起、运行中、正文还没开始时的最新一整句推理 ---------- */
   let latestReasoning: ReasoningStep | null = null;
@@ -747,9 +909,8 @@ export const TurnProcess: FC = () => {
   const onPreview = (path: string) => previewImage?.(path);
   const cited = useMemo(() => new Set(citedIds(model.answerText).frames), [model.answerText]);
   const timeOf = (id: number) => page?.evidence.getFrame(id)?.capturedAt ?? null;
-  const env: RowEnv = { page, now, running, messageId, cited, axis: strip?.axis ?? null, timeOf, onPreview };
-  /** 在列表里打开了「看交给 AI 的内容」= 用户正在看：算作手动打开过列表，正文开始时不再自动收起 */
-  const pinOpen = () => setUserOpen((value) => value ?? true);
+  // 范围条和时间带共用一条轴：只在时间带真的画在正文里时画（stripMountStore），不画在看不见的轴上
+  const env: RowEnv = { page, now, running, messageId, cited, axis: stripMounted ? (strip?.axis ?? null) : null, timeOf, onPreview };
 
   /* ---------- 要不要显示 ---------- */
   const hasParts = rawParts.length > 0;
@@ -763,7 +924,6 @@ export const TurnProcess: FC = () => {
   if (!visible) return null;
 
   const line = lineText(model, { running, waiting, errored, stopped, cliFallback, hasParts, elapsedMs: elapsed });
-  const rows = model.items.filter((item): item is ProcessRow => item.type === "row");
 
   let head: ReactNode;
   if (line.kind === "running") {
@@ -802,18 +962,24 @@ export const TurnProcess: FC = () => {
   }
 
   return (
-    <div className="aip-process" data-kind={line.kind}>
+    <div className="aip-process" data-kind={line.kind} ref={rootRef}>
       {head}
 
       {open && (
         <div className="aip-steps" id={listId}>
           {cliReason != null && <CliReasonRow text={cliReason} />}
           {model.items.map((item) => (
-            <ItemRow key={item.key} item={item} env={env} />
+            <ItemRow
+              key={item.key}
+              item={item}
+              env={env}
+              open={item.type === "row" && rowOpen(item, openKeys)}
+              flash={item.type === "row" && item.key === flashKey}
+              onToggleRow={toggleRow}
+            />
           ))}
         </div>
       )}
-      {open && page && <GivenEntry rows={rows} summary={model.given} page={page} onOpen={pinOpen} />}
 
       {/* 收起时生成图不能跟着藏起来：放在一句话下面（展开时在 generate_image 那一行里） */}
       {!open && model.generated.length > 0 && <GeneratedImagesFromParts parts={model.generated} active={running} onPreview={onPreview} />}

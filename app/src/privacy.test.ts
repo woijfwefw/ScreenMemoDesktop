@@ -426,12 +426,13 @@ describe("privacy.css", () => {
       ".aip-q",
       ".aip-reasoning",
       ".aia-grp-q",
-      // D03 过程：计划条目、运行中带下的推理句、「交给 AI 的内容」的节标题（行标签带搜索词 / 动态标题）
+      // D03 过程：计划条目、运行中活标题下的推理句
       ".aip-plan li",
       ".aip-live-reason",
-      ".aip-given-h",
-      // 面板里每次调用一节的节标题里「这次的说法」（搜索词、动态标题；合并的截图文字行有几十节）
+      // 每一行点开的内容里每次调用一节的节标题里「这次的说法」（搜索词、动态标题；合并的截图文字行有几十节）
       ".aip-ctx-page-l",
+      // 点开的内容里的动态标题（.aip-ctx-title）、关键词 / 备注
+      ".aip-ctx-title",
       // 来源 Day One 行的动态标题 / 摘要、网页标题、正文里的大图（焦点裁切也是 .aim-fig-img）
       ".aim-src-seg-t",
       ".aim-src-seg-s",
@@ -448,6 +449,12 @@ describe("privacy.css", () => {
       ".ai-generated-preview img",
       ".aui-attachment-tooltip",
       '[data-slot="file-name"]',
+      // 本对话详情「模型上下文」：提问、之前每一轮的提问、展开的原文、工具结果行的名字、用户自己装的 / 动态标题 / 附件名
+      ".aia-cx-q",
+      ".aia-cx-hq",
+      ".aia-cx-text",
+      ".aia-cx-step-l",
+      ".aia-cx-private",
     ];
     for (const s of must) expect(noComments, s).toContain(s);
     // 复制框只糊本机路径：chrome://extensions 这类地址是操作说明
@@ -476,8 +483,9 @@ describe("privacy.css", () => {
     // 段落里的应用名、时间、图表还原回来
     const reset = rules.find(([, d]) => d.includes("-webkit-text-fill-color: currentColor"));
     expect(reset?.[1]).toContain("text-shadow: none");
-    // D03：时刻 / 动态 chip、议程的日期列和时段、裸时间也还原（它们在 .aim-md 里，跟着正文一起被糊）；动态页的那几项原样保留
-    for (const s of [".aim-tc", ".aim-ag-d", ".aim-ag-t", ".aim-bt", ".aim-app", ".aim-chart", ".aim-figs", ".aim-table-more", ".dy-flags .fi time", ".dy-st-b .lb .fl", ".dy-og-p > b > span", ".dy-why > b"]) {
+    // D03：时刻 / 动态 chip、议程的日期列和时段、裸时间也还原（它们在 .aim-md 里，跟着正文一起被糊）；动态页的那几项原样保留。
+    // fix2：AI 放进正文的时间带块（.aim-tlb：带、图例、来源日期块和计数）也还原——块里的来源标题 / 摘要有自己的直接规则，照样糊
+    for (const s of [".aim-tc", ".aim-ag-d", ".aim-ag-t", ".aim-bt", ".aim-app", ".aim-chart", ".aim-figs", ".aim-table-more", ".aim-tlb", ".dy-flags .fi time", ".dy-st-b .lb .fl", ".dy-og-p > b > span", ".dy-why > b"]) {
       expect(reset?.[0], s).toContain(s);
     }
     // 句子高亮包的是正文本身，不还原；D03 删掉的旧类名不再出现
@@ -489,8 +497,11 @@ describe("privacy.css", () => {
       .filter(([s, d]) => s !== ":root" && !d.includes("-webkit-text-fill-color: currentColor"))
       .map(([s]) => s.replace(/:not\([^()]*\)/g, ""));
     const keep = [".fc-app", ".fc-appicon", ".fc-time", ".tw-icon", ".hm-appicon", ".aim-appic", ".aim-share-ic", ".sh-cmd-cnt", ".dy-sharelg", ".ap-name", ".sc-tip",
-      // D03：时间带（图例的应用名、刻度日期、周标签）、来源 Day One 行的日期块 / meta、活标题的进度和用时、交给 AI 的内容的计数摘要
-      ".aim-ts-legend", ".aim-ts-tick", ".aim-ts-wk", ".aim-src-seg-m", ".aim-src-seg-d", ".aip-line-meta", ".aip-given-sum"];
+      // D03：时间带（图例的应用名、刻度日期、周标签）、来源 Day One 行的日期块 / meta、活标题的进度和用时；
+      // fix2：正文里的时间带块（.aim-tlb）、工具行的开关（.aip-step-tog：标签另有 .aip-tool .aip-step-label 糊，开关本身不糊）
+      ".aim-ts-legend", ".aim-ts-tick", ".aim-ts-wk", ".aim-src-seg-m", ".aim-src-seg-d", ".aip-line-meta", ".aim-tlb", ".aip-step-tog",
+      // 模型上下文：数字和占比、段名那一行、轮次选择器
+      ".aia-cx-n", ".aia-cx-row", ".aia-cx-pick"];
     for (const sel of blurSelectors) {
       for (const k of keep) expect(sel, k).not.toMatch(new RegExp(`${k.replace(/\./g, "\\.")}(?![\\w-])`));
       // 每个 img 前面都得有限定它的祖先或类名（`, img` / `( img` 这种裸的不行）

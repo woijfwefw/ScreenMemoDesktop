@@ -12,6 +12,7 @@
  *    剩下的按各 run 时长等比分；不足 3px 的 run 补到 3px（从其它 run 里按比例扣）。
  * 5. weeks：每两个 weekDivider 之间一周；preset 用 rangePreset({周起点, min(周终点, 窗口终点)}, now = 这一轮 startedAt)。
  */
+import { STRIP_MAX_DAYS } from "../../ai/renderLimits";
 import { dayStartOf, rangePreset } from "./dateFormat";
 import { addDays, weekStartOf } from "./scopeResolver";
 import type { Coverage } from "./timeCoverage";
@@ -49,11 +50,10 @@ export type TimeAxis = {
   msAt(px: number): number;
 };
 
-export const MIN_WINDOW_MS = 2 * 3600_000;
 export const GAP_MS = 24 * 3600_000, BRK_MS = 6 * 3600_000;
 export const GAP_W = 48, BRK_W = 6, WEEK_W = 14;
-/** 窗口超过这么长不画（覆盖查询的上限） */
-export const MAX_WINDOW_MS = 62 * 86_400_000;
+/** 窗口超过这么长不画（覆盖查询的上限；timeline-v1 块写得更长时 timelineFence.clampStripWindow 只留最后 62 天；提示词按同一个常量写） */
+export const MAX_WINDOW_MS = STRIP_MAX_DAYS * 86_400_000;
 /** 固定宽（斜纹块、断口、周界）最多占带宽的这个比例，再多就等比缩 */
 const FIXED_SHARE = 0.45;
 const GAP_MIN_W = 28, BRK_MIN_W = 3, RUN_MIN_W = 3;
@@ -221,7 +221,7 @@ function displayWindow(window: TimeRange, coverage: Coverage, now: number | null
 }
 
 /**
- * null：窗口 < 2h、超过 62 天、coverage 在窗口里没有任何帧（或 width 不对）。
+ * null：窗口为空、超过 62 天、coverage 在窗口里没有任何帧（或 width 不对）。不设最短跨度（几分钟的窗口照样画，桶宽自动变小）。
  * now = 这一轮的 startedAt（周标签「本周 / 上周」按它判，重开历史时不变）；窗口在 now 那一天之后的部分不画（displayWindow），
  * 返回的 axis.window 是画出来的那一段
  */
@@ -229,10 +229,10 @@ export function buildAxis(queryWindow: TimeRange, coverage: Coverage, opts: { wi
   const width = opts.width;
   if (!Number.isFinite(width) || width <= 0) return null;
   const querySpan = queryWindow.end - queryWindow.start;
-  if (!Number.isFinite(querySpan) || querySpan < MIN_WINDOW_MS || querySpan > MAX_WINDOW_MS) return null;
+  if (!Number.isFinite(querySpan) || querySpan <= 0 || querySpan > MAX_WINDOW_MS) return null;
   const window = displayWindow(queryWindow, coverage, opts.now);
   const span = window.end - window.start;
-  if (!Number.isFinite(span) || span < MIN_WINDOW_MS || span > MAX_WINDOW_MS) return null;
+  if (!Number.isFinite(span) || span <= 0 || span > MAX_WINDOW_MS) return null;
   const runs = recordedRuns(window, coverage);
   if (runs.length === 0) return null;
 

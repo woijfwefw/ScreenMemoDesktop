@@ -4,7 +4,7 @@
  * - Esc 停止（useEscToStop）：监听挂在 window 冒泡阶段——document 上先跑的 Esc 处理（Ai.tsx 关 AI 页浮层、动态抽屉自己关）
  *   preventDefault 了就不停，就算 useEscToStop 比它们先注册也一样；套件浮层开着、焦点在输入框、在 inert 区域里、输入法组字时都不停；
  *   不是正在跑的最后一条回答时不挂监听；
- * - 有时间带时运行中不自动展开步骤；没有时间带、出现工具行才展开；
+ * - fix2 §4：运行中不自动展开步骤（出现工具行也不展开），用户点开才开；
  * - turnLiveStore：TurnProcess 写这一轮「列表开着没有、最新一整句推理」，卸载时删掉；TurnLiveReason 只在列表收起、有整句时出。
  */
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -28,8 +28,10 @@ class NoopObserver {
 vi.stubGlobal("ResizeObserver", NoopObserver);
 vi.stubGlobal("MutationObserver", NoopObserver);
 vi.mock("../../platform", () => ({ invoke: vi.fn(async () => null), convertFileSrc: (p: string) => p, Channel: class {} }));
-// 时间带模型（A 的 TurnStripProvider）：这里直接给（null = 没有时间带）
-const strip = vi.hoisted(() => ({ model: null as null | { axis: null; pending: boolean; activate: () => void } }));
+// 时间带模型（A 的 TurnStripProvider）：这里直接给（null = 没有时间带）。过程区只读 axis / activate
+const strip = vi.hoisted(() => ({
+  model: null as null | { axis: null; pending: boolean; block: null; window: null; activate: () => void },
+}));
 vi.mock("./useTurnStrip", async (importOriginal) => ({ ...(await importOriginal<typeof import("./useTurnStrip")>()), useTurnStrip: () => strip.model }));
 
 const dom = installMiniDom();
@@ -45,8 +47,6 @@ const { AiPageContext, createStore } = await import("./context");
 const { TurnProcess } = await import("./TurnProcess");
 const { TurnLiveReason, turnLiveStore, useEscToStop } = await import("./LiveTitle");
 const { layerStack } = await import("../../ui/layers");
-const { GivenEntry } = await import("./GivenPanel");
-const { buildTurnModel } = await import("./toolPresenter");
 
 type AiPageValue = import("./context").AiPageValue;
 
@@ -273,20 +273,18 @@ describe("活标题的停止键", () => {
   });
 });
 
-describe("运行中自动展开 + turnLiveStore", () => {
-  it("没有时间带、有工具行：步骤列表自动展开；turnLiveStore 记下「开着」", async () => {
+describe("运行中不自动展开（fix2 §4）+ turnLiveStore", () => {
+  it("有工具行：步骤列表也收着（用户点开才开）；turnLiveStore 记下「收着」；卸载时删掉", async () => {
     const t = mountTurn({ assistant: searching, running: true });
     await settle();
-    expect(t.container.querySelector("div.aip-steps")).toBeTruthy();
-    expect(turnLiveStore.get().a1).toEqual({ open: true, sentence: null });
-    // 列表开着：带下不出那一句
-    expect(t.container.querySelector(".aip-live-reason")).toBeNull();
+    expect(t.container.querySelector("div.aip-steps")).toBeNull();
+    expect(turnLiveStore.get().a1).toEqual({ open: false, sentence: null });
     t.unmount();
     expect("a1" in turnLiveStore.get()).toBe(false);
   });
 
-  it("有时间带（占位中）：不自动展开，最新一整句推理在带下（TurnLiveReason）；半句不出", async () => {
-    strip.model = { axis: null, pending: true, activate: vi.fn() };
+  it("最新一整句推理在活标题下（TurnLiveReason），半句不出；点活标题展开列表：那一句收起来，时间带模型被叫去取覆盖数据（有时间带时范围条要用它的轴）", async () => {
+    strip.model = { axis: null, pending: false, block: null, window: null, activate: vi.fn() };
     const t = mountTurn({
       assistant: [{ type: "reasoning", text: "我会按周一到周日统计。然后对比", state: "done" }, ...searching],
       running: true,
@@ -295,61 +293,29 @@ describe("运行中自动展开 + turnLiveStore", () => {
     expect(t.container.querySelector("div.aip-steps")).toBeNull();
     expect(turnLiveStore.get().a1).toEqual({ open: false, sentence: "我会按周一到周日统计。" });
     expect(t.container.querySelector(".aip-live-reason")?.textContent).toBe("我会按周一到周日统计。");
-    // 点活标题展开列表：那一句收起来，时间带模型被叫去取覆盖数据
     (t.container.querySelector("button.aip-line-btn") as MiniElement).click();
     await settle();
     expect(t.container.querySelector("div.aip-steps")).toBeTruthy();
+    expect(turnLiveStore.get().a1?.open).toBe(true);
     expect(t.container.querySelector(".aip-live-reason")).toBeNull();
     expect(strip.model!.activate).toHaveBeenCalled();
     t.unmount();
   });
 
-  it("只有推理、还没有工具行：不展开（没有时间带也一样）；自动展开过之后出现时间带也不收起", async () => {
-    const t = mountTurn({ assistant: [{ type: "reasoning", text: "先想想。", state: "done" }], running: true });
+  it("只有推理、后来出现工具行：一直收着；用户点开过的，之后出现的工具行和正文都不把它收起", async () => {
+    const r = { type: "reasoning", text: "先想想。", state: "done" };
+    const t = mountTurn({ assistant: [r], running: true });
     await settle();
     expect(t.container.querySelector("div.aip-steps")).toBeNull();
     expect(t.container.querySelector(".aip-live-reason")?.textContent).toBe("先想想。");
-    await t.update({ assistant: [{ type: "reasoning", text: "先想想。", state: "done" }, ...searching], running: true });
-    expect(t.container.querySelector("div.aip-steps"), "第一条工具行出现、没有时间带：展开").toBeTruthy();
-    strip.model = { axis: null, pending: true, activate: vi.fn() };
-    await t.update({ assistant: [{ type: "reasoning", text: "先想想。", state: "done" }, ...searching], running: true });
-    expect(t.container.querySelector("div.aip-steps"), "后来出现时间带也不收起").toBeTruthy();
+    await t.update({ assistant: [r, ...searching], running: true });
+    expect(t.container.querySelector("div.aip-steps"), "第一条工具行出现：不替用户展开").toBeNull();
+    (t.container.querySelector("button.aip-line-btn") as MiniElement).click();
+    await settle();
+    expect(t.container.querySelector("div.aip-steps")).toBeTruthy();
+    const done = { ...searching[0], state: "output-available", output: { count: 0, segments: [] } };
+    await t.update({ assistant: [r, done, { type: "text", text: "结论：这一周主要在看网课，周三最多。\n\n- 周一 2 小时" }], running: true });
+    expect(t.container.querySelector("div.aip-steps"), "正文开始也不收").toBeTruthy();
     t.unmount();
-  });
-});
-
-describe("看交给 AI 的内容：入口按钮开合就地面板", () => {
-  it("点开：面板 id 是按钮的 aria-controls；面板最后的「收起」把焦点还给入口按钮", async () => {
-    const page = {
-      evidence: { getFrame: () => undefined, collectFrames: () => {}, framesVersion: 0, hover: createStore(null) },
-      appName: (id: string | null) => id ?? "",
-      nav: { openViewer: vi.fn(), openSegment: vi.fn() },
-    } as unknown as AiPageValue;
-    const model = buildTurnModel(
-      [{ type: "tool-search_segments", toolCallId: "g1", state: "output-available", input: { query: "耳机" }, output: { count: 0, segments: [] } }],
-      { running: false },
-    );
-    const rows = model.items.filter((item) => item.type === "row") as any[];
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container as unknown as HTMLElement);
-    flushSync(() => root.render(h(GivenEntry, { rows, summary: model.given, page })));
-    const button = container.querySelector("button.aip-given-btn") as MiniElement;
-    expect(button.getAttribute("aria-expanded")).toBe("false");
-    expect(container.querySelector(".aip-given-panel")).toBeNull();
-    flushSync(() => button.click());
-    await settle();
-    const panel = container.querySelector(".aip-given-panel") as MiniElement;
-    expect(panel).toBeTruthy();
-    expect(button.getAttribute("aria-expanded")).toBe("true");
-    expect(button.getAttribute("aria-controls")).toBe(panel.id);
-    expect(panel.querySelector(".aip-given-h")?.textContent).toBe("搜索动态「耳机」");
-    const close = panel.querySelector("button.aip-given-close") as MiniElement;
-    close.focus();
-    flushSync(() => close.click());
-    await settle();
-    expect(container.querySelector(".aip-given-panel")).toBeNull();
-    expect(document.activeElement === button).toBe(true);
-    flushSync(() => root.unmount());
   });
 });

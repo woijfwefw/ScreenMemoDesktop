@@ -3,7 +3,8 @@
  * Day One 行（星期 / 起止 / 标题 / 摘要 / 日期 · 时长 · 应用图标 / 代表帧 + 帧数）、零长度的动态不写结束和时长、
  * 守卫不过时的标题文案、代表帧不能显示时留空框、截图网格按拍摄时间排（查看器用同一份列表，见 sourcesSection.runtime.test）、
  * 说明行按 {link} 拆开 / cited=false 换一句、单数（「1 帧」「1 张截图已删除或不显示」）、
- * 页脚按钮「来源 5 张截图 · 4 段动态 ›」、TurnAnchor 没有时间带也没展开来源时不渲染、展开时 来源头 → 时间带 → 列表，
+ * 页脚按钮「来源 5 张截图 · 4 段动态 ›」；来源的落点（fix2）：AI 放了时间带（timeline-v1）时在 .aim-tlb 里 来源头 → 带 → 列表，
+ * 没有时间带时在 .aim-anchor 里 来源头 → 列表（没有带、没有滚轮提示），没展开时都不渲染；
  * 英文（--lang=en）的日期 / 星期写法，和这些文件里每个 t / tf 的 key 都有英文。
  */
 import { readFileSync } from "node:fs";
@@ -42,6 +43,9 @@ const { AiPageContext, createStore } = await import("./context");
 const { SegSourceRow, SourcesBody, SourcesHead, SourcesNote, ShotSource, segDuration } = await import("./SourcesSection");
 const { AnswerFooter, SourcesButton, isTurnBusy, setSourcesPresent, sourceStripStore, setSourceStripOpen, sourcesLabel, sourcesPresentStore } = await import("./AnswerFooter");
 const { TurnAnchor } = await import("./TurnAnchor");
+const { TimelineBlock } = await import("./TimelineBlock");
+const { registerStripMount, stripMountStore } = await import("./useTurnStrip");
+const { AnswerTurnContext } = await import("./useEvidence");
 
 const T = (d: number, h0: number, m: number) => new Date(2026, 10, d, h0, m).getTime();
 const frame = (id: number, at: number, appId: string | null = "Code.exe") => ({ id, capturedAt: at, absPath: `C:/s/${id}.webp`, appId, ocrText: null, deviceId: "d1", starred: false, note: null, ocrRegions: null, fileSize: 1, windowTitle: null }) as any;
@@ -261,58 +265,118 @@ describe("来源头与页脚按钮", () => {
   });
 });
 
-describe("TurnAnchor（时间带 + 来源的位置）", () => {
-  const model = (axis: unknown, pending = false) => ({ turnId: "m1", running: false, startedAt: null, timeline: {}, coverage: null, axis, pending, activate() {}, setWidth() {} });
-
-  it("没有时间带、来源也没展开：不渲染（不留空的 .aim-anchor）", () => {
-    evidence.turn = turn();
-    expect(render(h(TurnAnchor))).toBe("");
-    strip.model = model(null, false);
-    expect(render(h(TurnAnchor))).toBe("");
+describe("来源的位置：TurnAnchor（没有时间带时）/ TimelineBlock（AI 放的时间带里）", () => {
+  const BODY = '{"start":"2026-11-09","end":"2026-11-15"}';
+  const KEY = BODY.replace(/\s+/g, "");
+  /** 时间带模型：block = 正文里的 timeline-v1 块（null = 没有）；axis / pending 决定画没画 */
+  const model = (opts: { axis?: unknown; pending?: boolean; block?: unknown; running?: boolean } = {}) => ({
+    turnId: "m1",
+    running: opts.running ?? false,
+    startedAt: null,
+    timeline: { window: null, frameTimes: new Map() },
+    block: opts.block === undefined ? { key: KEY, open: false, range: null } : opts.block,
+    window: { start: 0, end: 1 },
+    coverage: null,
+    axis: opts.axis ?? null,
+    pending: opts.pending ?? false,
+    activate() {},
+    setWidth() {},
   });
+  /** TimelineBlock 在正文（numbered）里 */
+  const block = (props: { code?: string; open?: boolean; nth?: number } = {}, numbered = true) =>
+    h(AnswerTurnContext.Provider, { value: { numbered } as any }, h(TimelineBlock, { code: props.code ?? `\n${BODY}\n`, open: props.open ?? false, nth: props.nth ?? 0 }));
 
-  it("有时间带（或在占位）：.aim-anchor 里只有带，mode=done", () => {
+  it("没有来源展开：TurnAnchor 不渲染（时间带不再自动摆在正文上方，有没有时间带都一样）", () => {
     evidence.turn = turn();
-    for (const m of [model({ width: 704 }), model(null, true)]) {
+    expect(render(h(TurnAnchor))).toBe("");
+    for (const m of [model({ axis: { width: 704 } }), model({ pending: true }), model({ block: null })]) {
       strip.model = m;
-      const html = render(h(TurnAnchor));
-      expect(html).toBe('<div class="aim-anchor" data-mode="done"><div data-fake="strip" data-mode="done"></div></div>');
+      expect(render(h(TurnAnchor))).toBe("");
     }
   });
 
-  it("来源展开：来源头 → 时间带（mode=sources）→ 列表；右栏开着时不在这里展开；没有带时照样展开（没有滚轮提示）", () => {
+  it("没有时间带时来源在 .aim-anchor 展开：来源头 → 列表，没有带、没有滚轮提示；右栏开着时不在这里展开", () => {
     evidence.turn = turn();
-    strip.model = model({ width: 704 });
     setSourceStripOpen("m1", true);
     expect(sourceStripStore.get().m1).toBe(true);
-    const html = render(h(TurnAnchor));
-    expect(html).toMatch(/^<div class="aim-anchor" data-mode="sources" role="region" aria-label="本回答的来源">/);
-    const head = html.indexOf('class="aim-src-h"');
-    const band = html.indexOf('data-fake="strip"');
-    const body = html.indexOf('class="aim-src"');
-    expect(head).toBeGreaterThan(0);
-    expect(band).toBeGreaterThan(head);
-    expect(body).toBeGreaterThan(band);
-    expect(html).toContain('data-mode="sources"></div>');
-    expect(html).toContain("滚轮缩放 · 拖动平移");
-    expect(html).toContain('<span class="aim-src-h-n">4 张截图 · 2 段动态</span>');
-    // 右栏开着
-    expect(render(h(TurnAnchor), page({ layout: { asideOpen: true } }))).toBe('<div class="aim-anchor" data-mode="done"><div data-fake="strip" data-mode="done"></div></div>');
-    // 没有时间带
+    for (const m of [null, model({ block: null }), model({ axis: null, pending: false })]) {
+      strip.model = m;
+      const html = render(h(TurnAnchor));
+      expect(html).toMatch(/^<div class="aim-anchor" data-mode="sources" role="region" aria-label="本回答的来源">/);
+      expect(html.indexOf('class="aim-src"')).toBeGreaterThan(html.indexOf('class="aim-src-h"'));
+      expect(html).not.toContain("data-fake");
+      expect(html).not.toContain("aim-src-hint");
+      expect(html).toContain('<span class="aim-src-h-n">4 张截图 · 2 段动态</span>');
+    }
     strip.model = null;
-    const bare = render(h(TurnAnchor));
-    expect(bare).toContain('class="aim-src-h"');
-    expect(bare).not.toContain("data-fake");
-    expect(bare).not.toContain("aim-src-hint");
+    expect(render(h(TurnAnchor), page({ layout: { asideOpen: true } }))).toBe("");
   });
 
-  it("完成态点带 = 页脚「来源 ›」：这一轮有来源（页脚发布的 sourcesPresentStore）才可点；没有来源时带子不可点", () => {
+  it("时间带画出来了（或在占位）：来源头 + 48px 带 + 列表都在 .aim-tlb 里原地展开，TurnAnchor 不渲染", () => {
     evidence.turn = turn();
-    strip.model = model({ width: 704 });
+    setSourceStripOpen("m1", true);
+    for (const m of [model({ axis: { width: 704 } }), model({ pending: true })]) {
+      strip.model = m;
+      // TurnAnchor 看的是 TimelineBlock 真的挂上了没有（stripMountStore），不是模型：模型说有带、正文里却没画出来时来源照样在这里
+      expect(render(h(TurnAnchor))).toContain('class="aim-anchor"');
+      const off = registerStripMount("m1");
+      expect(render(h(TurnAnchor))).toBe("");
+      off();
+      off();
+      expect(stripMountStore.get().m1).toBeUndefined();
+      const html = render(block());
+      expect(html).toMatch(/^<div class="aim-tlb" data-mode="sources" role="region" aria-label="本回答的来源">/);
+      const head = html.indexOf('class="aim-src-h"');
+      const band = html.indexOf('data-fake="strip"');
+      const body = html.indexOf('class="aim-src"');
+      expect(head).toBeGreaterThan(0);
+      expect(band).toBeGreaterThan(head);
+      expect(body).toBeGreaterThan(band);
+      expect(html).toContain('data-fake="strip" data-mode="sources"');
+    }
+    // 有轴：来源头写「滚轮缩放 · 拖动平移」
+    strip.model = model({ axis: { width: 704 } });
+    expect(render(block())).toContain("滚轮缩放 · 拖动平移");
+    // 右栏开着：块里只有带（完成态）
+    expect(render(block(), page({ layout: { asideOpen: true } }))).toBe('<div class="aim-tlb" data-mode="done"><div data-fake="strip" data-mode="done"></div></div>');
+  });
+
+  it("TimelineBlock：只画这条回答第一个块（nth = 0、原文对得上）、只在正文里；没有块 / 块没画出来 → 什么都不画（不露 JSON）", () => {
+    evidence.turn = turn();
+    strip.model = model({ axis: { width: 704 } });
+    expect(render(block())).toBe('<div class="aim-tlb" data-mode="done"><div data-fake="strip" data-mode="done"></div></div>');
+    // 缩进 / 换行不同照样对得上
+    expect(render(block({ code: `  {"start": "2026-11-09",\n   "end": "2026-11-15"}` }))).toContain('class="aim-tlb"');
+    expect(render(block({ nth: 1 }))).toBe("");
+    expect(render(block({ code: '{"start":"2026-10-01"}' }))).toBe("");
+    expect(render(block({}, false))).toBe("");
+    strip.model = model({ block: null, axis: { width: 704 } });
+    expect(render(block())).toBe("");
+    strip.model = model({ axis: null, pending: false });
+    expect(render(block())).toBe("");
+    strip.model = null;
+    expect(render(block())).toBe("");
+  });
+
+  it("流式中围栏没闭合：同尺寸骨架（带的占位），aria-busy +「正在画时间带…」", () => {
+    evidence.turn = turn({ running: true });
+    strip.model = model({ block: { key: "open", open: true, range: null }, pending: true, running: true });
+    aui.state = { message: { id: "m1", status: { type: "running" } }, optional: { message: null } };
+    const html = render(block({ code: '{"start":"2026', open: true }));
+    aui.state = { message: { id: "m1", status: { type: "complete" } }, optional: { message: null } };
+    expect(html).toBe('<div class="aim-tlb" data-mode="done" role="group" aria-label="正在画时间带…" aria-busy="true"><div data-fake="strip" data-mode="done"></div></div>');
+  });
+
+  it("完成态点带 = 页脚「来源 ›」：这一轮有来源（页脚发布的 sourcesPresentStore）才可点；正文还在流时不可点、不展开", () => {
+    evidence.turn = turn();
+    strip.model = model({ axis: { width: 704 } });
     expect(sourcesPresentStore.get().m1).toBeUndefined();
-    expect(render(h(TurnAnchor))).toBe('<div class="aim-anchor" data-mode="done"><div data-fake="strip" data-mode="done"></div></div>');
+    expect(render(block())).toBe('<div class="aim-tlb" data-mode="done"><div data-fake="strip" data-mode="done"></div></div>');
     setSourcesPresent("m1", true);
-    expect(render(h(TurnAnchor))).toBe('<div class="aim-anchor" data-mode="done"><div data-fake="strip" data-mode="done" data-clickable=""></div></div>');
+    expect(render(block())).toBe('<div class="aim-tlb" data-mode="done"><div data-fake="strip" data-mode="done" data-clickable=""></div></div>');
+    strip.model = model({ axis: { width: 704 }, running: true });
+    setSourceStripOpen("m1", true);
+    expect(render(block())).toBe('<div class="aim-tlb" data-mode="done"><div data-fake="strip" data-mode="done"></div></div>');
   });
 
   it("页脚：等确认（requires-action）时不出「来源 ›」（按了也展不开）；跑完了才出", () => {
@@ -329,28 +393,22 @@ describe("TurnAnchor（时间带 + 来源的位置）", () => {
     expect(footer("complete")).toContain('class="aim-q"');
   });
 
-  it("等确认（requires-action）和运行中一样：来源不展开（isTurnBusy）", () => {
+  it("等确认（requires-action）和运行中一样：来源不展开（isTurnBusy），两个落点都不渲染来源", () => {
     expect(isTurnBusy("running")).toBe(true);
     expect(isTurnBusy("requires-action")).toBe(true);
     expect(isTurnBusy("complete")).toBe(false);
     evidence.turn = turn();
-    strip.model = model({ width: 704 });
     setSourceStripOpen("m1", true);
-    aui.state = { message: { id: "m1", status: { type: "requires-action" } }, optional: { message: null } };
-    const html = render(h(TurnAnchor));
-    aui.state = { message: { id: "m1", status: { type: "complete" } }, optional: { message: null } };
-    expect(html).not.toContain("aim-src-h");
-    expect(html).toContain('data-running="true"');
-  });
-
-  it("运行中：不展开来源（带由 TimeStrip 自己切 running），标 data-running", () => {
-    evidence.turn = turn({ running: true });
-    strip.model = model({ width: 704 });
-    setSourceStripOpen("m1", true);
-    aui.state = { message: { id: "m1", status: { type: "running" } }, optional: { message: null } };
-    const html = render(h(TurnAnchor));
-    aui.state = { message: { id: "m1", status: { type: "complete" } }, optional: { message: null } };
-    expect(html).toBe('<div class="aim-anchor" data-mode="running" data-running="true"><div data-fake="strip" data-mode="done"></div></div>');
+    for (const type of ["requires-action", "running"]) {
+      aui.state = { message: { id: "m1", status: { type } }, optional: { message: null } };
+      strip.model = null;
+      const anchor = render(h(TurnAnchor));
+      strip.model = model({ axis: { width: 704 }, running: true });
+      const inBlock = render(block());
+      aui.state = { message: { id: "m1", status: { type: "complete" } }, optional: { message: null } };
+      expect(anchor, type).toBe("");
+      expect(inBlock, type).not.toContain("aim-src-h");
+    }
   });
 });
 
@@ -371,7 +429,7 @@ describe("英文", () => {
 
   it("D 的文件里每个 t / tf 的中文 key 都有英文（核心 / 各模块词典里已有的也算）", () => {
     i18n.setLangPref("en");
-    const files = ["./SourcesSection.tsx", "./TurnAnchor.tsx", "./SegmentDrawerHost.tsx", "./AnswerFooter.tsx"];
+    const files = ["./SourcesSection.tsx", "./TurnAnchor.tsx", "./TimelineBlock.tsx", "./SegmentDrawerHost.tsx", "./AnswerFooter.tsx"];
     const keys = new Set<string>();
     for (const f of files) {
       const src = readFileSync(new URL(f, import.meta.url), "utf8");

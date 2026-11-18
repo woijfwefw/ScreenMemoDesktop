@@ -1,6 +1,7 @@
 /**
  * stripCells.ts（D03 §2.8）：3px 格、主导应用（按停留时长，全为 0 时按帧数）、COVER_MIN 空格、单格平滑、合并、-1 → 其他、
- * ghost（readRanges）、dim（spotlight 40%）、来源模式缩放后格宽仍 ≈3px、cellWinners 排名与 count、最多 15 个、snapToRecorded。
+ * dim（spotlight 40%）、来源模式缩放后格宽仍 ≈3px、cellWinners 排名与 count、最多 15 个、snapToRecorded。
+ * （fix2：运行中的幽灵格 ghost / readRanges 已删。）
  */
 import { describe, expect, it, vi } from "vitest";
 
@@ -44,7 +45,7 @@ describe("buildCells", () => {
     expect(cells[0].w).toBeCloseTo(60, 9);
     expect(cells[1].x).toBeCloseTo(60, 9);
     expect(cells[2].x + cells[2].w).toBeCloseTo(120, 9);
-    for (const cell of cells) expect(cell).toMatchObject({ ghost: false, dim: false });
+    for (const cell of cells) expect(cell).toEqual({ x: cell.x, w: cell.w, app: cell.app, dim: false });
   });
 
   it("主导应用按停留时长（帧多但时长短的输）；时长全为 0 时按帧数", () => {
@@ -84,21 +85,6 @@ describe("buildCells", () => {
     // 空格隔开的不平滑
     const gap = coverageByCell([...fill(10, 0), null, 1, null, ...fill(27, 0)]);
     expect(buildCells(axisOf(gap), gap).map((c) => c.app)).toEqual(["app.a", "app.b", "app.a"]);
-  });
-
-  it("ghost：格里落在 readRanges 外的时长过半；readRanges 为空 = 全部 ghost（运行中一开始），null = 全部读到", () => {
-    const coverage = coverageByCell(fill(40, 0));
-    const axis = axisOf(coverage);
-    const half = { start: at(11, 14, 12), end: WINDOW.end };
-    const cells = buildCells(axis, coverage, { readRanges: [half] });
-    expect(cells.map((c) => [c.ghost, Math.round(c.w)])).toEqual([
-      [true, 60],
-      [false, 60],
-    ]);
-    expect(buildCells(axis, coverage, { readRanges: [] }).every((c) => c.ghost)).toBe(true);
-    expect(buildCells(axis, coverage, { readRanges: null }).some((c) => c.ghost)).toBe(false);
-    // ghost 格保留应用（颜色在读到后换上，调色板不变）
-    expect(buildCells(axis, coverage, { readRanges: [] })[0].app).toBe("app.a");
   });
 
   it("dim：和聚光区间重叠 < 40% 的格", () => {
@@ -155,13 +141,13 @@ describe("cellWinners", () => {
     expect(winners.map((w) => w.count)).toEqual([...winners.map((w) => w.count)].sort((a, b) => b - a));
   });
 
-  it("调色板只吃完成态格子：运行中（ghost）、来源缩放的格子给出的名单可能不同，所以容器一律用 buildCells(axis, coverage)", () => {
+  it("调色板只吃完成态格子：来源缩放的格子给出的名单可能不同，所以容器一律用 buildCells(axis, coverage)", () => {
     const coverage = conv4Coverage();
     const axis = buildAxis(CONV4_WINDOW, coverage, { width: 704, weekStart: 1, now: CONV4_STARTED })!;
     const done = cellWinners(buildCells(axis, coverage), coverage);
     expect(done.length).toBeGreaterThan(3);
-    // 运行中：ghost 格保留应用 → 用完成态格子算的名单和全部 ghost 时一样
-    expect(cellWinners(buildCells(axis, coverage, { readRanges: [] }), coverage)).toEqual(done);
+    // 来源模式聚光：dim 的格保留应用 → 名单不变
+    expect(cellWinners(buildCells(axis, coverage, { spotlight: [] }), coverage)).toEqual(done);
     // 放大到 8 倍只看得到一小段：名单变短（不能拿它去配色）
     const zoomed = cellWinners(buildCells(axis, coverage, { view: { x0: 0, k: 8 } }), coverage);
     expect(zoomed.length).toBeLessThanOrEqual(done.length);

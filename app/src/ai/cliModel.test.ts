@@ -70,8 +70,8 @@ const flush = async () => {
   for (let i = 0; i < 5; i += 1) await Promise.resolve();
 };
 
-async function start(opts: { bridge?: CliBridge; memory?: boolean; tools?: unknown[]; prompt?: unknown[] } = {}) {
-  const model = buildCliModel(ENTRY, "", undefined, undefined, { bridge: opts.bridge, memory: opts.memory });
+async function start(opts: { bridge?: CliBridge; memory?: boolean; tools?: unknown[]; prompt?: unknown[]; recorder?: any; entry?: any } = {}) {
+  const model = buildCliModel(opts.entry ?? ENTRY, "", undefined, undefined, { bridge: opts.bridge, memory: opts.memory, recorder: opts.recorder });
   const ctl = new AbortController();
   const { stream } = await model.doStream({ prompt: opts.prompt ?? PROMPT, tools: opts.tools ?? [fnTool("search_segments")], abortSignal: ctl.signal } as any);
   const parts: any[] = [];
@@ -458,5 +458,75 @@ describe("不带工具的调用（对话压缩，memory: false）照旧", () => 
     const result = await pending;
     expect(result.content).toEqual([{ type: "text", text: "一二" }]);
     expect(result.finishReason.unified).toBe("stop");
+  });
+});
+
+describe("「模型上下文」的抓取（recorder 只读，不改任何发送内容）", () => {
+  const fakeRecorder = (impl?: () => void) => ({
+    cliRequest: vi.fn((..._args: any[]) => impl?.()),
+    cliResult: vi.fn((..._args: any[]) => impl?.()),
+    cliStats: vi.fn((..._args: any[]) => impl?.()),
+  });
+
+  it("startStream 交给 CLI 之前记一次（system / 对话 / prompt 原串 / 工具 / 附图张数）；交回 CLI 的结果和记下的是同一个对象；requests 事件转给 cliStats", async () => {
+    const { bridge } = makeBridge();
+    const recorder = fakeRecorder();
+    const s = await start({ bridge, recorder });
+    expect(recorder.cliRequest).toHaveBeenCalledTimes(1);
+    const req = recorder.cliRequest.mock.calls[0][0] as any;
+    expect(req.system).toBe("SYSTEM RULES");
+    expect(req.system).toBe(s.run.system);
+    expect(req.promptText).toBe(s.run.prompt);
+    expect(req.tools).toEqual(s.run.tools);
+    expect(req.images).toBe(0);
+    expect(req.messages.map((m: any) => m.role)).toEqual(["user", "assistant", "tool", "user"]);
+    s.emit({ type: "tools", state: "ready" });
+    s.emit({ type: "tool-call", callId: "toolu_1", name: "search_segments", input: {} });
+    await flush();
+    s.emit({ type: "requests", stats: { count: 2, firstInput: 900, lastInput: 1_500, contextWindow: 200_000 } });
+    s.emit({ type: "done", ok: true });
+    await s.done;
+    const sent = host.calls.find((c) => c.cmd === "cli_tool_result")!.args;
+    expect(recorder.cliResult).toHaveBeenCalledTimes(1);
+    expect(recorder.cliResult.mock.calls[0]).toEqual(["toolu_1", sent.result]);
+    expect((recorder.cliResult.mock.calls[0] as any[])[1]).toBe(sent.result);
+    expect(recorder.cliStats).toHaveBeenCalledWith({ count: 2, firstInput: 900, lastInput: 1_500, contextWindow: 200_000 });
+    // requests 事件不进 stream parts
+    expect(shape(s.parts)).toEqual(["stream-start", "tool-call toolu_1 search_segments", "tool-result toolu_1", "finish"]);
+  });
+
+  it("recorder 抛错：这一轮照常（同样的 cli_run、同样回给 CLI 的结果、同样的 parts）", async () => {
+    const runOnce = async (recorder?: any) => {
+      host.calls.length = 0;
+      const { bridge } = makeBridge();
+      const s = await start({ bridge, recorder });
+      s.emit({ type: "tools", state: "ready" });
+      s.emit({ type: "tool-call", callId: "toolu_1", name: "search_segments", input: { query: "q" } });
+      await flush();
+      s.emit({ type: "requests", stats: { count: 1, firstInput: 1, lastInput: 1, contextWindow: null } });
+      s.emit({ type: "delta", id: "c2", text: "答" });
+      s.emit({ type: "done", ok: true });
+      await s.done;
+      const { requestId: _id, ...run } = s.run;
+      const results = host.calls.filter((c) => c.cmd === "cli_tool_result").map((c) => c.args.result);
+      return { run, results, parts: shape(s.parts) };
+    };
+    const plain = await runOnce();
+    const throwing = fakeRecorder(() => {
+      throw new Error("boom");
+    });
+    const broken = await runOnce(throwing);
+    expect(throwing.cliRequest).toHaveBeenCalled();
+    expect(throwing.cliResult).toHaveBeenCalled();
+    expect(broken).toEqual(plain);
+  });
+
+  it("不带工具的调用（对话压缩，memory: false）不记", async () => {
+    const recorder = fakeRecorder();
+    const s = await start({ memory: false, recorder });
+    s.emit({ type: "delta", text: "摘要" });
+    s.emit({ type: "done", ok: true });
+    await s.done;
+    expect(recorder.cliRequest).not.toHaveBeenCalled();
   });
 });

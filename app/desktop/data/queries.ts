@@ -593,21 +593,75 @@ function conversationSource(value: unknown): string | null {
 }
 
 /**
- * 真正删掉对话（连消息和工具调用留痕一起：ai_tool_calls 的参数里有检索词，不能留孤儿行）。在调用方的事务里跑。
- * 返回删掉的对话数。
+ * 真正删掉对话（连消息、工具调用留痕和「模型上下文」的原文一起：ai_tool_calls 的参数里有检索词，ai_context_texts 里有用户追加的要求、
+ * 装的技能和外接 MCP 的说明，不能留孤儿行）。在调用方的事务里跑。返回删掉的对话数。
  */
 function deleteConversations(db: DatabaseSync, ids: readonly number[]): number {
   if (ids.length === 0) return 0;
   const messages = db.prepare("DELETE FROM ai_messages WHERE conversation_id = ?");
   const calls = db.prepare("DELETE FROM ai_tool_calls WHERE conversation_id = ?");
+  const texts = db.prepare("DELETE FROM ai_context_texts WHERE conversation_id = ?");
   const conversation = db.prepare("DELETE FROM ai_conversations WHERE id = ?");
   let removed = 0;
   for (const id of ids) {
     messages.run(id);
     calls.run(id);
+    texts.run(id);
     removed += Number(conversation.run(id).changes);
   }
   return removed;
+}
+
+/* ----- 「模型上下文」的大段原文（ai_context_texts；渲染进程 src/pages/ai/api.ts、src/ai/contextManifest.ts 镜像这些上限） ----- */
+
+/** 原文的种类（白名单） */
+const CONTEXT_TEXT_KINDS: ReadonlySet<string> = new Set(["system", "tools", "cli-base"]);
+/** textHash 的写法：14 位十六进制 + "-" + body 的 UTF-8 字节数 */
+const CONTEXT_HASH_RE = /^[0-9a-f]{14}-\d+$/;
+/** 一段原文最多这么多 UTF-8 字节：渲染进程已经截好并标了 truncated，这里超了直接拒收，不自己截（存下的要和清单里的 hash 对得上） */
+const CONTEXT_TEXT_MAX_BYTES = 256 * 1024;
+/** save_context_texts 一次最多几条、load_context_texts 一次最多几个 hash */
+const SAVE_CONTEXT_TEXTS_MAX = 16;
+const LOAD_CONTEXT_TEXTS_MAX = 32;
+
+/**
+ * save_context_texts { conversationId, texts: { hash, kind, body }[] }：同一对话按 hash 去重（INSERT OR IGNORE）。
+ * 对话不存在、条数超了、hash 写法不对、hash 里的字节数和 body 对不上、kind 不认识、body 超过上限：整批拒收、报错
+ */
+function saveContextTexts(db: DatabaseSync, args: any): void {
+  const id = conversationId(args?.conversationId);
+  const texts: unknown[] = Array.isArray(args?.texts) ? args.texts : [];
+  if (texts.length > SAVE_CONTEXT_TEXTS_MAX) throw new Error(`一次最多保存 ${SAVE_CONTEXT_TEXTS_MAX} 段原文`);
+  const rows = texts.map((item) => {
+    const { hash, kind, body } = (item ?? {}) as Record<string, unknown>;
+    if (typeof hash !== "string" || !CONTEXT_HASH_RE.test(hash)) throw new Error("原文的 hash 不对");
+    if (typeof kind !== "string" || !CONTEXT_TEXT_KINDS.has(kind)) throw new Error("原文的种类不对");
+    if (typeof body !== "string") throw new Error("原文不是文字");
+    const bytes = Buffer.byteLength(body, "utf8");
+    if (bytes > CONTEXT_TEXT_MAX_BYTES) throw new Error("原文太长");
+    if (Number(hash.slice(hash.indexOf("-") + 1)) !== bytes) throw new Error("原文的 hash 不对");
+    return { hash, kind, body };
+  });
+  transaction(db, () => {
+    if (!db.prepare("SELECT 1 AS x FROM ai_conversations WHERE id = ?").get(id)) throw new Error("会话不存在");
+    const insert = db.prepare(`
+      INSERT OR IGNORE INTO ai_context_texts (conversation_id, hash, kind, body, created_at) VALUES (?, ?, ?, ?, ?)
+    `);
+    const now = Date.now();
+    for (const row of rows) insert.run(id, row.hash, row.kind, row.body, now);
+  });
+}
+
+/** load_context_texts { conversationId, hashes } → { hash, kind, body }[]：只给这个对话存过的；写法不对的 hash 跳过 */
+function loadContextTexts(db: DatabaseSync, args: any): { hash: string; kind: string; body: string }[] {
+  const id = conversationId(args?.conversationId);
+  const hashes = [...new Set((Array.isArray(args?.hashes) ? args.hashes : []).filter((h: unknown): h is string => typeof h === "string" && CONTEXT_HASH_RE.test(h)))];
+  if (hashes.length > LOAD_CONTEXT_TEXTS_MAX) throw new Error(`一次最多读 ${LOAD_CONTEXT_TEXTS_MAX} 段原文`);
+  if (hashes.length === 0) return [];
+  return db.prepare(`
+    SELECT hash, kind, body FROM ai_context_texts
+    WHERE conversation_id = ? AND hash IN (SELECT value FROM json_each(?))
+  `).all(id, JSON.stringify(hashes)).map((row) => ({ hash: String(row.hash), kind: String(row.kind), body: String(row.body) }));
 }
 
 /**
@@ -678,10 +732,13 @@ const localClock = (ms: number) => {
 
 /** 围栏代码块（``` 或 ~~~ 开头，同样的围栏结束；没结束的到文末） */
 const FENCE = /^[ \t]*(`{3,}|~{3,})([^\n]*)\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|(?![\s\S]))/gm;
+/** 只给界面用、导出时去掉的代码块（围栏开头的第一个词） */
+const UI_FENCE = /^(?:followups|timeline)-v1(?![\w-])/i;
 
 /**
  * 一条消息的正文 → 导出用的 Markdown：
- * - 去掉末尾给界面用的 followups-v1 跟进建议代码块；
+ * - 去掉给界面用的代码块：followups-v1（跟进建议）、timeline-v1（时间带的范围 JSON，对读者没有信息量；和复制 / 单条导出的
+ *   cleanAnswerText 一致）；
  * - 行内应用标记 [app: 名称] / [app: 名称|包名] 只留名称（代码块里的不动）；
  * - 截图 / 动态 / 网页的引用标记 [frame:id] 等原样保留（导出文件里点不开，但能对回应用里的记录）。
  */
@@ -690,7 +747,7 @@ export function exportMessageText(text: string): string {
   let last = 0;
   for (const block of text.matchAll(FENCE)) {
     out.push(text.slice(last, block.index).replace(/\[app:\s*([^\]|\n]+?)\s*(?:\|[^\]\n]*)?\]/g, "$1"));
-    if (!/^followups-v1\b/i.test(block[2].trim())) out.push(block[0]);
+    if (!UI_FENCE.test(block[2].trim())) out.push(block[0]);
     last = block.index! + block[0].length;
   }
   out.push(text.slice(last).replace(/\[app:\s*([^\]|\n]+?)\s*(?:\|[^\]\n]*)?\]/g, "$1"));
@@ -1551,6 +1608,10 @@ export const queryCommands: Record<string, (args: any) => any> = {
       .run(Date.now(), args.conversationId);
   })),
 
+  // 「模型上下文」的大段原文：{ conversationId, texts } 存（按 hash 去重）、{ conversationId, hashes } 读（见 saveContextTexts / loadContextTexts）
+  save_context_texts: (args = {}) => withDatabase((db) => saveContextTexts(db, args)),
+  load_context_texts: (args = {}) => withDatabase((db) => loadContextTexts(db, args)),
+
   save_conversation_summary: (args) => withDatabase((db) => {
     db.prepare(`
       UPDATE ai_conversations SET summary = ?, summary_tokens = ?,
@@ -1574,7 +1635,7 @@ export const queryCommands: Record<string, (args: any) => any> = {
       .run(args.title, Date.now(), args.conversationId);
   }),
 
-  // 立即删掉（不经软删除）：连工具调用留痕一起删
+  // 立即删掉（不经软删除）：连工具调用留痕、「模型上下文」的原文一起删
   delete_conversation: (args) => withDatabase((db) => transaction(db, () => {
     deleteConversations(db, [conversationId(args.conversationId)]);
   })),

@@ -226,16 +226,16 @@
   --privacy-sel-shadow: 0 0 var(--privacy-blur-text) var(--text-primary);
 }
 
-/* ---------- 文字：AI 助手 · 过程、交给 AI 的内容 ----------
-   不糊：活标题的进度和用时（.aip-line-meta）、「看交给 AI 的内容」后面的摘要（.aip-given-sum：只有计数）、重试句、用时、范围条 */
+/* ---------- 文字：AI 助手 · 过程、每一行交给 AI 的内容 ----------
+   不糊：活标题的进度和用时（.aip-line-meta）、行的命中数和用时、重试句、范围条。
+   工具行的开关（.aip-step-tog）里的标签仍是 .aip-tool .aip-step-label；开关的提示是固定文案，不进 title 暂存 */
 :root[data-privacy="on"] :is(
   .aip-line[data-live] .aip-line-text,        /* 运行中的活标题（带搜索词）；跑完只剩「用时」，不糊 */
   .aip-tool .aip-step-label,                  /* 工具步骤的标签（带搜索词 / 动态标题） */
   .aip-q,                                     /* OCR 关键词表里的关键词 */
   .aip-plan li,                               /* 计划条目 */
-  .aip-live-reason,                           /* 运行中带下的最新一整句推理 */
-  .aip-given-h,                               /* 「交给 AI 的内容」面板的节标题 = 行标签（带搜索词 / 动态标题） */
-  .aip-ctx-page-l,                            /* 面板里每次调用一节的标题里「这次的说法」（带搜索词 / 动态标题；页码、计数不糊） */
+  .aip-live-reason,                           /* 运行中活标题下的最新一整句推理 */
+  .aip-ctx-page-l,                            /* 点开的内容里每次调用一节的标题里「这次的说法」（带搜索词 / 动态标题；页码、计数不糊） */
   .aip-step-ds,                               /* 没恢复的失败那一句（工具报错） */
   .aip-note-text,
   .aip-reasoning,
@@ -255,7 +255,10 @@
 }
 
 /* ---------- 文字：AI 助手 · 回答下方与右栏、悬停预览卡 ----------
-   不糊：来源 Day One 行的日期块和「日期 · 时长 · 应用」（.aim-src-seg-d / -m）、帧数、截图图注、时间带（图例的应用名、日期、时刻） */
+   不糊：来源 Day One 行的日期块和「日期 · 时长 · 应用」（.aim-src-seg-d / -m）、帧数、截图图注、时间带（图例的应用名、日期、时刻）；
+   「模型上下文」的段名、tokens 和占比（.aia-cx-n）、轮次选择器（选项只写轮次和时刻）、内置工具的名字和描述、时间、应用名。
+   给 AI 的说明里有用户写的追加要求和技能名，分不出是哪几行，所以整段原文（.aia-cx-text）都糊。
+   工具结果点开的「交给 AI 的内容」是 StepContext 的 RowContext，上面「过程」那一组的 .aip-ctx-* 不挂祖先，右栏里照样糊 */
 :root[data-privacy="on"] :is(
   .aim-src-seg-t,                             /* 来源 Day One 行的动态标题 */
   .aim-src-seg-s,                             /* 来源 Day One 行的一句摘要 */
@@ -265,7 +268,12 @@
   .aim-fu-t,                                  /* 追问建议 */
   .aia-grp-q,                                 /* 来源：每轮的提问 */
   .aia-web-t,
-  .aia-web-s
+  .aia-web-s,
+  .aia-cx-q,                                  /* 模型上下文：这一轮的提问（「你问：」不糊） */
+  .aia-cx-hq,                                 /* 模型上下文：之前的对话里每一轮的提问 */
+  .aia-cx-text,                               /* 模型上下文：展开的原文（给 AI 的说明、摘要、你写的话、回答片段） */
+  .aia-cx-step-l,                             /* 模型上下文：工具结果每一行的名字（带搜索词 / 动态标题） */
+  .aia-cx-private                             /* 模型上下文：你装的技能 / 外接 MCP 的名字和描述、动态标题、上下文卡标题、附件名 */
 ) {
   -webkit-text-fill-color: transparent;
   text-shadow: 0 0 var(--privacy-blur-text) currentColor;
@@ -276,9 +284,11 @@
 /* ---------- 还原：糊掉的段落里要保留的应用名、时间、计数、按钮 ----------
    text-shadow、-webkit-text-fill-color 和两个选区变量都会继承，这里把它们原样放回。
    D03：时刻 / 动态 chip（.aim-tc，动态标题只在 title 里，见 privacy.ts）、议程的日期列和时段（.aim-ag-d / .aim-ag-t）、
-   查询窗口里的裸时间（.aim-bt）。句子高亮 .aim-sent 不还原（句子本身是正文） */
+   时间带范围里的裸时间（.aim-bt）。句子高亮 .aim-sent 不还原（句子本身是正文）。
+   fix2：AI 放在正文里的时间带块（.aim-tlb：带、图例、日期块、计数，和原来在 .aim-anchor 里时一样不糊）；
+   块里展开的来源标题 / 摘要 / 网页标题有自己的直接糊字规则，照样糊 */
 :root[data-privacy="on"] :is(
-  .aim-md :is(.aim-app, .aim-tc, .aim-ag-d, .aim-ag-t, .aim-bt, .aim-chart, .aim-share, .cv, .aim-figs, .aim-table-more),
+  .aim-md :is(.aim-app, .aim-tc, .aim-ag-d, .aim-ag-t, .aim-bt, .aim-chart, .aim-share, .cv, .aim-figs, .aim-table-more, .aim-tlb),
   .dy-flags .fi time,
   .dy-st-b .lb .fl,
   .dy-og-p > b > span,

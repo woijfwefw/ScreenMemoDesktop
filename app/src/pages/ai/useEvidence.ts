@@ -421,6 +421,16 @@ const bodyCache = new WeakMap<readonly any[], string>();
 export function bodyTextOf(messages: readonly any[]): string {
   const hit = bodyCache.get(messages);
   if (hit != null) return hit;
+  const text = bodyTextPartsOf(messages).join("");
+  bodyCache.set(messages, text);
+  return text;
+}
+
+/**
+ * 正文的每个 text part 的文字（bodyTextOf 拼接之前，按先后）：正文按 part 分别渲染（每个 text part 一个 AnswerMarkdown），
+ * 时间带模型认块时按 part 分别解析，和画出来的对得上
+ */
+export function bodyTextPartsOf(messages: readonly any[]): string[] {
   const parts: any[] = [];
   const seen = new Set<string>();
   for (const message of messages) {
@@ -439,12 +449,11 @@ export function bodyTextOf(messages: readonly any[]): string {
   parts.forEach((part, index) => {
     if (part.type === "reasoning" || isToolPart(part)) lastStep = index;
   });
-  let text = "";
+  const out: string[] = [];
   parts.forEach((part, index) => {
-    if (part.type === "text" && index > lastStep) text += String(part.text ?? "");
+    if (part.type === "text" && index > lastStep) out.push(String(part.text ?? ""));
   });
-  bodyCache.set(messages, text);
-  return text;
+  return out;
 }
 
 /**
@@ -1004,7 +1013,8 @@ export type TurnContextValue = TurnEvidence & {
   status(id: number): FrameStatus | undefined;
   /** 正文引用的截图，按编号（图 1 = 第一个）；删了的 / 不显示的不在里面，还在确认的在 */
   figureIds: number[];
-  /** 截图的编号（从 1 开始）；没编号（不在正文里 / 删了 / 不显示）为 undefined */
+  /** 截图的编号（从 1 开始，按正文里第一次出现，chip 也算）；没编号（不在正文里 / 删了 / 不显示）为 undefined。
+   *  不决定出不出大图（那个名额只数单独一行的引用：AnswerFigures.figureBudget） */
   figureNo(id: number): number | undefined;
   /** 查看器 / 标记 / 大图 / 来源块共用的列表：有编号的按编号，其余能显示的按时间 */
   figureList: FrameRow[];
@@ -1100,10 +1110,11 @@ export function useTurnEvidence(turnIdOverride?: string): TurnContextValue {
 
 /**
  * AnswerMarkdown 给正文里的 chip / 时间槽提供这一轮的证据（chip 不各自订阅消息）。
- * linkEnabled = 回答已完成（流式时不联动，免得闪）；numbered = 这是正文（表格后 / 单独一行的引用出焦点裁切图）；
- * 推理、压缩摘要里只有时刻 chip
+ * linkEnabled = 回答已完成（流式时不联动，免得闪）；numbered = 这是正文（单独一行的引用出焦点裁切图、画 timeline-v1 时间带）；
+ * 推理、压缩摘要里只有时刻 chip。linkWindow = 这条回答画了时间带时它的范围（裸时间只在这里面才链接；没有时间带 → null，
+ * 裸时间原样是文字）；日期推断照旧按 window（查询窗口）
  */
-export type AnswerTurnValue = TurnContextValue & { linkEnabled: boolean; numbered?: boolean };
+export type AnswerTurnValue = TurnContextValue & { linkEnabled: boolean; numbered?: boolean; linkWindow?: TimeRange | null };
 export const AnswerTurnContext = createContext<AnswerTurnValue | null>(null);
 export const useAnswerTurn = () => useContext(AnswerTurnContext);
 

@@ -1,12 +1,12 @@
 /* =====================================================================
-   M3 Process / D03：assistant 消息骨架、过程区（TurnProcess：一句话 / 活标题、步骤列表、看交给 AI 的内容）、审批 / 结果卡、压缩分隔线、错误卡。
+   M3 Process / D03：assistant 消息骨架、过程区（TurnProcess：一句话 / 活标题、步骤列表、每一行交给 AI 的内容）、审批 / 结果卡、压缩分隔线、错误卡。
    前缀 .aip-；字号 / 字重 / 间距 / 圆角只用 theme.css 的 token（稿子里的非栅格值 5 / 6 / 7 / 10 / 26 / 28 / 40 / 64 / 148 直接写 px，旁边注明出处）；
    焦点环只写 :focus-visible。步骤列表左边一条 1px 中性竖线（图标垫页面底色把它截开）；状态只用文字、图标和珊瑚 / 琥珀小记号表示：
    卡片不加彩色左竖条，也不给标题区染色（规格 §5.7、§12）。
    ===================================================================== */
 
 /* 只做按钮基线（零优先级），后面每个类自己的样式一定压得住 */
-:where(.aip-line, .aip-line-btn, .aip-stop, .aip-textbtn, .aip-thumb, .aip-given-btn, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more) {
+:where(.aip-line, .aip-line-btn, .aip-stop, .aip-textbtn, .aip-thumb, .aip-step-tog, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more) {
   appearance: none;
   margin: 0;
   padding: 0;
@@ -86,7 +86,7 @@
 }
 .aip-textbtn:hover { color: var(--accent); background: var(--bg-hover); }
 
-:is(.aip-line, .aip-line-btn, .aip-stop, .aip-textbtn, .aip-thumb, .aip-given-btn, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more, .aip-ctx-text):focus-visible {
+:is(.aip-line, .aip-line-btn, .aip-stop, .aip-textbtn, .aip-thumb, .aip-step-tog, .aip-narr-more, .aip-gen-item, .aip-ctx-open, .aip-ctx-thumb, .aip-ctx-more, .aip-ctx-text):focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 3px var(--accent-soft);
 }
@@ -231,7 +231,7 @@ button.aip-line-btn:hover { background: var(--bg-hover); }
   color: var(--text-muted);
 }
 
-/* 运行中、步骤列表收起时时间带下面那一行最新的推理（TurnLiveReason）。
+/* 运行中、步骤列表收起时活标题下面那一行最新的推理（TurnLiveReason）。
    和上一块的距离 = --sp-2（.aip-message-body 的间距是 --sp-3） */
 .aip-live-reason {
   margin-top: calc(var(--sp-2) - var(--sp-3));
@@ -244,7 +244,8 @@ button.aip-line-btn:hover { background: var(--bg-hover); }
 
 /* =====================================================================
    过程区 · 第二层（步骤）：左边一条 1px 中性竖线（在 16px 图标列正中），图标和圆点垫页面底色把线截开。
-   一行一个动作：16px 图标 | 一句话 · 命中数（下面重试句 / 计划 / 关键词表 / 缩略图）| 范围条 + 用时。行不是按钮、没有箭头
+   一行一个动作：头部 16px 图标 | 一句话 · 命中数 | 范围条 + 用时（.aip-step-tog）；头部下面重试句 / 计划 / 关键词表 / 缩略图（.aip-step-sub）。
+   有「交给 AI 的内容」的行头部是开关（button.aip-step-tog：14px 箭头，展开时转 90°），点开在这一行下面就地展开 .aip-step-ctx
    ===================================================================== */
 .aip-steps {
   position: relative;
@@ -262,13 +263,98 @@ button.aip-line-btn:hover { background: var(--bg-hover); }
   background: var(--separator);
 }
 .aip-step { position: relative; min-width: 0; }
-.aip-tool,
+/* 工具行本身是块级容器：头部（开关 / 静态的一条）、头部下面的附加内容、点开的内容依次往下排 */
+.aip-tool { display: block; }
+.aip-step-tog,
 .aip-cli-reason {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) auto;
   column-gap: var(--sp-3);
   align-items: start;
   padding: 5px 0;
+}
+/* 头部开关：整条可点（图标、一句话、范围条、用时），悬停底色从文字那一列开始（不盖住左边竖线和垫底色的图标），高 26 和第一层一样 */
+.aip-step-tog {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  border-radius: var(--r-2);
+  text-align: start;
+}
+.aip-step-tog.is-static { cursor: default; }
+button.aip-step-tog::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: 2px;
+  bottom: 2px;
+  left: calc(16px + var(--sp-3) - var(--sp-1));
+  right: 0;
+  border-radius: var(--r-2);
+  background: var(--bg-hover);
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease);
+  pointer-events: none;
+}
+button.aip-step-tog:hover::before { opacity: 1; }
+/* 键盘焦点环画在 ::before 上（和悬停底色同一块，从文字那一列开始）：画在按钮自己身上时，左边被垫底色的图标、最后一行的遮尾盖住一截 */
+button.aip-step-tog:focus-visible { box-shadow: none; }
+button.aip-step-tog:focus-visible::before {
+  opacity: 1;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 3px var(--accent-soft);
+}
+button.aip-step-tog:focus-visible:hover::before { background: var(--bg-hover); }
+button.aip-step-tog:hover .aip-step-label { color: var(--text-primary); }
+.aip-step-chev {
+  flex: none;
+  align-self: center;
+  margin-inline-start: var(--sp-1);
+  color: var(--text-muted);
+  transition: transform var(--dur-2) var(--ease), color var(--dur-1) var(--ease);
+}
+button.aip-step-tog:hover .aip-step-chev { color: var(--text-secondary); }
+.aip-step-tog[aria-expanded="true"] .aip-step-chev { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) {
+  button.aip-step-tog::before,
+  .aip-step-chev { transition: none; }
+}
+/* 右栏「模型上下文」的「在过程里看 ›」定位到的那一行：和悬停底色同一块（从文字那一列开始）闪 600ms，只用中性底
+   （右栏的 --ta-hl；中间区没有它时退回 --bg-hover）。静态的行没有 ::before，这里一起补上 */
+/* 高的行把开关滚到视口上方时留一点空（TurnProcess 的 scrollIntoView block: "start"） */
+.aip-steps > .aip-tool > .aip-step-tog { scroll-margin-top: 48px; }
+.aip-tool[data-flash] > .aip-step-tog::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: 2px;
+  bottom: 2px;
+  left: calc(16px + var(--sp-3) - var(--sp-1));
+  right: 0;
+  border-radius: var(--r-2);
+  background: var(--ta-hl, var(--bg-hover));
+  opacity: 1;
+  pointer-events: none;
+}
+/* 头部下面的附加内容（重试句、计划、关键词表、缩略图、子代理、生成图）：从文字那一列开始，贴着头部那一行文字（收回头部的下内边距） */
+.aip-step-sub {
+  margin-top: -5px;
+  margin-inline-start: calc(16px + var(--sp-3));
+  padding-bottom: 5px;
+  min-width: 0;
+}
+/* 这一行交给 AI 的内容：从文字那一列开始，就地展开（不另开滚动区） */
+.aip-step-ctx { margin: var(--sp-2) 0 var(--sp-2) calc(16px + var(--sp-3)); }
+/* 最后一行点开时：左边那条竖线停在它的图标处，不顺着展开的内容往下拖一条尾巴（垫页面底色盖住图标以下那一段） */
+.aip-steps > .aip-step:last-child[data-open]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 25px;
+  bottom: 0;
+  width: 16px;
+  background: var(--bg-window);
+  pointer-events: none;
 }
 .aip-step-ic {
   display: grid;
@@ -279,7 +365,7 @@ button.aip-line-btn:hover { background: var(--bg-hover); }
   color: var(--text-muted);
 }
 .aip-step-main { min-width: 0; }
-/* 一句话 · 命中数：放不下时先省略标签，命中数留着 */
+/* 一句话 · 命中数（· 箭头）：放不下时先省略标签，命中数留着 */
 .aip-step-head { display: flex; align-items: baseline; min-width: 0; white-space: nowrap; }
 .aip-step-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary); }
 .aip-step-label.is-wrap { white-space: normal; overflow-wrap: anywhere; color: var(--text-secondary); }
@@ -304,7 +390,7 @@ button.aip-line-btn:hover { background: var(--bg-hover); }
 @container ai-main (max-width: 480px) {
   .aip-step-end .aip-rb { display: none; }
 }
-.aip-step[data-status="error"] > .aip-step-ic { color: var(--warn); }
+.aip-step[data-status="error"] > .aip-step-tog > .aip-step-ic { color: var(--warn); }
 
 /* 失败并进重试成功的那一行：「参数不对，已重试」，琥珀色重试图标 */
 .aip-retry-note {
@@ -317,7 +403,7 @@ button.aip-line-btn:hover { background: var(--bg-hover); }
   color: var(--text-muted);
 }
 .aip-retry-note > svg { flex: none; color: var(--warn); }
-/* 没恢复的失败：一句人话（原句在「看交给 AI 的内容」里） */
+/* 没恢复的失败：一句人话（原句在这一行点开的「交给 AI 的内容」里） */
 .aip-step-ds {
   margin-top: var(--sp-h);
   font-size: var(--fs-3);
@@ -424,46 +510,8 @@ button.aip-thumb:hover { box-shadow: var(--hairline-strong); }
 }
 .aip-narr-more { justify-self: start; margin-inline-start: calc(-1 * var(--sp-1)); }
 
-/* =====================================================================
-   看交给 AI 的内容（GivenPanel.tsx）：列表最后，往里缩到文字那一列（16 + 12）；
-   按钮 + 摘要一行，点开在下面就地展开只读面板（不另开滚动区）
-   ===================================================================== */
-.aip-given {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  column-gap: var(--sp-2);
-  margin: 6px 0 var(--sp-4) 28px;
-  font-size: var(--fs-3);
-  color: var(--text-muted);
-}
-.aip-given-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  margin-left: calc(-1 * var(--sp-2));
-  padding: 0 var(--sp-2);
-  border-radius: var(--r-2);
-  color: var(--text-secondary);
-  white-space: nowrap;
-  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
-}
-.aip-given-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
-.aip-given-btn > svg { flex: none; }
-.aip-given-sum { min-width: 0; font-variant-numeric: tabular-nums; }
-.aip-given-panel { flex: 1 0 100%; margin-top: var(--sp-2); }
-.aip-given-h {
-  margin-bottom: var(--sp-1);
-  font-size: var(--fs-4);
-  font-weight: var(--fw-semibold);
-  line-height: 20px;
-  color: var(--text-primary);
-  overflow-wrap: anywhere;
-}
-.aip-given-close { margin-top: var(--sp-2); margin-inline-start: calc(-1 * var(--sp-1)); }
-
-/* 交给 AI 的内容（面板 .aip-given-panel 和每一行的内容 StepContext.tsx）：嵌入底色、--r-2；不另开滚动区（条数靠「先列 8 条」控制）；条目之间是分隔线，不是彩色竖条 */
+/* 交给 AI 的内容（每一行点开后的 .aip-step-ctx，内容是 StepContext.tsx）：嵌入底色、--r-2；不另开滚动区（条数靠「先列 8 条」控制）；
+   条目之间是分隔线，不是彩色竖条 */
 .aip-ctx {
   padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-2);
@@ -472,9 +520,9 @@ button.aip-thumb:hover { box-shadow: var(--hairline-strong); }
   line-height: var(--lh-ui);
   color: var(--text-secondary);
 }
-/* 一节（AI 收到的报错、翻页的每一页）：节与节之间一条分隔线 */
-.aip-ctx-sec + .aip-ctx-sec,
-.aip-ctx-errs + :is(.aip-ctx-list, .aip-ctx-notes, .aip-ctx-sub, .aip-ctx-shots, .aip-ctx-steps) {
+.aip-ctx.aip-step-ctx { padding: var(--sp-3) var(--sp-4); }
+/* 一节（AI 收到的报错、每次调用一节；只有一次调用时那一节 .aip-ctx-one 没有标题行）：节与节之间一条分隔线 */
+.aip-ctx-sec + .aip-ctx-sec {
   margin-top: var(--sp-2);
   padding-top: var(--sp-2);
   border-top: 1px solid var(--separator);
@@ -574,7 +622,7 @@ button.aip-thumb:hover { box-shadow: var(--hairline-strong); }
   text-wrap: pretty;
 }
 /* 只有说明（没有条目）时不要上面那条分隔线 */
-.aip-given-h + .aip-ctx-notes { margin-top: 0; padding-top: 0; border-top: 0; }
+.aip-ctx-one > .aip-ctx-notes:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
 .aip-ctx-page-h + .aip-ctx-notes { padding-top: 0; border-top: 0; }
 
 /* 子代理：缩进列出每个助手的进度 */

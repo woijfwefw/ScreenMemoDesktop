@@ -17,9 +17,9 @@ import { convertFileSrc, invoke } from "../platform";
 import { useChat } from "@ai-sdk/react";
 import { lastAssistantMessageIsCompleteWithApprovalResponses } from "ai";
 import type { FrameRow } from "../types";
-import { ScreenMemoChatTransport, buildChatAgent, cliVision } from "../ai/agent";
+import { ScreenMemoChatTransport, buildChatAgent, cliVision, previewChatContext } from "../ai/agent";
 import { chatErrorText } from "../ai/chatErrors";
-import { compactMessages, messagesTokens, capForModel, needsCompaction } from "../ai/budget";
+import { compactMessages, messagesTokens, capForModel, modelWindow, needsCompaction } from "../ai/budget";
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
 import { applyPricing, normalizeSdkUsage, recordAiUsage } from "../ai/usage";
@@ -48,7 +48,7 @@ import { modelVision } from "../ai/choices";
 import { fillMissingPrices, getAiSettingsSnapshot, requestEditService, useAiSettings } from "../ai/settingsStore";
 import { AiServicesSection } from "../settings/ai/AiServicesSection";
 import { currentLang, t, tf, useT } from "../i18n";
-import { cliMetaRevision, isCodex, resolvedCliModel, subscribeCliMeta } from "../ai/cliInfo";
+import { cliMetaRevision, cliModelInfo, isCodex, resolvedCliModel, subscribeCliMeta } from "../ai/cliInfo";
 import { chatToolCapabilities } from "../ai/cliTools";
 import { modelLabelFor } from "../settings/ai/util";
 import {
@@ -58,6 +58,8 @@ import {
   type McpServerConfig,
 } from "../ai/integrations";
 import { loadModelsDevCatalog } from "../ai/catalog";
+import { isContextManifest, type ContextPreviewResult, type ContextText, type ModelContextApi } from "../ai/contextManifest";
+import { ContextRecorder, ContextTextCache, contextBeforeEnd, storedTextHashes, type RecorderInit } from "../ai/contextRecorder";
 // —— AI 页（设计 R）各模块 ——
 import "./ai/ai.css";
 import * as api from "./ai/api";
@@ -765,13 +767,89 @@ class AiPageTransport extends ScreenMemoChatTransport {
   prepare: ((messages: any[]) => any[]) | null = null;
   /** 这次请求是在续写最后一条 assistant 消息（审批之后接着跑）时，那条消息原来的 startedAt：计时从整轮开始算，不从续写开始 */
   resumeStartedAt: number | undefined = undefined;
-  override sendMessages(options: Parameters<ScreenMemoChatTransport["sendMessages"]>[0]) {
+  /**
+   * 「模型上下文」：这一轮开始记（ContextRecorder.begin）。同步、在发出请求之前调——第 0 步的回调可能比 messageMetadata 的 start 先到，
+   * 所以不在 start 里清零；续写同一条消息时接着上一段的清单记。出错吞掉，不挡发送
+   */
+  beginContext: ((messages: any[]) => void) | null = null;
+  /**
+   * 「模型上下文」：这一轮最新的清单（{ context }；还没抓到是 undefined）。出错 / 中止的结束块前面先合并它
+   * （contextBeforeEnd）：被拒的那次请求的清单也能进消息；用户点停止时 onFinish 再补一次
+   */
+  latestContext: (() => Partial<ChatMessageMeta> | undefined) | null = null;
+  override async sendMessages(options: Parameters<ScreenMemoChatTransport["sendMessages"]>[0]) {
     const last = (options.messages as any[])[options.messages.length - 1];
     const previous = last?.role === "assistant" ? Number(last?.metadata?.startedAt) : NaN;
     this.resumeStartedAt = Number.isFinite(previous) && previous > 0 ? previous : undefined;
+    try {
+      this.beginContext?.(options.messages as any[]);
+    } catch {
+      /* 抓取出错不影响这一轮 */
+    }
     const messages = this.prepare ? this.prepare(options.messages as any[]) : options.messages;
-    return super.sendMessages({ ...options, messages: messages as typeof options.messages });
+    const stream = await super.sendMessages({ ...options, messages: messages as typeof options.messages });
+    return contextBeforeEnd(stream, () => this.latestContext?.());
   }
+}
+
+/**
+ * 「模型上下文」一轮的固定信息（按发送那一刻的设置）：走 API 还是本机 CLI、协议（推理在历史里发不发，F5）、有效上限
+ * （和进度条、自动压缩同一个 capForModel）、模型窗口（占比的分母，F17）、Codex 是不是 code mode（F1）。没配置对话模型时为 null
+ */
+function contextInit(settings: AiSettings): Omit<RecorderInit, "resumeFrom" | "now"> | null {
+  const ctx = resolveContext(settings, "chat");
+  if (!ctx) return null;
+  const protocol = protocolOf(ctx.entry);
+  const cli = protocol === "cli";
+  const model = cli ? resolvedCliModel(ctx.entry, ctx.model) : ctx.model;
+  const window = modelWindow(model, ctx.entry);
+  const cliKind = cli ? (ctx.entry.provider === "claude-cli" ? "claude" : "codex") : null;
+  return {
+    path: cli ? "cli" : "api",
+    cliKind,
+    protocol,
+    capTokens: capForModel(model, ctx.entry),
+    windowTokens: window.tokens,
+    windowSource: window.source,
+    deferred: cliKind === "codex" && cliModelInfo(ctx.entry, model)?.toolMode === "code_mode_only",
+  };
+}
+
+/** 这段对话里最近一次同一个 CLI 实测的「CLI 自己加的」（「下一轮（预计）」借用，basis previous）；没有就是 null */
+function previousCliExtra(messages: readonly any[], cliKind: RecorderInit["cliKind"]): number | null {
+  if (!cliKind) return null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const manifest: unknown = messages[i]?.metadata?.context;
+    if (!isContextManifest(manifest) || manifest.path !== "cli" || manifest.cliKind !== cliKind) continue;
+    const extra = manifest.cliExtra;
+    if (extra?.basis === "measured" && typeof extra.tokens === "number") return extra.tokens;
+  }
+  return null;
+}
+
+/**
+ * 「下一轮（预计）」借这段对话里最近一轮同一个 CLI、同一个服务和模型实测到的（spec F17 / F1）：
+ * - CLI 运行时报的模型窗口（优先级最高；没有它时预计只能用服务商列表 / 目录 / 通用兜底，和已记录那一轮的分母对不上）；
+ * - code mode（工具说明不放在开头）：模型列表里没拉到 tool_mode 时，上一轮实测过就按上一轮。
+ * 没有可借的返回 null
+ */
+function previousCliFacts(
+  messages: readonly any[],
+  cliKind: RecorderInit["cliKind"],
+  meta: { providerId: string | undefined; model: string },
+): { windowTokens: number | null; deferred: boolean } | null {
+  if (!cliKind) return null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    const manifest: unknown = message?.metadata?.context;
+    if (!isContextManifest(manifest) || manifest.path !== "cli" || manifest.cliKind !== cliKind) continue;
+    if (message.metadata?.providerId !== meta.providerId || message.metadata?.model !== meta.model) return null;
+    return {
+      windowTokens: manifest.windowSource === "cli" && manifest.windowTokens > 0 ? manifest.windowTokens : null,
+      deferred: manifest.tools?.deferred === true,
+    };
+  }
+  return null;
 }
 
 function prepareForModel(messages: any[], extra: readonly ModelTransform[]): any[] {
@@ -980,11 +1058,32 @@ function ChatView({
   useEffect(() => {
     smAttachmentAdapter.vision = chatVision;
   }, [chatVision]);
+  /**
+   * 「模型上下文」的大段原文（给 AI 的说明、工具目录）：抓到的、读库读到的、预计算出来的先放这里（LRU 32 段），
+   * 落库见 persistMessages。是内容缓存（按 hash），不随 transport 重建、不随切换对话清空
+   */
+  const [contextTexts] = useState(() => new ContextTextCache(32));
+  /** 每个对话已经存进 ai_context_texts 的 hash（切换对话时清掉） */
+  const writtenTexts = useRef(new Map<number, Set<string>>());
   const transport = useMemo(() => {
     const settings = settingsRef.current;
     const ctx = resolveContext(settings, "chat");
     let startedAt = Date.now();
     let providerMetadata: unknown;
+    // 「模型上下文」的抓取（每个 transport 一个）：清单变了（rev 变大）才多发一个 message-metadata，每一步、每个结果一次
+    const recorder = new ContextRecorder((text) => contextTexts.set(text));
+    let sentRev = -1;
+    const withContext = (out: Partial<ChatMessageMeta> | undefined, always = false): Partial<ChatMessageMeta> | undefined => {
+      try {
+        if (!always && recorder.rev === sentRev) return out;
+        const context = recorder.snapshot();
+        if (!context) return out;
+        sentRev = recorder.rev;
+        return { ...(out ?? {}), context };
+      } catch {
+        return out;
+      }
+    };
     // 历史轮次的 get_images 只给模型一句说明、不再读图重发（agent.ts markImageHistory）
     // messageMetadata 在之后的流事件里才读 next（续写时的 startedAt），这里先引用不会碰到未初始化
     const next: AiPageTransport = new AiPageTransport({
@@ -993,6 +1092,7 @@ function ChatView({
         onFrames: collectFrames,
         skills: integrations.skills,
         mcpServers: integrations.mcpServers,
+        recorder,
       }),
       sendReasoning: true,
       sendSources: true,
@@ -1010,9 +1110,14 @@ function ChatView({
           // 本机 CLI 的轮次一开始就标上 cliTools: "on"：停止（AI SDK 只发 abort、不发 finish）或出错（error 之后的 finish
           // 合并不进来）时元数据只有这一份，过程行不能把它当成工具桥之前的旧消息；工具没能启动时 finish 再改成 "off" 并写原因
           const cli: Pick<ChatMessageMeta, "cliTools"> = ctx && protocolOf(ctx.entry) === "cli" ? { cliTools: "on" } : {};
-          return { ...base, startedAt, ...cli };
+          return withContext({ ...base, startedAt, ...cli });
         }
-        if (part.type === "finish-step" && part.providerMetadata) providerMetadata = part.providerMetadata;
+        if (part.type === "finish-step") {
+          if (part.providerMetadata) providerMetadata = part.providerMetadata;
+          // API：服务商报告的这一步的输入（CLI 的轮次 recorder 自己不收，CLI 的每次请求走 requests 事件）
+          recorder.stepUsage(part.usage?.inputTokens);
+          return withContext(undefined);
+        }
         if (part.type === "finish") {
           const usage = applyPricing(normalizeSdkUsage(part.totalUsage, providerMetadata), {
             inputPricePerMillion: ctx?.inputPricePerMillion,
@@ -1029,23 +1134,36 @@ function ChatView({
                   ...(sm.cliTools === "off" && typeof sm.cliToolsMessage === "string" ? { cliToolsMessage: sm.cliToolsMessage } : {}),
                 }
               : {};
-          return {
-            ...base,
-            startedAt,
-            finishedAt: Date.now(),
-            finishReason: String(part.finishReason ?? ""),
-            usage,
-            ...cli,
-          };
+          return withContext(
+            {
+              ...base,
+              startedAt,
+              finishedAt: Date.now(),
+              finishReason: String(part.finishReason ?? ""),
+              usage,
+              ...cli,
+            },
+            true,
+          );
         }
-        return undefined;
+        // 其余事件（每个 text-delta 都过这里）：只比较一个整数，清单没变就不多发
+        return withContext(undefined);
       },
       onError: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
     } as any);
     next.prepare = (messages) => prepareForModel(messages, modelTransformsRef.current);
+    // 出错 / 中止时总是给（always）：toUIMessageStream 已经为 error 那一步算过 metadata（sentRev 已经追上），但那份排在 error 块后面合并不进来
+    next.latestContext = () => withContext(undefined, true);
+    next.beginContext = (messages) => {
+      const init = contextInit(settingsRef.current);
+      if (!init) return;
+      const last = messages[messages.length - 1];
+      const previous: unknown = last?.role === "assistant" ? last?.metadata?.context : undefined;
+      recorder.begin({ ...init, resumeFrom: isContextManifest(previous) ? previous : null });
+    };
     return next;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- settings 经 settingsRef 读最新值，变化由 settingsKey、chatVision、chatCliVision 表达
-  }, [settingsKey, chatVision, chatCliVision, integrations, appName, collectFrames]);
+  }, [settingsKey, chatVision, chatCliVision, integrations, appName, collectFrames, contextTexts]);
 
   // 整个 useChat 实例交给 useAISDKRuntime 驱动 assistant-ui（自定义 transport 原样保留）
   const chat = useChat<any>({
@@ -1054,7 +1172,24 @@ function ChatView({
     throttle: 40,
     // 审批卡（configure_mcp_server）点了「允许 / 拒绝」后接着跑这一轮：允许 → 执行工具，拒绝 → 模型收到「被拒绝」继续回答
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
-    onFinish: ({ message, isError }: any) => {
+    onFinish: ({ message, isError, isAbort }: any) => {
+      // 「模型上下文」：点了停止（流在客户端就断了，abort 块读不到）或出错时，最新的清单可能还没合并进这条回答——这里补上。
+      // 只改还在当前列表里的这条（切换对话后的停止不碰别的对话）；出错的已经在 error 块前面合并过，一样就不动
+      if ((isAbort || isError) && message?.role === "assistant") {
+        try {
+          const context = transport.latestContext?.()?.context;
+          if (context && JSON.stringify(context) !== JSON.stringify(message.metadata?.context)) {
+            // 函数形式读 Chat 里最新的列表（messagesRef 受 throttle 影响可能还没跟上最后几块，不能拿它覆盖）
+            chatRef.current.setMessages((current: any[]) =>
+              current.some((m: any) => m?.id === message.id)
+                ? current.map((m: any) => (m?.id === message.id ? { ...m, metadata: { ...(m.metadata ?? {}), context } } : m))
+                : current,
+            );
+          }
+        } catch {
+          /* 抓取出错不影响这一轮 */
+        }
+      }
       if (
         (message?.parts ?? []).some(
           (part: any) => typeof part?.type === "string" && part.type.startsWith("tool-") && part.output?.tools_changed,
@@ -1215,6 +1350,27 @@ function ChatView({
         if (String(message.id).startsWith("sum_")) return false;
         return needsSave(message, records.get(String(message.id)));
       });
+      // 「模型上下文」的原文（说明、工具目录）：这次要存的回答的清单引用了、内存里有、这个对话还没存过的，先存进 ai_context_texts。
+      // 写失败（或老后端没有这个命令）不挡后面保存消息，代价是界面上那一段写「原文没有留下」
+      const written = writtenTexts.current.get(id) ?? new Set<string>();
+      const texts = new Map<string, ContextText>();
+      for (const message of pending) {
+        const manifest: unknown = message?.role === "assistant" ? message?.metadata?.context : undefined;
+        if (!isContextManifest(manifest)) continue;
+        for (const hash of storedTextHashes(manifest)) {
+          if (written.has(hash) || texts.has(hash)) continue;
+          const text = contextTexts.get(hash);
+          if (text) texts.set(hash, text);
+        }
+      }
+      if (texts.size > 0) {
+        if ((await api.saveContextTexts(id, [...texts.values()])) === "saved") {
+          for (const hash of texts.keys()) written.add(hash);
+          writtenTexts.current.set(id, written);
+        }
+        // 这里不因为切换了对话就停下：消息照常存进 id 这个对话（和存原文之前一样，切换只影响后面更新界面的那几步）。
+        // 在这里 return 会让「回答刚完就点新对话」的这一轮消息没存上
+      }
       if (pending.length > 0) {
         const saved = await invoke<StoredMessage[]>("save_messages", {
           conversationId: id,
@@ -1243,7 +1399,7 @@ function ChatView({
       throw reason;
     });
     return persistence.current;
-  }, [chatCtx?.model, reloadConvs, reportError]);
+  }, [chatCtx?.model, reloadConvs, reportError, contextTexts]);
 
   // 流式结束后增量保存历史，并单独保存模型上下文。
   useEffect(() => {
@@ -1330,6 +1486,7 @@ function ChatView({
     userEdit.set(null);
     loggedTools.current.clear();
     framesRef.current.clear();
+    writtenTexts.current = new Map();
     newConversationSource.current = null;
     writeLastConversation(null);
   }, [setMessages, userEdit]);
@@ -1354,6 +1511,7 @@ function ChatView({
       uiHistoryPrefix.current = null;
       loggedTools.current.clear();
       framesRef.current.clear();
+      writtenTexts.current = new Map();
       writeLastConversation(id);
       try {
         const [page, context] = await Promise.all([
@@ -1547,6 +1705,9 @@ function ChatView({
   const [asideTab, setAsideTab] = useState<AsideTab | null>(null);
   const [asideView, setAsideView] = useState<AsideView>("tabs");
   const [focusSources, setFocusSources] = useState<{ messageId: string; seq: number } | null>(null);
+  // 「查看这一轮的模型上下文」的请求：seq 用全页单调递增的计数（showDetails 清成 null 之后再请求也不会和消费过的重号）
+  const [detailsFocus, setDetailsFocus] = useState<LayoutApi["detailsFocus"]>(null);
+  const detailsFocusSeq = useRef(0);
   const geometry = computeAiLayout({ contentWidth, viewportWidth, railPref, railOverlay, asideOpen });
   const { railMode, asideMode, railCanDock } = geometry;
   useEffect(() => {
@@ -1608,9 +1769,20 @@ function ChatView({
   );
   const closeAside = useCallback(() => onAsideOpenChange(false), [onAsideOpenChange]);
   const showDetails = useCallback(() => {
+    // 标题栏进来的：「模型上下文」按默认选轮次，不沿用上一次页脚指定的那一轮
+    setDetailsFocus(null);
     setAsideView("details");
     onAsideOpenChange(true);
   }, [onAsideOpenChange]);
+  const showContext = useCallback(
+    (turnId: string, opts?: { focus?: boolean; index?: number }) => {
+      const index = typeof opts?.index === "number" && Number.isFinite(opts.index) ? opts.index : null;
+      setDetailsFocus({ turnId, index, focus: !!opts?.focus, seq: ++detailsFocusSeq.current });
+      setAsideView("details");
+      onAsideOpenChange(true);
+    },
+    [onAsideOpenChange],
+  );
   const requestFocusSources = useCallback(
     (messageId: string) => {
       setFocusSources((prev) => ({ messageId, seq: (prev?.seq ?? 0) + 1 }));
@@ -2152,6 +2324,83 @@ function ChatView({
   }, [clearError, regenerate]);
   const stop = useCallback(() => chatRef.current.stop().catch(() => {}), []);
 
+  /**
+   * 「模型上下文」的数据接口（ai/contextManifest.ts ModelContextApi）：
+   * - loadTexts：先查组件级的原文缓存（这次会话里抓到的、可能还没落库），再按当前对话读库（api.loadContextTexts，读到的也进缓存）；
+   * - previewNext：「下一轮（预计）」（spec §3.5 / F20）：在 chat.messages 末尾接一条空的用户消息（带上输入框里现在选的范围），
+   *   过和真实发送同一套的改写后按现在的设置量；正在回答、正在压缩时不算；算的过程中切了对话或对话变了，结果作废（stale）。
+   *   同一个引用只算一次。
+   * 引用只在会影响结果的输入变了时才换：对话、messages、设置、integrations、输入框的范围、回答 / 压缩的状态
+   */
+  const modelContext = useMemo<ModelContextApi>(() => {
+    let preview: Promise<ContextPreviewResult> | null = null;
+    const computePreview = async (): Promise<ContextPreviewResult> => {
+      if (busyRef.current || compacting) return { status: "busy" };
+      const settings = settingsRef.current;
+      const init = contextInit(settings);
+      if (!init || !isContextConfigured(settings, "chat")) return { status: "no-model" };
+      const session = conversationSession.current;
+      const base = messagesRef.current as any[];
+      const now = Date.now();
+      // 输入框里现在已经选的范围 / 上下文卡跟着这条空消息走（injectQueryContext 会把它算进去，F20a）
+      let extra: any[] = [];
+      try {
+        const scope = scopeRef.current;
+        extra = buildOutgoingParts({ text: "", chips: scope.chips, attachments: scope.attachments, resolved: scope.resolved, now }).parts;
+      } catch {
+        extra = [];
+      }
+      const draft = { id: "ctx_preview_next", role: "user", parts: [{ type: "text", text: "" }, ...extra], metadata: { sentAt: now } };
+      // CLI 报过的窗口、实测过的 code mode：借这段对话最近一轮的（同一个服务、同一个模型）
+      const chat = resolveContext(settings, "chat");
+      const facts = previousCliFacts(base, init.cliKind, { providerId: chat?.entry.id, model: modelLabelFor(chat?.entry, chat?.model ?? "") });
+      const previewInit = {
+        ...init,
+        ...(facts?.windowTokens ? { windowTokens: facts.windowTokens, windowSource: "cli" as const } : {}),
+        deferred: !!init.deferred || !!facts?.deferred,
+      };
+      try {
+        const result = await previewChatContext(settings, {
+          appName,
+          skills: integrations.skills,
+          mcpServers: integrations.mcpServers,
+          messages: prepareForModel([...base, draft], modelTransformsRef.current),
+          init: previewInit,
+          previousCliExtra: previousCliExtra(base, init.cliKind),
+          now,
+        });
+        if (session !== conversationSession.current || busyRef.current || messagesRef.current !== base) return { status: "stale" };
+        if (!result) return { status: "no-model" };
+        for (const text of result.texts) contextTexts.set(text);
+        return { status: "ready", preview: result };
+      } catch {
+        // 不把原因、原文带出来（F25）
+        return { status: "failed" };
+      }
+    };
+    return {
+      loadTexts: async (hashes) => {
+        const out = new Map<string, ContextText>();
+        const missing: string[] = [];
+        for (const hash of new Set(hashes)) {
+          const hit = contextTexts.get(hash);
+          if (hit) out.set(hash, hit);
+          else missing.push(hash);
+        }
+        const id = convIdRef.current;
+        if (missing.length > 0 && id != null) {
+          for (const row of await api.loadContextTexts(id, missing)) {
+            contextTexts.set(row);
+            out.set(row.hash, row);
+          }
+        }
+        return out;
+      },
+      previewNext: () => (preview ??= computePreview()),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 设置经 settingsRef、对话经 messagesRef / conversationSession 读最新值；列出的是「结果会变」的输入
+  }, [messages, convId, settingsKey, chatVision, chatCliVision, integrations, appName, chips, attachments, busy, compacting, catalogRevision, contextTexts]);
+
   const chatValue = useMemo<AiChatValue>(
     () => ({
       messages,
@@ -2175,8 +2424,9 @@ function ChatView({
       loadingHistory,
       resendEdited: (id, text) => void resendEdited(id, text),
       previewImage: setGeneratedPreview,
+      modelContext,
     }),
-    [messages, visibleMessages, status, busy, error, clearError, stop, retry, pendingSince, compacting, compactStable, usedTokens, capTokens, contextPercent, tokenParts, conversationUsage, fallbackMeta, loadingHistory, resendEdited],
+    [messages, visibleMessages, status, busy, error, clearError, stop, retry, pendingSince, compacting, compactStable, usedTokens, capTokens, contextPercent, tokenParts, conversationUsage, fallbackMeta, loadingHistory, resendEdited, modelContext],
   );
 
   const conversationsApi = useMemo<ConversationsApi>(
@@ -2229,12 +2479,14 @@ function ChatView({
       },
       asideView,
       showDetails,
+      showContext,
+      detailsFocus,
       backToTabs: () => setAsideView("tabs"),
       requestFocusSources,
       focusSources,
       centerView: "chat",
     }),
-    [contentWidth, viewportWidth, geometry.railWidth, geometry.asideWidth, railPref, railCanDock, railMode, toggleRail, openRailOverlay, closeRailOverlay, railSearchFocusSeq, focusRailSearch, asideOpen, asideMode, openAside, closeAside, onAsideOpenChange, asideTab, asideView, showDetails, requestFocusSources, focusSources],
+    [contentWidth, viewportWidth, geometry.railWidth, geometry.asideWidth, railPref, railCanDock, railMode, toggleRail, openRailOverlay, closeRailOverlay, railSearchFocusSeq, focusRailSearch, asideOpen, asideMode, openAside, closeAside, onAsideOpenChange, asideTab, asideView, showDetails, showContext, detailsFocus, requestFocusSources, focusSources],
   );
 
   /**

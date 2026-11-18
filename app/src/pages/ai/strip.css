@@ -1,11 +1,10 @@
-/* D03 · 时间带（.aim-ts，TimeStrip.tsx）与过程行的范围条（.aip-rb，RangeBar.tsx）。
+/* D03 · 时间带（.aim-ts，TimeStrip.tsx；画在 AI 写的 ```timeline-v1 块里，.aim-tlb）与过程行的范围条（.aip-rb，RangeBar.tsx）。
    只用 theme token 和这里的局部变量（暗色在 :root[data-theme="dark"] .aim-ts 里覆盖）；不写颜色字面量、不用 transform
    （居中的小标签用零宽 flex 盒子，截图的隐私模糊 / 暗色压暗走 filter，这里不碰）；这里没有可聚焦的元素，焦点环只走全局 :focus-visible。
    尺寸照稿子（规格 §3.1）：周标签行 18、钉子道 14（--ts-pins）、带 20 / 来源 48（--ts-h）、带下墨线 +3、刻度 +8、图例上距 12。 */
 
 .aim-ts {
   --ts-track: rgb(var(--ink) / .05);
-  --ts-ghost: color-mix(in srgb, rgb(var(--ink)) calc(var(--scrub-a-ghost) * 100%), var(--bg-window));
   --ts-rest: color-mix(in srgb, rgb(var(--ink)) calc(var(--scrub-a-rest) * 100%), var(--bg-window));
   --ts-hatch: rgb(var(--ink) / .085);
   --ts-gapbg: rgb(var(--ink) / .025);
@@ -33,7 +32,7 @@
 .aim-ts[data-mode="sources"] { --ts-h: 48px; }
 
 /* 覆盖还没回来（data-pending）：占位画同样的周标签行 / 带体 / 图例空盒子，高度全由下面这几个盒子的固定尺寸给，不在这里写死——
-   完成 104 = 18 + (14 + 20 + 22) + (12 + 18)，窄栏图例两行 124；运行中没有图例 74；来源带 48、没有图例 102 */
+   完成 104 = 18 + (14 + 20 + 22) + (12 + 18)，窄栏图例两行 124；来源带 48、没有图例 102 */
 
 /* 完成态：点带（任意处）= 展开来源 */
 .aim-ts[data-clickable] { cursor: pointer; }
@@ -67,7 +66,6 @@
   transition: height 220ms var(--ease-emphasis);
 }
 .aim-ts-trk { fill: var(--ts-track); }
-.aim-ts-c.is-ghost { fill: var(--ts-ghost); }
 .aim-ts-c.is-dim { opacity: .26; }
 .aim-ts-ring { fill: none; stroke: var(--ts-ring); stroke-width: 1; height: calc(100% - 1px); }
 .aim-ts-gapbg { fill: var(--ts-gapbg); }
@@ -110,14 +108,7 @@
   height: 14px;
   box-shadow: 0 0 0 2px var(--bg-window), 0 0 0 5px color-mix(in srgb, var(--pin) 22%, transparent);
 }
-/* 运行中正在细读的帧：光晕呼吸 */
-.aim-ts-pin.is-live { animation: aim-ts-breathe 1.2s ease-in-out infinite; }
-@keyframes aim-ts-breathe {
-  0%, 100% { box-shadow: 0 0 0 2px var(--bg-window), 0 0 0 5px color-mix(in srgb, var(--pin) 22%, transparent); }
-  50% { box-shadow: 0 0 0 2px var(--bg-window), 0 0 0 7px color-mix(in srgb, var(--pin) 8%, transparent); }
-}
-
-/* 带上方的小标签：钉组时刻（带顶 −34）、来源模式悬停的时段（−30）、运行中「读到 …」（−22）。零宽盒子 + 居中，不用 transform */
+/* 带上方的小标签：钉组时刻（带顶 −34）、来源模式悬停的时段（−30）。零宽盒子 + 居中，不用 transform */
 .aim-ts-pinlab {
   position: absolute;
   top: calc(var(--ts-pins) - 34px);
@@ -140,33 +131,6 @@
   white-space: nowrap;
 }
 .aim-ts-pinlab.is-seg { top: calc(var(--ts-pins) - 30px); }
-.aim-ts-pinlab.is-front { top: calc(var(--ts-pins) - 22px); }
-/* 「读到 …」含中文：12px 弱化 */
-.aim-ts-pinlab.is-front > span { color: var(--text-muted); font-size: var(--fs-3); }
-
-/* ---------- 运行中前沿：2px 珊瑚竖线，顶端 8px 淡圆点 ---------- */
-.aim-ts-front {
-  position: absolute;
-  top: calc(var(--ts-pins) - 4px);
-  width: 2px;
-  height: calc(var(--ts-h) + 8px);
-  border-radius: 1px;
-  background: var(--pin);
-  box-shadow: 0 0 0 1.5px var(--bg-window);
-  pointer-events: none;
-  z-index: 1;
-}
-.aim-ts-front::after {
-  content: "";
-  position: absolute;
-  left: -3px;
-  top: -3px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--pin);
-  opacity: .25;
-}
 
 /* ---------- 墨线（引用的动态，带底 +3、高 2）；悬停加粗；正文裸时间悬停画同位置的细条 ---------- */
 .aim-ts-mark {
@@ -252,7 +216,6 @@
   .aim-ts-mark,
   .aim-ts-tick,
   .aim-ts-pin { transition: none; }
-  .aim-ts-pin.is-live { animation: none; }
 }
 
 /* ---------- 范围条（过程步骤行右侧 120×10，B 摆放；和时间带同一条轴） ---------- */

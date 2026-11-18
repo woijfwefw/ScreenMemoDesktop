@@ -13,6 +13,7 @@ import type { FrameRow } from "../../types";
 import type { AiSettings, ResolvedContext } from "../../ai/provider";
 import type { AiIntegrations } from "../../ai/integrations";
 import type { AiUsage } from "../../ai/usage";
+import type { ModelContextApi } from "../../ai/contextManifest";
 import type {
   AskAiContext,
   AsideMode,
@@ -184,8 +185,17 @@ export type LayoutApi = {
   asideTab: AsideTab | null;
   setAsideTab(tab: AsideTab): void;
   asideView: AsideView;
-  /** 打开「本对话详情」（会先打开右栏） */
+  /** 打开「本对话详情」（会先打开右栏）；清掉 detailsFocus（标题栏进来的，「模型上下文」按默认选轮次） */
   showDetails(): void;
+  /**
+   * 回答页脚 ⋯「查看这一轮的模型上下文」：打开「本对话详情」并选中这一轮的「模型上下文」（会先打开右栏）。
+   * turnId = 页脚那条消息的 id（assistant-ui 的 thread message id，可能是这一轮里任意一条 assistant UIMessage 的 id）；
+   * index = turn.index（保存之后消息 id 会从 nanoid 变成 db_，按 id 找不到时按它回落，spec F19）；
+   * focus = 键盘触发（event.detail === 0）：焦点移到这一节的标题（#aia-cx-h），鼠标点不移焦点
+   */
+  showContext(turnId: string, opts?: { focus?: boolean; index?: number }): void;
+  /** showContext 的请求（「模型上下文」一节读 seq 变大时消费）；showDetails 会把它清成 null。seq 全页单调递增，清空也不回退 */
+  detailsFocus: { turnId: string; index: number | null; focus: boolean; seq: number } | null;
   /** 「‹ 返回」 */
   backToTabs(): void;
   /** 回答页脚「N 张截图…」在右栏开着时：切到来源页、滚到这一轮并闪一下。M2 读 focusSources 消费 */
@@ -330,6 +340,11 @@ export type AiChatValue = {
   resendEdited(uiMessageId: string, text: string): void;
   /** 生成图大图预览 */
   previewImage(src: string): void;
+  /**
+   * 「模型上下文」的数据接口（ai/contextManifest.ts 的 ModelContextApi）：读原文、算「下一轮（预计）」。
+   * 引用只在对话、chat.messages、设置、integrations 变了时才换
+   */
+  modelContext: ModelContextApi;
 };
 
 /* =====================================================================
@@ -477,7 +492,7 @@ export function turnTiming(message: { metadata?: unknown } | undefined, opts: { 
 
 /**
  * 一轮（assistant-ui 合并的一串 UIMessage）的计时：最后一条的计时（turnTiming），开始时刻取它和第一条的 startedAt 里早的那个。
- * 过程行（TurnProcess）和来源说明行（TurnAnchor）的「用时」都用它，不各算各的
+ * 过程行（TurnProcess）和来源说明行（TurnAnchor / TimelineBlock 里的 AnchorBody）的「用时」都用它，不各算各的
  */
 export function turnTimingOf(originals: readonly any[], opts: { running: boolean; pendingSince: number | null }): TurnTiming {
   const first = originals[0];

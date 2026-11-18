@@ -16,6 +16,7 @@ import {
   parseCodexCache,
   parseCodexConfig,
   parseListMemo,
+  withCacheToolModes,
   withCodexDefaults,
   type CliModelInfo,
   type CliModelsResult,
@@ -1551,13 +1552,15 @@ async function codexModels(path: string, refresh: boolean, offline: boolean): Pr
   const known = newestList(memo, cacheTrusted ? cached : null) ?? memo ?? cached;
   const withError = (error?: string): CliModelsResult =>
     known ? { ...known, ...(error ? { error } : {}) } : { models: [], source: "none", ...(error ? { error } : {}) };
+  // 各模型的 tool_mode 只有 Codex 缓存里有（app-server 不报）：都从缓存补上（「模型上下文」认 code mode 用）
+  const finish = (result: CliModelsResult) => withCodexDefaults(withCacheToolModes(result, cache?.models), config);
   if (!refresh) {
     const fresh = !!known && (known === memo || cacheTrusted) && !!known.fetchedAt && now - known.fetchedAt < CACHE_STALE_MS;
-    if (fresh) return withCodexDefaults(withError(), config);
+    if (fresh) return finish(withError());
     // offline：只读文件，不起进程（页面刚显示时补默认值用）
-    if (offline) return withCodexDefaults(withError(), config);
+    if (offline) return finish(withError());
     const tried = autoTried.get(key);
-    if (tried) return withCodexDefaults(withError(tried.error), config);
+    if (tried) return finish(withError(tried.error));
     autoTried.set(key, { at: now });
   }
   try {
@@ -1565,12 +1568,12 @@ async function codexModels(path: string, refresh: boolean, offline: boolean): Pr
     const result: CliModelsResult = { models: mapCodexModelList(rows, newestList(memo, cached)?.models), source: "app-server", fetchedAt: Date.now() };
     rememberList(key, result);
     autoTried.set(key, { at: Date.now() });
-    return withCodexDefaults(result, config);
+    return finish(result);
   } catch (error) {
     const text = message(error);
     autoTried.set(key, { at: now, error: text });
     // 拉不到：先给上次拉到的（比缓存新就用它），再给缓存
-    return withCodexDefaults(withError(text), config);
+    return finish(withError(text));
   }
 }
 

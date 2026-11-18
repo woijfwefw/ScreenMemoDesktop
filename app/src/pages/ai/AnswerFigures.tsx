@@ -1,5 +1,5 @@
 /**
- * 回答正文里引用的截图（remarkFigures 在表格后 / 单独一行的引用处插 <sm-figs>，这里画）。D03：焦点裁切（规格 §3.4）。
+ * 回答正文里引用的截图（remarkFigures 在 AI 单独写成一行的引用处插 <sm-figs>，这里画）。D03：焦点裁切（规格 §3.4）。
  *
  * - 一组最多 2 张（FIGS_SHOWN）：两张并排、间距 --sp-3、各占半栏（704 栏 = 346×196，比例 354:200）；一张时整栏宽、高 ≤ 300。
  *   第三张起写「还有 n 张 · 逐张查看」，不在截图上叠「+N」。
@@ -12,7 +12,8 @@
  *   只给指针用（tabIndex -1、aria-hidden）。
  * - 图注：40×4 的当天位置刻度（珊瑚竖线 = 这张图在当天的哪个时刻）+ 时间 + 12px 应用图标 + 应用名。没有「图 N」、没有「在时间线中定位」
  *   （时间带和刻度承担定位）。没有应用 id 的帧只写时间，不写「未知」。
- * - 过滤：删了的 / 不显示的不出图，组底计数；正文第 9 张起（编号 > FIG_MAX）不出图（正文 chip、来源里还在）。
+ * - 过滤：删了的 / 不显示的不出图，组底计数。整条回答最多 FIG_MAX 张大图（提示词按同一个常量告诉模型）：按单独一行的引用在正文里的
+ *   先后数（before = 前面几组的 id，每组算它实际画出来的张数），句子 / 表格里的 chip 不占名额；名额用完的组退回成 chip。
  *   一张都没得出：单独一行的（它替换掉了原来的段落）退回成时刻 chip（「截图已删除」），其他的不出东西（正文里的 chip 已经写了）。
  * - 守卫还没结论：同尺寸的骨架，不加载任何像素、不能点（aria-busy）；文件读不出来：「截图读不出来」，不能点。
  * - 点图：timeline 的查看器（原图、缩放、← →、OCR、隐私遮挡都接好了），列表 = figureList；悬停联动：图、正文 chip、时间带钉子、
@@ -29,21 +30,22 @@ import { dayStartOf, evidenceStamp, frameStamp } from "./dateFormat";
 import type { Size } from "./focusCrop";
 import { FocusCrop, frameShapeOf, wantsCrop } from "./FocusCrop.tsx";
 import { TimeChip } from "./TimeChip";
-import { FIG_MAX } from "./remarkFigures";
+import { FIG_MAX, FIGS_SHOWN } from "../../ai/renderLimits";
 import { goneShotsText } from "./SourcesSection";
 import { useAnswerTurn, useHoverLink, type AnswerTurnValue, type FrameStatus } from "./useEvidence";
 import "./answer.css";
 
-/** 一组最多出几张图（其余写「还有 n 张」）：两张并排 */
-export const FIGS_SHOWN = 2;
+/** 一组最多出几张图（其余写「还有 n 张」）：两张并排（renderLimits，提示词按同一个常量写） */
+export { FIGS_SHOWN };
 /** 量不到外框时用的尺寸：两张并排（704 栏的一半减间距）、一张整栏 */
 const PAIR_SIZE: Size = { w: 346, h: 196 };
 const WIDE_SIZE: Size = { w: 704, h: 300 };
 const WIDE = 16 / 9;
 const DAY_MS = 24 * 3600_000;
 const EMPTY: readonly string[] = [];
+const NO_GROUPS: readonly (readonly number[])[] = [];
 
-type Fig = { id: number; no: number | undefined; frame: FrameRow | undefined; status: FrameStatus | undefined };
+type Fig = { id: number; frame: FrameRow | undefined; status: FrameStatus | undefined };
 
 const isGone = (status: FrameStatus | undefined) => status === "deleted" || status === "hidden";
 
@@ -54,20 +56,35 @@ export type FigureGroupProps = {
   standalone?: boolean;
   /** 每张图的锚点词（引用它的那一行 / 那一句；remarkFigures 的 data-anchors） */
   anchors?: Readonly<Record<string, readonly string[]>>;
+  /** 正文里前面几组的 id（remarkFigures 的 data-before）：算整条回答的 FIG_MAX 名额还剩几张 */
+  before?: readonly (readonly number[])[];
 };
 
+/**
+ * 这一组还能画几张大图：整条回答最多 FIG_MAX 张，前面每组画了 min(FIGS_SHOWN, 能显示的张数) 张（删了的 / 不显示的不占名额）。
+ * 导出给单测
+ */
+export function figureBudget(before: readonly (readonly number[])[], status: (id: number) => FrameStatus | undefined): number {
+  let left = FIG_MAX;
+  for (const group of before) {
+    if (left <= 0) break;
+    left -= Math.min(FIGS_SHOWN, group.filter((id) => !isGone(status(id))).length);
+  }
+  return Math.max(0, Math.min(FIGS_SHOWN, left));
+}
+
 /** 一组图（<sm-figs>） */
-export const FigureGroup: FC<FigureGroupProps> = ({ ids, standalone, anchors }) => {
+export const FigureGroup: FC<FigureGroupProps> = ({ ids, standalone, anchors, before = NO_GROUPS }) => {
   useT();
   const page = useAiPage();
   const turn = useAnswerTurn();
   if (!turn || ids.length === 0) return standalone ? <StandaloneChip ids={ids} /> : null;
-  const all: Fig[] = ids.map((id) => ({ id, no: turn.figureNo(id), frame: page.evidence.getFrame(id), status: turn.status(id) }));
+  const all: Fig[] = ids.map((id) => ({ id, frame: page.evidence.getFrame(id), status: turn.status(id) }));
   const gone = all.filter((fig) => isGone(fig.status));
-  // 正文第 9 张起不出图、也不计数（正文 chip 和来源里还在）
-  const candidates = all.filter((fig) => !isGone(fig.status) && fig.no != null && fig.no <= FIG_MAX);
-  const shown = candidates.slice(0, FIGS_SHOWN);
-  const more = candidates.slice(FIGS_SHOWN);
+  const candidates = all.filter((fig) => !isGone(fig.status));
+  // 整条回答的大图名额用完了（前面几组画满了 FIG_MAX 张）：这一组不出图，单独一行的退回成 chip
+  const shown = candidates.slice(0, figureBudget(before, turn.status));
+  const more = candidates.slice(shown.length);
   if (shown.length === 0) return standalone ? <StandaloneChip ids={ids} /> : null;
 
   const list = turn.figureList;

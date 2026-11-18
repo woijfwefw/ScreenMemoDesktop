@@ -145,3 +145,39 @@ describe("本地统计", () => {
     expect(calls.list.at(-1)?.args).toEqual({ start: 0, end: 10, apps: ["code.exe"] });
   });
 });
+
+const { textHash } = await import("../../ai/contextManifest");
+
+describe("模型上下文的原文（ai_context_texts）", () => {
+  const sys = { hash: textHash("system", "说明"), kind: "system" as const, body: "说明" };
+  const tools = { hash: textHash("tools", "[]"), kind: "tools" as const, body: "[]" };
+
+  it("存：按批发、只发合格的；老后端 unsupported，别的错误 failed，都不抛", async () => {
+    const got: any[] = [];
+    calls.reply.set("save_context_texts", (args) => void got.push(args));
+    const many = Array.from({ length: 20 }, (_, i) => ({ hash: textHash("system", `b${i}`), kind: "system" as const, body: `b${i}` }));
+    expect(await api.saveContextTexts(7, [...many, { ...sys, hash: "bad" }, { ...tools, kind: "summary" as any }])).toBe("saved");
+    expect(got.map((args) => args.texts.length)).toEqual([16, 4]);
+    expect(got[0]).toMatchObject({ conversationId: 7 });
+    calls.reply.clear();
+    expect(await api.saveContextTexts(7, [sys])).toBe("unsupported");
+    calls.reply.set("save_context_texts", () => {
+      throw new Error("disk full");
+    });
+    expect(await api.saveContextTexts(7, [sys])).toBe("failed");
+  });
+
+  it("读：去重、按批读、只留要的和合格的行；老后端 []，别的错误照常抛", async () => {
+    calls.reply.set("load_context_texts", (args) =>
+      [sys, tools, { hash: "x", kind: "system", body: "?" }, { ...tools, hash: textHash("tools", "other") }].filter((t) => args.hashes.includes(t.hash) || t.hash === "x"),
+    );
+    expect(await api.loadContextTexts(7, [sys.hash, sys.hash, tools.hash, "not-a-hash"])).toEqual([sys, tools]);
+    expect(calls.list.at(-1)).toMatchObject({ command: "load_context_texts", args: { conversationId: 7, hashes: [sys.hash, tools.hash] } });
+    calls.reply.clear();
+    expect(await api.loadContextTexts(7, [sys.hash])).toEqual([]);
+    calls.reply.set("load_context_texts", () => {
+      throw new Error("boom");
+    });
+    await expect(api.loadContextTexts(7, [sys.hash])).rejects.toThrow("boom");
+  });
+});

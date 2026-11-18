@@ -63,7 +63,7 @@ describe("升到 17：ai_conversations 加 pinned / source / deleted_at", () => 
     for (let i = 0; i < 2; i++) {
       const db = openDatabase(path);
       try {
-        expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(17);
+        expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(18);
         expect(db.prepare("SELECT pinned, source, deleted_at FROM ai_conversations").get()).toEqual({ pinned: 0, source: null, deleted_at: null });
         const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ai_conversations' ORDER BY name").all().map((r) => r.name);
         expect(indexes).toEqual(expect.arrayContaining(["idx_ai_conv_deleted", "idx_ai_conv_list"]));
@@ -73,7 +73,7 @@ describe("升到 17：ai_conversations 加 pinned / source / deleted_at", () => 
     }
   });
 
-  it("老进程把版本写回 16 后再开库：照样空转、版本回到 17", () => {
+  it("老进程把版本写回 16 后再开库：照样空转、版本回到最新（18）", () => {
     const path = join(tmp.dir, "pingpong.db");
     openDatabase(path).close();
     const raw = new DatabaseSync(path);
@@ -81,7 +81,7 @@ describe("升到 17：ai_conversations 加 pinned / source / deleted_at", () => 
     raw.close();
     const db = openDatabase(path);
     try {
-      expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(17);
+      expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(18);
     } finally {
       db.close();
     }
@@ -342,6 +342,12 @@ describe("整段导出", () => {
     );
   });
 
+  it("正文：timeline-v1（时间带的范围 JSON）也去掉，和复制 / 单条导出一致；名字只是像的代码块不动", () => {
+    expect(exportMessageText('结论。\n\n```timeline-v1\n{"start":"2026-11-09","end":"2026-11-15"}\n```\n\n后文。')).toBe("结论。\n\n后文。");
+    expect(exportMessageText('结论。\n\n~~~ Timeline-V1\n{}\n~~~')).toBe("结论。");
+    expect(exportMessageText("结论。\n\n```timeline-v1-notes\nkeep\n```")).toBe("结论。\n\n```timeline-v1-notes\nkeep\n```");
+  });
+
   it("没有标题用「新对话」，没有正文的消息（只有工具调用）不写", () => {
     const md = conversationMarkdown({ title: " ", model: null, createdAt: T(16, 9, 0) }, [
       { role: "user", content: "hi", createdAt: T(16, 9, 0) },
@@ -356,5 +362,76 @@ describe("整段导出", () => {
     expect(exportFileName("报告...")).toBe("报告.md");
     expect(exportFileName("")).toBe("chat.md");
     expect(exportFileName("长".repeat(200))).toBe(`${"长".repeat(80)}.md`);
+  });
+});
+
+describe("「模型上下文」的原文（ai_context_texts，升到 18）", () => {
+  /** 合法的 hash：14 位十六进制 + "-" + body 的 UTF-8 字节数（同 src/ai/contextManifest.ts textHash 的写法） */
+  const hashOf = (body: string, seed = "0123456789abcd") => `${seed}-${Buffer.byteLength(body, "utf8")}`;
+  const rows = (id?: number) => {
+    const db = openDatabase();
+    try {
+      return db.prepare(`SELECT conversation_id AS c, hash, kind, body FROM ai_context_texts${id == null ? "" : " WHERE conversation_id = ?"} ORDER BY id`)
+        .all(...(id == null ? [] : [id]))
+        .map((r) => ({ c: Number(r.c), hash: r.hash, kind: r.kind, body: r.body }));
+    } finally {
+      db.close();
+    }
+  };
+  beforeEach(() => {
+    const db = openDatabase();
+    try {
+      db.exec("DELETE FROM ai_context_texts");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("存了再读：按对话、按 hash；同一个 hash 再存一次不重复（INSERT OR IGNORE）；别的对话读不到", () => {
+    const [a, b] = seed([{ title: "a", updatedAt: T(14, 9, 0) }, { title: "b", updatedAt: T(14, 9, 1) }]);
+    const system = { hash: hashOf("给 AI 的说明"), kind: "system", body: "给 AI 的说明" };
+    const tools = { hash: hashOf('[{"name":"x"}]', "fedcba98765432"), kind: "tools", body: '[{"name":"x"}]' };
+    q.save_context_texts({ conversationId: a, texts: [system, tools] });
+    q.save_context_texts({ conversationId: a, texts: [system] });
+    expect(rows(a)).toHaveLength(2);
+    expect(q.load_context_texts({ conversationId: a, hashes: [system.hash, tools.hash, "ffffffffffffff-1", "bad"] })).toEqual(
+      expect.arrayContaining([system, tools]),
+    );
+    expect(q.load_context_texts({ conversationId: a, hashes: [system.hash] })).toEqual([system]);
+    expect(q.load_context_texts({ conversationId: b, hashes: [system.hash] })).toEqual([]);
+    expect(q.load_context_texts({ conversationId: a, hashes: [] })).toEqual([]);
+  });
+
+  it("拒收：对话不存在、kind 不在白名单、hash 写法不对或字节数对不上、超过 256 KB、一次超过 16 条（整批不写）", () => {
+    const [a] = seed([{ title: "a", updatedAt: T(14, 9, 0) }]);
+    const ok = { hash: hashOf("x"), kind: "system", body: "x" };
+    expect(() => q.save_context_texts({ conversationId: 9999, texts: [ok] })).toThrow("会话不存在");
+    expect(() => q.save_context_texts({ conversationId: a, texts: [ok, { ...ok, kind: "summary" }] })).toThrow();
+    expect(() => q.save_context_texts({ conversationId: a, texts: [{ ...ok, hash: "XYZ-1" }] })).toThrow();
+    expect(() => q.save_context_texts({ conversationId: a, texts: [{ ...ok, hash: hashOf("xy") }] })).toThrow();
+    const big = "中".repeat(90_000); // 270,000 字节
+    expect(() => q.save_context_texts({ conversationId: a, texts: [{ hash: hashOf(big), kind: "tools", body: big }] })).toThrow("原文太长");
+    const many = Array.from({ length: 17 }, (_, i) => ({ hash: hashOf(`t${i}`, `${String(i).padStart(2, "0")}0000000000aa`), kind: "tools", body: `t${i}` }));
+    expect(() => q.save_context_texts({ conversationId: a, texts: many })).toThrow();
+    expect(rows()).toEqual([]);
+    // 正好 256 KB 的收
+    const edge = "a".repeat(256 * 1024);
+    q.save_context_texts({ conversationId: a, texts: [{ hash: hashOf(edge), kind: "cli-base", body: edge }] });
+    expect(rows(a)).toHaveLength(1);
+    expect(() => q.load_context_texts({ conversationId: a, hashes: Array.from({ length: 33 }, (_, i) => hashOf("x", `${String(i).padStart(2, "0")}000000000000`)) })).toThrow();
+  });
+
+  it("立即删除、purge 都把这个对话的原文一起删掉，别的对话的不动", () => {
+    const [a, b, c] = seed([
+      { title: "a", updatedAt: T(14, 9, 0) },
+      { title: "b", updatedAt: T(14, 9, 1) },
+      { title: "c", updatedAt: T(14, 9, 2) },
+    ]);
+    for (const id of [a, b, c]) q.save_context_texts({ conversationId: id, texts: [{ hash: hashOf(`s${id}`), kind: "system", body: `s${id}` }] });
+    q.delete_conversation({ conversationId: a });
+    q.soft_delete_conversation({ conversationId: b });
+    expect(rows(b)).toHaveLength(1);
+    expect(q.purge_deleted_conversations({ ids: [b] })).toEqual({ purged: 1 });
+    expect(rows().map((r) => r.c)).toEqual([c]);
   });
 });

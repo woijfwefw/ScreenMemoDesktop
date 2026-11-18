@@ -2,7 +2,10 @@
  * M2 Aside：右栏「本对话详情」视图（规格 §7.5、§15 #5 #23；标题栏 ⋯ → 本对话详情，或 layout.showDetails()）。
  * 页签隐藏，卡头「‹ 返回」回到页签。从上到下：
  * - 概况：开始时间、轮数、模型、总用时；
- * - 用量：输入 / 输出 / 缓存 tokens、约 $；上下文占用（同 ContextBreakdown 的四类明细，数字按界面语言分组）+「立即压缩」；
+ * - 用量：输入 / 输出 / 缓存 tokens、约 $；「上下文 N%」进度条 +「立即压缩」（原来进度条下面那 4 行明细由下面的「模型上下文」取代）；
+ *   进度条按存下的对话内容算，和「模型上下文」差得多（≥ 窗口 1%）时，进度条下面一行弱色说明（spec F18）：模型上下文更大 =
+ *   它还包括给 AI 的说明和工具；更小 = AI 实际没收到那么多（本机 CLI 模型不带之前的工具结果、排除的内容不发）；
+ * - 模型上下文（ModelContext.tsx）：每一轮 AI 真正收到了什么，按段、可展开；回答页脚 ⋯「查看这一轮的模型上下文」直接定位到这里；
  * - 卡底：「导出整段对话…」「删除对话」（软删除，F 弹 10 秒撤销 toast）。
  * 这里只放给人看的汇总，不放原始调用、解析值这类调试信息。「记忆快照」是 P1，不显示。
  *
@@ -10,7 +13,7 @@
  * - contextBreakdown(messages) / sumConversationUsage(messages)：Ai.tsx 算 useAiChat() 的 tokenParts / conversationUsage
  * - ChatDetails：AiAside 在 asideView === "details" 时渲染（无 props）
  */
-import { useMemo, type FC } from "react";
+import { useMemo, useState, type FC } from "react";
 import { ChevronLeft, Download, Trash2 } from "lucide-react";
 import { estimateTokens } from "../../ai/budget";
 import type { AiUsage } from "../../ai/usage";
@@ -18,6 +21,7 @@ import { t, tf, useT } from "../../i18n";
 import { assistantTurns, useAiChat, useAiPage, type ContextBreakdown } from "./context";
 import type { ChatMessageMeta } from "./types";
 import { fmtElapsed, fmtInt, fmtRelativeWhen, turnStartedAt } from "./SourcesPanel";
+import { ModelContextSection, type ContextTotals } from "./ModelContext";
 import "./aside.css";
 
 /* =====================================================================
@@ -137,6 +141,10 @@ export const ChatDetails: FC = () => {
     return { startedAt, models, totalMs };
   }, [turns, visible]);
 
+  // 「模型上下文」里「下一轮（预计）」或最后一轮的合计：和进度条差 ≥ 窗口 1% 时进度条下面说一句为什么对不上（F18）
+  const [ctxTotals, setCtxTotals] = useState<ContextTotals>(null);
+  const meterGap = !!ctxTotals && ctxTotals.windowTokens > 0 && Math.abs(ctxTotals.total - chat.usedTokens) >= ctxTotals.windowTokens * 0.01;
+
   const usage = chat.conversationUsage;
   const cost = fmtCost(usage);
   const percent = Math.max(0, Math.min(100, Math.round(chat.contextPercent)));
@@ -206,20 +214,21 @@ export const ChatDetails: FC = () => {
           >
             <i style={{ width: `${percent}%` }} />
           </div>
-          <Kv
-            rows={[
-              [t("你的消息"), tokens(chat.tokenParts.user)],
-              [t("AI 回答"), tokens(chat.tokenParts.assistant)],
-              ...(chat.tokenParts.reasoning > 0 ? ([[t("推理"), tokens(chat.tokenParts.reasoning)]] as [string, string][]) : []),
-              [t("工具结果"), tokens(chat.tokenParts.tools)],
-            ]}
-          />
+          {meterGap && ctxTotals && (
+            <p className="aia-dt-note">
+              {ctxTotals.total > chat.usedTokens
+                ? t("这里只算对话内容；下面的模型上下文还包括给 AI 的说明和工具")
+                : t("这里按存下的全部对话估算；下面的模型上下文只算 AI 实际收到的部分")}
+            </p>
+          )}
           <div className="aia-dt-acts">
             <button type="button" className="aia-link" disabled={!chat.canCompact} onClick={() => chat.compactNow()}>
               {chat.compacting ? t("压缩中…") : t("立即压缩")}
             </button>
           </div>
         </section>
+
+        <ModelContextSection onTotals={setCtxTotals} />
       </div>
 
       <div className="aia-foot">

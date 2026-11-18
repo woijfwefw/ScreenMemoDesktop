@@ -20,8 +20,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { addCleanFrameRanges, idRuns, openDatabase, screenshotIdGaps } from "./db.js";
 
-/** 现在的 SCHEMA_VERSION：从 15 升上来一次升到最新（16 之后 17 又给 ai_conversations 加了列，见 desktop/data/conversations.test.ts） */
-const CURRENT_VERSION = 17;
+/**
+ * 现在的 SCHEMA_VERSION：从 15 升上来一次升到最新（16 之后 17 又给 ai_conversations 加了列，见 desktop/data/conversations.test.ts；
+ * 18 加了 ai_context_texts，见文件末尾）
+ */
+const CURRENT_VERSION = 18;
 
 beforeAll(() => {
   tmp.dir = mkdtempSync(join(tmpdir(), "sm-db-migrate-"));
@@ -278,6 +281,52 @@ describe("deleted_clean_frames 的区间", () => {
       expect(ranges()).toEqual([[1, 40]]);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("升到 18：ai_context_texts", () => {
+  it("从 15 升上来：表和按对话去重的唯一索引都在", () => {
+    const path = oldDatabase("v15-ctx");
+    const db = openDatabase(path);
+    try {
+      expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(CURRENT_VERSION);
+      const columns = db.prepare("SELECT name FROM pragma_table_info('ai_context_texts') ORDER BY cid").all().map((r) => r.name);
+      expect(columns).toEqual(["id", "conversation_id", "hash", "kind", "body", "created_at"]);
+      db.exec("INSERT INTO ai_conversations (title, created_at, updated_at) VALUES ('c', 1, 1)");
+      const insert = db.prepare("INSERT OR IGNORE INTO ai_context_texts (conversation_id, hash, kind, body, created_at) VALUES (1, 'h', 'system', 'x', 1)");
+      insert.run();
+      insert.run();
+      expect(db.prepare("SELECT count(*) AS n FROM ai_context_texts").get()!.n).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("老版本把版本写回 17、删对话时留下了孤儿行：再升回来清掉孤儿行，别的对话的原文不动；已是 18 时不再清", () => {
+    const path = join(tmp.dir, "v17-orphans.db");
+    const db = openDatabase(path);
+    try {
+      db.exec(`INSERT INTO ai_conversations (id, title, created_at, updated_at) VALUES (1, 'kept', 1, 1);
+        INSERT INTO ai_context_texts (conversation_id, hash, kind, body, created_at) VALUES (1, 'a', 'system', 'kept', 1), (7, 'b', 'tools', 'orphan', 1);
+        PRAGMA user_version = 17;`);
+    } finally {
+      db.close();
+    }
+    const reopened = openDatabase(path);
+    try {
+      expect(Number(reopened.prepare("PRAGMA user_version").get()!.user_version)).toBe(CURRENT_VERSION);
+      expect(reopened.prepare("SELECT conversation_id, body FROM ai_context_texts ORDER BY id").all().map((r) => [Number(r.conversation_id), r.body])).toEqual([[1, "kept"]]);
+      // 已是 18：开库不再清（这时的孤儿行只可能是测试自己写的）
+      reopened.exec("INSERT INTO ai_context_texts (conversation_id, hash, kind, body, created_at) VALUES (8, 'c', 'tools', 'x', 1)");
+    } finally {
+      reopened.close();
+    }
+    const again = openDatabase(path);
+    try {
+      expect(again.prepare("SELECT count(*) AS n FROM ai_context_texts").get()!.n).toBe(2);
+    } finally {
+      again.close();
     }
   });
 });

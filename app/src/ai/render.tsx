@@ -16,6 +16,7 @@
 import { useMemo } from "react";
 import { t, tf } from "../i18n";
 import { useAppPalette } from "../timeline/appColor";
+import { STATS_MAX } from "./renderLimits";
 
 export type SeriesChartSpec = {
   type: "line" | "bar" | "area" | "pie" | "scatter";
@@ -157,7 +158,7 @@ function parseStats(v: any): StatsSpec | null {
     const delta = statText(raw?.delta);
     const note = statText(raw?.note);
     items.push({ label, value, ...(delta ? { delta } : {}), ...(note ? { note } : {}) });
-    if (items.length >= 4) break;
+    if (items.length >= STATS_MAX) break;
   }
   if (items.length === 0) return null;
   return { type: "stats", ...(str(v.title) ? { title: str(v.title) } : {}), items };

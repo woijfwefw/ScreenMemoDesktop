@@ -1,5 +1,5 @@
 /**
- * M3 Process / D03：一次工具调用「交给 AI 的内容」（过程列表最后「看交给 AI 的内容」面板里的一节，GivenPanel.tsx → StepContext.tsx 渲染）的纯逻辑，无 React。
+ * M3 Process / D03：一次工具调用「交给 AI 的内容」（过程列表里点开那一行工具后在它下面就地展开的内容，TurnProcess.tsx 的 ToolRow → StepContext.tsx 渲染）的纯逻辑，无 React。
  *
  * 忠实：JSON 工具在调用的那一轮发给模型的 = 存下的 output 去掉只给重放用的字段（toolPayload.ts modelVisibleOutput，
  * agent.ts 的 toModelOutput 用的是同一个函数）。这里只把那一份按工具写成好读的条目，说明里的每个数字都读自同一份 output 的数字字段；

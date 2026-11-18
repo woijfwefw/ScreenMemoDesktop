@@ -1,5 +1,5 @@
 /*
- * D03 · 来源（D）：回答页脚、右侧操作、来源（.aim-anchor 里的来源头 / Day One 行 / 截图网格 / 说明行）、
+ * D03 · 来源（D）：回答页脚、右侧操作、来源（.aim-tlb / .aim-anchor 里的来源头 / Day One 行 / 截图网格 / 说明行）、
  * 页内动态抽屉（.aim-segdr）、跟进建议的样式。由 AnswerFooter.tsx 在 import "./answer.css" 之后 import（层叠顺序不变）。
  * P0 从 answer.css（13a1b25 的 651-847 行）原样剪切过来，之后归 D；.aim-link（中性文字按钮）留在 answer.css。
  * 只用 theme token；非栅格的稿子数值（10 / 14 / 18 / 56 / 58 / 64…）按 D03 稿子直接写 px。焦点环走全局 :focus-visible。
@@ -50,7 +50,8 @@
 .aim-ib:hover, .aim-ib.is-on { background: var(--bg-hover); color: var(--text-primary); }
 .aim-ib:disabled { opacity: .45; pointer-events: none; }
 
-.aim-menu { width: 220px; top: calc(100% + 6px); }
+/* 宽度随最长的一项（英文「View model context for this turn」放不进 220px），不超过 300px */
+.aim-menu { width: max-content; min-width: 220px; max-width: 300px; top: calc(100% + 6px); }
 .aim-menu .sh-cmd-list { margin-bottom: var(--sp-1); }
 .aim-menu.is-up, .aim-details.is-up { top: auto; bottom: calc(100% + 6px); }
 .aim-details { width: 300px; top: calc(100% + 6px); padding: var(--sp-3); }
@@ -59,8 +60,9 @@
 .aim-details-grid dt { color: var(--text-muted); white-space: nowrap; }
 .aim-details-grid dd { margin: 0; color: var(--text-primary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
-/* ---------------- 时间带 + 来源的位置（TurnAnchor） ----------------
-   在过程行下面、正文上面：上距 --sp-3（消息体的 flex gap），下距 --sp-5（gap 12 + 这里 8）；运行中下边距 0（带下是推理句） */
+/* ---------------- 来源的位置 ----------------
+   AI 放了时间带（.aim-tlb，正文里；样式在 answer.css）时来源在那个块里展开；没有时在 .aim-anchor（TurnAnchor）：
+   过程行下面、正文上面，上距 --sp-3（消息体的 flex gap），下距 --sp-5（gap 12 + 这里 8）。只在来源展开时渲染 */
 .aim-anchor {
   display: flex;
   flex-direction: column;
@@ -69,7 +71,6 @@
   font-size: var(--fs-4);
   line-height: var(--lh-ui);
 }
-.aim-anchor[data-running] { margin-bottom: 0; }
 
 /* 来源头：高 26、间距 10、下距 8 */
 .aim-src-h { display: flex; align-items: center; gap: 10px; min-width: 0; height: 26px; margin-bottom: var(--sp-2); }
@@ -86,7 +87,7 @@
 /* 来源列表：每组上距 18；组头 --fs-3 弱化，「动态」半粗次级色 + 数字 */
 .aim-src { display: flex; flex-direction: column; min-width: 0; }
 .aim-src-grp { display: flex; flex-direction: column; min-width: 0; margin-top: 18px; }
-/* 没有时间带（老后端 / 窗口 < 2 小时）时来源头紧接列表：不留 18 的空 */
+/* 没有时间带（AI 没放 / 老后端 / 区间里没有记录）时来源头紧接列表：不留 18 的空 */
 .aim-src-h + .aim-src > .aim-src-grp:first-child { margin-top: var(--sp-1); }
 .aim-src-gh { display: flex; gap: 6px; margin: 0 0 6px; font-size: var(--fs-3); line-height: var(--lh-ui); color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .aim-src-gh b { font-weight: var(--fw-semibold); color: var(--text-secondary); }
@@ -254,7 +255,7 @@
 .aim-src-web-m { font-size: var(--fs-3); color: var(--text-muted); white-space: nowrap; }
 
 /* 说明行：上距 14、--fs-3 弱化；「用时 3 分 11 秒」是点状下划线的文字按钮（次级色），点开过程列表。
-   下距交给 .aim-anchor（和正文之间 --sp-5） */
+   下距交给 .aim-anchor / .aim-tlb */
 .aim-src-note { margin: 14px 0 0; font-size: var(--fs-3); line-height: var(--lh-ui); color: var(--text-muted); text-wrap: pretty; }
 .aim-src-note .aim-bt {
   display: inline;

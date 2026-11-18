@@ -47,11 +47,11 @@ export default {
   "缓存": "Cached",
   "约 {cost}": "≈ {cost}",
   "{n} tokens": "{n} tokens",
-  "你的消息": "Your messages",
-  "AI 回答": "AI answers",
   "工具结果": "Tool results",
   "立即压缩": "Condense now",
   "压缩中…": "Condensing…",
+  // 「模型上下文」选「下一轮（预计）」时正在压缩
+  "正在压缩，压缩完再估算": "Estimates once condensing finishes",
   "导出整段对话…": "Export whole chat…",
   "删除对话": "Delete chat",
   "已导出整段对话": "Chat exported",

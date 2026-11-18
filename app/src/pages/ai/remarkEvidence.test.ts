@@ -1,5 +1,5 @@
 /**
- * M4 Answer：引用协议的 remark 插件（规格 §14.6 remarkEvidence.test.ts）+ 时间列表、chart-v1 围栏状态。
+ * M4 Answer：引用协议的 remark 插件（规格 §14.6 remarkEvidence.test.ts）+ 时间列表、chart-v1 / timeline-v1 围栏状态（data-open、data-nth）、流式中藏半截围栏开头。
  * - [frame: 12, 15]、【frame:12】、[seg:88]、[web:5]、[app:微信|com.tencent] 都能识别；
  * - 裸 #123 和 PR #84 保持原文；代码块不解析；
  * - 列表、表格不被切断（引用是行内节点，块结构不变）；
@@ -198,16 +198,30 @@ describe("remarkTimeList：时间开头的列表", () => {
   });
 });
 
-describe("remarkFenceState：chart-v1 围栏", () => {
-  const fenceOpen = (md: string) => {
+describe("remarkFenceState：chart-v1 / timeline-v1 围栏", () => {
+  const props = (md: string) => {
     const processor = unified().use(remarkParse).use(remarkFenceState);
     const tree = processor.runSync(processor.parse(md), md) as unknown as N;
-    return all(tree, "code").map((n) => n.data?.hProperties?.dataOpen);
+    return all(tree, "code").map((n) => n.data?.hProperties ?? {});
   };
+  const fenceOpen = (md: string) => props(md).map((p) => p.dataOpen);
   it("闭合的是 false，流式输出到一半（没闭合）的是 true；别的语言不管", () => {
     expect(fenceOpen('前文\n\n```chart-v1\n{"type":"bar"}\n```\n')).toEqual(["false"]);
     expect(fenceOpen('前文\n\n```chart-v1\n{"type":"bar","ser')).toEqual(["true"]);
     expect(fenceOpen("```json\n{}\n```")).toEqual([undefined]);
+  });
+
+  it("timeline-v1 也标 data-open；再按出现顺序标 data-nth（0 起，chart-v1 和别的语言不标、不占号）", () => {
+    expect(fenceOpen('前文\n\n```timeline-v1\n{"start":"2026-11-09"}\n```\n')).toEqual(["false"]);
+    expect(fenceOpen('前文\n\n```timeline-v1\n{"start":"2026')).toEqual(["true"]);
+    expect(fenceOpen("```timeline-v1\n```")).toEqual(["false"]);
+    const md = ['```chart-v1\n{"type":"bar"}\n```', "```timeline-v1\n{}\n```", "```json\n{}\n```", "- 列表\n\n  ```Timeline-V1\n  {}\n  ```"].join("\n\n");
+    expect(props(md).map((p) => [p.dataOpen ?? null, p.dataNth ?? null])).toEqual([
+      ["false", null],
+      ["false", "0"],
+      [null, null],
+      ["false", "1"],
+    ]);
   });
 });
 
@@ -409,8 +423,26 @@ describe("正文预处理 / 复制", () => {
     expect(prepareAnswerText("数组 [1, 2]", true)).toBe("数组 [1, 2]");
   });
 
-  it("cleanAnswerText：复制 / 导出时去掉证据标记和跟进块，应用标记留名称", () => {
+  it("prepareAnswerText：流式中结尾那一行是没写完的围栏开头（任何语言）先不显示——不闪一下叫「time」「cha」的代码块；写完开头那一行就照常交给 Markdown", () => {
+    for (const tail of ["```", "```t", "```timel", "```timeline-v1", "```cha", "```chart-v1", "~~~tim", "  ```json"]) {
+      expect(prepareAnswerText(`结论。\n\n${tail}`, true), tail).toBe("结论。");
+    }
+    expect(prepareAnswerText("```timel", true)).toBe("");
+    // 开头那一行写完了（有换行、开始写内容）：交给 Markdown（timeline-v1 / chart-v1 画骨架）
+    expect(prepareAnswerText('结论。\n\n```timeline-v1\n{"sta', true)).toBe('结论。\n\n```timeline-v1\n{"sta');
+    // 不在流式：原样
+    expect(prepareAnswerText("结论。\n\n```timel", false)).toBe("结论。\n\n```timel");
+    // 行中间的反引号不算
+    expect(prepareAnswerText("用 ```js 包起来", true)).toBe("用 ```js 包起来");
+  });
+
+  it("cleanAnswerText：复制 / 导出时去掉证据标记、跟进块和时间带块（闭合的、没闭合的），应用标记留名称", () => {
     expect(cleanAnswerText("看了 [app:Figma|com.figma] 的海报 [frame:1, 2]。动态 [seg:8]\n\n```followups-v1\n[\"x\"]\n```")).toBe("看了 Figma 的海报。动态");
+    expect(cleanAnswerText('结论。\n\n```timeline-v1\n{"start":"2026-11-09","end":"2026-11-15"}\n```\n\n后文。')).toBe("结论。\n\n后文。");
+    expect(cleanAnswerText('结论。\n\n```timeline-v1\n{"start":"2026')).toBe("结论。");
+    expect(cleanAnswerText("结论。\n\n~~~Timeline-V1\n{}\n~~~\n\n后文。")).toBe("结论。\n\n后文。");
+    // 别的代码块不动
+    expect(cleanAnswerText("```json\n{}\n```")).toBe("```json\n{}\n```");
   });
 
   it("sourcesLabel：只写有的几类，单复数", () => {

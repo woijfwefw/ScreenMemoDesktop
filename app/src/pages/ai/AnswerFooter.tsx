@@ -1,10 +1,12 @@
 /**
  * M4 Answer：回答页脚（规格 §5.6；D03 §3.5）、跟进建议（§5.8 FollowUps）。
  * - 左：「来源 **5 张截图 · 4 段动态** ›」（ghost）：右栏开着 → 切到「来源」、滚到本轮那一组并闪一下
- *   （layout.requestFocusSources）；右栏关着 → 回答顶部时间带那里原地展开来源（TurnAnchor + SourcesSection：
- *   时间带加高到 48px、动态 Day One 行、截图网格、说明行），并把它滚进视口；键盘触发的把焦点移到来源头的标题。
+ *   （layout.requestFocusSources）；右栏关着 → 原地展开来源（SourcesSection：动态 Day One 行、截图网格、说明行）：
+ *   AI 放了时间带（timeline-v1）时在那个块里（TimelineBlock，带加高到 48px），没有时在正文上方（TurnAnchor），并把它滚进视口；
+ *   键盘触发的把焦点移到来源头的标题。
  *   完成态点时间带、焦点在回答上按 S 都是同一个动作（useToggleAnswerSources）。
- * - 右：只在最后一条常驻，其他回答悬停 / 键盘聚焦时才出现：复制 · 重新回答 · ⋯（导出这条为 Markdown / 存为快捷任务 / 本条详情）。
+ * - 右：只在最后一条常驻，其他回答悬停 / 键盘聚焦时才出现：复制 · 重新回答 · ⋯（导出这条为 Markdown / 存为快捷任务 /
+ *   查看这一轮的模型上下文（layout.showContext：右栏「本对话详情」里的「模型上下文」选中这一轮）/ 本条详情）。
  *   「定时运行这个问题…」是 P2，不做。token 统计不常驻（本条详情里看）。
  *   工具没能启动、没有回答的那一轮（本机 CLI，isNoAnswerTurn）不出页脚：只留过程行的「重试 ›」。
  * - FollowUps：只在最后一条回答下、跑完之后，最多 3 个 outline 胶囊（高 28，concept 偏差 3）；
@@ -13,14 +15,16 @@
  *
  * 导出契约：AnswerFooter（无 props，读当前消息）、FollowUps、extractFollowUps、parseFollowUps、cleanAnswerText、sourcesLabel、
  * isNoAnswerTurn。另外导出 useToggleAnswerSources / sourceStripStore / setSourceStripOpen（页脚按钮、S 键、完成态点时间带共用的开合）、
- * sourcesRevealStore（展开之后滚进视口 / 移焦点，TurnAnchor 消费）、SourcesButton、originalsOf；
- * sourcesPresentStore / useHasSources（这一轮有没有来源可看：页脚发布，S 键和完成态点时间带只在有时才动）、isTurnBusy（运行中 / 等确认）。
+ * sourcesRevealStore（展开之后滚进视口 / 移焦点，落点那一边的 useSourcesReveal 消费）、SourcesButton、originalsOf；
+ * sourcesPresentStore / useHasSources（这一轮有没有来源可看：页脚发布，S 键和完成态点时间带只在有时才动）、isTurnBusy（运行中 / 等确认）、
+ * ContextMenuItem / turnIndexOf（⋯ 菜单「查看这一轮的模型上下文」，给单测）。
  * D03：原来页脚下的原地来源块（SourceStrip）由回答顶部的 SourcesSection 取代，已删。
  */
 import { useEffect, useRef, useState, type FC, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { getExternalStoreMessages, useAui, useAuiState } from "@assistant-ui/react";
-import { ArrowRight, BookmarkPlus, Check, ChevronRight, ChevronUp, Copy, Download, Info, MoreHorizontal, RefreshCw } from "lucide-react";
+import { ArrowRight, BookmarkPlus, Check, ChevronRight, ChevronUp, Copy, Download, Info, Layers, MoreHorizontal, RefreshCw } from "lucide-react";
 import { t, tf, useT } from "../../i18n";
+import { MAX_FOLLOWUPS } from "../../ai/renderLimits";
 import type { ChatMessageMeta } from "./types";
 import { createStore, useAiPage, useEscapeLayer, useStoreSelector, type LayoutApi } from "./context";
 import { useTurnEvidence } from "./useEvidence";
@@ -36,7 +40,6 @@ import "./sources.css";
    ===================================================================== */
 
 const FOLLOWUPS_BLOCK = /(?:^|\n)[ \t]*(`{3,}|~{3,})[ \t]*followups-v1[^\n]*\n([\s\S]*?)(?:\n[ \t]*\1[ \t]*(?=\n|$)|$)/gi;
-const MAX_FOLLOWUPS = 3;
 
 const cleanFollowUp = (value: unknown): string => {
   if (typeof value !== "string") return "";
@@ -97,10 +100,11 @@ export function extractFollowUps(messages: readonly unknown[]): { prompt: string
    复制 / 导出用的干净正文
    ===================================================================== */
 
-/** 去掉跟进块和证据标记（[app:名称|id] 留名称），给复制、导出用 */
+/** 去掉跟进块、时间带块（timeline-v1：对读者没有信息量的 JSON）和证据标记（[app:名称|id] 留名称），给复制、导出用 */
 export function cleanAnswerText(text: string): string {
   return text
     .replace(/(^|\n)[ \t]*(`{3,}|~{3,})[ \t]*followups-v1[^\n]*(?:\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)|$)/gi, "$1")
+    .replace(/(^|\n)[ \t]*(`{3,}|~{3,})[ \t]*timeline-v1(?![\w-])[^\n]*(?:\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)|$)/gi, "$1")
     .replace(/[ \t]*[[【]\s*(?:frame|seg|web)\s*[:：]\s*#?\d[\d\s,，、#]*[\]】]/gi, "")
     .replace(/[[【]\s*app\s*[:：]\s*([^\]|｜】]+?)\s*(?:[|｜][^\]】]*)?[\]】]/gi, "$1")
     .replace(/[ \t]+$/gm, "")
@@ -129,12 +133,12 @@ const fileStamp = (ms: number) => {
    来源开合（页脚按钮、M3 的 S 键、完成态点时间带共用）
    ===================================================================== */
 
-/** 哪些回答原地展开了来源（turnId → true）：TurnAnchor 读它，时间带加高、来源头和列表出现 */
+/** 哪些回答原地展开了来源（turnId → true）：TurnAnchor / TimelineBlock 读它，来源头和列表出现（有时间带时带加高） */
 export const sourceStripStore = createStore<Readonly<Record<string, boolean>>>({});
 
 /**
- * 刚原地展开了来源、要 TurnAnchor 做的事：把 .aim-anchor 滚进视口（页脚在回答末尾，来源在回答顶部）；
- * focus = 键盘触发的（页脚按钮按 Enter / 空格、S 键），焦点移到来源头的标题。TurnAnchor 做完就清掉
+ * 刚原地展开了来源、要落点那一边（TurnAnchor 或 TimelineBlock 的 useSourcesReveal）做的事：把来源滚进视口（页脚在回答末尾）；
+ * focus = 键盘触发的（页脚按钮按 Enter / 空格、S 键），焦点移到来源头的标题。做完就清掉
  */
 export const sourcesRevealStore = createStore<{ turnId: string; focus: boolean; seq: number } | null>(null);
 let revealSeq = 0;
@@ -270,7 +274,7 @@ export const AnswerFooter: FC = () => {
           />
         )}
         <span className="aim-sp" />
-        <AnswerActions pinned={isLast} />
+        <AnswerActions pinned={isLast} turnId={turn.turnId} />
       </div>
       <FollowUps />
     </div>
@@ -313,10 +317,45 @@ function useOutsideClose(open: boolean, ref: RefObject<HTMLElement | null>, clos
   }, [open, ref, close]);
 }
 
-function AnswerActions({ pinned }: { pinned: boolean }) {
+/**
+ * 这条回答是第几轮（和「本对话详情」的 assistantTurns 同一个轮号：线程里一条 assistant 消息就是一轮，压缩摘要 sum_ 不算）。
+ * 「查看这一轮的模型上下文」带上它：保存之后消息 id 会从 nanoid 变成 db_，按 id 找不到时按轮号找（spec F19）。导出给单测
+ */
+export function turnIndexOf(messages: readonly any[] | undefined, id: string | undefined): number | undefined {
+  if (!messages || !id) return undefined;
+  let index = 0;
+  for (const message of messages) {
+    if (message?.role !== "assistant" || String(message.id ?? "").startsWith("sum_")) continue;
+    index += 1;
+    if (message.id === id) return index;
+  }
+  return undefined;
+}
+
+/** ⋯ 菜单里「查看这一轮的模型上下文」：打开右栏「本对话详情」并选中这一轮；键盘触发的（click 的 detail 是 0）焦点移到那一节的标题。导出给单测 */
+export const ContextMenuItem: FC<{ turnId: string; index: number | undefined; onPick(): void }> = ({ turnId, index, onPick }) => {
+  const { layout } = useAiPage();
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      className="sh-cmd-item"
+      onClick={(event) => {
+        onPick();
+        layout.showContext(turnId, { focus: event.detail === 0, ...(index != null ? { index } : {}) });
+      }}
+    >
+      <Layers size={14} className="sh-cmd-ic" aria-hidden />
+      <span className="sh-cmd-name">{t("查看这一轮的模型上下文")}</span>
+    </button>
+  );
+};
+
+function AnswerActions({ pinned, turnId }: { pinned: boolean; turnId: string }) {
   const page = useAiPage();
   const aui = useAui();
   const threadRunning = useAuiState((s: any) => !!s.optional?.thread?.isRunning);
+  const turnIndex = useAuiState((s: any) => turnIndexOf(s.optional?.thread?.messages, s.optional?.message?.id));
   const [copied, setCopied] = useState(false);
   const [menu, setMenu] = useState<Menu>(null);
   const [up, setUp] = useState(false);
@@ -334,8 +373,8 @@ function AnswerActions({ pinned }: { pinned: boolean }) {
 
   const openMenu = (next: Menu) => {
     const rect = wrapRef.current?.getBoundingClientRect();
-    // 页脚贴着输入框：下面放不下就往上开
-    setUp(!!rect && rect.bottom + 220 > window.innerHeight);
+    // 页脚贴着输入框：下面放不下就往上开（菜单四项约 260px 高）
+    setUp(!!rect && rect.bottom + 260 > window.innerHeight);
     setMenu((current) => (current === next ? null : next));
   };
 
@@ -410,6 +449,7 @@ function AnswerActions({ pinned }: { pinned: boolean }) {
               <BookmarkPlus size={14} className="sh-cmd-ic" aria-hidden />
               <span className="sh-cmd-name">{t("存为快捷任务")}</span>
             </button>
+            <ContextMenuItem turnId={turnId} index={turnIndex} onPick={close} />
             <button type="button" role="menuitem" className="sh-cmd-item" onClick={() => openMenu("details")}>
               <Info size={14} className="sh-cmd-ic" aria-hidden />
               <span className="sh-cmd-name">{t("本条详情")}</span>

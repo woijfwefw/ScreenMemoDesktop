@@ -68,6 +68,9 @@ export const PRIVATE_TITLE_SELECTORS = [
   ".aic-menu .sh-cmd-item[title]",
   ".aih-tpl-item[title]",
   ".aia-grp-q[title]",
+  // 模型上下文：工具结果每一行的名字、之前每一轮的提问（单行省略，完整文字在提示里）
+  ".aia-cx-step-l[title]",
+  ".aia-cx-hq[title]",
   ".aia-web[title]",
   ".aia-ev[title]",
   ".aim-web[title]",
@@ -77,10 +80,9 @@ export const PRIVATE_TITLE_SELECTORS = [
   ".aim-pv-win[title]",
   // 来源 Day One 行：动态标题（单行省略，完整标题在提示里）
   ".aim-src-seg-t[title]",
-  // 过程（D03）：省略的关键词 / 步骤标签 / 「交给 AI 的内容」的节标题若带完整文字的提示，同样收起
+  // 过程（D03）：省略的关键词 / 步骤标签若带完整文字的提示，同样收起（工具行开关的提示是固定文案，不收）
   ".aip-q[title]",
   ".aip-step-label[title]",
-  ".aip-given-h[title]",
 ] as const;
 export const PRIVATE_TITLE_SELECTOR = PRIVATE_TITLE_SELECTORS.join(", ");
 

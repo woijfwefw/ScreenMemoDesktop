@@ -1,16 +1,18 @@
 /**
  * M3 Process：assistant 消息整条的渲染（Thread.tsx 的 AssistantMessage 插槽；不用 assistant-ui 的 groupPartByType 分组）。
  * 一条消息只有一个过程行：全部 tool-call + reasoning 收进 TurnProcess，工具之间插的文字变成步骤说明（不进正文）。
- * 顺序（D03 §2.1）：（压缩分隔线）→ TurnProcess（一句话 / 活标题、步骤列表）→ TurnAnchor（.aim-anchor：时间带 + 原地展开的来源）
- *       → TurnLiveReason（运行中、列表收起时带下最新一整句推理）
- *       → 正文（M4 的 AnswerText：最后一个步骤之后的文字，加上图片 / 文件 / data part）
+ * 顺序（D03 §2.1；fix2）：（压缩分隔线）→ TurnProcess（一句话 / 活标题、步骤列表）
+ *       → TurnAnchor（.aim-anchor：没有时间带时原地展开的来源；平时不渲染）
+ *       → TurnLiveReason（运行中、列表收起时活标题下最新一整句推理）
+ *       → 正文（M4 的 AnswerText：最后一个步骤之后的文字，加上图片 / 文件 / data part；AI 写的 ```timeline-v1 时间带在正文里，
+ *         画了时间带时来源在它那里展开）
  *       → 卡片（configure_mcp_server 的审批 / 结果卡）→ 错误卡 → AnswerFooter（来源 › / 复制 / 重答 / ⋯ / 追问）→（压缩分隔线）。
  * D03：body 外包 TurnStripProvider（时间带模型：它自己订阅工具 part 的签名、children 原样透传；这里不订阅整个 s.message，
  * 否则每个 token 都重渲染整条回答，F32）；ProcessControlContext 的 ref 是 { toggle, open }（来源说明行的链接用 open）。
  *
  * 契约（F 的键盘跳转依赖它）：根元素是 MessagePrimitive.Root，保留 data-slot="aui_assistant-message-root"、data-role="assistant"
  * 和 tabIndex={-1}（Ctrl Shift ↑ / ↓ 把焦点移到这个容器上）。焦点在它本身上时：Space 开合过程，S 看本轮来源（M4 的
- * useToggleAnswerSources：右栏开着跳到来源页，关着在时间带那里原地开合来源，展开时焦点移到来源头的标题；这一轮没有来源、
+ * useToggleAnswerSources：右栏开着跳到来源页，关着原地开合来源（有时间带在带那里，没有在正文上方），展开时焦点移到来源头的标题；这一轮没有来源、
  * 运行中 / 等确认时不响应，和页脚「来源 ›」同一个条件），
  * M（用到的记得的事）是 P1，P0 不做事。输入框 / 按钮里的按键不处理。
  */

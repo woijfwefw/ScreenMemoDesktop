@@ -358,7 +358,9 @@ describe("Claude Code：带工具的一轮", () => {
 describe("Codex：带工具的一轮", () => {
   it("关掉用户的服务、挂上 screenmemo_local、等 ready 再开轮；服务端请求都答了；commentary 当推理；结果回到 CLI", async () => {
     const { events, log } = await run("codex", "tools");
-    expect(types(events).filter((t) => t !== "progress")).toEqual(["tools", "reasoning", "tool-call", "delta", "delta", "usage", "done"]);
+    expect(types(events).filter((t) => t !== "progress" && t !== "requests")).toEqual(["tools", "reasoning", "tool-call", "delta", "delta", "usage", "done"]);
+    // 每次模型请求的输入（tokenUsage.last）边跑边转给渲染进程（「模型上下文」用）；假 Codex 没报窗口
+    expect(events.filter((e) => e.type === "requests")).toEqual([{ type: "requests", stats: { count: 1, firstInput: 8, lastInput: 8, contextWindow: null } }]);
     expect(events.find((e) => e.type === "reasoning")).toEqual({ type: "reasoning", id: "msg_c1", text: "Let me look." });
     expect(events.find((e) => e.type === "tool-call")).toEqual({ type: "tool-call", callId: "exec-fake-1", name: "search_screenshots_ocr", input: { query: "x" } });
     const deltas = events.filter((e) => e.type === "delta");

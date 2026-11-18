@@ -13,6 +13,8 @@ import type { LanguageModelV4, LanguageModelV4Content, LanguageModelV4StreamPart
 import type { FrameRow } from "../types";
 import type { ProviderEntry } from "./provider";
 import { cliBrand, resolvedCliModel } from "./cliInfo";
+import { CLI_MAX_IMAGES, flattenPrompt, imageNote, lastUserImages, systemText, withImageNote } from "./cliPrompt";
+import type { ContextRecorder } from "./contextRecorder";
 import {
   toBridgeResult,
   toolSpecsFromCallOptions,
@@ -91,73 +93,6 @@ async function loadTr(): Promise<Tr> {
   }
 }
 
-/** 系统消息的文字（工具轮次单独交给 CLI：Claude 写进 system.md，Codex 走 developerInstructions） */
-function systemText(prompt: any[]): string {
-  return prompt
-    .filter((m) => m.role === "system")
-    .map((m) =>
-      typeof m.content === "string"
-        ? m.content
-        : (m.content ?? []).filter((p: any) => p.type === "text").map((p: any) => p.text).join("\n"),
-    )
-    .filter((text) => text.trim())
-    .join("\n\n");
-}
-
-/** 把整段对话压成纯文本（CLI 每次调用都是无状态的，历史要自己带上）。
- *  只留文字：工具调用和结果、推理不带（每一轮的工具结果当轮重新查）；用户消息里的 <turn_time> / <query_context> 照常带上。
- *  历史消息里的图片附件只留占位说明——本轮的图片走 prepareRequest 落盘后单独附上。 */
-function flattenPrompt(prompt: any[]): string {
-  const lines: string[] = [];
-  for (const m of prompt) {
-    const text =
-      typeof m.content === "string"
-        ? m.content
-        : (m.content ?? [])
-            .map((p: any) =>
-              p.type === "text"
-                ? p.text
-                : isImagePart(p)
-                  ? "（该消息带了一张图片附件）"
-                  : "",
-            )
-            .filter(Boolean)
-            .join("\n");
-    if (!text.trim()) continue;
-    if (m.role === "system") lines.push(text);
-    else if (m.role === "user" || m.role === "assistant") lines.push(`${m.role === "user" ? "用户" : "助手"}：${text}`);
-  }
-  return lines.join("\n\n");
-}
-
-const isImagePart = (p: any) => p.type === "file" && String(p.mediaType ?? "").startsWith("image/");
-
-/** 把 file part 的 data（base64 字符串 / data URL / URL / 字节）转成 base64 字符串 */
-function fileDataToBase64(data: any): string {
-  if (typeof data === "string") return data;
-  if (data instanceof URL) return data.href;
-  if (data instanceof Uint8Array) {
-    let s = "";
-    for (let i = 0; i < data.length; i += 0x8000) s += String.fromCharCode(...data.subarray(i, i + 0x8000));
-    return btoa(s);
-  }
-  return "";
-}
-
-/** 最后一条用户消息里的图片附件（本轮要真正交给 CLI 看的） */
-function lastUserImages(prompt: any[]): { data: string; mediaType: string }[] {
-  for (let i = prompt.length - 1; i >= 0; i--) {
-    const m = prompt[i];
-    if (m.role !== "user") continue;
-    if (typeof m.content === "string") return [];
-    return (m.content ?? [])
-      .filter(isImagePart)
-      .map((p: any) => ({ data: fileDataToBase64(p.data ?? p.url), mediaType: String(p.mediaType) }))
-      .filter((p: any) => p.data);
-  }
-  return [];
-}
-
 const newRequestId = () => `cli_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`;
 
 type RunInput = { prompt: string; system?: string; images: string[]; tools: CliToolSpec[] };
@@ -167,15 +102,28 @@ type RunInput = { prompt: string; system?: string; images: string[]; tools: CliT
  * - opts.bridge：对话用。CLI 经工具桥调用 options.tools 里的工具（agent.ts 按 activeTools 筛好），系统提示单独交给 CLI；
  * - 没有 bridge，或 opts.memory = false（对话压缩这类纯文字任务）：不带工具，system + 对话原样拼成一段交给 CLI。
  * appName / onFrames 留着是为了调用方不用改：帧缓存现在由工具自己的 execute 交给 UI（和 API 模型一样）。
+ * opts.recorder：「模型上下文」的抓取（只在带工具的对话轮次里用；不改任何发送内容，抓取出错一律吞掉）：
+ * 交给 CLI 的 system / prompt / 工具（cliRequest）、每个交回 CLI 的工具结果（cliResult）、主进程转来的每次请求的输入（cliStats）。
  */
 export function buildCliModel(
   entry: ProviderEntry,
   modelId: string,
   _appName?: (id: string | null) => string,
   _onFrames?: (frames: FrameRow[]) => void,
-  opts: { memory?: boolean; bridge?: CliBridge } = {},
+  opts: { memory?: boolean; bridge?: CliBridge; recorder?: ContextRecorder } = {},
 ): LanguageModelV4 {
   const bridge = opts.memory === false ? undefined : opts.bridge;
+  // 压缩这类不带工具的调用不记（不是对话的一轮）
+  const recorder = bridge ? opts.recorder : undefined;
+  /** 抓取只读、出错吞掉：绝不影响这一轮 */
+  const record = (fn: (r: ContextRecorder) => void) => {
+    if (!recorder) return;
+    try {
+      fn(recorder);
+    } catch {
+      /* 抓取失败不影响回答（recorder 自己也吞异常、计数） */
+    }
+  };
   const kind = cliKind(entry.provider);
   // baseUrl 字段在 CLI 提供商里复用为可执行文件路径
   const binPath = entry.baseUrl.trim();
@@ -340,7 +288,9 @@ export function buildCliModel(
                 ? { type: "tool-result", toolCallId: callId, toolName: name, result: (r.output ?? {}) as any }
                 : { type: "tool-result", toolCallId: callId, toolName: name, result: r.error, isError: true, ...(r.invalid ? { dynamic: true } : {}) },
             );
-            void invoke("cli_tool_result", { requestId, callId, result: toBridgeResult(r) }).catch(() => {});
+            const bridged = toBridgeResult(r);
+            void invoke("cli_tool_result", { requestId, callId, result: bridged }).catch(() => {});
+            record((rec) => rec.cliResult(callId, bridged));
           })();
         };
 
@@ -410,6 +360,10 @@ export function buildCliModel(
             }
             case "usage":
               if (msg.usage) usage = toV4Usage(msg.usage);
+              return;
+            case "requests":
+              // 每次模型请求的输入、上下文窗口（「模型上下文」用；老主进程不发）
+              if (msg.stats) record((rec) => rec.cliStats(msg.stats));
               return;
             case "error":
               if (msg.code === "bridge_unavailable" && !streamedAny) {
@@ -482,7 +436,7 @@ export function buildCliModel(
   /** 附件图片先落盘到 CLI 沙箱目录（cwd 之内），claude 用 Read 读、codex 走 localImage 附件 */
   const prepareRequest = async (prompt: any[], withTools: boolean): Promise<RunInput> => {
     const paths: string[] = [];
-    for (const img of lastUserImages(prompt).slice(0, 4)) {
+    for (const img of lastUserImages(prompt).slice(0, CLI_MAX_IMAGES)) {
       const p = await invoke<string>("save_chat_attachment", {
         base64Data: img.data,
         mediaType: img.mediaType,
@@ -492,13 +446,7 @@ export function buildCliModel(
     // 工具轮次：系统提示单独交给 CLI（不再拼进用户这一段）；不带工具时照旧拼在开头
     const system = withTools ? systemText(prompt) : "";
     const base = flattenPrompt(withTools ? prompt.filter((m) => m.role !== "system") : prompt);
-    const note =
-      paths.length === 0
-        ? ""
-        : kind === "codex"
-          ? "用户在本轮消息里附了图片，已作为附件随消息提供，请结合图片内容回答。"
-          : ["用户在本轮消息里附了图片（请先用 Read 工具逐个读取后再回答）：", ...paths.map((p, i) => `#${i + 1} ${p}`)].join("\n");
-    return { prompt: note ? `${base}\n\n${note}` : base, system, images: paths, tools: [] };
+    return { prompt: withImageNote(base, imageNote(kind, paths)), system, images: paths, tools: [] };
   };
 
   const startStream = async (options: Parameters<LanguageModelV4["doStream"]>[0]) => {
@@ -510,6 +458,16 @@ export function buildCliModel(
     const tools = toolSpecsFromCallOptions(options.tools, bridge.readOnly);
     if (tools.length === 0) return offStream("endpoint_failed", "no tools for this turn");
     const [input, tr] = await Promise.all([prepareRequest(prompt, true), loadTr()]);
+    // 「模型上下文」：真正交给 CLI 的 system、对话文字、工具、附图张数（只读）
+    record((rec) =>
+      rec.cliRequest({
+        system: input.system ?? "",
+        messages: prompt.filter((m) => m.role !== "system"),
+        promptText: input.prompt,
+        tools,
+        images: input.images.length,
+      }),
+    );
     return run({ ...input, tools }, options.abortSignal, tr);
   };
 

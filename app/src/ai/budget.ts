@@ -12,33 +12,41 @@ import { buildModel, resolveContext, type AiSettings } from "./provider";
 import { buildCliModel, isCliProvider } from "./cliModel";
 import { catalogPromptCap } from "./catalog";
 import type { ProviderEntry } from "./provider";
+import { CJK_SAFETY, COMPACT_RATIO, FILE_TOKENS, IMAGE_TOKENS, estimateTokens } from "./tokenEstimate";
+import { SUMMARY_PREFIX, type ContextWindowSource } from "./contextManifest";
+
+// 估算口径（字节 ÷ 4、图片预留、CJK 系数、压缩比例）在 tokenEstimate.ts，「模型上下文」的抓取和视图也用它；这里原样导出，老的调用方不用改
+export { estimateTokens };
 
 /** 上游（列表 / CLI / models.dev）都没说上下文多大时的保守上限：通用值，不按模型名猜 */
 const FALLBACK_CAP = 272_000;
-/** 中文输入按字节/4 估算偏低，收紧有效窗口（安卓 CJK 默认值） */
-const CJK_SAFETY = 1.2;
-/** 超过上限这个比例就压缩（安卓 autoCompactTriggerTokens = cap × 0.9） */
-const COMPACT_RATIO = 0.9;
 /** 压缩后保留的未压缩尾部预算 */
 const KEEP_TAIL_TOKENS = 6_000;
 /** 摘要自身的 token 上限 */
 const SUMMARY_TOKENS = 1_200;
 
-/** UTF-8 字节数 / 4 —— 与安卓 PromptBudget 同一套启发式 */
-export function estimateTokens(text: string): number {
-  return Math.ceil(new TextEncoder().encode(text).length / 4);
-}
+type WindowEntry = (Pick<ProviderEntry, "provider" | "baseUrl" | "name"> & Partial<Pick<ProviderEntry, "models">>) | null;
 
-export function capForModel(
-  model: string,
-  entry?: (Pick<ProviderEntry, "provider" | "baseUrl" | "name"> & Partial<Pick<ProviderEntry, "models">>) | null,
-): number {
+/**
+ * 模型的上下文窗口（原值，没有除 CJK_SAFETY）和它的来源：上游列表声明的（OpenRouter、Gemini、CLI 报的模型元数据等）>
+ * models.dev 目录（有 input 上限用 input，否则 context − output，再否则 context）> 通用兜底 FALLBACK_CAP。
+ * CLI 运行时报的窗口（Codex modelContextWindow、Claude modelUsage.contextWindow）发出请求之后才知道，由抓取那边改成 "cli"
+ */
+export function modelWindow(model: string, entry?: WindowEntry): { tokens: number; source: Exclude<ContextWindowSource, "cli"> } {
   // 上游列表明确声明了上下文长度（OpenRouter、Gemini 等）：以它为准
   const declared = entry?.models?.find((m) => m.id === model)?.caps?.contextTokens;
-  if (declared && declared > 0) return Math.floor(declared / CJK_SAFETY);
+  if (declared && declared > 0) return { tokens: declared, source: "declared" };
   const catalogCap = model ? catalogPromptCap(model, entry) : undefined;
-  if (catalogCap && catalogCap > 0) return Math.floor(catalogCap / CJK_SAFETY);
-  return Math.floor(FALLBACK_CAP / CJK_SAFETY);
+  if (catalogCap && catalogCap > 0) return { tokens: catalogCap, source: "catalog" };
+  return { tokens: FALLBACK_CAP, source: "fallback" };
+}
+
+/** 模型上下文窗口（「模型上下文」占比的分母，spec F17）；有效上限 capForModel = 它 ÷ CJK_SAFETY */
+export const windowForModel = (model: string, entry?: WindowEntry): number => modelWindow(model, entry).tokens;
+
+/** 有效上限 = 窗口 ÷ CJK_SAFETY（进度条、圆环、自动压缩都用它） */
+export function capForModel(model: string, entry?: WindowEntry): number {
+  return Math.floor(modelWindow(model, entry).tokens / CJK_SAFETY);
 }
 
 const messageText = (m: any): string =>
@@ -57,7 +65,7 @@ export function messageTokens(message: any): number {
     }
     if (part.type === "file") {
       // 不按 base64 字符串长度误算视觉 token；按一张压缩后的输入图保守预留。
-      total += typeof part.mediaType === "string" && part.mediaType.startsWith("image/") ? 1_000 : 24;
+      total += typeof part.mediaType === "string" && part.mediaType.startsWith("image/") ? IMAGE_TOKENS : FILE_TOKENS;
       continue;
     }
     if (typeof part.type === "string" && part.type.startsWith("tool-")) {
@@ -76,11 +84,7 @@ export function messagesTokens(messages: any[]): number {
 }
 
 /** 是否需要压缩 */
-export function needsCompaction(
-  messages: any[],
-  model: string,
-  entry?: (Pick<ProviderEntry, "provider" | "baseUrl" | "name"> & Partial<Pick<ProviderEntry, "models">>) | null,
-): boolean {
+export function needsCompaction(messages: any[], model: string, entry?: WindowEntry): boolean {
   return messagesTokens(messages) > capForModel(model, entry) * COMPACT_RATIO;
 }
 
@@ -155,7 +159,7 @@ export async function compactMessages(
   const summaryMsg = {
     id: `sum_${Date.now().toString(36)}`,
     role: "assistant",
-    parts: [{ type: "text", text: `【此前对话摘要】\n${summary}` }],
+    parts: [{ type: "text", text: `${SUMMARY_PREFIX}\n${summary}` }],
   };
   return { messages: [summaryMsg, ...messages.slice(keepFrom)], summary };
 }

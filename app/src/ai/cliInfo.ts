@@ -18,6 +18,8 @@ export type CliModelInfo = {
   efforts?: string[];
   defaultEffort?: string;
   isDefault?: boolean;
+  /** Codex 的 tool_mode（"code_mode_only" = code mode：工具说明不放在请求开头，「模型上下文」据此标出来，spec F1） */
+  toolMode?: string;
 };
 export type CliModelsSource = "app-server" | "cache" | "cli" | "none";
 /** 与 desktop/cliModels.ts 的 CliModelsResult 同形 */

@@ -17,31 +17,33 @@
 }
 .aim-md > :first-child { margin-top: 0; }
 .aim-md > :last-child { margin-bottom: 0; }
-.aim-md p { margin: 0 0 var(--sp-4); text-wrap: pretty; }
-.aim-md strong, .aim-md b { font-weight: var(--fw-semibold); }
-.aim-md h1, .aim-md h2, .aim-md h3, .aim-md h4 {
+/* 下面这组元素选择器都带零特异性的 :where(:not(.aim-tlb *))：AI 放在正文里的时间带块（.aim-tlb，里面原地展开的来源用到
+   h3 / p / ul / li / a）不吃正文的元素样式，特异性不变（:where 是 0），来源区自己的类规则照常生效 */
+.aim-md p:where(:not(.aim-tlb *)) { margin: 0 0 var(--sp-4); text-wrap: pretty; }
+.aim-md strong:where(:not(.aim-tlb *)), .aim-md b:where(:not(.aim-tlb *)) { font-weight: var(--fw-semibold); }
+.aim-md :is(h1, h2, h3, h4):where(:not(.aim-tlb *)) {
   margin: var(--sp-5) 0 var(--sp-2);
   font-size: var(--fs-5);
   font-weight: var(--fw-semibold);
   line-height: var(--lh-ui);
 }
-.aim-md h1 { font-size: var(--fs-6); }
-.aim-md ul, .aim-md ol { margin: var(--sp-1) 0 var(--sp-4); padding-inline-start: var(--sp-6); }
+.aim-md h1:where(:not(.aim-tlb *)) { font-size: var(--fs-6); }
+.aim-md :is(ul, ol):where(:not(.aim-tlb *)) { margin: var(--sp-1) 0 var(--sp-4); padding-inline-start: var(--sp-6); }
 /* AI 页的元素基线（ai.css）把列表符号清成 none，Markdown 回答要它们 */
-.aim-md ul { list-style-type: disc; }
-.aim-md ol { list-style-type: decimal; }
-.aim-md ul ul { list-style-type: circle; }
-.aim-md li { margin: var(--sp-h) 0; text-wrap: pretty; }
-.aim-md li > p { margin-bottom: var(--sp-1); }
-.aim-md hr { margin: var(--sp-4) 0; border: 0; border-top: 1px solid var(--separator); }
-.aim-md blockquote {
+.aim-md ul:where(:not(.aim-tlb *)) { list-style-type: disc; }
+.aim-md ol:where(:not(.aim-tlb *)) { list-style-type: decimal; }
+.aim-md ul ul:where(:not(.aim-tlb *)) { list-style-type: circle; }
+.aim-md li:where(:not(.aim-tlb *)) { margin: var(--sp-h) 0; text-wrap: pretty; }
+.aim-md li > p:where(:not(.aim-tlb *)) { margin-bottom: var(--sp-1); }
+.aim-md hr:where(:not(.aim-tlb *)) { margin: var(--sp-4) 0; border: 0; border-top: 1px solid var(--separator); }
+.aim-md blockquote:where(:not(.aim-tlb *)) {
   margin: var(--sp-2) 0 var(--sp-4);
   padding: 0 0 0 var(--sp-3);
   border-inline-start: 1px solid var(--border-strong);
   color: var(--text-secondary);
 }
 /* 行内代码（模型常写进 has_more=false 这类字段）：小一号、淡一档，不那么像调试信息；仍是等宽字体 */
-.aim-md :not(pre) > code {
+.aim-md :not(pre) > code:where(:not(.aim-tlb *)) {
   padding: 2px var(--sp-1);
   border-radius: var(--r-1);
   background: var(--bg-field);
@@ -49,9 +51,22 @@
   font-family: var(--font-mono);
   font-size: var(--fs-3);
 }
-.aim-md a { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--border-control); text-underline-offset: 3px; }
-.aim-md a:hover { text-decoration-color: currentColor; }
+.aim-md a:where(:not(.aim-tlb *)) { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--border-control); text-underline-offset: 3px; }
+.aim-md a:where(:not(.aim-tlb *)):hover { text-decoration-color: currentColor; }
 .aim-md .katex-display { overflow-x: auto; overflow-y: hidden; padding: var(--sp-1) 0; }
+
+/* ---------------- AI 放的时间带（```timeline-v1，TimelineBlock） ----------------
+   在正文里 AI 写块的位置：上距 --sp-2、下距 --sp-5；字号 / 行高和原来回答上方的 .aim-anchor 一样（带和来源区里依赖继承的字号不变），
+   不跟正文折行规则（overflow-wrap: normal）。来源展开时来源头 + 48px 带 + 来源列表都在这里（sources.css） */
+.aim-md .aim-tlb {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: var(--sp-2) 0 var(--sp-5);
+  font-size: var(--fs-4);
+  line-height: var(--lh-ui);
+  overflow-wrap: normal;
+}
 
 /* 含引用的那一句（remarkSentences）：悬停 chip / 时间带上的钉子时整句垫一层中性底 */
 .aim-sent:has(.is-linked) {
@@ -121,7 +136,8 @@
 .aim-table [data-ev] { min-width: 0; white-space: nowrap; }
 .aim-table :is(th, td)[data-ev]:last-child { text-align: end; }
 .aim-table [data-ev] :is(.aim-tc, .aim-ev):first-child { margin-inline-start: 0; }
-.aim-table[data-clamped] tbody tr:nth-child(n + 11) { display: none; }
+/* 只防极端输出：超过 100 行（AnswerMarkdown 的 TABLE_GUARD）才折起，显示前 100 行 */
+.aim-table[data-clamped] tbody tr:nth-child(n + 101) { display: none; }
 .aim-table-more {
   display: flex;
   align-items: center;
@@ -418,7 +434,7 @@ button.aim-ag-t:hover, .aim-ag-t.is-linked, .aim-md li.aim-ag:has(.is-linked) bu
 .aim-bt.is-static:hover { text-decoration-color: var(--border-control); }
 
 /* ---------------- 正文里引用的截图：焦点裁切（AnswerFigures.tsx / FocusCrop.tsx） ----------------
-   表格后 / 单独一行的引用处一组，最多 2 张：两张并排（间距 --sp-3、比例 354:200，704 栏各 346×196）；一张时整栏宽、高 ≤ 300。
+   AI 单独写成一行的引用处一组，最多 2 张：两张并排（间距 --sp-3、比例 354:200，704 栏各 346×196）；一张时整栏宽、高 ≤ 300。
    和正文同一栏、同样的边距，从不伸出正文栏；组下面 --sp-6。图按 left / top / width 绝对定位（不用 transform：F11）。 */
 .aim-figs {
   display: grid;

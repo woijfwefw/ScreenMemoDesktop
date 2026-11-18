@@ -3,7 +3,7 @@
  * - 完成态：点带（按下到抬起移动 < 4px）= onOpenSources；拖动不算点；
  * - 来源模式：点在日段上 → onPickTime(msAt)；斜纹块上不响应；放大时第一下等双击（双击复原视图、不跳）；
  *   滚轮以指针为中心缩放（非被动、preventDefault），缩到头不拦；放大后拖动平移；
- * - 钉子 / 墨线悬停 → onHover(key, true / false)；运行中（linkEnabled=false）不写；
+ * - 钉子 / 墨线悬停 → onHover(key, true / false)；正文还在流（linkEnabled=false）不写；
  * - 图例应用一行放不下：按隐藏量尺实测的自然宽只列前几项 +「+N」（悬停提示写全名），格子变宽再量（布局用 setMiniLayout 指定）。
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -70,7 +70,7 @@ const click = (el: MiniElement, x: number, dx = 0) => {
 };
 
 describe("TimeStrip · 点击", () => {
-  it("完成态：点带任意处 = onOpenSources；按下到抬起移动 ≥ 4px 不算点；运行中不响应", () => {
+  it("完成态：点带任意处 = onOpenSources；按下到抬起移动 ≥ 4px 不算点；正文还在流（linkEnabled=false）不响应", () => {
     const onOpenSources = vi.fn();
     const view = mount({ onOpenSources, pins: [{ ids: [1], at: at(11, 14, 16, 55) }] });
     click(view.q(".aim-ts-pin"), 300);
@@ -79,7 +79,7 @@ describe("TimeStrip · 点击", () => {
     expect(onOpenSources).toHaveBeenCalledTimes(2);
     click(view.q(".aim-ts-body"), 300, 6);
     expect(onOpenSources).toHaveBeenCalledTimes(2);
-    view.render({ mode: "running", linkEnabled: false });
+    view.render({ linkEnabled: false });
     click(view.q(".aim-ts-body"), 300);
     expect(onOpenSources).toHaveBeenCalledTimes(2);
     view.unmount();
@@ -156,7 +156,7 @@ describe("TimeStrip · 缩放 / 平移", () => {
 });
 
 describe("TimeStrip · 悬停", () => {
-  it("钉子 / 墨线悬停写 key（进 true、出 false）；运行中不写", () => {
+  it("钉子 / 墨线悬停写 key（进 true、出 false）；正文还在流时不写", () => {
     const onHover = vi.fn();
     const view = mount({
       onHover,

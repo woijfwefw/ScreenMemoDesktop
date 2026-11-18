@@ -1,12 +1,13 @@
 /**
- * 运行中自动展开的「锁」（§3.3：有时间带时不自动展开步骤）——真的 TurnProcess + TurnLiveReason 挂在真的 TurnStripProvider 下面
- * （react-dom/client + assistant-ui 的 external store 运行时，DOM 是 testing/miniDom）。覆盖查询永远不回来：一有窗口时间带就是「占位」。
- * - 对话 4 按 part 顺序流进来：#3 search_segments 参数不对（output-error，没有区间）那一刻不能锁开列表，#4 带出窗口后列表照样收着、推理句在带下；
- * - API 模型：search_segments 先是 input-streaming（参数在流，还没有区间）、再 input-available（有窗口）：同上；
- * - 没有时间带的工具行（不带时间段的工具）照常自动展开。
+ * 步骤列表的开合（fix2 §4 / R21：默认收起、用户点开才开）——真的 TurnProcess + TurnLiveReason 挂在真的 TurnStripProvider 下面
+ * （react-dom/client + assistant-ui 的 external store 运行时，DOM 是 testing/miniDom）。覆盖查询永远不回来。
+ * - 对话 4 按 part 顺序流进来：失败的调用、带时间段的调用、不带时间段的工具行……一直收着，最新一整句推理在活标题下；
+ * - API 模型：参数在流（input-streaming）→ 有窗口（input-available）：一直收着；
+ * - 用户点开过的，正文开始也不收；
+ * - 等你确认（要用户动作）：自动展开。
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { installMiniDom } from "../../testing/miniDom";
+import { installMiniDom, type MiniElement } from "../../testing/miniDom";
 
 // i18n 在模块加载时读 localStorage（node 环境里没有）：先打桩再动态导入
 const store = new Map<string, string>([["sm_lang", "zh"]]);
@@ -25,7 +26,8 @@ class NoopObserver {
 }
 vi.stubGlobal("ResizeObserver", NoopObserver);
 vi.stubGlobal("MutationObserver", NoopObserver);
-// 覆盖查询（ai_time_coverage）永远不回来：有窗口时时间带一直是占位（pending）
+vi.stubGlobal("IntersectionObserver", NoopObserver);
+// 覆盖查询（ai_time_coverage）永远不回来
 vi.mock("../../platform", () => ({ invoke: vi.fn(() => new Promise(() => {})), convertFileSrc: (p: string) => p, Channel: class {} }));
 
 const dom = installMiniDom();
@@ -39,7 +41,7 @@ const { AssistantRuntimeProvider, ThreadPrimitive, useAuiState, useExternalStore
 const { AiPageContext, createStore } = await import("./context");
 const { TurnProcess } = await import("./TurnProcess");
 const { TurnLiveReason } = await import("./LiveTitle");
-const { TurnStripProvider, useTurnStrip } = await import("./useTurnStrip");
+const { TurnStripProvider } = await import("./useTurnStrip");
 const { conv4Parts, CONV4_STARTED_AT } = await import("./__fixtures__/conv4Shape");
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
@@ -48,13 +50,9 @@ afterAll(async () => {
   dom.uninstall();
 });
 
-let lastStrip: ReturnType<typeof useTurnStrip> = null;
-const StripSpy = () => {
-  lastStrip = useTurnStrip();
-  return null;
-};
+type TurnState = { parts: any[]; running: boolean; status?: { type: string; reason?: string } };
 
-function mountTurn(initial: any[], startedAt: number) {
+function mountTurn(initial: TurnState, startedAt: number) {
   const page = {
     integrations: { mcpServers: [] },
     composer: { focus: () => {} },
@@ -64,23 +62,28 @@ function mountTurn(initial: any[], startedAt: number) {
     nav: { openViewer: vi.fn(), openSegment: vi.fn(), locateInTimeline: vi.fn() },
     registerEscapeLayer: () => () => {},
   } as any;
-  let setParts: (next: any[]) => void = () => {};
+  let setTurn: (next: TurnState) => void = () => {};
   const Message = () => {
     const role = useAuiState((s: any) => s.message.role);
     if (role !== "assistant") return null;
-    return h(TurnStripProvider, null, h("div", { className: "msg" }, h(TurnProcess), h(StripSpy), h(TurnLiveReason)));
+    return h(TurnStripProvider, null, h("div", { className: "msg" }, h(TurnProcess), h(TurnLiveReason)));
   };
   function Harness() {
-    const [parts, set] = useState(initial);
-    setParts = set;
+    const [turn, set] = useState(initial);
+    setTurn = set;
     const messages = [
       { id: "u1", role: "user", parts: [{ type: "text", text: "q" }] },
-      { id: "a1", role: "assistant", parts, metadata: { startedAt } },
+      { id: "a1", role: "assistant", parts: turn.parts, metadata: { startedAt }, status: turn.status },
     ];
     const runtime = useExternalStoreRuntime({
       messages,
-      isRunning: true,
-      convertMessage: (m: any) => ({ id: m.id, role: m.role, content: [{ type: "text" as const, text: m.role === "user" ? "q" : "" }] }),
+      isRunning: turn.running,
+      convertMessage: (m: any) => ({
+        id: m.id,
+        role: m.role,
+        content: [{ type: "text" as const, text: m.role === "user" ? "q" : "" }],
+        ...(m.status ? { status: m.status } : {}),
+      }),
       onNew: async () => {},
     });
     return h(AiPageContext.Provider, { value: page }, h(AssistantRuntimeProvider, { runtime, children: h(ThreadPrimitive.Messages, { children: () => h(Message) }) }));
@@ -90,70 +93,76 @@ function mountTurn(initial: any[], startedAt: number) {
   const root = createRoot(container as any);
   flushSync(() => root.render(h(Harness)));
   return {
+    container,
     snap: () => ({
       open: !!container.querySelector("div.aip-steps"),
       reason: container.querySelector(".aip-live-reason")?.textContent ?? null,
-      window: lastStrip?.timeline.window ?? null,
-      pending: lastStrip?.pending ?? false,
+      line: container.querySelector(".aip-line-text")?.textContent ?? null,
     }),
-    update: async (next: any[]) => {
-      flushSync(() => setParts(next));
+    update: async (next: TurnState) => {
+      flushSync(() => setTurn(next));
       await settle();
     },
     unmount: () => flushSync(() => root.unmount()),
   };
 }
 
-describe("运行中自动展开：区间还没定下来的带时间段调用不锁开列表", () => {
-  it("对话 4：#3 参数不对（output-error、没有区间）时不展开；#4 带出窗口后时间带占位、列表收着、推理句在带下", async () => {
+describe("运行中不替用户展开步骤列表", () => {
+  it("对话 4：参数不对的调用、带时间段的调用、后面的十几次调用一路流进来，列表一直收着，推理句一直在活标题下", async () => {
     const all = conv4Parts().filter((p: any) => p.type !== "data-sm-message-meta");
-    const t = mountTurn(all.slice(0, 3), CONV4_STARTED_AT); // step-start、推理、计划
+    const t = mountTurn({ parts: all.slice(0, 3), running: true }, CONV4_STARTED_AT); // step-start、推理、计划
     await settle();
     expect(t.snap().open).toBe(false);
-    await t.update(all.slice(0, 4)); // + #3 search_segments（INVALID_INPUT）
-    const failed = t.snap();
-    expect(failed.window).toBeNull();
-    expect(failed.open, "失败的带时间段调用不算「没有时间带的工具行」").toBe(false);
-    expect(failed.reason).not.toBeNull();
-    await t.update(all.slice(0, 5)); // + #4 search_segments THIS_WEEK
-    const ranged = t.snap();
-    expect(ranged.window).not.toBeNull();
-    expect(ranged.pending).toBe(true);
-    expect(ranged.open).toBe(false);
-    expect(ranged.reason).not.toBeNull();
-    await t.update(all.slice(0, 9));
-    expect(t.snap().open).toBe(false);
+    for (const n of [4, 5, 9, 20]) {
+      await t.update({ parts: all.slice(0, n), running: true });
+      const snap = t.snap();
+      expect(snap.open, `前 ${n} 个 part`).toBe(false);
+      expect(snap.reason, `前 ${n} 个 part`).not.toBeNull();
+    }
     t.unmount();
   });
 
-  it("API 模型：input-streaming（参数在流）→ input-available（有窗口）：一直不展开，推理句一直在带下", async () => {
+  it("API 模型：input-streaming（参数在流）→ input-available（有窗口）→ 不带时间段的工具：一直收着", async () => {
     const r = { type: "reasoning", text: "先看本周的记录。", state: "done" };
     const base = { type: "tool-search_segments", toolCallId: "call_1" };
-    const t = mountTurn([r], CONV4_STARTED_AT);
+    const t = mountTurn({ parts: [r], running: true }, CONV4_STARTED_AT);
     await settle();
     expect(t.snap()).toMatchObject({ open: false, reason: "先看本周的记录。" });
-    // 参数流了一半：end_local 还是半截的
-    await t.update([r, { ...base, state: "input-streaming", input: { start_local: "2026-11-16 00:00", end_local: "2026-11-1" } }]);
-    expect(t.snap()).toMatchObject({ open: false, window: null, reason: "先看本周的记录。" });
-    // 「读到」的前沿不按半截参数开串
-    expect(lastStrip?.timeline.front).toBeNull();
-    await t.update([r, { ...base, state: "input-available", input: { start_local: "2026-11-16 00:00", end_local: "2026-11-17 16:24" } }]);
-    const snap = t.snap();
-    expect(snap.window).not.toBeNull();
-    expect(snap.pending).toBe(true);
-    expect(snap).toMatchObject({ open: false, reason: "先看本周的记录。" });
+    await t.update({ parts: [r, { ...base, state: "input-streaming", input: { start_local: "2026-11-16 00:00", end_local: "2026-11-1" } }], running: true });
+    expect(t.snap()).toMatchObject({ open: false, reason: "先看本周的记录。" });
+    const ranged = { ...base, state: "input-available", input: { start_local: "2026-11-16 00:00", end_local: "2026-11-17 16:24" } };
+    await t.update({ parts: [r, ranged], running: true });
+    expect(t.snap()).toMatchObject({ open: false, reason: "先看本周的记录。" });
+    await t.update({ parts: [r, ranged, { type: "tool-get_frame_text", toolCallId: "c2", state: "input-streaming", input: { ids: [1] } }], running: true });
+    expect(t.snap()).toMatchObject({ open: false, reason: "先看本周的记录。" });
     t.unmount();
   });
 
-  it("不带时间段的工具行、没有时间带：照常自动展开（之后不因别的变化收起）", async () => {
+  it("用户点开过：之后出现的工具行、正文开始都不把它收起", async () => {
     const r = { type: "reasoning", text: "先细读这张。", state: "done" };
-    const t = mountTurn([r], CONV4_STARTED_AT);
+    const reading = { type: "tool-get_frame_text", toolCallId: "c1", state: "input-available", input: { ids: [1] } };
+    const t = mountTurn({ parts: [r, reading], running: true }, CONV4_STARTED_AT);
     await settle();
     expect(t.snap().open).toBe(false);
-    await t.update([r, { type: "tool-get_frame_text", toolCallId: "c1", state: "input-streaming", input: { ids: [1] } }]);
+    (t.container.querySelector("button.aip-line-btn") as MiniElement).click();
+    await settle();
     expect(t.snap().open).toBe(true);
-    await t.update([r, { type: "tool-get_frame_text", toolCallId: "c1", state: "input-available", input: { ids: [1] } }]);
-    expect(t.snap().open).toBe(true);
+    expect(t.snap().reason, "列表开着：活标题下不出那一句").toBeNull();
+    const done = { ...reading, state: "output-available", output: { count: 0, frames: [] } };
+    await t.update({ parts: [r, done, { type: "text", text: "结论：这张截图里是 Coursera 的线性代数第 3 周测验，得分 8/10。\n\n- 13:05 开始" }], running: true });
+    expect(t.snap().open, "正文开始也不收").toBe(true);
+    await t.update({ parts: [r, done, { type: "text", text: "结论：这张截图里是 Coursera 的线性代数第 3 周测验，得分 8/10。\n\n- 13:05 开始" }], running: false });
+    expect(t.snap().open, "写完也不收").toBe(true);
+    t.unmount();
+  });
+
+  it("等你确认（要用户动作）：自动展开，第一层写「等你确认 · …」", async () => {
+    const approval = { type: "tool-configure_mcp_server", toolCallId: "m1", state: "approval-requested", input: { action: "add", name: "x" }, approval: { id: "ap1" } };
+    const t = mountTurn({ parts: [approval], running: false, status: { type: "requires-action", reason: "tool-calls" } }, CONV4_STARTED_AT);
+    await settle();
+    const snap = t.snap();
+    expect(snap.open).toBe(true);
+    expect(snap.line).toMatch(/^等你确认/);
     t.unmount();
   });
 });

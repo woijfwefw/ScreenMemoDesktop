@@ -156,7 +156,7 @@ export default {
   "{n} 页，共 {total} 段": "{n} pages, {total} in all",
   "{n} 页，{read} / {total} 段": "{n} pages, {read} of {total}",
   "{n} 页，{read} 段": "{n} pages, {read}",
-  // 参数没通过校验（没恢复的失败那一行的人话；原句在「看交给 AI 的内容」里）
+  // 参数没通过校验（没恢复的失败那一行的人话；原句在点开这一行的「交给 AI 的内容」里）
   "参数不对，没有执行": "Invalid parameters, so it didn't run",
   // 「展开全文」「收起」用核心词典里的（Show full text / Collapse）
 
@@ -227,20 +227,7 @@ export default {
   "AI 生成图片 {n}": "AI-generated image {n}",
   "正在生成图片…": "Generating image…",
 
-  /* ---------- 看交给 AI 的内容（列表最后的入口 + 就地展开的面板：GivenPanel.tsx / StepContext.tsx / toolContext.ts） ---------- */
-  "看交给 AI 的内容": "See what the AI received",
-  "动态 {n} 段": "{n} Moments",
-  "动态 1 段": "1 Moment",
-  "截图文字 {n} 处": "{n} text matches",
-  "截图文字 1 处": "1 text match",
-  "{n} 张截图全文": "Full text of {n} screenshots",
-  "1 张截图全文": "Full text of 1 screenshot",
-  "{n} 段动态总结": "{n} Moment summaries",
-  "1 段动态总结": "1 Moment summary",
-  "{n} 张样本截图": "{n} sample screenshots",
-  "1 张样本截图": "1 sample screenshot",
-  "{n} 条画面描述": "{n} image descriptions",
-  "1 条画面描述": "1 image description",
+  /* ---------- 每一行交给 AI 的内容（点开工具行就地展开：TurnProcess.tsx 的 ToolRow / StepContext.tsx / toolContext.ts） ---------- */
   "交给 AI 的内容": "What the AI received",
   "查看这次交给 AI 的内容": "See what this step gave the AI",
   "AI 收到的报错": "Error the AI received",

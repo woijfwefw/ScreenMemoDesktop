@@ -16,6 +16,11 @@ export type CliModelInfo = {
   efforts?: string[];
   defaultEffort?: string;
   isDefault?: boolean;
+  /**
+   * Codex 的 tool_mode（models_cache.json；"code_mode_only" = code mode：我们的工具说明不放在请求开头，模型在 exec 里自己读，
+   * 「模型上下文」据此写工具说明没有放在开头，spec F1）。只是原样带过来，不解释别的值
+   */
+  toolMode?: string;
 };
 
 export type CliModelsSource = "app-server" | "cache" | "cli" | "none";
@@ -113,6 +118,8 @@ export function parseCodexCache(text: string): CodexCache | null {
     if (efforts?.length) info.efforts = efforts;
     const def = str(m.default_reasoning_level);
     if (def) info.defaultEffort = def;
+    const toolMode = str(m.tool_mode);
+    if (toolMode && toolMode.length <= 64) info.toolMode = toolMode;
     const priority = typeof m.priority === "number" && Number.isFinite(m.priority) ? m.priority : Number.POSITIVE_INFINITY;
     rows.push({ info, priority, index });
   });
@@ -289,9 +296,21 @@ export function mapCodexModelList(data: unknown, cache?: CliModelInfo[]): CliMod
     const def = str(m.defaultReasoningEffort) ?? cached?.defaultEffort;
     if (def) info.defaultEffort = def;
     if (m.isDefault === true) info.isDefault = true;
+    const toolMode = str(m.toolMode) ?? cached?.toolMode;
+    if (toolMode && toolMode.length <= 64) info.toolMode = toolMode;
     out.push(info);
   }
   return out;
+}
+
+/**
+ * 补上 Codex 缓存（models_cache.json）里的 tool_mode：app-server 的 model/list 不报它，上次拉到的列表（cli-models.json）可能是
+ * 这个字段出现之前存的。只补没有的，不改别的字段
+ */
+export function withCacheToolModes(result: CliModelsResult, cache: readonly CliModelInfo[] | undefined): CliModelsResult {
+  const modes = new Map((cache ?? []).filter((m) => m.toolMode).map((m) => [m.id, m.toolMode!]));
+  if (modes.size === 0 || !result.models.some((m) => !m.toolMode && modes.has(m.id))) return result;
+  return { ...result, models: result.models.map((m) => (!m.toolMode && modes.has(m.id) ? { ...m, toolMode: modes.get(m.id) } : m)) };
 }
 
 /** 补上默认模型 / 默认档位 / 档位并集（config.toml 优先，其次上游标的默认模型和它的默认档位） */
@@ -425,6 +444,8 @@ const cleanModel = (m: any): CliModelInfo | null => {
   const def = str(m.defaultEffort);
   if (def) out.defaultEffort = def;
   if (m.isDefault === true) out.isDefault = true;
+  const toolMode = str(m.toolMode);
+  if (toolMode && toolMode.length <= 64) out.toolMode = toolMode;
   return out;
 };
 

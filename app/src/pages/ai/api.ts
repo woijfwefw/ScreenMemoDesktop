@@ -13,6 +13,16 @@ import { isContextConfigured } from "../../ai/provider";
 import { getAiSettingsSnapshot } from "../../ai/settingsStore";
 import type { HomeStats } from "../../types";
 import type { AiLocalStats, AiScopeStats, ConversationPage, ConversationSummary } from "./types";
+import {
+  CONTEXT_HASH_RE,
+  CONTEXT_TEXT_KINDS,
+  LOAD_TEXTS_MAX,
+  SAVE_TEXTS_MAX,
+  TEXT_CAP_BYTES,
+  type ContextText,
+  type ContextTextKind,
+} from "../../ai/contextManifest";
+import { utf8Bytes } from "../../ai/tokenEstimate";
 
 type HomeStatsLike = Pick<HomeStats, "days" | "dayCount" | "todayCount" | "lastCapturedAt">;
 
@@ -149,6 +159,57 @@ export async function purgeDeletedConversations(ids?: number[]): Promise<void> {
 /** 立即硬删（旧命令 delete_conversation；连工具调用留痕） */
 export async function deleteConversationNow(conversationId: number): Promise<void> {
   await invoke("delete_conversation", { conversationId });
+}
+
+/* ---------------- 模型上下文的原文（ai_context_texts，schema 18） ---------------- */
+
+const isTextKind = (kind: unknown): kind is ContextTextKind => CONTEXT_TEXT_KINDS.includes(kind as ContextTextKind);
+
+const chunks = <T>(items: readonly T[], size: number): T[][] => {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+};
+
+/**
+ * 把这一轮清单引用的大段原文（给 AI 的说明、工具目录）存进这个对话（save_context_texts，同一对话按 hash 去重，INSERT OR IGNORE）。
+ * 一次最多 SAVE_TEXTS_MAX 条，这里按批发；hash 格式不对、kind 不在白名单、body 超过 TEXT_CAP_BYTES 的不发（后端会整批拒收，
+ * 调用方应先用 capContextText 截短）。"unsupported" = 老后端没有这个命令；"failed" = 写失败（只记一下，不挡后面的 save_messages）。不抛
+ */
+export async function saveContextTexts(conversationId: number, texts: readonly ContextText[]): Promise<"saved" | "unsupported" | "failed"> {
+  const valid = texts.filter(
+    (text) => CONTEXT_HASH_RE.test(text.hash) && isTextKind(text.kind) && typeof text.body === "string" && utf8Bytes(text.body) <= TEXT_CAP_BYTES,
+  );
+  try {
+    for (const batch of chunks(valid, SAVE_TEXTS_MAX)) {
+      await invoke("save_context_texts", { conversationId, texts: batch.map(({ hash, kind, body }) => ({ hash, kind, body })) });
+    }
+    return "saved";
+  } catch (error) {
+    return isUnknownCommand(error) ? "unsupported" : "failed";
+  }
+}
+
+/**
+ * 按 hash 读这个对话存下的原文（load_context_texts，一次最多 LOAD_TEXTS_MAX 个，这里按批读）。找不到的 hash 不在结果里。
+ * 老后端没有这个命令时返回 []；别的错误照常抛（界面写「没能读取原文」）
+ */
+export async function loadContextTexts(conversationId: number, hashes: readonly string[]): Promise<ContextText[]> {
+  const wanted = [...new Set(hashes.filter((hash) => CONTEXT_HASH_RE.test(hash)))];
+  const out: ContextText[] = [];
+  try {
+    for (const batch of chunks(wanted, LOAD_TEXTS_MAX)) {
+      const rows = await invoke<unknown>("load_context_texts", { conversationId, hashes: batch });
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const { hash, kind, body } = (row ?? {}) as Record<string, unknown>;
+        if (typeof hash === "string" && batch.includes(hash) && isTextKind(kind) && typeof body === "string") out.push({ hash, kind, body });
+      }
+    }
+    return out;
+  } catch (error) {
+    if (isUnknownCommand(error)) return [];
+    throw error;
+  }
 }
 
 export type ExportConversationResult =

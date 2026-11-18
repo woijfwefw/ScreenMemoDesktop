@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.stubGlobal("localStorage", { getItem: () => "zh", setItem: () => {}, removeItem: () => {} });
 vi.stubGlobal("navigator", { language: "en-US" });
-const { BRK_W, GAP_W, WEEK_W, MIN_WINDOW_MS, buildAxis } = await import("./timeAxis");
+const { BRK_W, GAP_W, WEEK_W, buildAxis } = await import("./timeAxis");
 const { weekStartDay } = await import("./scopeResolver");
 const { CONV4_STARTED, CONV4_WINDOW, CONV4_WEEK_START, at, conv4Coverage, coverageOf } = await import("./__fixtures__/coverageShape");
 
@@ -217,15 +217,29 @@ describe("buildAxis · 窗口伸进了将来", () => {
 });
 
 describe("buildAxis · 不画的情况", () => {
-  it("窗口 < 2h、超过 62 天、窗口里没有帧、宽度不对 → null", () => {
+  it("窗口为空、超过 62 天、窗口里没有帧、宽度不对 → null", () => {
     const coverage = conv4Coverage();
     const opts = { width: 704, weekStart: 1, now: CONV4_STARTED };
-    expect(buildAxis({ start: at(11, 14, 16), end: at(11, 14, 16) + MIN_WINDOW_MS - 1 }, coverage, opts)).toBeNull();
-    expect(buildAxis({ start: at(11, 14, 16), end: at(11, 14, 16) + MIN_WINDOW_MS }, coverage, opts)).not.toBeNull();
+    expect(buildAxis({ start: at(11, 14, 16), end: at(11, 14, 16) }, coverage, opts)).toBeNull();
     expect(buildAxis({ start: at(9, 1), end: at(11, 17) }, coverage, opts)).toBeNull();
     expect(buildAxis({ start: at(11, 9), end: at(11, 10, 12) }, coverage, opts)).toBeNull();
     expect(buildAxis(CONV4_WINDOW, { ...coverage, cells: [] }, opts)).toBeNull();
     expect(buildAxis(CONV4_WINDOW, coverage, { ...opts, width: 0 })).toBeNull();
+  });
+
+  it("不设最短跨度（fix2：原来的 ≥ 2h 是替 AI 判断）：几分钟的窗口照样画，桶宽自动变小", () => {
+    pinLocale("en-GB");
+    const window = { start: at(11, 14, 16), end: at(11, 14, 16, 5) };
+    const coverage = coverageOf(window, 10_000, ["app.a"], [
+      [0, 0, 1, 10_000],
+      [1, 0, 1, 10_000],
+      [29, 0, 1, 10_000],
+    ]);
+    const axis = buildAxis(window, coverage, { width: 704, weekStart: 1, now: CONV4_STARTED })!;
+    expect(axis).not.toBeNull();
+    expect(axis.window).toEqual(window);
+    expect(axis.pieces.some((p) => p.kind === "run")).toBe(true);
+    expect(axis.pieces.reduce((sum, p) => sum + p.w, 0)).toBeCloseTo(704, 6);
   });
 
   it("覆盖请求按桶取整后比窗口宽：只用窗口里的桶", () => {

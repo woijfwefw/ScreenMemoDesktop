@@ -38,6 +38,20 @@ export type BridgeFailure =
 
 export type CliErrorCode = "bridge_unavailable" | "max_turns" | "not_logged_in";
 
+/**
+ * 这一轮 CLI 每次模型请求的输入（累计值；「模型上下文」用它量 CLI 自己加了多少、上下文窗口多大）：
+ * count = 请求次数；firstInput / lastInput = 第一次 / 最近一次请求的输入 tokens；contextWindow = CLI 报的模型上下文窗口。
+ * Codex：thread/tokenUsage/updated 的 last.inputTokens、modelContextWindow（每次请求一条）；
+ * Claude：stream_event message_start 的 usage（input + cache_creation + cache_read），窗口在 result.modelUsage[*].contextWindow。
+ * 不知道的是 null。src/ai/cliTools.ts 镜像一份
+ */
+export interface CliRequestStats {
+  count: number;
+  firstInput: number | null;
+  lastInput: number | null;
+  contextWindow: number | null;
+}
+
 /** 主进程经 screenmemo:cli-event 发给渲染进程的事件 */
 export type CliEvent =
   | { type: "delta"; text: string; id?: string }
@@ -47,6 +61,8 @@ export type CliEvent =
   | { type: "tool-call"; callId: string; name: string; input: unknown }
   | { type: "tool-cancel"; callId: string; reason: "timeout" | "cli-failed" | "cancelled" | "run-ended"; message?: string }
   | { type: "usage"; usage: CliUsage }
+  /** 每次模型请求一回（累计值）：边跑边发，停止、出错、轮次用尽的那一轮也有（usage 只在正常结束时发） */
+  | { type: "requests"; stats: CliRequestStats }
   | { type: "done"; ok: boolean }
   | { type: "error"; message: string; code?: CliErrorCode; detail?: BridgeFailure };
 
@@ -141,6 +157,32 @@ export function codexUsage(value: any): CliUsage | null {
   return usage.totalTokens !== null || usage.inputTokens !== null || usage.outputTokens !== null ? usage : null;
 }
 
+/** 记一次模型请求的输入（firstInput 只记第一次），返回新的累计值 */
+function countRequest(stats: CliRequestStats, input: number): CliRequestStats {
+  return { ...stats, count: stats.count + 1, firstInput: stats.firstInput ?? input, lastInput: input };
+}
+
+/** Claude 一次请求的输入：input_tokens + cache_creation_input_tokens + cache_read_input_tokens（一个都没有就是 null） */
+function claudeRequestInput(usage: unknown): number | null {
+  if (!usage || typeof usage !== "object") return null;
+  const parts = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].map((key) => integer(usage, key));
+  return parts.every((n) => n === null) ? null : parts.reduce<number>((sum, n) => sum + (n ?? 0), 0);
+}
+
+/** Claude 的 result.modelUsage[*].contextWindow 里最大的那个（没有就是 null） */
+function claudeContextWindow(value: any): number | null {
+  const models = value?.modelUsage;
+  if (!models || typeof models !== "object") return null;
+  let best: number | null = null;
+  for (const entry of Object.values(models)) {
+    const window = integer(entry, "contextWindow");
+    if (window !== null && window > 0 && (best === null || window > best)) best = window;
+  }
+  return best;
+}
+
+const NO_REQUESTS: CliRequestStats = Object.freeze({ count: 0, firstInput: null, lastInput: null, contextWindow: null });
+
 export const MAX_TURNS_TEXT = "CLI 轮次用尽（图片较多时可调大轮次上限）";
 export const NOT_LOGGED_IN_TEXT = "该 CLI 尚未登录：请在终端运行一次 `claude`，输入 /login 完成登录后重试";
 /** 读不到 `codex features list`（重读过一次）：不带锁定就不跑（不带工具的一轮、结构化调用的报错；带工具的报 lockdown_unavailable） */
@@ -214,6 +256,10 @@ export class ClaudeChatParser {
   usage: CliUsage | null = null;
   /** result.permission_denials 里我们的工具被拦下的次数（用户自己的权限规则；这些调用没到工具桥） */
   deniedCalls = 0;
+  /** 每次模型请求的输入（累计；「模型上下文」用），变了就出一个 requests 事件 */
+  requests: CliRequestStats = { ...NO_REQUESTS };
+  /** 没有 message_start 时（旧版 CLI 不认 --include-partial-messages 的最少参数重试）按 assistant 行的 message.usage 记过的消息 id */
+  private readonly countedMessages = new Set<string>();
   private sawPartial = false;
   private seq = 0;
   private fallbackSeq = 0;
@@ -268,12 +314,19 @@ export class ClaudeChatParser {
     return init.ok ? { events: [{ type: "tools", state: "ready" }], init } : { events: [], init };
   }
 
+  /** 记一次请求的输入，出一个 requests 事件 */
+  private request(input: number): CliEvent {
+    this.requests = countRequest(this.requests, input);
+    return { type: "requests", stats: { ...this.requests } };
+  }
+
   private streamEvent(event: any): ClaudeStep {
     if (event?.type === "message_start") {
       this.sawMessageStart = true;
       this.deltasPending = false;
       this.currentMessage = typeof event.message?.id === "string" ? event.message.id : null;
-      return NO_STEP;
+      const input = claudeRequestInput(event.message?.usage);
+      return input === null ? NO_STEP : { events: [this.request(input)] };
     }
     if (event?.type === "content_block_start" && event.content_block?.type === "text") {
       this.seq += 1;
@@ -306,9 +359,16 @@ export class ClaudeChatParser {
     if (lineText) this.deltasPending = false;
     const text = streamed ? "" : lineText;
     let step: ClaudeStep = NO_STEP;
+    // 没有 message_start（没有逐字增量的最少参数重试）：每条 API 消息按 id 记一次请求（一条消息的每个内容块各一行，usage 一样）
+    const usageInput = !this.sawMessageStart && id && !this.countedMessages.has(id) ? claudeRequestInput(message?.usage) : null;
+    if (usageInput !== null && id) {
+      this.countedMessages.add(id);
+      step = { events: [this.request(usageInput)] };
+    }
     if (text) {
       this.fallbackSeq += 1;
-      step = this.text(text, `m:${id ?? ""}:${this.fallbackSeq}`);
+      const textStep = this.text(text, `m:${id ?? ""}:${this.fallbackSeq}`);
+      step = { events: [...step.events, ...textStep.events] };
     }
     // 同一条 assistant 行里文字在调用块前面：先出文字，再记调用块
     if (toolUses.length === 0) return step;
@@ -322,6 +382,14 @@ export class ClaudeChatParser {
   }
 
   private result(value: any): ClaudeStep {
+    const window = claudeContextWindow(value);
+    const step = this.resultStep(value);
+    if (window === null || window === this.requests.contextWindow) return step;
+    this.requests = { ...this.requests, contextWindow: window };
+    return { ...step, events: [{ type: "requests", stats: { ...this.requests } }, ...step.events] };
+  }
+
+  private resultStep(value: any): ClaudeStep {
     this.sawResult = true;
     this.usage = claudeUsage(value) ?? this.usage;
     const prefix = `mcp__${this.opts.serverName ?? CLAUDE_SERVER_NAME}__`;
@@ -604,6 +672,8 @@ export class CodexChatParser {
   /** 最近一次请求的用量 / 这一轮（线程）的合计 */
   usageLast: CliUsage | null = null;
   usageTotal: CliUsage | null = null;
+  /** 每次模型请求的输入和上下文窗口（累计；「模型上下文」用），每条 tokenUsage 通知出一个 requests 事件 */
+  requests: CliRequestStats = { ...NO_REQUESTS };
   private readonly phases = new Map<string, string>();
 
   constructor(private readonly opts: { structured?: boolean } = {}) {}
@@ -655,7 +725,13 @@ export class CodexChatParser {
       case "thread/tokenUsage/updated": {
         this.usageLast = codexUsage(params?.tokenUsage?.last) ?? this.usageLast;
         this.usageTotal = codexUsage(params?.tokenUsage?.total) ?? this.usageTotal;
-        return { events: [] };
+        // 每次模型请求一条：last.inputTokens 是这一次请求的输入，modelContextWindow 是 Codex 实际用的窗口
+        const input = integer(params?.tokenUsage?.last, "inputTokens");
+        const window = integer(params?.tokenUsage, "modelContextWindow");
+        if (input === null && (window === null || window === 0)) return { events: [] };
+        if (input !== null) this.requests = countRequest(this.requests, input);
+        if (window !== null && window > 0) this.requests = { ...this.requests, contextWindow: window };
+        return { events: [{ type: "requests", stats: { ...this.requests } }] };
       }
       case "error": {
         this.lastError = typeof params?.error?.message === "string" ? params.error.message : "Codex 生成失败";

@@ -6,7 +6,7 @@
  *   LiveReasonLine：最新一整句推理（13px 弱化色，只出整句）。
  *   ScanGlyph：15×11 的扫描字形（5 列 × 3 行小格，纯 CSS：每列 500ms steps(1) 循环、依次错开 100ms，当前列珊瑚色、上一列半透明；
  *     减弱动效时不动，第 4 列常亮）。连接中、推理中、运行中的步骤都用它。
- * - 容器：TurnLiveReason（D 摆在时间带下面）读 turnLiveStore[这条消息 id]：列表收起、有完整句时渲染 LiveReasonLine；其它 null。
+ * - 容器：TurnLiveReason（摆在活标题下面、正文上面；fix2 起运行中没有进度带）读 turnLiveStore[这条消息 id]：列表收起、有完整句时渲染 LiveReasonLine；其它 null。
  * - turnLiveStore：TurnProcess 每次渲染把这一轮的「列表开着没有、最新一整句推理」写进来（layout effect，值相同不写；卸载时删掉）。
  *   TurnLiveReason 是 TurnProcess 的兄弟，只能靠它知道列表开没开；不在跑、正文已经开始写时 sentence 是 null。
  * - useEscToStop：运行中、这是最后一条回答时，Esc 停止这一轮（停止 / 聚焦输入框的动作由 TurnProcess 传进来）。
@@ -66,7 +66,7 @@ export const ScanGlyph: FC = () => (
   </svg>
 );
 
-/** 最新一整句推理（运行中、步骤列表收起时在时间带下面） */
+/** 最新一整句推理（运行中、步骤列表收起时在活标题下面） */
 export const LiveReasonLine: FC<{ text: string }> = ({ text }) => <div className="aip-live-reason">{text}</div>;
 
 export type LiveTitleViewProps = {
@@ -141,7 +141,7 @@ export const LiveTitleView: FC<LiveTitleViewProps> = ({ text, meta, elapsed, onS
    容器
    ===================================================================== */
 
-/** 运行中、步骤列表收起、有完整句时：时间带下面那一行最新的推理；其它 null */
+/** 运行中、步骤列表收起、有完整句时：活标题下面那一行最新的推理；其它 null */
 export const TurnLiveReason: FC = () => {
   const turnId = useAuiState((s) => String(s.message.id));
   const state = useStoreSelector(turnLiveStore, (all) => all[turnId]);

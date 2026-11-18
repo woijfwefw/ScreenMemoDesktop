@@ -23,11 +23,10 @@ const {
   compactionBoundary,
   formatDuration,
   formatTook,
-  hasExpandingToolRow,
-  hasToolRow,
   layoutMessageParts,
   partSignature,
   presentTool,
+  rowHasContext,
   summarizeTurn,
   toolSummaryText,
   turnElapsed,
@@ -597,49 +596,46 @@ describe("状态", () => {
   });
 });
 
-describe("运行中自动展开（§3.3）：有时间带不展开；没有时间带、出现工具行才展开；展开过就不收；正文开始就收起", () => {
-  const base = { running: true, waiting: false, answerStartedOnce: false, autoOpenedOnce: false, hasToolRow: true, hasStrip: false };
-
-  it("没有时间带、有工具行：展开；有时间带（画了或在占位）：不展开", () => {
-    expect(autoExpanded(base)).toBe(true);
-    expect(autoExpanded({ ...base, hasStrip: true })).toBe(false);
+describe("自动展开（fix2 §4 / R21）：默认收起、用户点开才开；只有等你确认自动展开", () => {
+  it("运行中出现工具行也不替用户展开；完成后、历史消息默认收起", () => {
+    expect(autoExpanded({ waiting: false })).toBe(false);
   });
 
-  it("只有计划行 / 只有推理：不展开（计划行不算工具行）", () => {
-    const planOnly = buildTurnModel([tool("update_todos", { items: [{ text: "a" }] }, { count: 1, items: [{ text: "a" }] })], { running: true });
-    expect(hasToolRow(planOnly)).toBe(false);
-    expect(autoExpanded({ ...base, hasToolRow: hasToolRow(planOnly) })).toBe(false);
-    const thinking = buildTurnModel([reasoning("先想想", "streaming")], { running: true });
-    expect(hasToolRow(thinking)).toBe(false);
-    expect(hasToolRow(buildTurnModel([tool("search_segments", {}, { count: 1 })], { running: true }))).toBe(true);
+  it("等你确认（要用户动作）照旧展开", () => {
+    expect(autoExpanded({ waiting: true })).toBe(true);
+  });
+});
+
+describe("rowHasContext（fix2 §8.1）：哪些行能点开看「这一步交给 AI 的内容」", () => {
+  const rowOf = (parts: any[], running = false) => rowsOf(buildTurnModel(parts, { running }))[0];
+
+  it("计划、改 MCP 设置、整行都还在跑 / 等确认的调用：不是开关", () => {
+    expect(rowHasContext(rowOf([tool("update_todos", { items: [{ text: "a" }] }, { count: 1, items: [{ text: "a" }] })]))).toBe(false);
+    expect(rowHasContext(rowOf([tool("search_segments", { query: "耳机" })], true))).toBe(false);
+    expect(rowHasContext(rowOf([tool("search_segments", undefined, undefined, "input-streaming")], true))).toBe(false);
+    expect(rowHasContext(rowOf([tool("configure_mcp_server", { name: "x" }, { ok: true })]))).toBe(false);
+    expect(rowHasContext(rowOf([tool("configure_mcp_server", { name: "x" }, undefined, "approval-requested")], true))).toBe(false);
   });
 
-  it("hasExpandingToolRow：区间还没定下来的带时间段调用（参数在流 / 失败了）不算；不带时间段的工具在任何状态都算", () => {
-    const streaming = (name: string) => tool(name, undefined, undefined, "input-streaming");
-    // API 模型：search_segments 的参数还在流——时间带还没有窗口，不能据此锁开列表
-    expect(hasToolRow(buildTurnModel([streaming("search_segments")], { running: true }))).toBe(true);
-    expect(hasExpandingToolRow(buildTurnModel([streaming("search_segments")], { running: true }))).toBe(false);
-    expect(hasExpandingToolRow(buildTurnModel([streaming("get_app_usage")], { running: true }))).toBe(false);
-    // 对话 4 #3：参数不对（output-error）
-    expect(hasExpandingToolRow(buildTurnModel([invalid("search_segments", { limit: 100 })], { running: true }))).toBe(false);
-    // 参数齐了：算（没写起点、永远出不了时间带的也算，这时列表该展开）
-    expect(hasExpandingToolRow(buildTurnModel([tool("search_segments", { query: "耳机" })], { running: true }))).toBe(true);
-    expect(hasExpandingToolRow(buildTurnModel([tool("search_segments", {}, { count: 1 })], { running: true }))).toBe(true);
-    // 不带时间段的工具：在流也算
-    expect(hasExpandingToolRow(buildTurnModel([streaming("get_frame_text")], { running: true }))).toBe(true);
-    // 同一行里有一次已经齐了的：算
-    expect(hasExpandingToolRow(buildTurnModel([invalid("search_segments", { limit: 100 }), tool("search_segments", { query: "x" })], { running: true }))).toBe(true);
+  it("完成的、失败的（列 AI 收到的报错）、翻页中已有完成页的：是开关", () => {
+    expect(rowHasContext(rowOf([tool("search_segments", { query: "耳机" }, { count: 2, segments: [] })]))).toBe(true);
+    expect(rowHasContext(rowOf([tool("get_frame_text", { ids: [1] }, { count: 0, frames: [] })]))).toBe(true);
+    expect(rowHasContext(rowOf([invalid("search_segments", { limit: 100 })]))).toBe(true);
+    // 同一次查询翻页：第一页完成、第二页还在跑
+    const paged = rowOf(
+      [
+        tool("search_segments", { ...THIS_WEEK, limit: 50, offset: 0 }, { count: 50, total_count: 79, has_more: true, segments: [] }),
+        tool("search_segments", { ...THIS_WEEK, limit: 50, offset: 50 }),
+      ],
+      true,
+    );
+    expect(paged.members).toHaveLength(2);
+    expect(paged.status).toBe("running");
+    expect(rowHasContext(paged)).toBe(true);
   });
+});
 
-  it("自动展开过之后出现时间带也不收起；正文一开始就收起（之后不再自动展开）", () => {
-    expect(autoExpanded({ ...base, autoOpenedOnce: true, hasStrip: true })).toBe(true);
-    expect(autoExpanded({ ...base, autoOpenedOnce: true, answerStartedOnce: true })).toBe(false);
-  });
-
-  it("等你确认照旧展开；完成后、历史消息默认收起", () => {
-    expect(autoExpanded({ ...base, running: false, waiting: true, hasStrip: true, hasToolRow: false })).toBe(true);
-    expect(autoExpanded({ ...base, running: false })).toBe(false);
-  });
+describe("正文开始", () => {
 
   it("工具之后只有一句短说明：还不算开始写回答；正文够长或换行了才算", () => {
     const short = buildTurnModel([tool("search_segments", {}, { count: 1 }), text("我再看看截图")], { running: true });
@@ -762,9 +758,9 @@ describe("英文词条：过程区用到的每一句都有英文（扫源码里�
     return [...keys];
   };
 
-  it("TurnProcess / LiveTitle / liveText / GivenPanel / StepContext 里的每句中文、toolPresenter 里 t / tf / 整句表的每个 key", () => {
+  it("TurnProcess / LiveTitle / liveText / StepContext 里的每句中文、toolPresenter 里 t / tf / 整句表的每个 key", () => {
     const keys = [
-      ...["./TurnProcess.tsx", "./LiveTitle.tsx", "./liveText.ts", "./GivenPanel.tsx", "./StepContext.tsx"].flatMap((path) => keysIn(read(path), true)),
+      ...["./TurnProcess.tsx", "./LiveTitle.tsx", "./liveText.ts", "./StepContext.tsx"].flatMap((path) => keysIn(read(path), true)),
       ...keysIn(read("./toolPresenter.ts"), false),
     ];
     expect(keys.length).toBeGreaterThan(120);
@@ -811,19 +807,18 @@ describe("英文词条：过程区用到的每一句都有英文（扫源码里�
       "按画面内容找截图",
       "列出截图",
       "统计了应用用时",
-      "看交给 AI 的内容",
-      "动态 {n} 段",
-      "截图文字 {n} 处",
-      "{n} 张截图全文",
-      "{n} 段动态总结",
-      "{n} 张样本截图",
-      "{n} 条画面描述",
+      "查看这次交给 AI 的内容",
+      "交给 AI 的内容",
       "已停止 · {d}",
       "未完成",
     ];
     for (const key of keys) expect(PROCESS_EN[key], key).toBeTruthy();
     expect(PROCESS_EN["翻 {range} 的动态"]).toBe("Went through Moments from {range}");
-    expect(PROCESS_EN["看交给 AI 的内容"]).toBe("See what the AI received");
+    expect(PROCESS_EN["查看这次交给 AI 的内容"]).toBe("See what this step gave the AI");
+    // 列表末尾聚合的「看交给 AI 的内容」入口和它的计数摘要删掉了（fix2 §8：每一行自己点开）
+    for (const gone of ["看交给 AI 的内容", "动态 {n} 段", "截图文字 {n} 处", "{n} 张截图全文", "{n} 段动态总结", "{n} 张样本截图", "{n} 条画面描述"]) {
+      expect(gone in PROCESS_EN, gone).toBe(false);
+    }
     en(() => {
       expect(i18n.t("停止")).toBe("Stop");
       expect(i18n.t("、")).not.toBe("、");

@@ -1,5 +1,5 @@
 /**
- * 「看交给 AI 的内容」（GivenPanel.tsx 的入口和面板，每一行的内容是 StepContext.tsx 的 RowContext）的静态渲染（node 环境，renderToStaticMarkup）：
+ * 每一行「这一步交给 AI 的内容」（过程列表里点开工具行后就地展开，内容是 StepContext.tsx 的 RowContext）的静态渲染（node 环境，renderToStaticMarkup）：
  * 按现在的守卫再过一遍才显示（截图、动态文字）；还没结论的只占一行；不再显示的只写个数字；长文字先折起来；
  * 隐私模式下敏感的截图文字先遮住。
  */
@@ -31,7 +31,6 @@ vi.mock("../../platform", () => ({ invoke: vi.fn(async () => null), convertFileS
 const { createElement } = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { RowContext } = await import("./StepContext");
-const { GivenEntry, GivenPanel } = await import("./GivenPanel");
 const { buildTurnModel } = await import("./toolPresenter");
 const { checkSig, frameStatusStore, requestSegChecks, segCheckStore, segTitleStore } = await import("./useEvidence");
 
@@ -77,27 +76,18 @@ afterEach(() => {
   protection.privacyMode = false;
 });
 
-describe("「交给 AI 的内容」面板", () => {
-  it("入口：列表最后「看交给 AI 的内容」按钮（aria-expanded）+ 摘要；面板根节点是带名字的 group，id 是按钮的 aria-controls，按行分节", () => {
-    const parts = [
+describe("每一行「交给 AI 的内容」（RowContext）", () => {
+  it("一次调用：直接列这次的条目（没有节标题、没有行标签——标签在这一行的开关上）；没有 JSON / 调用日志", () => {
+    const [frames, segs] = rowsOf([
       part("get_frame_text", { count: 0, frames: [] }, { ids: [1] }),
       { ...part("search_segments", { count: 4, segments: [] }), toolCallId: "s1" },
-      { ...part("update_todos", { count: 1, items: [{ text: "x" }] }), toolCallId: "todo" },
-    ];
-    const model = buildTurnModel(parts as any[], { running: false });
-    const rows = model.items.filter((item): item is ProcessRow => item.type === "row");
-    const entry = renderToStaticMarkup(createElement(GivenEntry, { rows, summary: model.given, page }));
-    expect(entry).toMatch(/^<div class="aip-given"><button type="button" class="aip-given-btn" aria-expanded="false"><svg[^>]*lucide-eye[\s\S]*<\/svg>看交给 AI 的内容<\/button>/);
-    expect(entry).toContain('<span class="aip-given-sum">动态 4 段</span>');
-    const html = renderToStaticMarkup(createElement(GivenPanel, { id: "given-42", rows, page }));
-    expect(html).toMatch(/^<div class="aip-ctx aip-given-panel" id="given-42" role="group" aria-label="交给 AI 的内容">/);
-    // 节标题 = 行的说法；计划那一行没有内容，不列
-    expect(html).toContain('<section class="aip-ctx-sec aip-given-sec"><div class="aip-given-h">细读了 0 张截图里的文字</div>');
-    expect(html).toContain('<div class="aip-given-h">翻动态</div>');
-    expect(html).not.toContain("定了 1 步计划");
-    expect(html).toContain("这次没有结果，AI 拿到的是空列表");
-    // 没有 JSON / 调用日志
-    expect(html).not.toMatch(/\{"|toolCallId|exec-/);
+    ]);
+    for (const row of [frames, segs]) {
+      const html = renderToStaticMarkup(createElement(RowContext, { members: row.members, page, turnId: "m1" }));
+      // 一次调用也包在带 key 的 <section>（没有标题行）里：第二次调用来了时这一节不重挂
+      expect(html).toBe('<section class="aip-ctx-sec aip-ctx-one"><div class="aip-ctx-sub">这次没有结果，AI 拿到的是空列表</div></section>');
+      expect(html).not.toMatch(/\{"|toolCallId|exec-|aip-given/);
+    }
   });
 
   it("截图：现在能看的显示文字；排除 / 删了的不列，只写个数；还没结论的只占一行", () => {
@@ -135,7 +125,8 @@ describe("「交给 AI 的内容」面板", () => {
     expect(html).not.toContain("网银");
     expect(html).toContain("摘要没有发给 AI，只发了时间和应用");
     expect(html).toContain("1 条现在不再显示");
-    expect(html).toContain('title="在动态里打开这一段"');
+    // 动态点开 AI 页内的只读抽屉（useOpenSegment），不离开 AI 页
+    expect(html).toContain('<button type="button" class="aip-ctx-open" title="打开这段动态">');
   });
 
   it("超过 8 条先列 8 条，其余点「再显示 N 条」（展开后按钮还在，焦点不会掉）", () => {
@@ -255,8 +246,6 @@ describe("「交给 AI 的内容」面板", () => {
     expect(retried).toContain('<div class="aip-ctx-h">AI 收到的报错</div>');
     expect(retried).toContain('<span class="aip-ctx-n">第 1 次</span><span class="aip-ctx-text aip-ctx-raw">' + raw + "</span>");
     expect(retried).toContain("这次没有结果，AI 拿到的是空列表");
-    // 面板最后的「收起」
-    expect(renderToStaticMarkup(createElement(GivenPanel, { id: "g", rows: [row], page, onClose: () => {} }))).toContain('class="aip-textbtn aip-given-close"');
     // 没恢复的失败：只有报错这一节（没有空列表的说法）
     const only = renderToStaticMarkup(createElement(RowContext, { members: rowsOf([failed])[0].members, page }));
     expect(only).toContain("AI 收到的报错");

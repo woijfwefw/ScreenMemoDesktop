@@ -5,16 +5,19 @@
  * - 裸 #123 不再当成截图（§15 #18）；代码块里的标记不解析。
  * - ```chart-v1：成品图表（含 app-share）；围栏还没闭合（流式中）显示同尺寸骨架，不露出原始 JSON（§15 #22）；
  *   闭合了但 JSON 不对时退回普通代码块。
+ * - ```timeline-v1：AI 放的时间带（TimelineBlock；fix2 §2）——只在正文、这条回答第一个块上画，围栏没闭合时同尺寸骨架；
+ *   来源展开时落在它那里。界面不再自己在回答上方摆时间带。
  * - ```followups-v1（跟进建议）不显示：交给 FollowUps。
+ * - 流式中结尾那一行如果是还没写完的围栏开头（任何语言）先不显示，免得闪一下名字叫「time」「cha」的代码块。
  * - Markdown 结果按文字 memo：流式时只有这条回答重新解析；chip 等从 AnswerTurnContext 取这一轮的证据。
  * - GFM 脚注那一节的标题只给读屏、文字走 t()（markdownOptions.ts）。
  * - D03：[frame:…] 是时刻 chip、[seg:…] 是动态 chip（TimeChip.tsx）；时间开头的列表排成议程（remarkTimeList → rehypeAgenda →
- *   AgendaItem / AgendaTime）；查询窗口里的裸时间点状下划线（remarkBareTimes → <sm-when> → BareTime）；含引用的句子可被高亮
- *   （remarkSentences → span.aim-sent）。
- * - 正文（figures）：表格后、单独一行的引用处出焦点裁切图（remarkFigures → <sm-figs data-anchors> → AnswerFigures）；
- *   推理、压缩摘要里只有 chip。
+ *   AgendaItem / AgendaTime）；裸时间（remarkBareTimes → <sm-when> → BareTime）只在这条回答画了时间带、落在带的范围里时
+ *   点状下划线（linkWindow，fix2 R10）；含引用的句子可被高亮（remarkSentences → span.aim-sent）。
+ * - 正文（figures）：只在 AI 单独写成一行的引用处出焦点裁切图（remarkFigures → <sm-figs data-anchors> → AnswerFigures；
+ *   fix2 R1 / R2：不再在表格后自动出图、也不兜底）；推理、压缩摘要里只有 chip。
  * - 表格：rehypeTableCols 认出数字列 / 时间列 / 证据列并插 <colgroup> 稳定列宽；三线表；表格行把时间列的日期交给同行的 chip
- *   （TableRow），首列是纯日期时追加星期（TableCell）；超过 12 行默认只显示前 10 行。
+ *   （TableRow），首列是纯日期时追加星期（TableCell）；只防极端输出：超过 100 行才折起（fix2 R7）。
  *
  * 导出契约：
  * - AnswerText：AiAssistantMessage 的正文（无 props，读当前 text part；figures 开）
@@ -40,6 +43,10 @@ import { rehypeAgenda } from "./rehypeAgenda";
 import { rehypeTableCols } from "./rehypeTableCols";
 import { FigureGroup } from "./AnswerFigures";
 import { AppMark, WebChip } from "./EvidenceChip";
+import { TimelineBlock } from "./TimelineBlock";
+import { useStripMounted, useTurnStrip } from "./useTurnStrip";
+import { TIMELINE_LANG } from "./timelineFence";
+import { prepareAnswerText } from "./answerText";
 import { AgendaItem, AgendaTime, BareTime, SegChip, TableCell, TableRow, TimeChip } from "./TimeChip";
 import { AnswerTurnContext, citedIds, useAnswerTurn, useFrameStatuses, useTurnEvidence } from "./useEvidence";
 import { CodeBlock } from "./CodeBlock";
@@ -47,29 +54,9 @@ import { toCodeLanguage } from "./codeHighlight";
 import { answerRehypeOptions } from "./markdownOptions";
 import "./answer.css";
 
-/* ---------------- 正文预处理 ---------------- */
+/* ---------------- 正文预处理（answerText.ts：时间带模型认块时用同一份） ---------------- */
 
-const FOLLOWUPS_FENCE = /(^|\n)[ \t]*(`{3,}|~{3,})[ \t]*followups-v1[^\n]*(?:\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)|$)/gi;
-/** 流式输出到一半：结尾还没写完的围栏开头（「```follo」）和半截引用（「[frame:12」） */
-const PARTIAL_TAIL = /(?:\n[ \t]*`{3,}[a-z0-9-]{0,14}$|[[【][ \t]*(?:frame|seg|web|app)?[^\]】\n]{0,40}$)/i;
-
-const normalizeMath = (value: string) =>
-  value
-    .replace(/\\\[([\s\S]*?)\\\]/g, (_, body: string) => `\n$$\n${body.trim()}\n$$\n`)
-    .replace(/\\\((.+?)\\\)/g, (_, body: string) => `$${body.trim()}$`);
-
-/** 去掉 followups-v1 块（闭合或流式中没闭合的都去掉）；流式中再去掉结尾半截的标记 */
-export function prepareAnswerText(text: string, running = false): string {
-  let out = text.replace(FOLLOWUPS_FENCE, "$1");
-  if (running) {
-    const tail = PARTIAL_TAIL.exec(out);
-    // 只去掉像标记开头的半截（「[frame」「[seg:8」）或像跟进块开头的围栏，普通的「[」照常显示
-    if (tail && (/[[【][ \t]*(frame|seg|web|app)/i.test(tail[0]) || /`{3,}f/i.test(tail[0]) || /^\n[ \t]*`{3,}$/.test(tail[0]))) {
-      out = out.slice(0, tail.index);
-    }
-  }
-  return normalizeMath(out.replace(/\s+$/, ""));
-}
+export { prepareAnswerText };
 
 /* ---------------- 渲染组件 ---------------- */
 
@@ -91,6 +78,7 @@ function CodeView({ className, children, node: _node, ...props }: any) {
   const lang = /language-([\w-]+)/.exec(className || "")?.[1];
   const code = String(children ?? "").replace(/\n$/, "");
   if (lang?.toLowerCase() === "chart-v1") return <ChartBlock code={code} open={props["data-open"] === "true"} />;
+  if (lang?.toLowerCase() === TIMELINE_LANG) return <TimelineBlock code={code} open={props["data-open"] === "true"} nth={Number(props["data-nth"] ?? 0) || 0} />;
   if (lang?.toLowerCase() === "followups-v1") return null;
   // 没写语言的围栏代码块（多行）照样按代码块画；行内代码原样
   if (!lang && !code.includes("\n")) {
@@ -184,9 +172,11 @@ function TdView(props: any) {
   return <TableCell {...props} />;
 }
 
-/** 表体超过 TABLE_CLAMP 行时默认只显示前 TABLE_SHOWN 行 */
-const TABLE_CLAMP = 12;
-const TABLE_SHOWN = 10;
+/**
+ * 表体超过 TABLE_GUARD 行时默认只显示前 TABLE_GUARD 行（「显示全部 {n} 行」）。只防极端输出（几百行的表一次铺开太重），
+ * 不替 AI 决定表格该多长（fix2 R7；answer.css 的 nth-child(n + 101) 和它对应）
+ */
+export const TABLE_GUARD = 100;
 
 /** hast 表格的表体行数 */
 function bodyRows(node: any): number {
@@ -201,7 +191,7 @@ function bodyRows(node: any): number {
 function TableView({ node, ...props }: any) {
   useT();
   const rows = bodyRows(node);
-  const clampable = rows > TABLE_CLAMP;
+  const clampable = rows > TABLE_GUARD;
   const [all, setAll] = useState(false);
   return (
     <div className="aim-table" data-clamped={clampable && !all ? "" : undefined}>
@@ -210,7 +200,7 @@ function TableView({ node, ...props }: any) {
       </div>
       {clampable && (
         <button type="button" className="aim-table-more" aria-expanded={all} onClick={() => setAll((v) => !v)}>
-          {all ? tf("只显示前 {n} 行", { n: TABLE_SHOWN }) : tf("显示全部 {n} 行", { n: rows })}
+          {all ? tf("只显示前 {n} 行", { n: TABLE_GUARD }) : tf("显示全部 {n} 行", { n: rows })}
         </button>
       )}
     </div>
@@ -231,6 +221,10 @@ function anchorsOf(value: unknown): Record<string, string[]> | undefined {
   }
 }
 
+/** data-before（「1,2;3」）→ 前面几组的 id */
+const groupsOf = (value: unknown): number[][] =>
+  typeof value === "string" && value ? value.split(";").map((group) => numberList(group)).filter((group) => group.length > 0) : [];
+
 function FigsNodeView(props: any) {
   const standalone = props["data-standalone"];
   return (
@@ -238,6 +232,7 @@ function FigsNodeView(props: any) {
       ids={numberList(props["data-ids"])}
       standalone={standalone === "1" || standalone === 1 || standalone === true}
       anchors={anchorsOf(props["data-anchors"])}
+      before={groupsOf(props["data-before"])}
     />
   );
 }
@@ -281,7 +276,7 @@ export type AnswerMarkdownProps = {
   messageId?: string;
   /** 这段正文还在流式输出（不给就看当前消息的状态） */
   running?: boolean;
-  /** 正文：表格后 / 单独一行的引用出焦点裁切图（推理、摘要不开） */
+  /** 正文：单独一行的引用出焦点裁切图、画 timeline-v1 时间带（推理、摘要不开） */
   figures?: boolean;
 };
 
@@ -289,7 +284,11 @@ export type AnswerMarkdownProps = {
 export function AnswerMarkdown({ text, messageId, running, figures = false }: AnswerMarkdownProps) {
   const { evidence } = useAiPage();
   const turn = useTurnEvidence(messageId);
+  const strip = useTurnStrip();
   const isRunning = running ?? turn.running;
+  // 裸时间只在这条回答真的画了时间带时链接（落在带的范围里；fix2 R10）：按 TimelineBlock 挂上了没有，不链到看不见的带
+  const stripMounted = useStripMounted(strip?.turnId);
+  const linkWindow = stripMounted && (messageId == null || messageId === strip?.turnId) ? (strip?.window ?? null) : null;
   // 这段文字自己引用的帧（推理、摘要这类不在本轮正文里的也要确认能不能显示）
   const textFrames = useMemo(() => citedIds(text).frames, [text]);
   const textStatus = useFrameStatuses(textFrames, evidence);
@@ -300,8 +299,9 @@ export function AnswerMarkdown({ text, messageId, running, figures = false }: An
       status: (id: number) => turn.status(id) ?? textStatus(id),
       linkEnabled: !isRunning,
       numbered: figures,
+      linkWindow,
     }),
-    [turn, textStatus, isRunning, figures],
+    [turn, textStatus, isRunning, figures, linkWindow],
   );
   const display = useMemo(() => prepareAnswerText(text, isRunning), [text, isRunning]);
   // 脚注那一节的读屏标题跟着界面语言走（answerRehypeOptions）：语言变了也要重新渲染

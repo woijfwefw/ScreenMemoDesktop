@@ -122,6 +122,32 @@ describe("toStored / toUiMessage", () => {
     expect(twice).toEqual(once);
   });
 
+  it("「模型上下文」的清单（metadata.context）落库再还原完全一样：null / false / 0 原样（客户端是深合并，不靠省略字段）", () => {
+    const context = {
+      v: 1,
+      path: "cli",
+      cliKind: "codex",
+      protocol: "cli",
+      capturedAt: 1_763_400_000_000,
+      capTokens: 226_666,
+      windowTokens: 828_400,
+      windowSource: "cli",
+      requests: { count: 13, first: 3_210, last: 26_000, firstReported: 12_640, lastReported: 31_118 },
+      system: { tokens: 2_365, text: { hash: "0123456789abcd-9459", truncated: false } },
+      tools: { tokens: 2_900, count: 11, text: { hash: "fedcba98765432-10477", truncated: false }, deferred: true },
+      summary: null,
+      history: { tokens: 640, groups: [[30, 580, 0, 40, 0]], earlier: null, textOnly: true },
+      user: { tokens: 45, text: 21, scope: 0, time: 13, images: 0, files: 0 },
+      results: { tokens: 22_000, calls: { "exec-34ed7683-84b1-44db-8a87-edef3e603e70": [1_200, 0] }, more: null, own: 0, reported: 18_478 },
+      cliExtra: { tokens: 9_430, basis: "measured", text: null },
+    };
+    const message = { ...answer, metadata: { startedAt: 1, finishedAt: 2, context } };
+    const stored = toStored(message);
+    const ui = toUiMessage({ ...stored, id: 9 });
+    expect(ui.metadata).toEqual({ startedAt: 1, finishedAt: 2, context });
+    expect(toStored(ui, { ...stored, id: 9 })).toEqual({ ...stored, id: 9 });
+  });
+
   it("更早的版本打开新格式的行：文字只显示一遍，存回去也不变（不会把两遍的文字写进 content）", () => {
     const stored = toStored(answer, { id: 8, role: "assistant", content: "", partsJson: null, createdAt: 5 });
     const old = masterRead(stored);

@@ -3,10 +3,13 @@
  * - 完成行只有「用时 X ›」：没有图标；
  * - 推理文字直接摊开在那一步里（空心小圆点），不再套一层「正在想… ⌄ / 想了想 ⌄」要点开才看得到；推理是 13px 次要色，不是正文的 15px 黑字；
  * - 「调用日志 ›」「全部原始调用 ›」、每步的「原始调用」这类调试入口都不显示；
- * - 步骤列表左边一条 1px 中性竖线（不画边框卡片、不加底色、下面不再画分隔线）；一行一个动作，15px 图标按工具种类区分；行不是按钮、没有箭头；
+ * - 步骤列表左边一条 1px 中性竖线（不画边框卡片、不加底色、下面不再画分隔线）；一行一个动作，15px 图标按工具种类区分；
+ * - fix2 §8：有东西可看的工具行整条头部是开关（button.aip-step-tog、aria-expanded、14px 箭头），点开在这一行里就地展开
+ *   「这一步交给 AI 的内容」（.aip-ctx.aip-step-ctx，带名字的 group，id 是开关的 aria-controls）；计划行等没有内容的行是静态的一条；
  * - 细读那一行下面放 64×36 缩略图（引用的带珊瑚钉），别的行不放；
  * - 失败并进重试成功的那一行：「参数不对，已重试」+ 琥珀色重试图标；截图文字聚合那一行下面是三列关键词表；
  * - 范围条（A 的 RangeBar）接在行尾：这里换成把 props 写进 data-* 的假组件，只断言传过去的 ranges / ticks；
+ *   只有时间带的轴、而且这一行有一段落在带的范围里才画（fix2 R28）；
  * - 不到 1 秒的步骤不写用时（也不写「<1 秒」）；「交给 AI 的内容」不另开滚动区；
  * - 隐私遮挡用 .aip-tool 认工具步骤，关键词表里的关键词是 .aip-q；活标题的进度和用时不念（aria-hidden）。
  */
@@ -196,13 +199,15 @@ describe("步骤列表：一条 1px 中性竖线、一行一个动作", () => {
     expect(ruleOf(css, ".aip-step-ic")).toMatch(/background:\s*var\(--bg-window\)/);
   });
 
-  it("「交给 AI 的内容」不另开滚动区", () => {
-    const ctx = ruleOf(css, ".aip-ctx") ?? "";
-    expect(ctx).not.toBe("");
-    expect(ctx).not.toMatch(/max-height|overflow:\s*auto/);
+  it("「交给 AI 的内容」不另开滚动区（每一行点开的 .aip-step-ctx 也一样）", () => {
+    for (const selector of [".aip-ctx", ".aip-step-ctx", ".aip-ctx.aip-step-ctx"]) {
+      const ctx = ruleOf(css, selector) ?? "";
+      expect(ctx, selector).not.toBe("");
+      expect(ctx, selector).not.toMatch(/max-height|overflow/);
+    }
   });
 
-  it("工具行根节点带 .aip-tool；15px 图标按工具种类；行不是按钮、没有箭头；只有细读 / 查看截图那一行放缩略图", () => {
+  it("工具行根节点带 .aip-tool；15px 图标按工具种类；没有 onToggle（或没有页面）时整行静态、没有箭头；只有细读 / 查看截图那一行放缩略图", () => {
     const cases: [any, string][] = [
       [tool("search_segments", { query: "a" }, { count: 2 }), "lucide-layers"],
       [tool("get_segment_result", { segment_id: 1 }, {}), "lucide-panel-right"],
@@ -218,7 +223,7 @@ describe("步骤列表：一条 1px 中性竖线、一行一个动作", () => {
     ];
     for (const [part, icon] of cases) {
       const html = renderRow(rowOf(part));
-      expect(html, part.type).toMatch(/^<div class="aip-step aip-tool" data-kind="\w+" data-status="done">/);
+      expect(html, part.type).toMatch(/^<div class="aip-step aip-tool" data-kind="\w+" data-status="done"><div class="aip-step-tog is-static">/);
       expect(html, part.type).toContain(`lucide ${icon}`);
       expect(html, part.type).toContain('width="15" height="15"');
       expect(html, part.type).not.toMatch(/<button|aria-expanded|aip-chev|lucide-chevron/);
@@ -287,6 +292,74 @@ describe("步骤列表：一条 1px 中性竖线、一行一个动作", () => {
   });
 });
 
+describe("每一行「交给 AI 的内容」的开关（fix2 §8）", () => {
+  const page = {
+    evidence: { getFrame: () => undefined, collectFrames: () => {}, framesVersion: 0 },
+    appName: (id: string | null) => id ?? "",
+    nav: { openViewer: vi.fn(), openSegment: vi.fn() },
+  } as unknown as AiPageValue;
+  const toggled = (row: ProcessRow, open = false) => renderToStaticMarkup(h(ToolRow, { row, env: { ...rowEnv, page }, open, onToggle: () => {} }));
+
+  it("有内容的行：整条头部是原生按钮（aria-expanded、提示「查看这次交给 AI 的内容」、14px 箭头紧跟命中数）；收着时没有内容区", () => {
+    const html = toggled(rowOf(tool("search_segments", { query: "耳机" }, { count: 6, segments: [] })));
+    expect(html).toMatch(
+      /^<div class="aip-step aip-tool" data-kind="segSearch" data-status="done"><button type="button" class="aip-step-tog" aria-expanded="false" title="查看这次交给 AI 的内容"><span class="aip-step-ic">/,
+    );
+    expect(html).toMatch(/<span class="aip-step-detail"><span class="aip-d" aria-hidden="true">·<\/span>6 段<\/span><svg[^>]*class="lucide lucide-chevron-right aip-step-chev"/);
+    // 图标、一句话、范围条 + 用时都在按钮里（整行可点）
+    expect(html).toMatch(/<button[^>]*>[\s\S]*<span class="aip-step-end">[\s\S]*<\/span><\/button>/);
+    expect(html).not.toContain("aip-step-ctx");
+    expect(html).not.toContain("aria-controls");
+    // 计划行、还在跑的行：静态的一条，没有箭头
+    for (const row of [
+      rowOf(tool("update_todos", { items: [{ text: "x" }] }, { count: 1, items: [{ text: "x" }] })),
+      buildTurnModel([tool("search_segments", { query: "耳机" })], { running: true }).items[0] as ProcessRow,
+    ]) {
+      const html = toggled(row);
+      expect(html).toContain('<div class="aip-step-tog is-static">');
+      expect(html).not.toMatch(/<button[^>]*aip-step-tog|lucide-chevron/);
+    }
+  });
+
+  it("点开：内容区就在这一行里（带名字的 group，id = 开关的 aria-controls），按钮里不套按钮；缩略图等附加内容在头部下面", () => {
+    const row = rowOf(tool("get_frame_text", { ids: [1] }, { count: 0, frames: [] }));
+    const html = toggled(row, true);
+    const controls = html.match(/<button type="button" class="aip-step-tog" aria-expanded="true" aria-controls="([^"]+)">/)?.[1];
+    expect(controls).toBeTruthy();
+    // 展开时不再给「查看这次…」的提示
+    expect(html).not.toContain('title="查看这次交给 AI 的内容"');
+    expect(html).toContain(`<div class="aip-ctx aip-step-ctx" id="${controls}" role="group" aria-label="交给 AI 的内容">`);
+    expect(html).toContain("这次没有结果，AI 拿到的是空列表");
+    expect(html).toMatch(/data-open="true"/);
+    // 按钮里没有别的按钮
+    const button = html.match(/<button type="button" class="aip-step-tog"[\s\S]*?<\/button>/)?.[0] ?? "";
+    expect(button.match(/<button/g)).toHaveLength(1);
+    // 没有聚合入口
+    expect(html).not.toContain("aip-given");
+  });
+
+  it("CSS：头部开关沿用三列网格；悬停底色从文字那一列开始（伪元素），箭头展开时转 90°（减弱动效不过渡）；焦点环只写 :focus-visible", () => {
+    const css = src("./process.css");
+    expect(css).toMatch(/\.aip-step-tog,\s*\.aip-cli-reason\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*16px minmax\(0, 1fr\) auto;/);
+    expect(ruleOf(css, "button.aip-step-tog::before")).toMatch(/left:\s*calc\(16px \+ var\(--sp-3\) - var\(--sp-1\)\)/);
+    expect(ruleOf(css, "button.aip-step-tog::before")).toMatch(/background:\s*var\(--bg-hover\)/);
+    expect(ruleOf(css, '.aip-step-tog[aria-expanded="true"] .aip-step-chev')).toMatch(/transform:\s*rotate\(90deg\)/);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*button\.aip-step-tog::before,\s*\.aip-step-chev\s*\{\s*transition:\s*none;/);
+    expect(css).toMatch(/:is\([^)]*\.aip-step-tog[^)]*\):focus-visible\s*\{/);
+    expect(css).not.toMatch(/\.aip-step-tog[^{,]*:focus(?!-visible)/);
+    // 焦点环画在 ::before 上（从文字那一列开始）：按钮自己的 inset 环左边会被垫底色的图标、最后一行的遮尾盖住（复核 F9）
+    expect(ruleOf(css, "button.aip-step-tog:focus-visible")).toMatch(/box-shadow:\s*none/);
+    const ring = ruleOf(css, "button.aip-step-tog:focus-visible::before");
+    expect(ring).toMatch(/opacity:\s*1/);
+    expect(ring).toMatch(/box-shadow:\s*inset 0 0 0 1px var\(--ring\), 0 0 0 3px var\(--accent-soft\)/);
+    expect(ring).toMatch(/background:\s*transparent/);
+    // 遮尾（最后一行点开时盖住竖线的 16px 条）和图标都在 ::before 的左边之外：环不会被盖住
+    expect(ruleOf(css, ".aip-steps > .aip-step:last-child[data-open]::after")).toMatch(/width:\s*16px/);
+    // 没有聚合入口的样式
+    expect(css).not.toMatch(/\.aip-given/);
+  });
+});
+
 describe("细读那一行的缩略图", () => {
   const T0 = new Date(2026, 10, 14, 16, 55, 15).getTime();
   const frameRow = (id: number, appId: string | null): FrameRow => ({
@@ -334,8 +407,9 @@ describe("细读那一行的缩略图", () => {
 });
 
 describe("范围条（A 的 RangeBar；这里只看传过去的 ranges / ticks）", () => {
-  const axis = { width: 704 } as unknown as TimeAxis;
-  const at = (h: number, m: number) => new Date(2026, 10, 14, h, m).getTime();
+  const at = (h: number, m: number, d = 14) => new Date(2026, 10, d, h, m).getTime();
+  // 时间带的轴：11/14 一整天
+  const axis = { width: 704, window: { start: at(0, 0), end: at(0, 0, 15) } } as unknown as TimeAxis;
 
   it("有轴才画；刻度的时刻先用工具结果的、再查证据缓存，都没有的不画；被正文引用的标出来", () => {
     const row = rowOf(
@@ -351,6 +425,16 @@ describe("范围条（A 的 RangeBar；这里只看传过去的 ranges / ticks�
   it("没有时间段、没有帧的行（技能、外部 MCP、计划）不画", () => {
     expect(renderRow(rowOf(tool("use_skill", { name: "x" }, { name: "x" })), { axis })).not.toContain("aip-rb");
     expect(renderRow(rowOf(tool("update_todos", { items: [] }, { count: 0, items: [] })), { axis })).not.toContain("aip-rb");
+  });
+
+  it("这一行的时间段 / 帧全在时间带的范围外：不画（只剩空轨没有信息量，R28）；有一段落进来就画", () => {
+    const outside = rowOf(tool("get_frame_text", { ids: [1] }, { count: 1, frames: [{ id: 1, time_local: "2026-11-12 10:00:00" }] }));
+    expect(renderRow(outside, { axis })).not.toContain("aip-rb");
+    const ranged = rowOf(tool("search_segments", { start_local: "2026-11-09 00:00", end_local: "2026-11-12 00:00" }, { count: 2 }));
+    expect(ranged.ranges.length).toBeGreaterThan(0);
+    expect(renderRow(ranged, { axis })).not.toContain("aip-rb");
+    const overlapping = rowOf(tool("search_segments", { start_local: "2026-11-13 00:00", end_local: "2026-11-14 12:00" }, { count: 2 }));
+    expect(renderRow(overlapping, { axis })).toContain("aip-rb");
   });
 
   it("窄栏（容器 ≤480px）只留用时", () => {
@@ -376,7 +460,10 @@ describe("调试入口都不显示", () => {
     // 注释里会提到它们被删了，只看代码里的 t("…") 和组件
     expect(tp).not.toMatch(/t\("(?:调用日志 ›|全部原始调用 ›|收起原始调用|原始调用)"\)/);
     expect(tp).not.toMatch(/\bRawCall\b|\bopenCallLog\b|aip-raw-toggle|aip-steps-foot|JSON\.stringify/);
-    expect(src("./GivenPanel.tsx")).not.toMatch(/JSON\.stringify|<pre\b/);
+    // 列表末尾聚合的「看交给 AI 的内容」面板删掉了（fix2 §8：每一行自己点开），每一行的内容里也没有 JSON
+    expect(existsSync(new URL("./GivenPanel.tsx", import.meta.url))).toBe(false);
+    expect(src("./StepContext.tsx")).not.toMatch(/JSON\.stringify|<pre\b/);
+    expect(tp).not.toMatch(/\bGivenEntry\b|\bGivenPanel\b|aip-given/);
     expect(existsSync(new URL("./StepRaw.tsx", import.meta.url))).toBe(false);
     expect(src("./process.css")).not.toMatch(/\.aip-raw|\.aip-steps-foot|\.aip-link\b/);
   });

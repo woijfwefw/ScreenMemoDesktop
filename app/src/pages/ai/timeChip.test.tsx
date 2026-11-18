@@ -1,7 +1,7 @@
 /**
  * 正文里的时刻（TimeChip.tsx，规格 §3.4 / §5.3）：静态渲染（renderToStaticMarkup）。
  * 时刻 chip 按上下文省日期（表格行 / 议程行的 DayContext、整轮同一天 singleDay）、多帧「2 张」、确认中 / 删了、读屏标签不写「未知」；
- * 动态 chip 的图标叠放和 title；议程行同一天不重复日期、时段下的应用图标「+N」；查询窗口里的裸时间才是链接；
+ * 动态 chip 的图标叠放和 title；议程行同一天不重复日期、时段下的应用图标「+N」；时间带范围里的裸时间才是链接（没有时间带 → 文字；fix2 R10）；
  * 表格行的日期交给同行的 chip；英文界面的日期 / 星期写法。全部用对话 4 的形状（不带用户数据）。
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -83,6 +83,8 @@ const turn = (over: Record<string, unknown> = {}) => ({
   figureList: [...FRAMES.values()],
   startedAt: at(11, 17, 16, 24),
   window: { start: at(11, 9), end: at(11, 17, 16, 24) },
+  // 这条回答画了时间带（AI 写了 timeline-v1）：裸时间只在带的范围里链接（fix2 R10）；默认和查询窗口一样
+  linkWindow: { start: at(11, 9), end: at(11, 17, 16, 24) },
   queries: [],
   singleDay: null,
   segApps: (id: number) => APPS[id] ?? [],
@@ -215,6 +217,21 @@ describe("议程行", () => {
     expect(links).not.toContain("2025-01-02 10:00");
     expect(plain(html)).toContain("2025-01-02 10:00");
     expect(links.some((t) => /^11\/09$|^11\/15$|^11\/09–11\/15$/.test(t))).toBe(false);
+  });
+
+  it("没有时间带（linkWindow = null）：裸时间原样是文字；带的范围比查询窗口窄时只链接带里的；日期推断照旧按查询窗口", () => {
+    const bare = md(CONV4, { linkWindow: null });
+    expect(bare).not.toContain('class="aim-bt');
+    expect(plain(bare)).toContain("14:55–15:00");
+    expect(plain(bare)).toContain("11/09 00:00–11/10 16:24");
+    const narrow = md(CONV4, { linkWindow: { start: at(11, 14), end: at(11, 15) } });
+    const links = [...narrow.matchAll(/<button type="button" class="aim-bt"[^>]*>(.*?)<\/button>/g)].map((m) => m[1]);
+    // 议程行的日期（11/14）照样按查询窗口推出来：14:55–15:00 落在带里
+    expect(links).toContain("14:55–15:00");
+    expect(links).toContain("11/10 13:55:53–11/14 23:20:08");
+    expect(links).not.toContain("11/09 00:00–11/10 16:24");
+    // 表格行的日期交给同行的 chip：和链接无关，照旧
+    expect([...bare.matchAll(/<button type="button" class="aim-tc"[^>]*>(.*?)<\/button>/g)].map((m) => plain(m[1]))).toEqual(["17:25", "16:55", "11/10 13:55", "11/10 15:312 张"]);
   });
 
   it("运行中：裸时间只画下划线（span.aim-bt.is-static），不能点", () => {

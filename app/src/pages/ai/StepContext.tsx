@@ -1,5 +1,5 @@
 /**
- * M3 Process / D03：「看交给 AI 的内容」里每一行的内容（GivenPanel.tsx 按过程列表的行分节，每节渲染这里的 RowContext）。
+ * M3 Process / D03 fix2 §8：过程列表里每一行工具点开后「这一步交给 AI 的内容」（TurnProcess.tsx 的 ToolRow 在这一行下面就地渲染 RowContext）。
  *
  * 内容来自 toolContext.ts 的 stepContext：这次调用在它那一轮发给模型的那一份（和 agent.ts toModelOutput 同一个函数），按工具写成好读的条目，
  * 再加几行按数字字段写的说明（筛掉了什么、CLI 之后的轮次拿不到、排除规则后来改过……）。
@@ -16,6 +16,8 @@
  * 一行里有失败的调用（重试前的、没恢复的）：先列「AI 收到的报错」，每次失败一条原句（就是模型收到的那句，过程行上只写人话）。
  * 一行合了几次调用（翻页、整轮聚合的截图文字、相邻的几次动态样本……）：每次一节，标题是这次的说法（翻页的写「第 n 页」），默认只展开第一节。
  * 截图条目：左边 128×72 的缩略图（点开查看器），右边「时刻 · 应用」、截图文字（先折成 3 行）。
+ * 动态条目（时间 · 应用 + 标题）点开 AI 页内的只读抽屉（useOpenSegment：抽屉里的上一段 / 下一段在这次调用结果的动态里走；
+ * 老后端没有 ai_segment_rows 时它自己退回去动态页定位）。
  */
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FC, type ReactNode } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
@@ -28,6 +30,7 @@ import { useStoreSelector, type AiPageValue } from "./context";
 import { fmtSpan, fmtWhen } from "./SourcesPanel";
 import { needsClamp, stepContext, type CtxDescription, type CtxFrame, type SegCheck, type StepContext } from "./toolContext";
 import { counted, pageNoOf, type RawPart, type ToolStep } from "./toolPresenter";
+import { useOpenSegment } from "./segmentRows";
 import {
   frameStatusStore,
   localDay,
@@ -70,7 +73,7 @@ function checksOf(ctx: StepContext | null): SegCheck[] {
   return list.filter((x): x is SegCheck => x != null);
 }
 
-const flip = (set: ReadonlySet<number>, key: number) => {
+const flip = <K,>(set: ReadonlySet<K>, key: K): ReadonlySet<K> => {
   const next = new Set(set);
   if (next.has(key)) next.delete(key);
   else next.add(key);
@@ -111,13 +114,26 @@ const MemberHeading: FC<{ step: ToolStep; paged: boolean }> = ({ step, paged }) 
 
 /**
  * 一行（过程列表里的一个桶）交给 AI 的内容：先列 AI 收到的报错（失败的那几次），再列每次成功调用的条目。
- * 只有一次时直接列；几次时每次一节（可开合，默认只展开第一节）。paged = 这一行是同一次查询翻的几页
+ * 只有一次时直接列（没有节标题）；几次时每次一节（可开合，默认只展开第一次有内容时的那一节；按调用的 key 记开合，流式中新来的一节
+ * 默认收起，已开的不变——先跑完的后插到前面也不换人；一节变几节时那一节不重挂，「再显示 N 条」和焦点都留着）。
+ * paged = 这一行是同一次查询翻的几页；turnId = 这条回答（动态抽屉记下从哪一轮打开的）
  */
-export const RowContext: FC<{ members: readonly ToolStep[]; page: AiPageValue; paged?: boolean }> = ({ members, page, paged = false }) => {
+export const RowContext: FC<{ members: readonly ToolStep[]; page: AiPageValue; paged?: boolean; turnId?: string }> = ({
+  members,
+  page,
+  paged = false,
+  turnId,
+}) => {
   useT();
   const attempts = members.filter((step) => step.status === "error" && !!step.rawError);
   const shown = members.filter((step) => step.status !== "error" && step.hasContext);
-  const [openSections, setOpenSections] = useState<ReadonlySet<number>>(() => new Set([0]));
+  // 开着的节按调用的 key 记（不按下标）：先跑完的那次先出现、后来前面又插进一次时，用户开着的那一节不换人。
+  // 第一次有内容时把那时的第一节记成开着（只记一次）；之后新来的节默认收着
+  const [openSections, setOpenSections] = useState<{ seeded: boolean; keys: ReadonlySet<string> }>(() =>
+    shown.length > 0 ? { seeded: true, keys: new Set([shown[0].key]) } : { seeded: false, keys: NO_SECTIONS },
+  );
+  if (!openSections.seeded && shown.length > 0) setOpenSections({ seeded: true, keys: new Set([shown[0].key]) });
+  const multi = shown.length > 1;
   return (
     <>
       {attempts.length > 0 && (
@@ -133,34 +149,46 @@ export const RowContext: FC<{ members: readonly ToolStep[]; page: AiPageValue; p
           </ol>
         </section>
       )}
-      {shown.length === 1 ? (
-        <CtxBody part={shown[0].part} page={page} />
-      ) : (
-        shown.map((step, index) => {
-          const open = openSections.has(index);
-          return (
-            <section key={step.key} className="aip-ctx-sec aip-ctx-page">
+      {/* 树的形状不随节数变：一节时也是同一个带 key 的 <section>（只是没有标题行），第二节来了第一节的 CtxBody 不重挂
+          （「再显示 N 条」「仍然显示」、焦点都留着）；标题行占第一个位置（一节时是 null），CtxBody 一直在第二个位置 */}
+      {shown.map((step) => {
+        const open = !multi || openSections.keys.has(step.key);
+        return (
+          <section key={step.key} className={multi ? "aip-ctx-sec aip-ctx-page" : "aip-ctx-sec aip-ctx-one"}>
+            {multi ? (
               <button
                 type="button"
                 className="aip-textbtn aip-ctx-page-h"
                 aria-expanded={open}
-                onClick={() => setOpenSections((prev) => flip(prev, index))}
+                onClick={() => setOpenSections((prev) => ({ seeded: true, keys: flip(prev.keys, step.key) }))}
               >
                 <MemberHeading step={step} paged={paged} />
                 {open ? <ChevronUp size={14} aria-hidden /> : <ChevronDown size={14} aria-hidden />}
               </button>
-              {open && <CtxBody part={step.part} page={page} />}
-            </section>
-          );
-        })
-      )}
+            ) : null}
+            {open ? <CtxBody part={step.part} page={page} turnId={turnId} /> : null}
+          </section>
+        );
+      })}
     </>
   );
 };
 
+const NO_SECTIONS: ReadonlySet<string> = new Set();
+
+/** 这次调用结果里的动态 id（抽屉里的上一段 / 下一段在里面走） */
+function segIdsOf(ctx: StepContext | null): number[] {
+  if (!ctx) return [];
+  if (ctx.kind === "segments") return ctx.segments.map((s) => s.id).filter((id) => id > 0);
+  if (ctx.kind === "segmentResult") return ctx.segment.id > 0 ? [ctx.segment.id] : [];
+  if (ctx.kind === "descriptions") return [...new Set(ctx.items.map((d) => d.segmentId).filter((id) => id > 0))];
+  return [];
+}
+
 /** 一次调用的条目和说明（翻页的每一页各一份） */
-const CtxBody: FC<{ part: RawPart; page: AiPageValue }> = ({ part, page }) => {
+const CtxBody: FC<{ part: RawPart; page: AiPageValue; turnId?: string }> = ({ part, page, turnId }) => {
   const lang = currentLang();
+  const openSegment = useOpenSegment(turnId);
   useEffect(revalidateEvidence, []);
   const cli = part.providerExecuted === true;
   const callId = String(part.toolCallId ?? "");
@@ -187,6 +215,7 @@ const CtxBody: FC<{ part: RawPart; page: AiPageValue }> = ({ part, page }) => {
   );
   const statusOf = useFrameStatuses(frameIdsOf(ctx), page.evidence);
   const checks = useMemo(() => checksOf(ctx), [ctx]);
+  const segIds = useMemo(() => segIdsOf(ctx), [ctx]);
   const verdictOf = useSegChecks(checks);
   const protection = useMediaProtection();
   const [showAll, setShowAll] = useState(false);
@@ -256,7 +285,7 @@ const CtxBody: FC<{ part: RawPart; page: AiPageValue }> = ({ part, page }) => {
       </>
     );
     return day ? (
-      <button type="button" className="aip-ctx-open" title={t("在动态里打开这一段")} onClick={() => page.nav.openSegment(day, segmentId)}>
+      <button type="button" className="aip-ctx-open" title={t("打开这段动态")} onClick={() => openSegment({ id: segmentId, day }, segIds)}>
         {inner}
       </button>
     ) : (

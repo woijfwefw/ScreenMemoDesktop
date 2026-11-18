@@ -10,7 +10,8 @@
  *   点开 AI 页内的动态抽屉（useOpenSegment）。查不到这段 → .is-muted 只写「动态」。
  * - AgendaTime（议程行的 <sm-time>）：日期列 .aim-ag-d（和上一项同一天就空着）+ 时段列 .aim-ag-t（就是这段动态的引用：
  *   模型原文的「17:46–19:49」+ 下面一行最多 4 个应用图标「+N」）。AgendaItem（li.aim-ag）把这一行认定的那天交给行里的 chip / 裸时间。
- * - BareTime（<sm-when>）：落在这一轮查询窗口里的裸时间画点状下划线（button.aim-bt），点了去时间线那一刻，悬停时时间带画出这一段。
+ * - BareTime（<sm-when>）：只在这条回答画了时间带（AI 写了 timeline-v1，turn.linkWindow）、落在带的范围里的裸时间才画点状下划线
+ *   （button.aim-bt），点了去时间线那一刻，悬停时时间带画出这一段；没有时间带 → 原样文字（fix2 R10）。
  *   日期：自己写的 → DayContext → 同一段前面最近的日期 → turn.singleDay → 都没有就不链接。运行中只画下划线不联动。
  * - TableRow / TableCell：表格行把「截图时点」那一格的日期交给同行的 chip（依据列只写「17:25」）；首列是纯日期时追加星期。
  * 联动只在回答完成后（linkEnabled）；高亮只用中性底色。
@@ -393,16 +394,20 @@ export function bareRange(spec: BareTimeSpec, ctx: { ctxDay: number | null; turn
   return { start, end: end != null && end > start ? end : null };
 }
 
-/** 落在这一轮的查询窗口里（区间相交） */
+/** 落在时间带的范围里（区间相交） */
 const inWindow = (range: { start: number; end: number | null }, window: { start: number; end: number } | null) =>
   !!window && range.start < window.end && (range.end ?? range.start) >= window.start;
 
-/** 能链接就是 button.aim-bt，否则原样文字 */
+/**
+ * 能链接就是 button.aim-bt，否则原样文字。只在这条回答画了时间带（turn.linkWindow）、时间落在带的范围里时链接
+ * （fix2 R10：下划线是把文字和 AI 放的时间带连起来的；没有时间带就原样是文字）。日期推断照旧按查询窗口（bareRange 里的 turn.window）
+ */
 function TimeText({ text, date, start, end, endDate, ctxDate, day, children }: BareTimeSpec & { text: string; day?: number | null; children?: ReactNode }) {
   const turn = useAnswerTurn();
   const ctxDay = useContext(DayContext);
-  const range = turn ? bareRange({ date, start, end, endDate, ctxDate }, { ctxDay: day ?? ctxDay, turn }) : null;
-  const linked = !!range && inWindow(range, turn?.window ?? null);
+  const linkWindow = turn?.linkWindow ?? null;
+  const range = turn && linkWindow ? bareRange({ date, start, end, endDate, ctxDate }, { ctxDay: day ?? ctxDay, turn }) : null;
+  const linked = !!range && inWindow(range, linkWindow);
   if (!linked || !range) return <>{children ?? text}</>;
   return <TimeLink start={range.start} end={range.end} text={text} linkEnabled={turn?.linkEnabled ?? true} turnId={turn?.turnId ?? ""} />;
 }

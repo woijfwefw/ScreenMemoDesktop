@@ -1,5 +1,5 @@
 /**
- * 一条回答的结构（AiAssistantMessage，D03 §2.1）：TurnProcess → .aim-anchor（TurnAnchor：时间带 + 来源）→ TurnLiveReason
+ * 一条回答的结构（AiAssistantMessage，D03 §2.1）：TurnProcess → .aim-anchor（TurnAnchor：没有时间带时原地展开的来源；fix2 起时间带在正文里 AI 放的位置）→ TurnLiveReason
  * → .aip-answer（正文）→ 页脚。各块换成带标记的假组件（§4.4），真的用 react-dom/client + assistant-ui 的 external store
  * 运行时挂载（DOM 是 testing/miniDom）。另外：data-slot / tabIndex 契约不变；焦点在回答上按 Space 调过程的 toggle()、
  * S 开合来源（键盘打开的焦点移到来源头）；AiAssistantMessage 自己不订阅整个 s.message（F32：每个 token 都会重渲染整条回答）。
