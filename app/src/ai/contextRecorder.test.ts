@@ -383,6 +383,42 @@ describe("ContextRecorder", () => {
     expect(claude.snapshot()!.tools.deferred).toBe(false);
   });
 
+  it("附图：Codex 算进第一次请求；Claude 只记张数、不算进第一次请求（它之后自己用 Read 读），CLI 自带部分不被少算", () => {
+    const tools = [{ name: "search_segments", description: "d", inputSchema: { type: "object" } }] as any;
+    const request = { system: "SYS", messages: [{ role: "user", content: [{ type: "text", text: "看图" }] }], promptText: "用户：看图", tools, images: 2 };
+    const codex = new ContextRecorder(() => {});
+    codex.begin(CLI_INIT);
+    codex.cliRequest(request);
+    const c = codex.snapshot()!;
+    expect(c.user.images).toBe(2);
+    expect(c.user.tokens).toBeGreaterThanOrEqual(2 * IMAGE_TOKENS);
+
+    const claude = new ContextRecorder(() => {});
+    claude.begin({ ...CLI_INIT, cliKind: "claude" });
+    claude.cliRequest(request);
+    claude.cliStats({ count: 3, firstInput: 9_000, lastInput: 14_000, contextWindow: 200_000 });
+    const k = claude.snapshot()!;
+    expect(k.user.images).toBe(2);
+    expect(k.user.tokens).toBe(c.user.tokens - 2 * IMAGE_TOKENS);
+    expect(k.requests.first).toBe(c.requests.first - 2 * IMAGE_TOKENS);
+    // CLI 自带 = 第一次实际输入 − 我们交给它的；图片不再从里面被扣掉
+    expect(k.cliExtra).toEqual({ tokens: 9_000 - k.requests.first, basis: "measured", text: null });
+    // 读图的内容在后续请求里，由 reported 量到
+    expect(k.results.reported).toBe(5_000);
+
+    // 显式 kind 优先于 begin 时的 cliKind
+    const explicit = new ContextRecorder(() => {});
+    explicit.begin(CLI_INIT);
+    explicit.cliRequest({ ...request, kind: "claude" });
+    expect(explicit.snapshot()!.user.tokens).toBe(k.user.tokens);
+  });
+
+  it("CLI 一次请求都没发（cliRequest 没被调）：清单是 null，不会记成发了 1 次", () => {
+    const r = new ContextRecorder(() => {});
+    r.begin(CLI_INIT);
+    expect(r.snapshot()).toBeNull();
+  });
+
   it("超过 TEXT_CAP_BYTES 的原文按字节截短、标 truncated，hash 按存下的那份算（F13）", () => {
     const texts: ContextText[] = [];
     const r = new ContextRecorder((text) => texts.push(text));

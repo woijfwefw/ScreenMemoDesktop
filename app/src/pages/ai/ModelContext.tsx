@@ -636,11 +636,15 @@ const ToolsBody: FC<{ textRef: TextRef | null; texts: TextSource }> = ({ textRef
   if (state?.status !== "ok") return <TextStatus state={state} />;
   if (!entries) return <p className="aia-cx-note">{t("原文没有留下")}</p>;
   return (
-    <ul className="aia-cx-tools">
-      {entries.map((entry, index) => (
-        <ToolItem key={`${entry.name}-${index}`} entry={entry} />
-      ))}
-    </ul>
+    <>
+      <ul className="aia-cx-tools">
+        {entries.map((entry, index) => (
+          <ToolItem key={`${entry.name}-${index}`} entry={entry} />
+        ))}
+      </ul>
+      {/* 工具目录超过上限时按整条截（capToolCatalog）：列得出来的是前面那些，后面的没存下 */}
+      {textRef?.truncated && <p className="aia-cx-note">{t("原文太长，只存下了前面一部分")}</p>}
+    </>
   );
 };
 

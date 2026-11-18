@@ -128,10 +128,12 @@ export function buildCliModel(
   // baseUrl 字段在 CLI 提供商里复用为可执行文件路径
   const binPath = entry.baseUrl.trim();
 
-  const run = (input: RunInput, abortSignal: AbortSignal | undefined, tr: Tr) => {
+  /** ready：工具就绪（CLI 即将发出第一次模型请求）时调一次；只在带工具的轮次传 */
+  const run = (input: RunInput, abortSignal: AbortSignal | undefined, tr: Tr, ready?: () => void) => {
     const { t, tf } = tr;
     const requestId = newRequestId();
     const toolRun = !!bridge && input.tools.length > 0;
+    let onToolsReady: (() => void) | null = ready ?? null;
 
     return new ReadableStream<LanguageModelV4StreamPart>({
       start(controller) {
@@ -301,6 +303,10 @@ export function buildCliModel(
           switch (msg.type) {
             case "tools":
               toolsReady = true;
+              // 「模型上下文」：工具就绪 = CLI 马上要发第一次模型请求（Codex 在 turn/start 之前、Claude 在 init 行）；
+              // 工具没起来 / CLI 不在 / 没登录的轮次到不了这里，不会被记成「发了一次请求」
+              onToolsReady?.();
+              onToolsReady = null;
               return;
             case "delta": {
               if (toolsMissing()) return;
@@ -458,17 +464,20 @@ export function buildCliModel(
     const tools = toolSpecsFromCallOptions(options.tools, bridge.readOnly);
     if (tools.length === 0) return offStream("endpoint_failed", "no tools for this turn");
     const [input, tr] = await Promise.all([prepareRequest(prompt, true), loadTr()]);
-    // 「模型上下文」：真正交给 CLI 的 system、对话文字、工具、附图张数（只读）
-    record((rec) =>
-      rec.cliRequest({
-        system: input.system ?? "",
-        messages: prompt.filter((m) => m.role !== "system"),
-        promptText: input.prompt,
-        tools,
-        images: input.images.length,
-      }),
-    );
-    return run({ ...input, tools }, options.abortSignal, tr);
+    // 「模型上下文」：真正交给 CLI 的 system、对话文字、工具、附图张数（只读）。
+    // 等工具就绪（CLI 即将发出第一次模型请求）才记：工具没起来、CLI 不在、没登录的轮次根本没有请求，不能记成发了一次
+    const ready = () =>
+      record((rec) =>
+        rec.cliRequest({
+          system: input.system ?? "",
+          messages: prompt.filter((m) => m.role !== "system"),
+          promptText: input.prompt,
+          tools,
+          images: input.images.length,
+          kind,
+        }),
+      );
+    return run({ ...input, tools }, options.abortSignal, tr, ready);
   };
 
   return {

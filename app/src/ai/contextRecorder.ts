@@ -247,11 +247,13 @@ export type Measured = {
 
 const ZERO_USER: ContextManifest["user"] = { tokens: 0, text: 0, scope: 0, time: 0, images: 0, files: 0 };
 
-function userTotals(text: number, scope: number, time: number, images: number, files: number): ContextManifest["user"] {
+/** imagesSent=false：图片照样记张数，但不算进这一次请求（Claude CLI 之后自己用 Read 读，读到的算在它报的后续请求里） */
+function userTotals(text: number, scope: number, time: number, images: number, files: number, imagesSent = true): ContextManifest["user"] {
   const t = tokensOfBytes(text);
   const s = tokensOfBytes(scope);
   const tm = tokensOfBytes(time);
-  return { tokens: t + s + tm + images * IMAGE_TOKENS + files * FILE_TOKENS, text: t, scope: s, time: tm, images, files };
+  const imageTokens = imagesSent ? images * IMAGE_TOKENS : 0;
+  return { tokens: t + s + tm + imageTokens + files * FILE_TOKENS, text: t, scope: s, time: tm, images, files };
 }
 
 /**
@@ -396,7 +398,9 @@ export function measureApiRequest(input: {
  * CLI：交给 CLI 的 system、prompt 原串和工具 → 各段（spec §3.3、F7）。
  * 先按消息分组（groupByUserStart），每条消息按 flattenMessage 压成的那一段量（只有工具调用的回答、空白的消息不占一段），
  * 段与段之间的分隔算在前一段里；本轮附图的说明和对不上的零头算进「这一轮你发的」——各段加起来正好是 promptText 的字节数。
- * messages = 交给 CLI 的对话（不含 system 消息，含了也跳过）；images = 本轮真正附上的图片张数
+ * messages = 交给 CLI 的对话（不含 system 消息，含了也跳过）；images = 本轮真正附上的图片张数。
+ * kind：Codex 把图片作为 localImage 附在第一次请求里，算进「这一轮你发的」；Claude 只拿到文件路径、之后自己用 Read 读，
+ * 图片不在第一次请求里（只记张数），读到的内容在 Claude 报的后续请求输入里（results.reported）
  */
 export function measureCliRequest(input: {
   system: string;
@@ -404,6 +408,7 @@ export function measureCliRequest(input: {
   promptText: string;
   tools: readonly ToolDef[];
   images: number;
+  kind?: CliKind | null;
   sources?: ToolSources;
 }): Measured {
   const messages = input.messages.filter((m) => m?.role !== "system");
@@ -466,7 +471,7 @@ export function measureCliRequest(input: {
     // 本轮附图的说明（和它前面的空行）、和 promptText 对不上的零头都算在「你写的话」里
     const residual = Math.max(0, utf8Bytes(input.promptText) - accounted - chunkBytes);
     const sepAndRest = chunkBytes - utf8Bytes(chunks[u]);
-    user = userTotals(split.text + sepAndRest + residual, split.scope, split.time, Math.max(0, input.images), 0);
+    user = userTotals(split.text + sepAndRest + residual, split.scope, split.time, Math.max(0, input.images), 0, input.kind !== "claude");
   }
 
   return {
@@ -666,11 +671,14 @@ export class ContextRecorder {
     });
   }
 
-  /** CLI：startStream 交给 CLI 之前（system、对话文字、工具、本轮附图张数） */
-  cliRequest(input: { system: string; messages: readonly any[]; promptText: string; tools: readonly ToolDef[]; images: number }): void {
+  /**
+   * CLI：工具就绪、CLI 即将发出第一次模型请求时（cliModel.ts 在 tools ready 事件上调；工具没起来的轮次不调，清单就是 null =「没有记录」）。
+   * kind 不给时用 begin 时的 cliKind
+   */
+  cliRequest(input: { system: string; messages: readonly any[]; promptText: string; tools: readonly ToolDef[]; images: number; kind?: CliKind | null }): void {
     this.safe(() => {
       if (this.init?.path !== "cli") return;
-      const measured = measureCliRequest({ ...input, sources: { external: this.external } });
+      const measured = measureCliRequest({ ...input, kind: input.kind ?? this.init.cliKind, sources: { external: this.external } });
       this.apply(measured);
       this.own = measured.own;
       this.lastStep = Math.max(this.lastStep, 0);

@@ -468,10 +468,13 @@ describe("「模型上下文」的抓取（recorder 只读，不改任何发送�
     cliStats: vi.fn((..._args: any[]) => impl?.()),
   });
 
-  it("startStream 交给 CLI 之前记一次（system / 对话 / prompt 原串 / 工具 / 附图张数）；交回 CLI 的结果和记下的是同一个对象；requests 事件转给 cliStats", async () => {
+  it("工具就绪时记一次（system / 对话 / prompt 原串 / 工具 / 附图张数 / CLI 种类）；交回 CLI 的结果和记下的是同一个对象；requests 事件转给 cliStats", async () => {
     const { bridge } = makeBridge();
     const recorder = fakeRecorder();
     const s = await start({ bridge, recorder });
+    // 交给 CLI 还不算发了请求：工具就绪（CLI 即将发出第一次模型请求）才记
+    expect(recorder.cliRequest).not.toHaveBeenCalled();
+    s.emit({ type: "tools", state: "ready" });
     expect(recorder.cliRequest).toHaveBeenCalledTimes(1);
     const req = recorder.cliRequest.mock.calls[0][0] as any;
     expect(req.system).toBe("SYSTEM RULES");
@@ -479,8 +482,11 @@ describe("「模型上下文」的抓取（recorder 只读，不改任何发送�
     expect(req.promptText).toBe(s.run.prompt);
     expect(req.tools).toEqual(s.run.tools);
     expect(req.images).toBe(0);
+    expect(req.kind).toBe("claude");
     expect(req.messages.map((m: any) => m.role)).toEqual(["user", "assistant", "tool", "user"]);
+    // 再来一次 ready 不重复记
     s.emit({ type: "tools", state: "ready" });
+    expect(recorder.cliRequest).toHaveBeenCalledTimes(1);
     s.emit({ type: "tool-call", callId: "toolu_1", name: "search_segments", input: {} });
     await flush();
     s.emit({ type: "requests", stats: { count: 2, firstInput: 900, lastInput: 1_500, contextWindow: 200_000 } });
@@ -519,6 +525,21 @@ describe("「模型上下文」的抓取（recorder 只读，不改任何发送�
     expect(throwing.cliRequest).toHaveBeenCalled();
     expect(throwing.cliResult).toHaveBeenCalled();
     expect(broken).toEqual(plain);
+  });
+
+  it("CLI 一次模型请求都没发（工具没能启动 / 没登录 / CLI 路径不对）：不记，这一轮是「没有记录」而不是「发了 1 次」", async () => {
+    for (const end of [
+      { type: "error", code: "bridge_unavailable", detail: "endpoint_failed", message: "MCP server failed to start" },
+      { type: "error", code: "not_logged_in", message: "not logged in" },
+      { type: "error", message: "spawn ENOENT" },
+    ] as const) {
+      const { bridge } = makeBridge();
+      const recorder = fakeRecorder();
+      const s = await start({ bridge, recorder });
+      s.emit(end as any);
+      await s.done;
+      expect(recorder.cliRequest, end.message).not.toHaveBeenCalled();
+    }
   });
 
   it("不带工具的调用（对话压缩，memory: false）不记", async () => {
