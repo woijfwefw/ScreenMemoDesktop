@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, normalize } from "node:path";
@@ -51,11 +52,17 @@ import {
   CODEX_CONFIG_TEXT,
   CODEX_LEAK_TEXT,
   CODEX_LOCKDOWN_TEXT,
+  CODEX_QUIET_FINISH_MS,
+  CODEX_QUIET_FINISH_STALLED_MS,
+  CODEX_QUIET_FINISH_UNKNOWN_MS,
   CodexChatParser,
+  codexCatalogFlag,
+  codexCatalogWithoutMultiAgent,
   codexConfigInfo,
   codexDisableFlags,
   codexSpawnEnv,
   codexThreadConfig,
+  codexTrimConfig,
   EMPTY_MCP_CONFIG,
   MCP_STARTUP_TIMEOUT_SEC,
   parseFeatureList,
@@ -124,6 +131,8 @@ interface CliRequest {
   bridge?: BridgeEndpoint;
   /** 转给渲染进程、还在等结果的调用：callId → 交结果 */
   calls: Map<string, (result: BridgeToolResult) => void>;
+  /** calls 有增减时叫一声（Codex 回答写完后的收尾计时要跟着重新算） */
+  onCallsChanged?: () => void;
   /** 这一轮的临时目录（Claude 的 mcp.json / system.md），结束时删掉 */
   runDir?: string;
   /** 已经有内容到了渲染进程（文字、推理或工具调用）：之后的失败都是普通错误，不再报「工具没能启动」 */
@@ -177,6 +186,12 @@ export function __setCliLog(log: ((line: string) => void) | null): void {
 }
 
 /** 测试用：等 Codex 报我们的服务 ready 的上限（null 恢复 22 秒） */
+/** 回答写完后等 turn/completed 的上限（final_answer / 没标 phase / 兜底）；测试可以缩短 */
+const CODEX_QUIET_DEFAULTS = { final: CODEX_QUIET_FINISH_MS, unknown: CODEX_QUIET_FINISH_UNKNOWN_MS, stalled: CODEX_QUIET_FINISH_STALLED_MS };
+let codexQuietMs = { ...CODEX_QUIET_DEFAULTS };
+export function __setCodexQuietFinish(ms: { final: number; unknown: number; stalled?: number } | null): void {
+  codexQuietMs = { ...CODEX_QUIET_DEFAULTS, ...ms };
+}
 let codexReadyWaitMs = CODEX_READY_WAIT_MS;
 export function __setCodexReadyWait(ms: number | null): void {
   codexReadyWaitMs = ms ?? CODEX_READY_WAIT_MS;
@@ -645,6 +660,7 @@ function relayCall(request: CliRequest, call: BridgeCall, out: Out): Promise<Bri
       request.calls.delete(call.callId);
       call.signal.removeEventListener("abort", onAbort);
       resolve(result);
+      request.onCallsChanged?.();
     };
     const onAbort = (): void => {
       if (request.calls.get(call.callId) !== settle) return;
@@ -654,8 +670,10 @@ function relayCall(request: CliRequest, call: BridgeCall, out: Out): Promise<Bri
       // 还没交给界面就被中止：界面不知道这次调用，什么都不用说
       if (shown) out({ type: "tool-cancel", callId: call.callId, reason: why?.kind ?? "run-ended", ...(why?.detail ? { message: why.detail } : {}) });
       resolve({ content: [{ type: "text", text: "cancelled" }], isError: true });
+      request.onCallsChanged?.();
     };
     request.calls.set(call.callId, settle);
+    request.onCallsChanged?.();
     if (call.signal.aborted) {
       onAbort();
       return;
@@ -1049,6 +1067,211 @@ async function readCodexFeatures(path: string): Promise<CodexFeatures | null> {
   }
 }
 
+/** app-server 带着关掉多代理的模型目录一启动就退出（目录文件坏了 / 被删了 / 新版 Codex 不认这个格式）：不带目录再跑一次 */
+class RejectedCatalog extends Error {
+  constructor(message: string, readonly choice: CatalogChoice) {
+    super(message);
+    this.name = "RejectedCatalog";
+  }
+}
+
+/**
+ * 关掉多代理的模型目录（-c model_catalog_json，见 codexCatalogWithoutMultiAgent）。来源是 `codex debug models`（不调模型；
+ * 可能顺手刷新一次远端目录，最多等 FEATURE_LIST_TIMEOUT_MS），按可执行文件（路径 + 文件戳）记：
+ * - 读到了：记 catalogTtlMs（1 小时）；过期以后这一轮先接着用旧的，后台再读一次，不让轮次等它；
+ * - 不支持（退出码不是 0、输出认不出）：记到可执行文件变了为止；超时 / 起不来：记 CATALOG_RETRY_MS。读不到就不传目录，照旧跑
+ *   （多代理还开着，ScreenMemo 这边仍只认根线程的输出），但不会每一轮都再起一个注定失败的进程、再等一遍超时。
+ * 每份来源按「从缓存补进来的那个模型」（"" = 只有 debug models）各写一个文件（数据目录下 cli-catalog/）：别的轮次的 app-server
+ * 可能正开着旧文件，Windows 上不能原地替换。app-server 带着某个文件一启动就退出：这份来源内不再传它（不是每一轮都重来一遍
+ * debug models + 一次注定失败的启动 + 一个新文件）
+ */
+interface CatalogSource {
+  debugText: string;
+  slugs: Set<string>;
+}
+interface CatalogFile {
+  path: string;
+  slugs: Set<string>;
+}
+interface CatalogEntry {
+  stamp: string;
+  /** 过了这个时间要重读（来源还没读完时是 Infinity） */
+  until: number;
+  source: Promise<CatalogSource | null>;
+  files: Map<string, Promise<CatalogFile | null>>;
+  /** app-server 带着它一启动就退出过的文件（按 variant） */
+  rejected: Set<string>;
+  refreshing: boolean;
+}
+/** runCodexOnce 这一轮用的目录（被拒时按它记） */
+interface CatalogChoice {
+  entry: CatalogEntry;
+  variant: string;
+  path: string;
+}
+
+const catalogMemo = new Map<string, CatalogEntry>();
+/** 交给过 app-server 的目录文件 → 最近一次交出去的时间（清理时不删两小时内用过的） */
+const catalogUsed = new Map<string, number>();
+const CATALOG_TTL_MS = 60 * 60_000;
+const CATALOG_RETRY_MS = 10 * 60_000;
+const CATALOG_KEEP_MS = 2 * 60 * 60_000;
+let catalogTtlMs = CATALOG_TTL_MS;
+let catalogSequence = 0;
+/** 测试用：缩短目录来源的有效期（null 恢复 1 小时） */
+export function __setCodexCatalogTtl(ms: number | null): void {
+  catalogTtlMs = ms ?? CATALOG_TTL_MS;
+}
+
+const fileExists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+
+async function readCatalogSource(path: string): Promise<{ source: CatalogSource | null; keepMs: number }> {
+  const shell = await loginShellPath();
+  const cwd = await cliSandboxDir();
+  const owned = startProcess(path, ["debug", "models"], { cwd, env: codexSpawnEnv(process.env, { path: shell }) });
+  let text = "";
+  owned.child.stdout.on("data", (chunk: string) => { text += chunk; });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await owned.started;
+    owned.child.stdin.end();
+    const result = await Promise.race([
+      owned.closed,
+      new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), FEATURE_LIST_TIMEOUT_MS))),
+    ]);
+    if (!result) return { source: null, keepMs: CATALOG_RETRY_MS };
+    const catalog = result.code === 0 ? codexCatalogWithoutMultiAgent(text) : null;
+    // 没有 debug models（旧版）/ 输出认不出：同一个可执行文件再跑也一样
+    if (!catalog) return { source: null, keepMs: Infinity };
+    return { source: { debugText: text, slugs: new Set(catalog.slugs) }, keepMs: catalogTtlMs };
+  } finally {
+    if (timer) clearTimeout(timer);
+    await stopChild(owned);
+  }
+}
+
+function newCatalogEntry(path: string, stamp: string): CatalogEntry {
+  const entry: CatalogEntry = { stamp, until: Infinity, source: Promise.resolve(null), files: new Map(), rejected: new Set(), refreshing: false };
+  entry.source = readCatalogSource(path)
+    .catch(() => ({ source: null, keepMs: CATALOG_RETRY_MS }))
+    .then(({ source, keepMs }) => {
+      entry.until = Date.now() + keepMs;
+      return source;
+    });
+  return entry;
+}
+
+async function codexCatalogEntry(path: string): Promise<CatalogEntry> {
+  const key = pathKey("codex", path);
+  const stamp = await fileStamp(path);
+  const cached = catalogMemo.get(key);
+  if (cached && cached.stamp === stamp) {
+    if (Date.now() < cached.until) return cached;
+    // 过期了：读到过的这一轮先接着用，后台重读（读到了才换；没读到就过一会儿再试）
+    if (await cached.source) {
+      if (!cached.refreshing) {
+        cached.refreshing = true;
+        const next = newCatalogEntry(path, stamp);
+        void next.source.then((source) => {
+          cached.refreshing = false;
+          if (catalogMemo.get(key) !== cached) return;
+          if (source) catalogMemo.set(key, next);
+          else cached.until = Date.now() + CATALOG_RETRY_MS;
+        });
+      }
+      return cached;
+    }
+  }
+  const entry = newCatalogEntry(path, stamp);
+  catalogMemo.set(key, entry);
+  return entry;
+}
+
+/**
+ * 这一轮用的目录文件。model 在 debug models 里：整份 debug models（variant ""）；不在、但 fromCache（用户自己选的模型）：
+ * 从 models_cache.json 补这一个（variant = model）。拿不到 / 被拒过：null
+ */
+async function codexCatalogFor(path: string, model: string, opts: { fromCache: boolean }): Promise<CatalogChoice | null> {
+  const entry = await codexCatalogEntry(path);
+  const source = await entry.source;
+  if (!source) return null;
+  const variant = source.slugs.has(model) ? "" : opts.fromCache ? model : null;
+  if (variant === null || entry.rejected.has(variant)) return null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let job = entry.files.get(variant);
+    if (!job) {
+      job = writeCatalogFile(path, source, variant).catch(() => null);
+      entry.files.set(variant, job);
+    }
+    const file = await job;
+    if (!file || !file.slugs.has(model)) return null;
+    // 文件被删了（别处清理过数据目录）：再写一份
+    if (!(await fileExists(file.path))) {
+      if (entry.files.get(variant) === job) entry.files.delete(variant);
+      continue;
+    }
+    catalogUsed.set(file.path, Date.now());
+    return { entry, variant, path: file.path };
+  }
+  return null;
+}
+
+async function writeCatalogFile(path: string, source: CatalogSource, variant: string): Promise<CatalogFile | null> {
+  const cacheText = variant ? await readText(join(codexHomeDir(), "models_cache.json")) : null;
+  const catalog = codexCatalogWithoutMultiAgent(source.debugText, cacheText, variant || null);
+  if (!catalog || (variant && !catalog.slugs.includes(variant))) return null;
+  const dir = join(dataDir(), "cli-catalog");
+  await mkdir(dir, { recursive: true });
+  const prefix = createHash("sha1").update(pathKey("codex", path)).digest("hex").slice(0, 12);
+  const file = join(dir, `${prefix}-${Date.now()}-${catalogSequence++}.json`);
+  await writeFile(file, catalog.json, "utf8");
+  await cleanCatalogDir(dir, file);
+  return { path: file, slugs: new Set(catalog.slugs) };
+}
+
+/**
+ * 删掉 cli-catalog/ 下两小时没交给过 app-server 的目录文件（按文件名里的时间和这次运行里最近一次使用算）。
+ * 不分可执行文件：换了路径的 Codex（npm prefix 变了、按版本号装的目录）留下的也删；认不出名字的文件不碰
+ */
+async function cleanCatalogDir(dir: string, keep: string): Promise<void> {
+  const now = Date.now();
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    const made = Number(/^[0-9a-f]{12}-(\d+)(?:-\d+)?\.json$/.exec(name)?.[1] ?? NaN);
+    const file = join(dir, name);
+    if (!Number.isFinite(made) || file === keep) continue;
+    if (now - Math.max(made, catalogUsed.get(file) ?? 0) <= CATALOG_KEEP_MS) continue;
+    await rm(file, { force: true }).catch(() => {});
+    catalogUsed.delete(file);
+  }
+}
+
+/** app-server 带着这份目录一启动就退出：这份来源内不再传它（文件不见了的话只是下次重写） */
+async function rejectCatalog(choice: CatalogChoice): Promise<void> {
+  if (await fileExists(choice.path)) choice.entry.rejected.add(choice.variant);
+  else choice.entry.files.delete(choice.variant);
+}
+
+/** 等一个不归这一轮所有的任务（共享的 debug models 进程）：这一轮被取消就不等了 */
+async function whileActive<T>(request: CliRequest, job: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const cancelled = new Promise<never>((_, reject) => {
+    const check = (): void => {
+      try {
+        assertActive(request);
+        timer = setTimeout(check, 100);
+      } catch (error) {
+        reject(error);
+      }
+    };
+    check();
+  });
+  try {
+    return await Promise.race([job, cancelled]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function rpcError(value: any): string | undefined {
   if (value.error === undefined || value.error === null) return undefined;
   return typeof value.error.message === "string" ? value.error.message : typeof value.error === "string" ? value.error : "Codex app-server 返回错误";
@@ -1069,7 +1292,14 @@ async function runCodexOnce(
   structured: boolean,
   effort: string,
   bridge: RunBridge | null,
-  opts: { freshFeatures?: boolean } = {},
+  opts: {
+    freshFeatures?: boolean;
+    noCatalog?: boolean;
+    /** 按哪个模型挑目录（选的模型 / config.toml 的 / 列表里标了默认的）；空 = 不知道 Codex 会用哪个，不传目录 */
+    catalogModel?: string;
+    /** 这个模型是用户自己选的：debug models 里没有时可以从 models_cache.json 补它（默认模型不补，免得改了 Codex 挑默认模型的结果） */
+    catalogFromCache?: boolean;
+  } = {},
 ): Promise<CliJsonResult> {
   const path = await loginShellPath();
   const cwd = await cliSandboxDir();
@@ -1078,6 +1308,11 @@ async function runCodexOnce(
     try { schema = JSON.parse((args as CliJsonArgs).schema); }
     catch (error) { throw new Error(`JSON Schema 无效: ${message(error)}`); }
   }
+  // 关掉多代理的模型目录和功能清单一起读（各起一个不调模型的 codex 进程）。只在这一轮的模型在目录里时才传：
+  // 不在目录里的模型 Codex 会退回通用元数据（实测 D6），比开着多代理更糟
+  const catalogJob = opts.noCatalog || !opts.catalogModel
+    ? Promise.resolve(null)
+    : codexCatalogFor(args.path, opts.catalogModel, { fromCache: !!opts.catalogFromCache }).catch(() => null);
   // 锁定（关 shell / exec / view_image / memories …）靠功能清单：读不到就不跑，不能只带那六个基本的 --disable 去跑
   // （read-only 沙箱照样能读 cwd 旁边的 screenmemo.db 和截图，绕过排除规则）
   const features = await codexLockdownFeatures(args.path, { fresh: opts.freshFeatures });
@@ -1087,8 +1322,14 @@ async function runCodexOnce(
     if (bridge) throw new BridgeUnavailable("lockdown_unavailable", CODEX_LOCKDOWN_TEXT);
     throw new Error(CODEX_LOCKDOWN_TEXT);
   }
-  // 档位只在选了的时候按轮次传（turn/start.effort）；没选就不覆盖，用 Codex 自己的 config.toml
-  const argv = ["app-server", "--stdio", ...codexDisableFlags(features)];
+  // 第一次读目录时要等 debug models（共享的进程，不归这一轮）：这一轮被取消就不等了
+  const choice = await whileActive(request, catalogJob);
+  assertActive(request);
+  const catalog = choice?.path ?? null;
+  if (!catalog && !opts.noCatalog) cliLog(`cli: codex model catalog without multi-agent unavailable for ${opts.catalogModel || "(default model)"}; sub-agents stay possible, only the root thread is read`);
+  // 档位只在选了的时候按轮次传（turn/start.effort）；没选就不覆盖，用 Codex 自己的 config.toml。
+  // 模型目录只能走 argv（放进 thread/start 的 config 不生效，实测 aiux/prefix B2）
+  const argv = ["app-server", "--stdio", ...codexDisableFlags(features), ...(catalog ? codexCatalogFlag(catalog) : [])];
   assertActive(request);
   const owned = startProcess(args.path, argv, { cwd, env: codexSpawnEnv(process.env, { path, bridgeEnv: bridge?.endpoint.env }) });
   const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
@@ -1101,6 +1342,47 @@ async function runCodexOnce(
   let readyTimer: NodeJS.Timeout | undefined;
   /** 等 ready 超时（计时器里写，循环里读） */
   const startup: { failure: BridgeUnavailable | null } = { failure: null };
+  /** 精简用的线程配置被这个版本的 Codex 拒了：不精简再开一次线程（只一次） */
+  let threadTrim = true;
+  let startThread: ((trim: boolean) => Promise<void>) | null = null;
+  /**
+   * 回答写完后等 turn/completed（见 CODEX_QUIET_FINISH_MS）。规则：根线程写完了一段回答（final_answer 等 10 秒，没标 phase 等 60 秒）、
+   * 根线程上没有开着的条目（工具调用、exec、等子代理 …）、工具桥上没有没回的调用——三条一直成立到时间到，就关掉读取、按写完收尾。
+   * 中间又开始了新条目 / 来了新的工具调用就撤掉计时，重新等。工具桥上的调用（Codex 不一定报条目）开始、答完、被中止都重新算一遍：
+   * 调用在的时候不计时，答完以后从答完的那一刻重新计（调用期间来了又走的也一样，不从回答写完那一刻算）。
+   * 都不满足、但回答已经写完（没标 phase 的回答之后一直没有用量之类）：按 CODEX_QUIET_FINISH_STALLED_MS 兜底
+   */
+  type QuietKind = "final" | "unknown" | "stalled";
+  const quiet: { timer?: NodeJS.Timeout; kind: QuietKind | null; fired: boolean } = { kind: null, fired: false };
+  const quietKind = (): QuietKind | null => {
+    if (request.calls.size > 0) return null;
+    return parser.quietFinish ?? (parser.quietFallback ? "stalled" : null);
+  };
+  const watchQuiet = (restart = false): void => {
+    if (quiet.fired) return;
+    const kind = quietKind();
+    if (kind === quiet.kind && !restart) return;
+    if (quiet.timer) clearTimeout(quiet.timer);
+    quiet.timer = undefined;
+    quiet.kind = kind;
+    if (!kind) return;
+    const ms = codexQuietMs[kind];
+    quiet.timer = setTimeout(() => {
+      quiet.timer = undefined;
+      if (quietKind() !== kind) {
+        // 期间情况变了（照理每次变化都已经重新算过）：按现在的情况重新计，不就此放弃
+        quiet.kind = null;
+        watchQuiet();
+        return;
+      }
+      quiet.fired = true;
+      cliLog(`cli: codex sent no turn/completed within ${ms} ms after the ${kind === "final" ? "final answer" : "answer"}; finishing the turn`);
+      lines.close();
+    }, ms);
+  };
+  // 工具桥上的调用来了 / 答完了 / 被中止了：重新算（调用答完以后从这一刻重新计时）
+  const onCallsChanged = (): void => watchQuiet(true);
+  request.onCallsChanged = onCallsChanged;
   const startTurn = async (): Promise<void> => {
     if (turnStarted || !threadId || !ready) return;
     turnStarted = true;
@@ -1152,34 +1434,43 @@ async function runCodexOnce(
             }
             const info = codexConfigInfo(route.result);
             parser.serverName = bridge ? pickServerName(info.servers) : null;
-            const config = codexThreadConfig({
-              userServers: info.servers,
-              ours: bridge && parser.serverName
-                ? { name: parser.serverName, command: bridge.command, args: bridge.args, toolTimeoutMs: bridge.toolTimeoutMs, actionTools: bridge.actionTools }
-                : null,
-              knownKeys: info.keys,
-            });
-            await writeJsonLine(owned.child, {
-              method: "thread/start",
-              id: RPC.threadStart,
-              params: {
-                model: args.model?.trim() || null,
-                cwd,
-                approvalPolicy: "never",
-                sandbox: "read-only",
-                ephemeral: true,
-                ...(Object.keys(config).length > 0 ? { config } : {}),
-                ...(structured ? {
-                  // 语言中立：输出语言由提示词决定（用户来自世界各地，界面语言不一定是中文）
-                  baseInstructions: "You are ScreenMemo's local summarisation executor. Complete only the current structured task; do not call tools.",
-                  developerInstructions: "Follow the outputSchema exactly. Use only the input text and any attached images. Do not call tools or read other files. Write in the language the task asks for.",
-                } : bridge && args.system?.trim() ? { developerInstructions: args.system } : {}),
-              },
-            });
+            const ours = bridge && parser.serverName
+              ? { name: parser.serverName, command: bridge.command, args: bridge.args, toolTimeoutMs: bridge.toolTimeoutMs, actionTools: bridge.actionTools }
+              : null;
+            // 没有一个精简用的键是这个 Codex 认识的：被拒也不是精简的锅，不用再试
+            if (Object.keys(codexTrimConfig(info.keys)).length === 0) threadTrim = false;
+            startThread = async (trim: boolean) => {
+              const config = codexThreadConfig({ userServers: info.servers, ours, knownKeys: info.keys, trim });
+              await writeJsonLine(owned.child, {
+                method: "thread/start",
+                id: RPC.threadStart,
+                params: {
+                  model: args.model?.trim() || null,
+                  cwd,
+                  approvalPolicy: "never",
+                  sandbox: "read-only",
+                  ephemeral: true,
+                  ...(Object.keys(config).length > 0 ? { config } : {}),
+                  ...(structured ? {
+                    // 语言中立：输出语言由提示词决定（用户来自世界各地，界面语言不一定是中文）
+                    baseInstructions: "You are ScreenMemo's local summarisation executor. Complete only the current structured task; do not call tools.",
+                    developerInstructions: "Follow the outputSchema exactly. Use only the input text and any attached images. Do not call tools or read other files. Write in the language the task asks for.",
+                  } : bridge && args.system?.trim() ? { developerInstructions: args.system } : {}),
+                },
+              });
+            };
+            await startThread(threadTrim);
             break;
           }
           case RPC.threadStart: {
             if (route.error) {
+              // 这个版本的 Codex 改了某个精简用配置项的类型（failed to load configuration）：不精简再开一次线程，只一次
+              if (threadTrim && startThread && /failed to load configuration/i.test(route.error)) {
+                threadTrim = false;
+                cliLog(`cli: codex rejected the trimmed thread config; starting the thread without it (${route.error.split("\n")[0]})`);
+                await startThread(false);
+                break;
+              }
               // 带工具时线程配置被拒（多半是 CLI 太旧、不认这些配置）：工具没能启动
               if (bridge && /config|mcp_servers|web_search|tool_output/i.test(route.error)) throw new BridgeUnavailable("protocol_unsupported", route.error);
               throw new Error(route.error);
@@ -1187,6 +1478,8 @@ async function runCodexOnce(
             const id = (route.result as { thread?: { id?: unknown } } | undefined)?.thread?.id;
             if (typeof id !== "string" || !id) throw new Error("Codex app-server 未返回 thread id");
             threadId = id;
+            // 之后只认这个线程的回答 / 轮次结束（子代理在别的线程上）
+            parser.threadId = id;
             if (!structured) out({ type: "progress", text: "正在连接模型" });
             if (!ready && !readyTimer) {
               readyTimer = setTimeout(() => {
@@ -1199,6 +1492,8 @@ async function runCodexOnce(
           }
           case RPC.turnStart: {
             if (route.error) throw new Error(route.error);
+            const turn = (route.result as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+            if (typeof turn === "string" && turn) parser.turnId = turn;
             break;
           }
           default:
@@ -1224,6 +1519,7 @@ async function runCodexOnce(
         cliLog(`cli: Codex produced a ${step.leak} item despite the lockdown; the run is stopped`);
         throw new Error(CODEX_LEAK_TEXT);
       }
+      if (step.subAgent) cliLog(`cli: Codex started a sub-agent (${step.subAgent}); only the root thread's answer and turn end are used`);
       for (const event of step.events) out(event);
       markToolUses(request, step.toolUses);
       if (step.fail) throw new Error(step.fail);
@@ -1231,7 +1527,10 @@ async function runCodexOnce(
         completed = true;
         break events;
       }
+      watchQuiet();
     }
+    // 回答写完后迟迟没有 turn/completed，按写完收尾（见 watchQuiet）
+    if (quiet.fired && !startup.failure) completed = true;
     if (startup.failure) throw startup.failure;
     // stdout 在 turn/completed 之前就断了 = 进程真的退出了。先等它自己退出拿到退出码（杀掉的话退出码就不是它的了）。
     // 原因只从 stderr 里挑：Codex 每次启动都会在那儿打日志 / 配置提示，开头那段不是退出的原因。
@@ -1265,10 +1564,15 @@ async function runCodexOnce(
     if (!threadId && !request.streamed && !request.cancelled && !(error instanceof BridgeUnavailable)) {
       if (!owned.isClosed) await waitClosed(owned, 500);
       if (owned.isClosed && /unknown feature flag/i.test(owned.stderr)) throw new StaleFeatureList(message(error));
+      // 带着模型目录、线程还没开就退出了（文件坏了 / 没了 / 新版不认；stderr 里不一定有 model_catalog_json 字样）：不带目录再跑一次
+      if (owned.isClosed && choice) throw new RejectedCatalog(message(error), choice);
     }
     throw error;
   } finally {
     if (readyTimer) clearTimeout(readyTimer);
+    if (request.onCallsChanged === onCallsChanged) request.onCallsChanged = undefined;
+    quiet.fired = true;
+    if (quiet.timer) clearTimeout(quiet.timer);
     lines.close();
     await releaseChild(request, owned);
   }
@@ -1307,16 +1611,30 @@ async function runCodexWithEffort(
   const info = known.models.find((m) => m.id === model);
   const requested = args.effort?.trim() ?? "";
   const effort = effortForRun(info, requested, known.config.effort);
-  // 记住的功能清单过时了（app-server 不认里面的某个名字，一启动就退出）：重读清单再跑一次，只一次
+  // 挑目录用的模型：没选、config.toml 里也没写时，Codex 用的是它标了默认的那个（model/list 的 isDefault），目录照样关得掉它的多代理
+  const catalogModel = model || known.models.find((m) => m.isDefault)?.id || "";
+  // 记住的功能清单过时了（app-server 不认里面的某个名字，一启动就退出）：重读清单再跑一次，只一次。
+  // 带着关掉多代理的模型目录一启动就退出：记下这份目录被拒（之后的轮次不再传它），不带目录再跑一次
   const once = async (runEffort: string): Promise<CliJsonResult> => {
-    try {
-      return await runCodexOnce(args, request, out, structured, runEffort, bridge);
-    } catch (error) {
-      if (!(error instanceof StaleFeatureList)) throw error;
-      assertActive(request);
-      cliLog("cli: codex rejected a remembered feature name; reading the feature list again");
-      return runCodexOnce(args, request, out, structured, runEffort, bridge, { freshFeatures: true });
-    }
+    const attempt = async (opts: { freshFeatures?: boolean; noCatalog?: boolean }): Promise<CliJsonResult> => {
+      try {
+        return await runCodexOnce(args, request, out, structured, runEffort, bridge, { ...opts, catalogModel, catalogFromCache: !!model });
+      } catch (error) {
+        if (error instanceof RejectedCatalog && !opts.noCatalog) {
+          assertActive(request);
+          await rejectCatalog(error.choice);
+          cliLog(`cli: codex exited at startup with the model catalog; running once more without it (${error.message.split("\n")[0]})`);
+          return attempt({ ...opts, noCatalog: true });
+        }
+        if (error instanceof StaleFeatureList && !opts.freshFeatures) {
+          assertActive(request);
+          cliLog("cli: codex rejected a remembered feature name; reading the feature list again");
+          return attempt({ ...opts, freshFeatures: true });
+        }
+        throw error;
+      }
+    };
+    return attempt({});
   };
   try {
     return await once(effort);
@@ -1397,6 +1715,9 @@ export async function __resetCliModels(opts: { disk?: boolean } = {}): Promise<v
   listInflight.clear();
   helpEfforts.clear();
   featureMemo.clear();
+  catalogMemo.clear();
+  catalogUsed.clear();
+  catalogTtlMs = CATALOG_TTL_MS;
   if (opts.disk !== false) await writeFile(memoFile(), "", "utf8").catch(() => {});
 }
 

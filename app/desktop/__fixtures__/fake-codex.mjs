@@ -9,6 +9,17 @@
 //                       | tools（带工具的一轮，见下）| tools-fail（我们的 MCP 服务报 failed）| tools-noready（一直不报 ready）
 //                       | tools-badconfig（thread/start 拒绝线程配置，像不认这些配置的版本）
 //                       | leak（turn/start 后先冒出一个 commandExecution 条目，再照常回答：锁定漏了）| tools-leak（带工具的一轮里同样冒出来）
+//                       | tools-nocomplete（工具调用 → final_answer → 用量，然后再也不发 turn/completed：实测会话 9 #24）
+//                       | tools-nocomplete-unmarked（同上，但回答没标 phase）| tools-nocomplete-nousage（没标 phase，用量也不来）
+//                       | tools-latecall（final_answer 写完后才来一次没报条目的工具调用；结果回来后再写一段、turn/completed）
+//                       | tools-latecall-silent（同上，但结果回来后什么都不发）
+//                       | tools-subagent（多代理没关：子代理线程的回答 / 用量 / 错误 / 轮次结束、子代理那份同名服务起不来，夹在我们的里面）
+//   FAKE_CODEX_CATALOG  设了才回答 `debug models`（一份带 multi_agent_version 的目录；前面先打一行「Active code page: 65001」）。
+//                       app-server 带着 -c model_catalog_json=…：ok = 读那个文件、记进日志 | reject = 在 stderr 说一句、以 1 退出（像新版不认这份目录）
+//                       | unsupported = `debug models` 记一行日志后以 2 退出（像没有这个子命令的旧版）
+//   FAKE_CODEX_TRIM     keys = config/read 里带上精简用的四个键（include_collaboration_mode_instructions、skills、
+//                       include_permissions_instructions、tools）| reject = 同上，且 thread/start 的 config 里有这些键就回
+//                       「failed to load configuration」| reject-always = 同上，但每次 thread/start 都拒
 //   FAKE_CODEX_FEATURES_FAIL  features list 前 N 次失败（次数记在 FAKE_CODEX_COUNTER 文件里）。怎么失败看 FAKE_CODEX_FEATURES_FAIL_KIND：
 //                             exit（默认：在 stderr 说一句原因、以 1 退出）| garbage（退出码 0，但输出一行都认不出，像格式改了 / 读到一半）
 //   FAKE_CODEX_FEATURES_STALE 1：第一次 features list 多列一个 sleep_tool，app-server 却不认它（像原地升级过 Codex，清单过时了）
@@ -78,12 +89,49 @@ if (argv[0] === "features" && argv[1] === "list") {
   writeSync(1, `${fixture.features ?? DEFAULT_FEATURES}${extra}\n`);
   process.exit(0);
 }
+/** `codex debug models` 的输出（两个模型都开着多代理；顶层还有别的键） */
+const DEBUG_MODELS = {
+  fetched_at: "2026-11-19T00:00:00Z",
+  models: [
+    { slug: "gpt-fake", display_name: "GPT Fake", multi_agent_version: "v2", base_instructions: "fake instructions" },
+    { slug: "gpt-other", display_name: "GPT Other", multi_agent_version: "v1" },
+  ],
+};
+if (argv[0] === "debug" && argv[1] === "models" && process.env.FAKE_CODEX_CATALOG) {
+  log({ debugModels: argv });
+  if (process.env.FAKE_CODEX_CATALOG === "unsupported") {
+    writeSync(2, "error: unrecognized subcommand 'models'\n");
+    process.exit(2);
+  }
+  writeSync(1, `Active code page: 65001\r\n${JSON.stringify(DEBUG_MODELS, null, 2)}\n`);
+  process.exit(0);
+}
 if (argv[0] !== "app-server") {
   process.stderr.write(`fake codex: unsupported command ${argv.join(" ")}\n`);
   process.exit(2);
 }
 if (process.env.FAKE_PID_FILE) writeFileSync(process.env.FAKE_PID_FILE, String(process.pid));
 log({ argv });
+{
+  // -c model_catalog_json='<TOML 字面字符串>'（路径里有单引号时是 "<TOML 基本字符串>"）
+  const flag = argv.find((arg, i) => argv[i - 1] === "-c" && arg.startsWith("model_catalog_json="));
+  if (flag) {
+    if (process.env.FAKE_CODEX_CATALOG === "reject") {
+      writeSync(2, "Error: failed to load model catalog: unknown field `multi_agent_version`\n");
+      process.exit(1);
+    }
+    try {
+      const value = flag.slice("model_catalog_json=".length);
+      const literal = /^'([^']*)'$/.exec(value);
+      const file = literal ? literal[1] : JSON.parse(value);
+      log({ catalogFile: file, catalog: JSON.parse(readFileSync(file, "utf8")) });
+    } catch (error) {
+      log({ catalogError: String(error), catalogFlag: flag });
+      writeSync(2, `Error: bad model_catalog_json: ${String(error)}\n`);
+      process.exit(1);
+    }
+  }
+}
 const mode = process.env.FAKE_CODEX_MODE || "ok";
 const toolsMode = mode.startsWith("tools");
 if (toolsMode) log({ envToken: process.env.SCREENMEMO_BRIDGE_TOKEN ?? null, envBridge: process.env.SCREENMEMO_BRIDGE ?? null });
@@ -254,6 +302,103 @@ async function runToolTurn(msg) {
   send({ method: "turn/completed", params: { ...thread, turn: { id: "fake-turn", status: "completed" } } });
 }
 
+const ROOT = { threadId: "fake-thread", turnId: "fake-turn" };
+const SUB = { threadId: "fake-sub-thread", turnId: "fake-sub-turn" };
+const usage = (input, output) => ({
+  totalTokens: input + output, inputTokens: input, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: output, reasoningOutputTokens: 0,
+});
+const tokenUsage = (ids, input, output) => send({ method: "thread/tokenUsage/updated", params: { ...ids, tokenUsage: { total: usage(input, output), last: usage(input, output) } } });
+/** 像 Codex 的 exec 脚本一样经我们的 MCP 服务调一次 search_screenshots_ocr；返回结果里的文字 */
+async function callTool(callId) {
+  const res = await mcp.request("tools/call", {
+    _meta: { callId, progressToken: 1, threadId: "fake-thread", "x-codex-turn-metadata": { turn_id: "fake-turn" } },
+    name: "search_screenshots_ocr",
+    arguments: { query: "x" },
+  });
+  log({ toolResult: res.result ?? res.error });
+  return res.result?.content?.find((item) => item.type === "text")?.text ?? `(error ${JSON.stringify(res.error ?? null)})`;
+}
+function answer(ids, id, text, phase) {
+  const extra = phase ? { phase } : {};
+  send({ method: "item/started", params: { ...ids, item: { type: "agentMessage", id, text: "", ...extra } } });
+  send({ method: "item/agentMessage/delta", params: { ...ids, itemId: id, delta: text } });
+  send({ method: "item/completed", params: { ...ids, item: { type: "agentMessage", id, text, ...extra } } });
+}
+
+/** 回答写完、用量也报了，turn/completed 却一直不来（实测 Codex 2026-11-19 会话 9 #24） */
+async function runQuietTurn(msg) {
+  send({ id: msg.id, result: { turn: { id: "fake-turn", status: "inProgress" } } });
+  const call = { type: "mcpToolCall", id: "exec-fake-1", server: serverName, tool: "search_screenshots_ocr", arguments: { query: "x" } };
+  send({ method: "item/started", params: { ...ROOT, item: { ...call, status: "inProgress", result: null, error: null } } });
+  const text = await callTool("exec-fake-1");
+  send({ method: "item/completed", params: { ...ROOT, item: { ...call, status: "completed", error: null, result: { content: [{ type: "text", text }], structuredContent: null } } } });
+  answer(ROOT, "msg_f1", `Answer: ${text}`, mode === "tools-nocomplete" ? "final_answer" : undefined);
+  // nousage：流卡在最后一个事件上，连这次请求的用量都不来
+  if (mode !== "tools-nocomplete-nousage") tokenUsage(ROOT, 20, 10);
+  log({ quietTurnWritten: true });
+}
+
+/** 回答写完以后才来一次工具调用（Codex 没报 mcpToolCall 条目，只有工具桥知道它还在等） */
+async function runLateCallTurn(msg) {
+  send({ id: msg.id, result: { turn: { id: "fake-turn", status: "inProgress" } } });
+  answer(ROOT, "msg_f1", "Answer: part one.", "final_answer");
+  tokenUsage(ROOT, 20, 10);
+  const text = await callTool("exec-late-1");
+  if (mode === "tools-latecall-silent") return log({ lateCallSilent: true });
+  answer(ROOT, "msg_f2", ` More: ${text}`, "final_answer");
+  tokenUsage(ROOT, 30, 12);
+  send({ method: "turn/completed", params: { ...ROOT, turn: { id: "fake-turn", status: "completed" } } });
+}
+
+/**
+ * 多代理没关：根线程 spawn_agent，子代理在自己的线程 / 轮次上写「给根代理的建议」、报用量、出错、结束自己的轮次；
+ * 这些都夹在我们的通知中间（实测会话 9 #28：子代理的文字被当成回答、子代理的 turn/completed 收了我们这一轮）
+ */
+async function runSubAgentTurn(msg) {
+  send({ id: msg.id, result: { turn: { id: "fake-turn", status: "inProgress" } } });
+  const collab = { type: "collabAgentToolCall", id: "collab-1", tool: "spawn_agent", status: "inProgress" };
+  send({ method: "item/started", params: { ...ROOT, item: collab } });
+  send({ method: "thread/started", params: { thread: { id: SUB.threadId } } });
+  send({ method: "turn/started", params: { threadId: SUB.threadId, turn: { id: SUB.turnId, status: "inProgress" } } });
+  // 子代理按继承来的配置再起一份同名服务；工具桥的连接数满了就起不来（server.ts 退出码 5），Codex 按子代理的线程报 failed
+  send({ method: "mcpServer/startupStatus/updated", params: { threadId: SUB.threadId, name: serverName, status: "starting", error: null, failureReason: null } });
+  send({ method: "mcpServer/startupStatus/updated", params: { threadId: SUB.threadId, name: serverName, status: "failed", error: "MCP client for `screenmemo_local` failed to start", failureReason: null } });
+  send({ method: "item/started", params: { ...SUB, item: { type: "agentMessage", id: "msg_s1", text: "", phase: "final_answer" } } });
+  send({ method: "item/agentMessage/delta", params: { ...SUB, itemId: "msg_s1", delta: "建议覆盖清单：开头可写" } });
+  tokenUsage(SUB, 99_999, 999);
+  send({ method: "item/completed", params: { ...SUB, item: { type: "agentMessage", id: "msg_s1", text: "建议覆盖清单：开头可写…", phase: "final_answer" } } });
+  send({ method: "turn/completed", params: { ...SUB, turn: { id: SUB.turnId, status: "completed" } } });
+  send({ method: "item/completed", params: { ...ROOT, item: { ...collab, status: "completed" } } });
+  // 我们的回答，中间夹着子代理的第二段文字和一个不再重试的错误
+  send({ method: "item/started", params: { ...ROOT, item: { type: "agentMessage", id: "msg_f1", text: "", phase: "final_answer" } } });
+  send({ method: "item/agentMessage/delta", params: { ...ROOT, itemId: "msg_f1", delta: "Root " } });
+  send({ method: "item/started", params: { ...SUB, item: { type: "agentMessage", id: "msg_s2", text: "" } } });
+  send({ method: "item/agentMessage/delta", params: { ...SUB, itemId: "msg_s2", delta: "SUB-LEAK" } });
+  send({ method: "error", params: { ...SUB, error: { message: "sub-agent failed" }, willRetry: false } });
+  send({ method: "item/agentMessage/delta", params: { ...ROOT, itemId: "msg_f1", delta: "answer." } });
+  send({ method: "item/completed", params: { ...SUB, item: { type: "agentMessage", id: "msg_s2", text: "SUB-LEAK" } } });
+  send({ method: "item/completed", params: { ...ROOT, item: { type: "agentMessage", id: "msg_f1", text: "Root answer.", phase: "final_answer" } } });
+  send({ method: "turn/failed", params: { ...SUB, error: { message: "sub-agent turn failed" } } });
+  // 子代理关掉时它那份服务还在起：cancelled
+  send({ method: "mcpServer/startupStatus/updated", params: { threadId: SUB.threadId, name: serverName, status: "cancelled", error: null, failureReason: null } });
+  tokenUsage(ROOT, 20, 10);
+  send({ method: "turn/completed", params: { ...ROOT, turn: { id: "fake-turn", status: "completed" } } });
+}
+
+const TOOL_TURNS = {
+  tools: runToolTurn,
+  "tools-leak": runToolTurn,
+  "tools-nocomplete": runQuietTurn,
+  "tools-nocomplete-unmarked": runQuietTurn,
+  "tools-nocomplete-nousage": runQuietTurn,
+  "tools-latecall": runLateCallTurn,
+  "tools-latecall-silent": runLateCallTurn,
+  "tools-subagent": runSubAgentTurn,
+};
+/** config/read 里带上的精简用的键（FAKE_CODEX_TRIM）；值不重要，ScreenMemo 只看有没有这个键 */
+const TRIM_KEYS = ["include_collaboration_mode_instructions", "skills", "include_permissions_instructions", "tools"];
+const trimMode = process.env.FAKE_CODEX_TRIM || "";
+
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   let msg;
@@ -283,9 +428,15 @@ rl.on("line", (line) => {
   }
   if (msg.method === "config/read") {
     if (mode === "noconfig") return send({ id: msg.id, error: { code: -32601, message: "Method not found: config/read" } });
-    return send({ id: msg.id, result: { config: { model: null, web_search: null, tool_output_token_limit: null, mcp_servers: userServers }, origins: {} } });
+    const trimKeys = trimMode ? Object.fromEntries(TRIM_KEYS.map((key) => [key, null])) : {};
+    return send({ id: msg.id, result: { config: { model: null, web_search: null, tool_output_token_limit: null, ...trimKeys, mcp_servers: userServers }, origins: {} } });
   }
   if (msg.method === "thread/start") {
+    const config = msg.params?.config ?? {};
+    if (trimMode === "reject-always" || (trimMode === "reject" && TRIM_KEYS.some((key) => Object.hasOwn(config, key)))) {
+      // 像改了某个配置项类型的新版 Codex（实测 D3 的原话格式）
+      return send({ id: msg.id, error: { code: -32600, message: "failed to load configuration: invalid type: boolean `false`, expected struct ToolToggle\nin `tools.experimental_request_user_input`\n" } });
+    }
     if (!toolsMode) return send({ id: msg.id, result: { thread: { id: "fake-thread" } } });
     if (mode === "tools-badconfig") {
       // 真 Codex 0.167.2 拒绝线程配置时的原话（实测 s4）
@@ -300,13 +451,14 @@ rl.on("line", (line) => {
   }
   if (msg.method === "turn/start") {
     if (toolsMode) {
-      if (mode !== "tools" && mode !== "tools-leak") {
+      const turn = TOOL_TURNS[mode];
+      if (!turn) {
         // tools-fail / tools-noready：真 Codex 会不带我们的工具照样回答；客户端本不该走到这里
         send({ id: msg.id, result: {} });
         send({ method: "item/agentMessage/delta", params: { delta: "answer without tools" } });
         return send({ method: "turn/completed", params: { turn: { status: "completed" } } });
       }
-      void runToolTurn(msg);
+      void turn(msg);
       return;
     }
     if (mode === "crash") return die(7, "Error: fake codex crashed after turn/start\n");

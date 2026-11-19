@@ -131,6 +131,13 @@ export const CLI_NEVER_TOOLS: ReadonlySet<string> = new Set([
   "delegate_subagents",
 ]);
 
+/**
+ * 不再给模型（API 和 CLI 都不给）、只为旧对话留着定义的工具：历史里的调用要靠它的定义校验和重放
+ * （AI SDK 遇到没有定义、又没走完的调用会让整轮报错）。
+ * - update_todos：以前提示词让模型先列计划（界面上「定了 N 步计划」），现在不要模型定计划；旧对话里的计划行照常显示。
+ */
+export const HISTORY_ONLY_TOOLS: ReadonlySet<string> = new Set(["update_todos"]);
+
 /** 只读工具（MCP annotations 的 readOnlyHint）；不在这里的都算「动作」（generate_image、外部 MCP 工具） */
 export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "search_segments",
@@ -142,7 +149,6 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "get_images",
   "get_frame_text",
   "current_time",
-  "update_todos",
   "use_skill",
   "list_mcp_servers",
 ]);
@@ -173,7 +179,7 @@ const QUALIFIED_PREFIX: Record<CliKind, string> = {
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**
- * 这一轮 CLI 能调用的工具名（顺序同 tools）：去掉没有 execute 的、要确认的（needsApproval）、CLI_NEVER_TOOLS；
+ * 这一轮 CLI 能调用的工具名（顺序同 tools）：去掉没有 execute 的、要确认的（needsApproval）、CLI_NEVER_TOOLS、HISTORY_ONLY_TOOLS；
  * 模型明确不能看图时去掉 get_images；没选图片模型时去掉 generate_image；actionTools = false 时只给只读工具；
  * 加上前缀后超过 64 个字符（或含有服务商不认的字符）的跳过
  */
@@ -185,7 +191,7 @@ export function cliToolNames(
   return Object.keys(tools).filter((name) => {
     const def = tools[name];
     if (!def || typeof def.execute !== "function" || def.needsApproval) return false;
-    if (CLI_NEVER_TOOLS.has(name)) return false;
+    if (CLI_NEVER_TOOLS.has(name) || HISTORY_ONLY_TOOLS.has(name)) return false;
     if (name === "get_images" && opts.canSee === false) return false;
     if (name === "generate_image" && opts.images === false) return false;
     if (!READ_ONLY_TOOLS.has(name) && !opts.actionTools) return false;

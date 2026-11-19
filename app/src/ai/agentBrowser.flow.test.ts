@@ -378,10 +378,10 @@ describe("get_images 的图只在调用它的这一轮发", () => {
     expect(sentImages()).toEqual([]);
     // 用户标记能看图：照常给
     host.chatModels = [{ id: "fake-model", caps: { vision: false }, override: { vision: true } }];
-    expect((agent() as any).settings.activeTools).toBeUndefined();
+    expect((agent() as any).settings.activeTools).toContain("get_images");
     // 说不准（没声明）：照常给
     host.chatModels = undefined;
-    expect((agent() as any).settings.activeTools).toBeUndefined();
+    expect((agent() as any).settings.activeTools).toContain("get_images");
   });
 });
 

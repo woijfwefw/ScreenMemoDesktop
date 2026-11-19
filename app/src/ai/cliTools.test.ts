@@ -71,6 +71,7 @@ import { buildChatAgent } from "./agent";
 import { clearScreeningCache, exclusionKey } from "./browserExclusion";
 import {
   CLI_NEVER_TOOLS,
+  HISTORY_ONLY_TOOLS,
   READ_ONLY_TOOLS,
   bridgeFailureCopy,
   chatToolCapabilities,
@@ -235,9 +236,17 @@ describe("executeTool：白名单 → 校验 → execute → toModelOutput", () 
 });
 
 describe("cliToolNames：这一轮给 CLI 的工具", () => {
-  it("改设置、要确认、委派的工具永远不给；只读工具都在", () => {
-    const names = cliToolNames(toolsOf(), { canSee: undefined, actionTools: true, kind: "claude" });
+  it("改设置、要确认、委派的工具永远不给；只为旧对话留着的（update_todos）也不给；只读工具都在", () => {
+    const tools = toolsOf();
+    const names = cliToolNames(tools, { canSee: undefined, actionTools: true, kind: "claude" });
     for (const name of CLI_NEVER_TOOLS) expect(names).not.toContain(name);
+    expect(HISTORY_ONLY_TOOLS.has("update_todos")).toBe(true);
+    // 定义还在（旧对话重放要用），只是不给模型；Codex、只读的一轮同样不给
+    expect(Object.keys(tools)).toContain("update_todos");
+    for (const name of HISTORY_ONLY_TOOLS) {
+      expect(names).not.toContain(name);
+      expect(cliToolNames(tools, { canSee: undefined, actionTools: false, kind: "codex" })).not.toContain(name);
+    }
     for (const name of READ_ONLY_TOOLS) expect(names).toContain(name);
     expect(names).toContain("generate_image");
     expect(names).toContain("mcp__notes__find");
@@ -451,15 +460,26 @@ describe("系统提示：CLI 和 API 用同一份（buildInstructions）", () =>
     expect(text).toContain("外部 MCP 工具");
   });
 
-  it("API 版：和以前一样（委派、configure_mcp_server 确认、update_todos、generate_image 都在），没有 CLI 的那两句", () => {
+  it("API 版：委派、configure_mcp_server 确认、generate_image 都在，没有 CLI 的那两句；不要模型定计划（不提、不给 update_todos）", () => {
     const a = cliAgent("fake-provider");
     const text = String(a.settings.instructions);
     expect(text).toContain("delegate_subagents");
     expect(text).toContain("修改设置的工具（configure_mcp_server）会先由用户在界面上确认");
-    expect(text).toContain("update_todos");
+    expect(text).not.toContain("update_todos");
+    expect(text).not.toContain("列出简短计划");
     expect(text).toContain("generate_image");
     expect(text).toContain("已启用 2 个外部 MCP 工具");
     expect(text).not.toContain("你只能通过 ScreenMemo 的工具读取");
-    expect(a.settings.activeTools).toBeUndefined();
+    // 给模型的是除 update_todos 以外的全部工具；update_todos 的定义还在（旧对话重放）
+    expect(a.settings.activeTools).toEqual(Object.keys(a.tools).filter((name) => name !== "update_todos"));
+    expect(Object.keys(a.tools)).toContain("update_todos");
+  });
+
+  it("CLI 版同样不提、不给 update_todos", () => {
+    for (const provider of ["claude-cli", "codex-cli"]) {
+      const a = cliAgent(provider);
+      expect(a.settings.activeTools).not.toContain("update_todos");
+      expect(String(a.settings.instructions)).not.toContain("update_todos");
+    }
   });
 });

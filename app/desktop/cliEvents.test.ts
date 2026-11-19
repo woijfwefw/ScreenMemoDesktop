@@ -17,10 +17,13 @@ import {
   claudeToolArgv,
   CODEX_DISABLE_FEATURES,
   CodexChatParser,
+  codexCatalogFlag,
+  codexCatalogWithoutMultiAgent,
   codexConfigInfo,
   codexDisableFlags,
   codexSpawnEnv,
   codexThreadConfig,
+  codexTrimConfig,
   parseFeatureList,
   pickServerName,
   routeCodexLine,
@@ -137,6 +140,514 @@ describe("Codex：一轮带 MCP 工具的输出（实测 s6 + s7 的失败调用
     parser.serverName = "screenmemo_local";
     expect(parser.notification("mcpServer/startupStatus/updated", { name: "screenmemo_local", status: "failed", error: "spawn ENOENT" }).startup)
       .toEqual({ status: "failed", message: "spawn ENOENT" });
+  });
+});
+
+/* ---------------- Codex：根线程 / 这一轮之外的通知（子代理）、回答写完后的收尾 ---------------- */
+
+const ROOT = { threadId: "root-thread", turnId: "root-turn" };
+const SUB = { threadId: "sub-thread", turnId: "sub-turn" };
+const tokens = (input: number, output: number) => ({
+  totalTokens: input + output, inputTokens: input, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: output, reasoningOutputTokens: 0,
+});
+const usageOf = (ids: object, input: number, output: number) => ({ ...ids, tokenUsage: { total: tokens(input, output), last: tokens(input, output) } });
+/** cli.ts 拿到 thread/start、turn/start 的答复以后的解析器 */
+function rooted(): CodexChatParser {
+  const parser = new CodexChatParser();
+  parser.serverName = "screenmemo_local";
+  parser.threadId = ROOT.threadId;
+  parser.turnId = ROOT.turnId;
+  return parser;
+}
+/** 一段写完的回答：item/started → 增量 → item/completed */
+function writeAnswer(parser: CodexChatParser, ids: object, id: string, text: string, phase?: string) {
+  const extra = phase === undefined ? {} : { phase };
+  parser.notification("item/started", { ...ids, item: { type: "agentMessage", id, text: "", ...extra } });
+  parser.notification("item/agentMessage/delta", { ...ids, itemId: id, delta: text });
+  return parser.notification("item/completed", { ...ids, item: { type: "agentMessage", id, text, ...extra } });
+}
+
+describe("Codex：只认根线程和这一轮（子代理 / 别的轮次的通知不算我们的）", () => {
+  it("子代理写的文字（增量、写完的整段）不进我们的回答；第一次见到子代理报一次 subAgent", () => {
+    const parser = rooted();
+    expect(parser.notification("item/started", { ...ROOT, item: { type: "agentMessage", id: "m1", text: "", phase: "final_answer" } })).toEqual({ events: [] });
+    expect(parser.notification("item/started", { ...SUB, item: { type: "agentMessage", id: "s1", text: "", phase: "final_answer" } }))
+      .toEqual({ events: [], subAgent: "agentMessage" });
+    expect(parser.notification("item/agentMessage/delta", { ...SUB, itemId: "s1", delta: "建议覆盖清单：开头可写" })).toEqual({ events: [] });
+    expect(parser.notification("item/agentMessage/delta", { ...ROOT, itemId: "m1", delta: "Root answer." }).events)
+      .toEqual([{ type: "delta", id: "m1", text: "Root answer." }]);
+    expect(parser.notification("item/completed", { ...SUB, item: { type: "agentMessage", id: "s1", text: "建议覆盖清单：开头可写…", phase: "final_answer" } }))
+      .toEqual({ events: [] });
+    expect(parser.answer).toBe("");
+    parser.notification("item/completed", { ...ROOT, item: { type: "agentMessage", id: "m1", text: "Root answer.", phase: "final_answer" } });
+    // 根线程写完以后子代理又写了一段：不覆盖
+    parser.notification("item/completed", { ...SUB, item: { type: "agentMessage", id: "s2", text: "late sub-agent text" } });
+    expect(parser.answer).toBe("Root answer.");
+    expect(parser.answerId).toBe("m1");
+    expect(parser.streamed).toBe("Root answer.");
+    // 子代理的文字没来过增量：sawAnswerDelta 只因根线程的增量为真
+    const quiet = rooted();
+    quiet.notification("item/agentMessage/delta", { ...SUB, itemId: "s1", delta: "sub only" });
+    expect(quiet.sawAnswerDelta).toBe(false);
+    expect(quiet.streamed).toBe("");
+  });
+
+  it("子代理的轮次结束、中断、失败、不再重试的错误都不收 / 不打断我们这一轮；我们自己的照常", () => {
+    const parser = rooted();
+    expect(parser.notification("turn/completed", { ...SUB, turn: { id: SUB.turnId, status: "completed" } })).toEqual({ events: [] });
+    // 真 Codex 的 turn/completed 不带 params.turnId，只有 turn.id
+    expect(parser.notification("turn/completed", { threadId: SUB.threadId, turn: { id: SUB.turnId, status: "completed" } })).toEqual({ events: [] });
+    expect(parser.notification("turn/completed", { threadId: SUB.threadId, turn: { id: SUB.turnId, status: "interrupted" } })).toEqual({ events: [] });
+    expect(parser.notification("turn/completed", { threadId: SUB.threadId, turn: { id: SUB.turnId, status: "failed", error: { message: "x" } } })).toEqual({ events: [] });
+    expect(parser.notification("error", { ...SUB, error: { message: "sub-agent boom" }, willRetry: false })).toEqual({ events: [] });
+    expect(parser.lastError).toBe("");
+    expect(parser.notification("turn/failed", { ...SUB, error: { message: "sub-agent failed" } })).toEqual({ events: [] });
+    // 同一个线程、别的轮次（上一轮迟到的通知）也不算
+    expect(parser.notification("turn/completed", { threadId: ROOT.threadId, turn: { id: "older-turn", status: "completed" } })).toEqual({ events: [] });
+    expect(parser.notification("item/agentMessage/delta", { threadId: ROOT.threadId, turnId: "older-turn", itemId: "old", delta: "stale" }).events).toEqual([]);
+    expect(parser.streamed).toBe("");
+    // 我们的
+    expect(parser.notification("error", { ...ROOT, error: { message: "boom" } }).fail).toBe("boom");
+    expect(parser.notification("turn/failed", { ...ROOT, error: { message: "bad" } }).fail).toBe("bad");
+    expect(parser.notification("turn/completed", { threadId: ROOT.threadId, turn: { id: ROOT.turnId, status: "interrupted" } }).fail).toBe("已取消");
+    expect(parser.notification("turn/completed", { threadId: ROOT.threadId, turn: { id: ROOT.turnId, status: "completed" } }).completed).toBe(true);
+  });
+
+  it("子代理的用量不算我们的：不出 requests 事件、不改合计 / 最近一次", () => {
+    const parser = rooted();
+    expect(parser.notification("thread/tokenUsage/updated", usageOf(SUB, 99_999, 999))).toEqual({ events: [] });
+    expect(parser.usageTotal).toBeNull();
+    expect(parser.usageLast).toBeNull();
+    expect(parser.requests.count).toBe(0);
+    expect(parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10)).events)
+      .toEqual([{ type: "requests", stats: expect.objectContaining({ count: 1, firstInput: 20, lastInput: 20 }) }]);
+    parser.notification("thread/tokenUsage/updated", usageOf(SUB, 88_888, 888));
+    expect(parser.usageTotal).toMatchObject({ inputTokens: 20, outputTokens: 10 });
+    expect(parser.usageLast).toMatchObject({ inputTokens: 20, outputTokens: 10 });
+    expect(parser.requests.count).toBe(1);
+  });
+
+  it("锁定不分线程：子代理读文件、跑命令、上网、看图、别的 MCP 服务一样报 leak；子代理调我们的工具不是 leak（toolUses 照报），CLI 放弃的调用照样 tool-cancel", () => {
+    const parser = rooted();
+    for (const type of ["commandExecution", "fileChange", "webSearch", "imageGeneration", "imageView", "dynamicToolCall"]) {
+      expect(parser.notification("item/started", { ...SUB, item: { type, id: `${type}-1` } }).leak).toBe(type);
+    }
+    expect(parser.notification("item/started", { ...SUB, item: { type: "mcpToolCall", id: "x1", server: "dida365" } }).leak).toBe("mcpToolCall");
+    const ours = parser.notification("item/started", { ...SUB, item: { type: "mcpToolCall", id: "exec-9", server: "screenmemo_local" } });
+    expect(ours.leak).toBeUndefined();
+    expect(ours.toolUses).toEqual(["exec-9"]);
+    expect(ours.events).toEqual([]);
+    expect(parser.notification("item/completed", { ...SUB, item: { type: "mcpToolCall", id: "exec-9", server: "screenmemo_local", status: "failed", error: { message: "timed out" } } }).events)
+      .toEqual([{ type: "tool-cancel", callId: "exec-9", reason: "cli-failed", message: "timed out" }]);
+    // 根线程上同样
+    expect(parser.notification("item/started", { ...ROOT, item: { type: "fileChange", id: "f1" } }).leak).toBe("fileChange");
+  });
+
+  it("id 还没定下来，或者通知里没带 id（旧版 / 不是字符串）：一律当是我们的", () => {
+    const fresh = new CodexChatParser();
+    expect(fresh.notification("item/agentMessage/delta", { ...SUB, itemId: "m", delta: "hi" }).events).toEqual([{ type: "delta", id: "m", text: "hi" }]);
+    expect(fresh.notification("turn/completed", { ...SUB, turn: { id: SUB.turnId, status: "completed" } }).completed).toBe(true);
+
+    const parser = rooted();
+    expect(parser.notification("item/agentMessage/delta", { delta: "no ids" }).events).toEqual([{ type: "delta", text: "no ids" }]);
+    expect(parser.notification("item/agentMessage/delta", { threadId: 7, turnId: null, delta: "odd ids" }).events).toEqual([{ type: "delta", text: "odd ids" }]);
+    expect(parser.notification("error", { error: { message: "boom" } }).fail).toBe("boom");
+    expect(parser.notification("turn/completed", { turn: { status: "completed" } }).completed).toBe(true);
+
+    // 只知道线程、还不知道轮次：本线程任何轮次都算，别的线程不算
+    const threadOnly = new CodexChatParser();
+    threadOnly.threadId = ROOT.threadId;
+    expect(threadOnly.notification("item/agentMessage/delta", { threadId: ROOT.threadId, turnId: "whatever", delta: "a" }).events).toHaveLength(1);
+    expect(threadOnly.notification("item/agentMessage/delta", { threadId: SUB.threadId, turnId: "whatever", delta: "b" }).events).toEqual([]);
+  });
+
+  it("turn/started 只在还没有轮次 id 时补上，而且只认根线程的", () => {
+    const parser = new CodexChatParser();
+    parser.threadId = ROOT.threadId;
+    parser.notification("turn/started", { threadId: SUB.threadId, turn: { id: SUB.turnId, status: "inProgress" } });
+    expect(parser.turnId).toBeNull();
+    parser.notification("turn/started", { threadId: ROOT.threadId, turn: { id: ROOT.turnId, status: "inProgress" } });
+    expect(parser.turnId).toBe(ROOT.turnId);
+    parser.notification("turn/started", { threadId: ROOT.threadId, turn: { id: "another", status: "inProgress" } });
+    expect(parser.turnId).toBe(ROOT.turnId);
+    // 补上以后，子代理的 turn/completed 就不收我们这一轮
+    expect(parser.notification("turn/completed", { threadId: SUB.threadId, turn: { id: SUB.turnId, status: "completed" } }).completed).toBeUndefined();
+  });
+
+  it("根线程上的多代理条目（spawn_agent / 子代理活动）：报一次 subAgent，不是 leak", () => {
+    const parser = rooted();
+    const step = parser.notification("item/started", { ...ROOT, item: { type: "collabAgentToolCall", id: "collab-1", tool: "spawn_agent" } });
+    expect(step.subAgent).toBe("collabAgentToolCall");
+    expect(step.leak).toBeUndefined();
+    expect(parser.notification("item/started", { ...ROOT, item: { type: "subAgentActivity", id: "act-1" } }).subAgent).toBeUndefined();
+    expect(parser.notification("item/started", { ...SUB, item: { type: "agentMessage", id: "s1" } }).subAgent).toBeUndefined();
+  });
+});
+
+describe("Codex：回答写完、等 turn/completed（quietFinish）", () => {
+  it("final_answer 写完、根线程上没有开着的条目：final，不用等用量", () => {
+    const parser = rooted();
+    expect(parser.quietFinish).toBeNull();
+    parser.notification("item/started", { ...ROOT, item: { type: "agentMessage", id: "m1", text: "", phase: "final_answer" } });
+    parser.notification("item/agentMessage/delta", { ...ROOT, itemId: "m1", delta: "Done." });
+    // 回答本身还开着
+    expect(parser.quietFinish).toBeNull();
+    parser.notification("item/completed", { ...ROOT, item: { type: "agentMessage", id: "m1", text: "Done.", phase: "final_answer" } });
+    expect(parser.quietFinish).toBe("final");
+    parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10));
+    expect(parser.quietFinish).toBe("final");
+  });
+
+  it("phase 只记在 item/started、item/completed 没带 phase：仍按 final_answer 算", () => {
+    const parser = rooted();
+    parser.notification("item/started", { ...ROOT, item: { type: "agentMessage", id: "m1", text: "", phase: "final_answer" } });
+    parser.notification("item/completed", { ...ROOT, item: { type: "agentMessage", id: "m1", text: "Done." } });
+    expect(parser.quietFinish).toBe("final");
+  });
+
+  it("没标 phase / partial_answer：写完以后根线程又报了一次用量才算 unknown", () => {
+    for (const phase of [undefined, "partial_answer"]) {
+      const parser = rooted();
+      writeAnswer(parser, ROOT, "m1", "Maybe more later.", phase);
+      expect(parser.quietFinish).toBeNull();
+      // 子代理的用量不算
+      parser.notification("thread/tokenUsage/updated", usageOf(SUB, 5, 5));
+      expect(parser.quietFinish).toBeNull();
+      parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10));
+      expect(parser.quietFinish).toBe("unknown");
+    }
+  });
+
+  it("回答之前的用量不算「回答之后」：先用量、再写完没标 phase 的回答 → 还是 null", () => {
+    const parser = rooted();
+    parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10));
+    writeAnswer(parser, ROOT, "m1", "Text.");
+    expect(parser.quietFinish).toBeNull();
+    // 写完 → 用量 → 又写完一段：要等这一段之后的用量
+    parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 30, 10));
+    expect(parser.quietFinish).toBe("unknown");
+    writeAnswer(parser, ROOT, "m2", "More text.");
+    expect(parser.quietFinish).toBeNull();
+    parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 40, 10));
+    expect(parser.quietFinish).toBe("unknown");
+  });
+
+  it("开着的条目挡住：工具调用 / spawn_agent 先开、回答写完了也是 null，它们结束了才 final", () => {
+    const parser = rooted();
+    parser.notification("item/started", { ...ROOT, item: { type: "mcpToolCall", id: "exec-1", server: "screenmemo_local" } });
+    parser.notification("item/started", { ...ROOT, item: { type: "collabAgentToolCall", id: "collab-1", tool: "wait_agent" } });
+    writeAnswer(parser, ROOT, "m1", "Answer.", "final_answer");
+    expect(parser.quietFinish).toBeNull();
+    parser.notification("item/completed", { ...ROOT, item: { type: "mcpToolCall", id: "exec-1", server: "screenmemo_local", status: "completed" } });
+    expect(parser.quietFinish).toBeNull();
+    parser.notification("item/completed", { ...ROOT, item: { type: "collabAgentToolCall", id: "collab-1", status: "completed" } });
+    expect(parser.quietFinish).toBe("final");
+  });
+
+  it("回答写完后又开始了新条目（推理、工具调用、commentary、exec 脚本）：清掉，等下一段回答", () => {
+    for (const item of [
+      { type: "reasoning", id: "r1" },
+      { type: "mcpToolCall", id: "exec-2", server: "screenmemo_local" },
+      { type: "agentMessage", id: "c1", text: "", phase: "commentary" },
+      { type: "codeModeExec", id: "x1" },
+    ]) {
+      const parser = rooted();
+      writeAnswer(parser, ROOT, "m1", "Answer.", "final_answer");
+      expect(parser.quietFinish).toBe("final");
+      parser.notification("item/started", { ...ROOT, item });
+      expect(parser.quietFinish).toBeNull();
+      parser.notification("item/completed", { ...ROOT, item: { ...item, status: "completed", text: "Thinking." } });
+      // 新条目结束了也不恢复：之前那段已经不是最后的回答了
+      expect(parser.quietFinish).toBeNull();
+      parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10));
+      expect(parser.quietFinish).toBeNull();
+      writeAnswer(parser, ROOT, "m2", "Final.", "final_answer");
+      expect(parser.quietFinish).toBe("final");
+    }
+  });
+
+  it("commentary 写完不算回答写完", () => {
+    const parser = rooted();
+    writeAnswer(parser, ROOT, "c1", "Let me look.", "commentary");
+    parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10));
+    expect(parser.quietFinish).toBeNull();
+    expect(parser.answer).toBe("");
+  });
+
+  it("userMessage / contextCompaction 不开条目、不清掉写完的回答", () => {
+    const parser = rooted();
+    writeAnswer(parser, ROOT, "m1", "Answer.", "final_answer");
+    parser.notification("item/started", { ...ROOT, item: { type: "userMessage", id: "u1" } });
+    expect(parser.quietFinish).toBe("final");
+    parser.notification("item/started", { ...ROOT, item: { type: "contextCompaction", id: "cc1" } });
+    expect(parser.quietFinish).toBe("final");
+  });
+
+  it("子代理的条目、回答都不影响根线程的 quietFinish", () => {
+    const parser = rooted();
+    writeAnswer(parser, ROOT, "m1", "Answer.", "final_answer");
+    parser.notification("item/started", { ...SUB, item: { type: "agentMessage", id: "s1", text: "" } });
+    parser.notification("item/started", { ...SUB, item: { type: "mcpToolCall", id: "exec-9", server: "screenmemo_local" } });
+    expect(parser.quietFinish).toBe("final");
+    // 子代理没标 phase 的回答写完 + 子代理的用量：根线程仍是 final（不变成 unknown / null）
+    writeAnswer(parser, SUB, "s2", "sub text");
+    parser.notification("thread/tokenUsage/updated", usageOf(SUB, 5, 5));
+    expect(parser.quietFinish).toBe("final");
+    // 根线程上什么都没写完时，子代理写完也不让我们收尾
+    const idle = rooted();
+    writeAnswer(idle, SUB, "s1", "sub final", "final_answer");
+    idle.notification("thread/tokenUsage/updated", usageOf(SUB, 5, 5));
+    expect(idle.quietFinish).toBeNull();
+  });
+});
+
+describe("Codex：复审补的边角（子代理的服务状态、回答之后又一次请求、兜底收尾）", () => {
+  const startup = (parser: CodexChatParser, params: object) => parser.notification("mcpServer/startupStatus/updated", { name: "screenmemo_local", error: null, failureReason: null, ...params });
+
+  it("（回归）子代理线程上同名服务的启动状态（连接数满了 failed、子代理关掉时 cancelled）不算我们的服务：不报 startup，只报一次 subAgent", () => {
+    const parser = rooted();
+    const failed = startup(parser, { threadId: SUB.threadId, status: "failed", error: "MCP client for `screenmemo_local` failed to start" });
+    expect(failed.startup).toBeUndefined();
+    expect(failed).toEqual({ events: [], subAgent: "mcpServer" });
+    expect(startup(parser, { threadId: SUB.threadId, status: "cancelled" })).toEqual({ events: [] });
+    expect(startup(parser, { threadId: SUB.threadId, status: "ready" })).toEqual({ events: [] });
+    // 我们自己线程的照常
+    expect(startup(parser, { threadId: ROOT.threadId, status: "failed", error: "boom" }).startup).toEqual({ status: "failed", message: "boom" });
+    // 没带线程 id（旧版）、或者线程还没定下来（starting 比 thread/start 的答复先到）：当是我们的
+    expect(startup(parser, { status: "ready" }).startup).toEqual({ status: "ready", message: undefined });
+    const early = new CodexChatParser();
+    early.serverName = "screenmemo_local";
+    expect(startup(early, { threadId: ROOT.threadId, status: "starting" }).startup).toEqual({ status: "starting", message: undefined });
+  });
+
+  it("（回归）回答之后根线程又来了第二条用量（又跑完了一次模型请求：exec、没摘要的推理都可能不报条目）：清掉，那段回答不再当最后的话", () => {
+    for (const phase of [undefined, "partial_answer", "final_answer"]) {
+      const parser = rooted();
+      writeAnswer(parser, ROOT, "m1", "Let me check the frames first.", phase);
+      parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10));
+      expect(parser.quietFinish).toBe(phase === "final_answer" ? "final" : "unknown");
+      parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 40, 12));
+      expect(parser.quietFinish).toBeNull();
+      expect(parser.quietFallback).toBe(false);
+      // 第三条也不恢复
+      parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 60, 14));
+      expect(parser.quietFinish).toBeNull();
+      // 子代理的用量不算第二条
+      const sub = rooted();
+      writeAnswer(sub, ROOT, "m1", "Answer.", phase);
+      sub.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10));
+      sub.notification("thread/tokenUsage/updated", usageOf(SUB, 5, 5));
+      expect(sub.quietFinish).toBe(phase === "final_answer" ? "final" : "unknown");
+      // 下一段回答写完：重新开始
+      writeAnswer(parser, ROOT, "m2", "Done.", "final_answer");
+      expect(parser.quietFinish).toBe("final");
+    }
+  });
+
+  it("兜底 quietFallback：没标 phase 的回答写完、之后一直没有用量（流卡在最后一个事件上）→ true；用量到了就交给 quietFinish", () => {
+    const parser = rooted();
+    expect(parser.quietFallback).toBe(false);
+    writeAnswer(parser, ROOT, "m1", "Answer.");
+    expect(parser.quietFinish).toBeNull();
+    expect(parser.quietFallback).toBe(true);
+    parser.notification("thread/tokenUsage/updated", usageOf(ROOT, 20, 10));
+    expect(parser.quietFinish).toBe("unknown");
+    expect(parser.quietFallback).toBe(false);
+    // final：quietFinish 自己就管，不算兜底
+    const final = rooted();
+    writeAnswer(final, ROOT, "m1", "Answer.", "final_answer");
+    expect(final.quietFallback).toBe(false);
+    // 回答写完之后又开始了新条目：不兜底
+    const busy = rooted();
+    writeAnswer(busy, ROOT, "m1", "Answer.");
+    busy.notification("item/started", { ...ROOT, item: { type: "codeModeExec", id: "x1" } });
+    expect(busy.quietFallback).toBe(false);
+  });
+
+  it("开着的是工具调用 / 等子代理 / exec：连兜底也不起（它们真可能跑很久）；开着的是别的（不配对的条目）：兜底照起", () => {
+    for (const item of [
+      { type: "mcpToolCall", id: "exec-1", server: "screenmemo_local" },
+      { type: "collabAgentToolCall", id: "collab-1", tool: "wait_agent" },
+      { type: "codeModeExec", id: "x1" },
+    ]) {
+      const parser = rooted();
+      parser.notification("item/started", { ...ROOT, item });
+      writeAnswer(parser, ROOT, "m1", "Answer.", "final_answer");
+      expect(parser.quietFinish).toBeNull();
+      expect(parser.quietFallback).toBe(false);
+    }
+    const odd = rooted();
+    odd.notification("item/started", { ...ROOT, item: { type: "plan", id: "p1" } });
+    writeAnswer(odd, ROOT, "m1", "Answer.", "final_answer");
+    expect(odd.quietFinish).toBeNull();
+    expect(odd.quietFallback).toBe(true);
+  });
+
+  it("（回归）只报 item/started、不报 item/completed 的推理条目不算开着：final_answer 写完照样 final", () => {
+    const parser = rooted();
+    parser.notification("item/started", { ...ROOT, item: { type: "reasoning", id: "r1", summary: [], content: [] } });
+    expect(parser.quietFinish).toBeNull();
+    writeAnswer(parser, ROOT, "m1", "Answer.", "final_answer");
+    expect(parser.quietFinish).toBe("final");
+    // 推理开始照样清掉写完的回答（之后还有话）
+    parser.notification("item/started", { ...ROOT, item: { type: "reasoning", id: "r2" } });
+    expect(parser.quietFinish).toBeNull();
+  });
+});
+
+describe("Codex：精简线程配置（codexTrimConfig）", () => {
+  const ALL = new Set(["include_collaboration_mode_instructions", "skills", "include_permissions_instructions", "tools", "web_search", "mcp_servers"]);
+
+  it("四个键都认识：关协作模式说明、skills 清单、权限说明、request_user_input（tools 是表，不是 false）", () => {
+    expect(codexTrimConfig(ALL)).toEqual({
+      include_collaboration_mode_instructions: false,
+      skills: { include_instructions: false },
+      include_permissions_instructions: false,
+      tools: { experimental_request_user_input: { enabled: false } },
+    });
+  });
+
+  it("只出 Codex 认识的键；一个都不认识就是空对象", () => {
+    expect(codexTrimConfig(new Set())).toEqual({});
+    expect(codexTrimConfig(new Set(["web_search", "mcp_servers", "model"]))).toEqual({});
+    expect(codexTrimConfig(new Set(["skills"]))).toEqual({ skills: { include_instructions: false } });
+    expect(codexTrimConfig(new Set(["tools", "include_permissions_instructions"]))).toEqual({
+      include_permissions_instructions: false,
+      tools: { experimental_request_user_input: { enabled: false } },
+    });
+    for (const subset of [["include_collaboration_mode_instructions"], ["tools"], ["skills", "tools"], [...ALL]]) {
+      const known = new Set(subset);
+      expect(Object.keys(codexTrimConfig(known)).every((key) => known.has(key))).toBe(true);
+    }
+  });
+
+  it("绝不出 features（哪怕 Codex 认识 features / multi_agent）：线程配置里一出现 features 表，argv 上的 --disable 全部失效", () => {
+    const known = new Set([...ALL, "features", "multi_agent", "multi_agent_v2", "collaboration_modes"]);
+    expect(Object.hasOwn(codexTrimConfig(known), "features")).toBe(false);
+    expect(JSON.stringify(codexTrimConfig(known))).not.toMatch(/features|multi_agent/);
+    const ours = { name: "screenmemo_local", command: "node", args: ["server.js"], toolTimeoutMs: 280_000, actionTools: true };
+    for (const config of [
+      codexThreadConfig({ userServers: ["a"], ours, knownKeys: known }),
+      codexThreadConfig({ userServers: ["a"], ours, knownKeys: known, trim: false }),
+      codexThreadConfig({ userServers: [], knownKeys: known }),
+    ]) {
+      expect(Object.hasOwn(config, "features")).toBe(false);
+      expect(JSON.stringify(config)).not.toMatch(/"features"|multi_agent/);
+    }
+  });
+
+  it("codexThreadConfig：默认带上精简部分，trim:false 不带；别的部分不变", () => {
+    const ours = { name: "screenmemo_local", command: "node", args: ["server.js"], toolTimeoutMs: 280_000 };
+    const trimmed = codexThreadConfig({ userServers: ["other"], ours, knownKeys: ALL }) as any;
+    const plain = codexThreadConfig({ userServers: ["other"], ours, knownKeys: ALL, trim: false }) as any;
+    expect(trimmed).toMatchObject(codexTrimConfig(ALL));
+    for (const key of Object.keys(codexTrimConfig(ALL))) expect(Object.hasOwn(plain, key)).toBe(false);
+    const trimKeys = new Set(Object.keys(codexTrimConfig(ALL)));
+    expect(Object.fromEntries(Object.entries(trimmed).filter(([key]) => !trimKeys.has(key)))).toEqual(plain);
+    expect(plain.mcp_servers.other).toEqual({ enabled: false });
+    expect(plain.web_search).toBe("disabled");
+  });
+});
+
+describe("Codex：关掉多代理的模型目录", () => {
+  const debug = {
+    fetched_at: "2026-11-19T00:00:00Z",
+    etag: "abc",
+    models: [
+      { slug: "gpt-a", display_name: "GPT A", multi_agent_version: "v2", base_instructions: "A", supported_reasoning_levels: [{ effort: "low" }] },
+      { slug: "gpt-b", display_name: "GPT B" },
+    ],
+  };
+  const cache = {
+    fetched_at: "2026-11-18T00:00:00Z",
+    client_version: "0.166.0",
+    models: [
+      { slug: "gpt-a", display_name: "stale A", multi_agent_version: "v1" },
+      { slug: "gpt-new", display_name: "GPT New", multi_agent_version: "v2", priority: 1 },
+    ],
+  };
+
+  it("debug models 整份照用；缓存只补这一轮选的、debug models 里没有的那一个模型（debug 的优先）；每个模型 multi_agent_version 都是 null，别的字段原样；顶层别的键留着", () => {
+    const result = codexCatalogWithoutMultiAgent(JSON.stringify(debug), JSON.stringify(cache), "gpt-new")!;
+    expect(result.slugs).toEqual(["gpt-a", "gpt-b", "gpt-new"]);
+    const json = JSON.parse(result.json);
+    expect(json.fetched_at).toBe(debug.fetched_at);
+    expect(json.etag).toBe("abc");
+    expect(json.models.map((m: any) => m.slug)).toEqual(["gpt-a", "gpt-b", "gpt-new"]);
+    for (const model of json.models) {
+      expect(Object.hasOwn(model, "multi_agent_version")).toBe(true);
+      expect(model.multi_agent_version).toBeNull();
+    }
+    expect(json.models[0]).toEqual({ ...debug.models[0], multi_agent_version: null });
+    expect(json.models[1]).toEqual({ ...debug.models[1], multi_agent_version: null });
+    expect(json.models[2]).toEqual({ ...cache.models[1], multi_agent_version: null });
+    // 选的模型 debug models 里有：缓存里的旧副本不顶替它
+    const own = JSON.parse(codexCatalogWithoutMultiAgent(JSON.stringify(debug), JSON.stringify(cache), "gpt-a")!.json);
+    expect(own.models[0].display_name).toBe("GPT A");
+  });
+
+  it("（回归）缓存里别的模型一概不补：别的版本的 Codex 写的条目（不认识的枚举值、缺字段）一条就让整份目录被拒；选的模型在 debug models 里时只用 debug models", () => {
+    const foreign = JSON.stringify({ client_version: "9.9.9", models: [{ slug: "gpt-future", display_name: "Future", shell_type: "future_kind" }, { slug: "gpt-new", display_name: "GPT New" }] });
+    expect(codexCatalogWithoutMultiAgent(JSON.stringify(debug), foreign, "gpt-a")!.slugs).toEqual(["gpt-a", "gpt-b"]);
+    expect(codexCatalogWithoutMultiAgent(JSON.stringify(debug), foreign)!.slugs).toEqual(["gpt-a", "gpt-b"]);
+    expect(codexCatalogWithoutMultiAgent(JSON.stringify(debug), foreign, null)!.slugs).toEqual(["gpt-a", "gpt-b"]);
+    // 选的是缓存里才有的模型：只补它这一个，不带上别的
+    expect(codexCatalogWithoutMultiAgent(JSON.stringify(debug), foreign, "gpt-new")!.slugs).toEqual(["gpt-a", "gpt-b", "gpt-new"]);
+    // 哪边都没有：照样是 debug models（cli.ts 看 slugs 里没有它就不传）
+    expect(codexCatalogWithoutMultiAgent(JSON.stringify(debug), foreign, "gpt-missing")!.slugs).toEqual(["gpt-a", "gpt-b"]);
+  });
+
+  it("没有缓存 / 缓存认不出：只用 debug models", () => {
+    for (const text of [undefined, null, "", "garbage", "[]", '{"models":"x"}']) {
+      expect(codexCatalogWithoutMultiAgent(JSON.stringify(debug), text, "gpt-new")!.slugs).toEqual(["gpt-a", "gpt-b"]);
+    }
+  });
+
+  it("缺 slug / display_name 的模型去掉（display_name 缺了 app-server 一启动就退出），两边都一样", () => {
+    const text = JSON.stringify({ models: [{ slug: "ok", display_name: "OK" }, { slug: "no-name" }, { display_name: "no slug" }, { slug: "", display_name: "empty" }, null, 3] });
+    const extra = JSON.stringify({ models: [{ slug: "c1" }, { slug: "c2", display_name: "C2" }] });
+    expect(codexCatalogWithoutMultiAgent(text, extra, "c2")!.slugs).toEqual(["ok", "c2"]);
+    expect(codexCatalogWithoutMultiAgent(text, extra, "c1")!.slugs).toEqual(["ok"]);
+  });
+
+  it("认不出 / 一个模型都没有：null", () => {
+    for (const text of ["", "not json", "null", "[]", "3", '"x"', "{}", '{"models":{}}', '{"models":[]}', '{"models":[{"slug":"x"}]}', '[{"slug":"a","display_name":"A"}]', "Active code page: 65001\r\n", "Active code page: 65001\r\n[1]"]) {
+      expect(codexCatalogWithoutMultiAgent(text, JSON.stringify(cache), "gpt-new")).toBeNull();
+    }
+  });
+
+  it("（健壮性）输出前面多一行「Active code page: 65001」（和 features list 一样，Windows 上经 .cmd 起的 CLI 会有）：照样认出来", () => {
+    const result = codexCatalogWithoutMultiAgent(`Active code page: 65001\r\n${JSON.stringify(debug, null, 2)}\r\n`);
+    expect(result?.slugs).toEqual(["gpt-a", "gpt-b"]);
+    expect(JSON.parse(result!.json).etag).toBe("abc");
+    expect(codexCatalogWithoutMultiAgent(`Active code page: 65001\n${JSON.stringify(debug)}`)?.slugs).toEqual(["gpt-a", "gpt-b"]);
+  });
+
+  /** 按 TOML 读回 -c 的值（字面字符串 '…' 原样；基本字符串 "…" 的转义和 JSON 一样） */
+  const tomlString = (value: string): string => (/^'[^']*'$/.test(value) ? value.slice(1, -1) : JSON.parse(value));
+
+  it("codexCatalogFlag：-c model_catalog_json=<TOML 字符串>，路径里的反斜杠、空格、单引号、中文、& ^ % ( ) 都原样回得来", () => {
+    for (const file of [
+      "C:\\Users\\o'brien\\数据 dir\\cli-catalog\\abc-1.json",
+      "C:\\Users\\R&D ^x %PATH% (1)\\AppData\\Roaming\\ScreenMemoDesktop\\cli-catalog\\abc-1.json",
+      "/home/u/.local/share/screenmemo/cli-catalog/x.json",
+    ]) {
+      const flag = codexCatalogFlag(file);
+      expect(flag).toHaveLength(2);
+      expect(flag[0]).toBe("-c");
+      expect(flag[1].startsWith("model_catalog_json=")).toBe(true);
+      expect(tomlString(flag[1].slice("model_catalog_json=".length))).toBe(file);
+      expect(flag[1]).not.toMatch(/[\r\n]/);
+    }
+  });
+
+  it("（回归）路径里没有单引号时用 TOML 字面字符串：参数里没有内嵌的双引号（npm 的 codex.cmd 用 %* 再解析一遍时，内嵌的 \\\" 会让 & 变成命令分隔符、^ 被吞掉）", () => {
+    const file = "C:\\Users\\R&D^x\\AppData\\Roaming\\ScreenMemoDesktop\\cli-catalog\\abc-1.json";
+    expect(codexCatalogFlag(file)).toEqual(["-c", `model_catalog_json='${file}'`]);
+    expect(codexCatalogFlag(file)[1]).not.toContain('"');
+    expect(codexCatalogFlag("/home/u/.local/share/screenmemo/cli-catalog/x.json")).toEqual(["-c", "model_catalog_json='/home/u/.local/share/screenmemo/cli-catalog/x.json'"]);
+    // 有单引号（字面字符串放不下）：退回基本字符串
+    expect(codexCatalogFlag("C:\\o'brien\\x.json")).toEqual(["-c", 'model_catalog_json="C:\\\\o\'brien\\\\x.json"']);
   });
 });
 

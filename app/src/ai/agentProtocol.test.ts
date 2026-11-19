@@ -319,6 +319,77 @@ describe("系统提示：引用协议与回答格式", () => {
   });
 });
 
+describe("不要模型先定计划：不提、不给 update_todos；旧对话里的计划照常重放", () => {
+  const settings = { providers: [], contexts: {} } as unknown as AiSettings;
+  const base = { canSee: undefined, enabledSkills: [], externalMcpCount: 0 };
+
+  it("提示词里没有「先列计划」那句（API / CLI，哪怕 active 里有 update_todos）", () => {
+    const withTodos = new Set(["update_todos", "get_app_usage", "get_images"]);
+    for (const text of [
+      String(agent().settings.instructions),
+      buildInstructions(settings, { ...base, active: withTodos, mode: "api" }),
+      buildInstructions(settings, { ...base, active: withTodos, mode: "cli", cliKind: "codex" }),
+      buildInstructions(settings, { ...base, active: withTodos, mode: "cli", cliKind: "claude" }),
+    ]) {
+      expect(text).not.toContain("update_todos");
+      expect(text).not.toContain("列出简短计划");
+    }
+  });
+
+  it("API：给模型的工具里没有 update_todos（定义还在），发给服务商的工具表里也没有", async () => {
+    const a = agent();
+    expect(Object.keys(a.tools)).toContain("update_todos");
+    expect(a.settings.activeTools).not.toContain("update_todos");
+    expect(a.settings.activeTools).toContain("search_segments");
+  });
+
+  it("旧对话里有 update_todos 调用：照常转成模型消息发出去，不报错；这一轮的工具表里没有它", async () => {
+    const model = new MockLanguageModelV4({
+      doStream: {
+        stream: convertArrayToReadableStream<any>([
+          { type: "stream-start", warnings: [] },
+          { type: "text-start", id: "0" },
+          { type: "text-delta", id: "0", delta: "ok" },
+          { type: "text-end", id: "0" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: undefined },
+            usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
+          },
+        ]),
+      },
+    });
+    const real = agent();
+    const transport = new ScreenMemoChatTransport({ agent: new ToolLoopAgent({ model, tools: real.tools, activeTools: real.settings.activeTools }) } as any);
+    const items = [{ text: "先查动态", status: "completed" }];
+    const old = {
+      id: "a0",
+      role: "assistant" as const,
+      parts: [
+        { type: "tool-update_todos", toolCallId: "t1", state: "output-available", input: { items }, output: { tool: "update_todos", count: 1, items, duration_ms: 1 } },
+        // 本机 CLI 那时调的（providerExecuted）：同样当普通调用重放
+        { type: "tool-update_todos", toolCallId: "t2", state: "output-available", providerExecuted: true, input: { items }, output: { tool: "update_todos", count: 1, items, duration_ms: 1 } },
+        { type: "text", text: "上午在写代码" },
+      ],
+    };
+    const stream = await transport.sendMessages({
+      chatId: "c",
+      trigger: "submit-message",
+      messageId: undefined,
+      abortSignal: undefined,
+      messages: [user("u0", "我上午做了什么？", T(18, 9, 0)), old, user("u1", "下午呢？", Date.now())],
+    } as any);
+    const reader = stream.getReader();
+    while (!(await reader.read()).done);
+    const call = model.doStreamCalls[0];
+    const sentTools = ((call.tools ?? []) as any[]).map((t) => t.name);
+    expect(sentTools).not.toContain("update_todos");
+    expect(sentTools).toContain("search_segments");
+    const results = (call.prompt as any[]).flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((p: any) => p.type === "tool-result");
+    expect(results.map((p: any) => p.toolCallId).sort()).toEqual(["t1", "t2"]);
+  });
+});
+
 describe("审批：configure_mcp_server 要用户确认", () => {
   it("needsApproval = true；检索工具和其它 MCP 管理工具不要", () => {
     const tools = agent().tools as Record<string, any>;
