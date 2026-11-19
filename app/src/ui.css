@@ -696,9 +696,7 @@ body.ob-noselect, body.ob-noselect * {
 .st-card > .ai-integration-empty {
   margin-inline: var(--st-card-gutter);
 }
-.st-card > .ai-integration-editor,
-.st-card > .sv-bars,
-.st-card > .sv-days {
+.st-card > .ai-integration-editor {
   box-sizing: border-box;
   padding-inline: var(--st-card-gutter);
 }
@@ -1090,65 +1088,6 @@ body.ob-noselect, body.ob-noselect * {
 }
 
 
-/* ---------------- 存储可视化 ---------------- */
-
-.sv-bars { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
-.sv-bar-row { display: flex; align-items: center; gap: 10px; font-size: var(--fs-3); }
-.sv-bar-name { width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); flex: none; }
-.sv-bar-track { flex: 1; height: 10px; border-radius: var(--r-2); background: var(--bg-raised); overflow: hidden; }
-.sv-bar-track i { display: block; height: 100%; border-radius: var(--r-2); background: var(--accent-fill); min-width: 2px; }
-.sv-bar-val { width: 76px; text-align: right; color: var(--text-muted); font-size: var(--fs-3); flex: none; }
-
-.sv-days { display: flex; align-items: flex-end; gap: 4px; height: 110px; padding: 8px 0 2px; }
-.sv-day { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 3px; min-width: 0; }
-.sv-day i { display: block; width: 100%; max-width: 22px; border-radius: var(--r-2) var(--r-2) 0 0; background: var(--accent-fill); opacity: 0.85; }
-.sv-day-label { font-size: var(--fs-1); color: var(--text-muted); }
-
-/* 历史维护：沿用设置行层级，执行区单独收口，避免把破坏性操作混进普通开关。 */
-.history-maintenance .history-select .ui-select-trigger { min-width: 112px; }
-/* 数字框本身是套件的 .ui-field-input（描边框、圆角、聚焦光晕，和设置页其它数字框一样），这里只定宽、右对齐数字 */
-.history-size-field {
-  flex: none;
-  gap: var(--sp-2);
-  color: var(--text-muted);
-  font-size: var(--fs-3);
-}
-.history-size-field .ui-field-input {
-  flex: none;
-  width: 70px;
-  text-align: right;
-}
-.history-size-field:focus-within { color: var(--text-secondary); }
-.history-subrow { background: color-mix(in srgb, var(--bg-raised) 34%, transparent); }
-.history-maintenance-footer {
-  min-height: var(--row-md);
-  padding: var(--sp-3) var(--sp-4);
-  display: flex;
-  align-items: center;
-  gap: var(--sp-4);
-  border-top: var(--hairline-w) solid var(--separator);
-}
-.history-maintenance-status {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  color: var(--text-muted);
-  font-size: var(--fs-3);
-  line-height: 1.45;
-}
-.history-maintenance-status strong { color: var(--success); font-weight: var(--fw-medium); }
-.history-maintenance-status .st-error { margin: 3px 0 0; }
-.history-confirm {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--sp-2);
-  color: var(--danger);
-  font-size: var(--fs-3);
-}
-
 .dy-batch-label { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
 
 /* 补全/重建弹窗：套件 Dialog（遮罩、盖住标题栏、不可拖动都由 .ui-dlg 负责），.dy-modal 是它的面板 */
@@ -1376,6 +1315,4 @@ button, input, textarea, select { font: inherit; }
   .st-page { padding-inline: 16px; }
   .dy-settings-model { display: none; }
   .dy-settings-meta { border-left: 0; padding-left: 0; }
-  .history-maintenance-footer { align-items: flex-start; flex-direction: column; }
-  .history-confirm { width: 100%; flex-wrap: wrap; }
 }

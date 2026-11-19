@@ -405,7 +405,9 @@ describe("privacy.css", () => {
       ".sh-search input:not(:placeholder-shown)",
       ".sh-crumb-tail",
       ".ob-path",
-      ".st-device-name",
+      ".sg-side-path",
+      ".sg-side-fullpath",
+      ".sg-device-name",
       // 应用
       ".ap-wtitle:not(.none)",
       ".ap-tab.win .ap-tab-l",

@@ -1,5 +1,5 @@
 /**
- * 设置页、存储页的历史维护、首次启动引导、模型选择器换成自己的控件套件（app/src/ui）之后的约定（读源码检查）：
+ * 设置页、存储页（刻度尺卡片里的历史维护、各张卡片）、首次启动引导、模型选择器换成自己的控件套件（app/src/ui）之后的约定（读源码检查）：
  * - 不再从旧的第三方组件目录（src/components）引控件，也不再有原生 <select> / 复选框 / 单选框；
  * - 每个下拉都有名字（ariaLabel 或 labelledBy）—— 读屏要读出「这是哪一项的下拉」；
  * - 这些文件里 t() / tf() 的每句中文、历史维护下拉选项的每个中文 key 都有英文。
@@ -16,7 +16,15 @@ const FILES = [
   "./ai/ServiceGroup.tsx",
   "./ai/BrowserAiToggle.tsx",
   "../ai/ModelPicker.tsx",
-  "../pages/HistoryMaintenance.tsx",
+  "../pages/storage/RulerMaintenance.tsx",
+  "../pages/storage/RulerCard.tsx",
+  "../pages/storage/RulerChart.tsx",
+  "../pages/storage/Hero.tsx",
+  "../pages/storage/FootprintCard.tsx",
+  "../pages/storage/DevicesCard.tsx",
+  "../pages/storage/Punchcard.tsx",
+  "../pages/storage/AppLedger.tsx",
+  "../pages/storage/StoragePage.tsx",
   "../onboarding/Onboarding.tsx",
 ] as const;
 
@@ -93,7 +101,7 @@ describe("英文界面", () => {
     vi.stubGlobal("localStorage", { getItem: () => "en", setItem: () => {} });
     vi.resetModules();
     const { t } = await import("../i18n");
-    const src = sources.find(([f]) => f.endsWith("HistoryMaintenance.tsx"))![1];
+    const src = sources.find(([f]) => f.endsWith("RulerMaintenance.tsx"))![1];
     const keys = [...src.matchAll(/label: "([^"]+)"/g)].map((m) => m[1]);
     expect(keys.length).toBeGreaterThanOrEqual(12);
     expect(keys.filter((zh) => t(zh) === zh)).toEqual([]);

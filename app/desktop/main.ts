@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell, type SaveDialogOptions, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, shell, type SaveDialogOptions, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -17,6 +17,7 @@ import { dataDir } from "./shared/paths.js";
 import { appIcon, disposeNative, listInstalledApps, requestScreenPermission, screenPermissionGranted } from "./shared/native.js";
 import type { CommandMap } from "./shared/commands.js";
 import { migrateLegacyPreferences } from "./legacy-preferences.js";
+import { clearDirectory, createFootprintService, deleteBackups, directoryBytes } from "./storage-footprint.js";
 
 const desktopDir = dirname(fileURLToPath(import.meta.url));
 const applicationDir = resolve(desktopDir, "..");
@@ -92,6 +93,8 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 const windows = new Set<number>();
+// 存储页：数据目录里截图以外的东西各占多少 + 磁盘容量（扫几万个小文件，放主进程异步扫，不占数据 worker 的队列）
+const storageFootprint = createFootprintService(dataDir);
 const commands: CommandMap = {
   ...settingsCommands,
   ...engineCommands,
@@ -110,6 +113,29 @@ const commands: CommandMap = {
   app_icon: (args) => appIcon(String(args.id ?? ""), String(args.path ?? "")),
   data_dir_path: () => dataDir(),
   open_data_dir: () => openDirectory(dataDir()),
+  storage_footprint: (args) => storageFootprint.footprint({ refresh: args.refresh === true }),
+  // 删升级前留下的数据库备份（screenmemo.db.*.bak）；names 可选，只删这几个
+  storage_delete_backups: async (args) => {
+    const names = Array.isArray(args.names) ? args.names.map(String) : undefined;
+    const result = await deleteBackups(dataDir(), names);
+    storageFootprint.invalidate();
+    return result;
+  },
+  // 清缩略图缓存（时间线 / 应用页的小图，按需重新生成）；界面随后发 sm-storage-updated，FrameThumbnail 清掉内存里的地址
+  storage_clear_thumbnails: async () => {
+    const result = await clearDirectory(join(dataDir(), "thumb-cache"));
+    storageFootprint.invalidate();
+    return result;
+  },
+  // 清应用自身的缓存（Chromium 的 HTTP 缓存 + V8 代码缓存）：会自己慢慢长回来，不影响任何记录
+  storage_clear_app_cache: async () => {
+    const profile = app.getPath("userData");
+    const before = await directoryBytes(profile);
+    await session.defaultSession.clearCache();
+    await session.defaultSession.clearCodeCaches({});
+    storageFootprint.invalidate();
+    return { bytesFreed: Math.max(0, before - (await directoryBytes(profile))) };
+  },
   reveal_frame: (args) => revealInDataDir(String(args.path ?? "")),
   open_generated_images_dir: () => openDirectory(join(dataDir(), "generated-images")),
   open_ai_skills_dir: () => openDirectory(skillsDir()),

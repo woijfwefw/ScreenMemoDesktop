@@ -1,0 +1,304 @@
+/* 存储页 · ruler（类名前缀见 SPEC.md）：存储刻度卡片（RulerCard / RulerChart / RulerMaintenance）。
+   颜色只用中性墨：原图 ink .62、已压缩 ink .30、≈压缩前的帽 ink .35 的 1px 轮廓、斜线 ink .5；
+   珊瑚只给「今天」的柱顶和稀少的像素星；没有彩色左边条、没有给状态上色的底。 */
+
+.sg-ruler {
+  --sg-raw: rgb(var(--ink) / .62);
+  --sg-cmp: rgb(var(--ink) / .30);
+  --sg-ghost: rgb(var(--ink) / .35);
+  --sg-hatch: rgb(var(--ink) / .5);
+  --sg-hatch-bg: rgb(var(--ink) / .05);
+  --sg-lane: rgb(var(--ink) / .07);
+  --sg-hatch-img: repeating-linear-gradient(135deg, var(--sg-hatch) 0 1px, transparent 1px 3px);
+}
+/* ---------- 标题行 ---------- */
+.sg-ruler-head { align-items: center; flex-wrap: wrap; row-gap: 8px; }
+/* 头部换行时（窄窗口）第一行也是 32px 高：标题离卡顶和别的卡一样远 */
+.sg-ruler-head > .sg-card-title, .sg-ruler-head > .sg-card-sub { line-height: 32px; }
+/* 说明至少留 340px：放不下时两组切换整体换到下一行（靠右），不把说明挤成省略号 */
+.sg-ruler-head .sg-card-sub { font-variant-numeric: tabular-nums; flex: 1 1 340px; min-width: min(340px, 100%); }
+.sg-ruler-switches { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+.sg-ruler-tabs.tp-tabs { height: 28px; padding: 2px; }
+.sg-ruler-tabs .tp-tab {
+  height: 24px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-medium);
+  background: none;
+  cursor: pointer;
+}
+.sg-ruler-tabs .tp-tab.active { background: var(--bg-segment-active); }
+.sg-ruler-tabs .tp-tab:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+
+/* ---------- 图例 ---------- */
+.sg-ruler-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 20px;
+  padding: 2px var(--sp-4) 0;
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-muted);
+}
+.sg-ruler-legend > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.sg-ruler-legend b { font-weight: var(--fw-medium); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+/* 「≈ 60.46 GB（估算）」一个整体：数字和括号之间不留 flex 的空（英文译文自带空格） */
+.sg-ruler-legend .v { white-space: nowrap; }
+/* 预览时图上不画「压缩前」的帽：图例那一项跟着淡下去 */
+.sg-ruler-legend > span.off { opacity: .4; }
+
+/* 色键：8×8 直角小方块（和柱子同色） */
+.sg-ruler-key { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 1px; background: var(--c, var(--scrub-rest)); }
+.sg-ruler-key.raw { background: var(--sg-raw); }
+.sg-ruler-key.cmp { background: var(--sg-cmp); }
+.sg-ruler-key.ghost { background: none; box-shadow: inset 0 0 0 1px var(--sg-ghost); }
+.sg-ruler-key.hatch { background: var(--sg-hatch-img), var(--sg-hatch-bg); box-shadow: inset 0 2px 0 var(--sg-hatch); }
+.sg-ruler-key.app { opacity: var(--app-op); }
+.sg-ruler-key.app.o { background: var(--scrub-rest); opacity: 1; }
+/* 像素星：4 格十字（珊瑚） */
+.sg-ruler-star {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  background:
+    linear-gradient(var(--accent-fill), var(--accent-fill)) 2px 0 / 2px 2px no-repeat,
+    linear-gradient(var(--accent-fill), var(--accent-fill)) 0 2px / 2px 2px no-repeat,
+    linear-gradient(var(--accent-fill), var(--accent-fill)) 4px 2px / 2px 2px no-repeat,
+    linear-gradient(var(--accent-fill), var(--accent-fill)) 2px 4px / 2px 2px no-repeat;
+  margin: 1px;
+}
+
+/* ---------- 图区 ---------- */
+.sg-ruler-plot { position: relative; margin: 6px var(--sp-4) 0 var(--sp-2); min-height: 40px; }
+.sg-ruler-plot > .sg-skel { width: 100%; margin: 8px 0 12px; }
+.sg-ruler-empty { margin: 24px 0 28px 40px; font-size: var(--fs-3); color: var(--text-muted); }
+.sg-ruler-chart { position: relative; outline: none; border-radius: var(--r-2); user-select: none; }
+/* [tabindex] 抬高优先级：压过 theme.css 的全局 [tabindex]:focus-visible 外轮廓（同 timeline/page.css 的 .fc-card） */
+.sg-ruler-chart[tabindex]:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
+.sg-ruler-svg { position: absolute; left: 0; top: 0; overflow: visible; }
+
+.sg-ruler-k-raw { fill: var(--sg-raw); }
+.sg-ruler-k-cmp { fill: var(--sg-cmp); }
+.sg-ruler-k-ghost { fill: var(--sg-ghost); }
+.sg-ruler-k-hb { fill: var(--sg-hatch-bg); }
+.sg-ruler-k-hl { fill: var(--sg-hatch); }
+.sg-ruler-k-edge { fill: var(--sg-hatch); }
+.sg-ruler-k-dash { fill: none; stroke: var(--sg-hatch); }
+.sg-ruler-k-ph { fill: none; stroke: rgb(var(--ink) / .22); }
+.sg-ruler-k-now { fill: var(--accent-fill); }
+.sg-ruler-k-star { fill: var(--accent-fill); }
+.sg-ruler-k-grid { fill: var(--separator); }
+.sg-ruler-k-base { fill: var(--border); }
+.sg-ruler-k-tick { fill: var(--border-strong, var(--border)); }
+.sg-ruler-k-mark { fill: var(--text-primary); }
+.sg-ruler-k-halo { fill: var(--bg-surface); }
+/* 选中那格的淡底（其余柱子淡到 .4 时，很矮的柱子也找得到） */
+.sg-ruler-k-band { fill: rgb(var(--ink) / .06); }
+.sg-ruler-cols { transition: opacity .12s; }
+.sg-ruler-cols.dim { opacity: .4; }
+
+/* 纵轴 / 横轴文字（只有数字和拉丁，或 ≥12px 的中文） */
+.sg-ruler-yl {
+  position: absolute;
+  left: 0;
+  text-align: right;
+  font-size: var(--fs-2);
+  line-height: 14px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.sg-ruler-xl {
+  position: absolute;
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.sg-ruler-xl.yr { color: var(--text-secondary); }
+.sg-ruler-xl.now { color: var(--text-primary); }
+
+/* 刻度线的标签：两行，贴在线左边（右对齐）；换到右边时左对齐 */
+.sg-ruler-mark {
+  position: absolute;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-size: var(--fs-3);
+  line-height: 17px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.sg-ruler-mark.r,
+.sg-ruler-mark.edge { align-items: flex-start; }
+.sg-ruler-mark b { font-weight: var(--fw-medium); color: var(--text-primary); }
+.sg-ruler-mark span { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.sg-ruler-mark em { font-style: normal; color: var(--text-primary); }
+.sg-ruler-mark i { font-style: normal; color: var(--text-muted); }
+
+.sg-ruler-young {
+  position: absolute;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  height: 40px;
+  padding: 0 8px;
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-muted);
+  text-align: center;
+  pointer-events: none;
+}
+.sg-ruler-young.below { height: auto; justify-content: flex-end; padding: 0; text-align: right; }
+
+.sg-ruler-hit { position: absolute; z-index: 2; }
+.sg-ruler-hit.has { cursor: pointer; }
+
+/* 状态带：横轴下面、同一条横轴，16px 高的中性底 + 字；放不下时换短的写法（RulerChart 量宽度），完整的在提示和读屏里 */
+.sg-ruler-lane {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  min-width: 1px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: var(--sg-lane);
+}
+.sg-ruler-lane > .t {
+  min-width: 0;
+  padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.sg-ruler-lane.compress,
+.sg-ruler-lane.expire { background: var(--sg-hatch-img), var(--sg-lane); }
+.sg-ruler-lane.compress > .t,
+.sg-ruler-lane.expire > .t { background: var(--bg-surface); margin-left: 2px; padding: 0 4px; color: var(--text-primary); }
+
+/* ---------- 提示框内容 ---------- */
+.sg-ruler-tip { min-width: 180px; }
+.sg-ruler-tip-rows {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 4px 0 0;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto auto;
+  column-gap: 8px;
+  row-gap: 4px;
+  align-items: center;
+}
+.sg-ruler-tip-rows li { display: contents; }
+.sg-ruler-tip-rows .nm { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-secondary); }
+.sg-ruler-tip-rows .nm > span { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.sg-ruler-tip-rows .m { text-align: right; color: var(--text-muted); font-variant-numeric: tabular-nums; padding-left: 8px; }
+.sg-ruler-tip-rows .v { text-align: right; font-weight: var(--fw-medium); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.sg-ruler-tip .sg-ruler-star { margin: 1px; }
+.sg-ruler-tip-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 维护区（同卡下半，发丝线隔开） ---------- */
+.sg-ruler-maint { border-top: var(--hairline-w, 1px) solid var(--separator); margin-top: 4px; }
+.sg-ruler-now {
+  margin: 0;
+  padding: var(--sp-3) var(--sp-4) 0;
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+.sg-ruler-link {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-decoration-color: rgb(var(--ink) / .3);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.sg-ruler-link:hover { text-decoration-color: currentColor; }
+.sg-ruler-link:focus-visible { outline: none; border-radius: 2px; box-shadow: 0 0 0 1px var(--ring); }
+
+/* 两组控件：一行时设置在左、开关靠右；换行时（space-between 下一行只剩一项 = 靠左）开关从「历史压缩」下面开始，
+   不会被推到最右边、左边空一大片；两个开关不拆开 */
+.sg-ruler-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3) 32px;
+  padding: var(--sp-3) var(--sp-4);
+}
+.sg-ruler-ctl-group { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) 24px; }
+.sg-ruler-ctl-group.switches { flex-wrap: nowrap; }
+.sg-ruler-field { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-4); white-space: nowrap; }
+.sg-ruler-field .lbl { color: var(--text-secondary); }
+label.sg-ruler-field { cursor: pointer; }
+.sg-ruler-select .ui-select-trigger { min-width: 108px; }
+/* NumField 没有 sm：在这一行里和 sm 的下拉一样高（同 kit 的 .ui-field[data-size="sm"]） */
+.sg-ruler-num > .ui-field-input { width: 64px; height: var(--ctl-md); font-size: var(--fs-4); }
+
+.sg-ruler-foot {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: var(--sp-3) var(--sp-4);
+  border-top: var(--hairline-w, 1px) solid var(--separator);
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+/* 预览算失败那句：危险色（.st-error 的颜色），不要它的外边距 */
+.sg-ruler-pv-line.st-error { margin: 0; }
+.sg-ruler-pv { flex: 1; min-width: 0; }
+.sg-ruler-pv .sg-ruler-key { margin-right: 6px; vertical-align: -0.5px; }
+.sg-ruler-last { margin-top: 2px; color: var(--text-muted); }
+.sg-ruler-run { flex: none; gap: 6px; }
+.sg-ruler-run .spin { animation: sg-ruler-spin 1s linear infinite; }
+@keyframes sg-ruler-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .sg-ruler-run .spin { animation: none; } }
+
+/* 确认：行内，没有底色；危险色图标 + 字 */
+.sg-ruler-confirm {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: var(--sp-3) var(--sp-4);
+  border-top: var(--hairline-w, 1px) solid var(--separator);
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--danger);
+}
+.sg-ruler-confirm > svg { flex: none; }
+.sg-ruler-confirm > p { flex: 1; min-width: 0; margin: 0; font-variant-numeric: tabular-nums; }
+.sg-ruler-confirm > .ui-btn { flex: none; }
+.sg-ruler-error { margin-inline: var(--sp-4); }
+
+/* 窄：标题行的两组切换换到下一行；确认的按钮换到字下面 */
+@media (max-width: 1100px) {
+  .sg-ruler-confirm { flex-wrap: wrap; }
+  .sg-ruler-confirm > p { flex-basis: calc(100% - 28px); }
+  .sg-ruler-confirm > .ui-btn:first-of-type { margin-left: 28px; }
+}

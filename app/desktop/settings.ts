@@ -20,6 +20,36 @@ export interface HistoryMaintenanceSettings {
   keepStarred: boolean;
   autoMaintenance: boolean;
   lastRunAt: number | null;
+  /** 上一次维护实际做了什么（存储页的「上次维护」用真实结果，不是推算）；老版本没存过时为 null。只读：保存设置时不写它 */
+  lastRun?: HistoryRunResult | null;
+}
+
+/** 一次历史维护的结果（desktop/data/media.ts runHistoryMaintenance） */
+export interface HistoryRunResult {
+  compressedCount: number;
+  deletedCount: number;
+  bytesFreed: number;
+  failedCount: number;
+  finishedAt: number;
+  browserEventsDeleted: number;
+  /** 这次压缩用的单张目标体积（KB）：存储页按「现在的目标 / 当时的目标」估算以后的压缩大小 */
+  compressTargetKb?: number;
+}
+
+function historyRunResult(value: any): HistoryRunResult | null {
+  if (!value || typeof value !== "object") return null;
+  const n = (v: any) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  const finishedAt = integer(value.finishedAt);
+  if (finishedAt == null) return null;
+  return {
+    compressedCount: n(value.compressedCount),
+    deletedCount: n(value.deletedCount),
+    bytesFreed: n(value.bytesFreed),
+    failedCount: n(value.failedCount),
+    finishedAt,
+    browserEventsDeleted: n(value.browserEventsDeleted),
+    ...(typeof value.compressTargetKb === "number" && value.compressTargetKb > 0 ? { compressTargetKb: value.compressTargetKb } : {}),
+  };
 }
 
 export function getHistorySettings(): HistoryMaintenanceSettings {
@@ -31,10 +61,16 @@ export function getHistorySettings(): HistoryMaintenanceSettings {
     keepStarred: bool(map.history_keep_starred) ?? true,
     autoMaintenance: bool(map.history_auto_maintenance) ?? false,
     lastRunAt: integer(map.history_last_run_at),
+    lastRun: historyRunResult(map.history_last_run),
   };
 }
 
 export const readHistorySettings = getHistorySettings;
+
+/** 记下这一次维护的结果（连同 lastRunAt） */
+export function persistHistoryLastRun(result: HistoryRunResult): void {
+  updateConfig({ history_last_run_at: result.finishedAt, history_last_run: historyRunResult(result) ?? undefined });
+}
 
 export function persistHistorySettings(settings: HistoryMaintenanceSettings): void {
   updateConfig({

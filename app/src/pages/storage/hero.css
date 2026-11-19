@@ -1,0 +1,175 @@
+/* 存储页 · 头条（类名前缀 sg-hero-）：不进卡片，直接压在画布上。规格见 docs/redesign/storage/SPEC.md「Hero」 */
+.sg-hero {
+  position: relative;
+  padding: 4px 0 0;
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+/* 第一行 + 右上角维护状态：窄窗口时状态折到下一行 */
+.sg-hero-top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 24px;
+}
+.sg-hero-hl {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: 20px;
+  font-weight: var(--fw-semibold);
+  line-height: 44px;
+  color: var(--text-primary);
+}
+.sg-hero-size { white-space: nowrap; }
+/* 整页唯一的大数字：只有数字用 MiSans 36px；单位小一号、弱化 */
+.sg-hero-big {
+  margin: 0 4px 0 6px;
+  font-family: var(--font-display);
+  font-size: 36px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  font-variant-numeric: tabular-nums;
+}
+.sg-hero-unit {
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.sg-hero-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sg-hero-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--success);
+}
+.sg-hero-sep { margin: 0 6px; color: var(--text-muted); }
+
+/* 第二行：还能记多久 */
+.sg-hero-runway {
+  margin: 2px 0 0;
+  font-size: var(--fs-5);
+  line-height: 22px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.sg-hero-runway b { font-weight: var(--fw-medium); color: var(--text-primary); }
+.sg-hero-runway.low, .sg-hero-runway.low b, .sg-hero-runway.low .sg-hero-sep { color: var(--danger); }
+.sg-hero-alert { vertical-align: -3px; margin-right: 6px; }
+/* 记录满 14 天的进度：14 个小方格，已记录的是墨色 */
+.sg-hero-pips {
+  display: inline-flex;
+  gap: 2px;
+  margin-left: 10px;
+  vertical-align: 1px;
+}
+.sg-hero-pips > i {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px rgb(var(--ink) / .14);
+}
+.sg-hero-pips > i.on { background: rgb(var(--ink) / .62); box-shadow: none; }
+
+/* 第三行：依据 */
+.sg-hero-basis {
+  margin: 2px 0 0;
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 整盘分段条：8px 高、2px 圆角、段间 2px；段的位置 / 宽度由 Hero.tsx 按设备像素取整 */
+.sg-hero-disk { margin-top: 16px; }
+.sg-hero-bar {
+  position: relative;
+  height: 8px;
+  border-radius: 2px;
+  overflow: hidden;
+  outline: none;
+}
+.sg-hero-bar.empty { background: var(--bg-raised); }
+/* 键盘焦点：一圈 1px 的环，离条 2px（不贴着段）。带 [tabindex] 才压得过 theme.css 的全局焦点环，不叠两圈 */
+.sg-hero-bar[tabindex]:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 2px; box-shadow: none; }
+.sg-hero-seg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: block;
+}
+.sg-hero-seg.app { background: rgb(var(--ink) / .86); }
+.sg-hero-seg.other { background: rgb(var(--ink) / .22); }
+.sg-hero-seg.growth,
+.sg-hero-key.growth {
+  background:
+    repeating-linear-gradient(135deg, rgb(var(--ink) / .5) 0 1px, transparent 1px 4px),
+    var(--bg-raised);
+  box-shadow: inset 0 0 0 1px rgb(var(--ink) / .22);
+}
+.sg-hero-seg.free,
+.sg-hero-key.free {
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px rgb(var(--ink) / .10);
+}
+.sg-hero-bar:hover .sg-hero-seg:not(.on),
+.sg-hero-bar:focus-visible .sg-hero-seg:not(.on) { opacity: .55; }
+
+/* 图例：■ ScreenMemo … ■ 其他文件 … ▨ 90 天后约 +… □ 可用 …        数据所在磁盘 · 共 … */
+.sg-hero-leg {
+  container: sg-hero-leg / inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 20px;
+  min-height: 18px;
+  margin-top: 8px;
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sg-hero-li { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.sg-hero-li b { font-weight: var(--fw-medium); color: var(--text-primary); }
+.sg-hero-muted { margin-left: -4px; color: var(--text-muted); }
+/* 「可用」和「数据所在磁盘 · 共 …」：宽的时候各是图例的一项，磁盘合计靠右 */
+.sg-hero-tail { display: contents; }
+.sg-hero-disk-total { margin-left: auto; }
+/* 窄（图例 ≤ 900px）：磁盘合计不再单独靠右占一行，跟在「可用」后面（· 隔开），两个一起折行 */
+@container sg-hero-leg (max-width: 900px) {
+  .sg-hero-tail { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .sg-hero-disk-total { margin-left: 0; }
+  .sg-hero-disk-total::before { content: "·"; }
+}
+.sg-hero-key { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 2px; }
+.sg-hero-key.app { background: rgb(var(--ink) / .86); }
+.sg-hero-key.other { background: rgb(var(--ink) / .22); }
+
+/* 提示里的色键 */
+.sc-tip-rows.sg-hero-tip-rows { grid-template-columns: 8px minmax(0, 1fr) auto; }
+.sc-tip-key.sg-hero-k-shots { background: rgb(var(--ink) / .86); }
+.sc-tip-key.sg-hero-k-rest { background: rgb(var(--ink) / .40); }
+
+/* 骨架（第一次加载） */
+.sg-hero-skel-hl { display: inline-block; width: 340px; max-width: 70%; height: 30px; vertical-align: middle; }
+.sg-hero-skel-line { display: inline-block; width: 420px; max-width: 80%; height: 14px; vertical-align: middle; }
+.sg-hero-skel-leg { width: 520px; max-width: 90%; height: 12px; }
+
+/* 提示里的说明是中文句子：不低于 12px（.sc-tip-note 默认 11px 是给数字的） */
+.sg-hero .sc-tip-note { font-size: var(--fs-3); line-height: 16px; }

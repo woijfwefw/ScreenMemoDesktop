@@ -116,8 +116,10 @@
   .sh-pop-device .sh-cmd-item:has(> .sh-cmd-ic) > .sh-cmd-name,  /* 设备菜单里的设备名 */
   .sh-search input:not(:placeholder-shown),   /* 标题栏全局搜索框里的词 */
   .sh-crumb-tail,                             /* AI 页面包屑第三级 = 对话标题 */
-  .ob-path,                                   /* 本地数据目录（路径里有系统用户名） */
-  .st-device-name                             /* 存储页「设备与记录」里的设备名 */
+  .ob-path,                                   /* 引导页的本地数据目录（路径里有系统用户名） */
+  .sg-side-path,                              /* 存储页「设备与位置」里的数据目录（同上）；悬停的完整路径见下 */
+  .sg-side-fullpath,
+  .sg-device-name                             /* 存储页「设备与位置」里的设备名 */
 ) {
   -webkit-text-fill-color: transparent;
   text-shadow: 0 0 var(--privacy-blur-text) currentColor;
