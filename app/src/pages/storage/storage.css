@@ -22,11 +22,8 @@
 .sg-side > :last-child { flex: 1 1 auto; }
 @media (max-width: 1180px) {
   .sg-grid { grid-template-columns: minmax(0, 1fr); }
-  /* 叠成一列后右栏两张卡并排（各占一半），不各自拉满 830px 留一半空白 */
-  .sg-side { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: stretch; }
-}
-@media (max-width: 820px) {
-  .sg-side { display: flex; }
+  /* 叠成一列后右栏两张卡并排（每张至少 340px，放不下两张就上下叠），不各自拉满 830px 留一半空白 */
+  .sg-side { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); align-items: stretch; }
 }
 /* 卡片标题行：标题（12px 半粗次级色，同 .st-card-head）+ 同行的弱化说明 */
 /* 每张卡的标题行一样高（48px）、标题离卡顶一样远；h2 / h3 的默认外边距清掉 */

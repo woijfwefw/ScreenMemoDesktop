@@ -172,6 +172,27 @@ export function moveCell(pos: { row: number; hour: number }, key: string, ctrl =
   }
 }
 
+type Pos = { row: number; hour: number };
+const NAV_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
+
+/**
+ * 打卡格的一次按键：返回新的光标和键盘提示开不开；不处理的键返回 null（不拦默认行为）。
+ * - Esc：有提示（键盘的或悬停的，tip = true）就收起，光标留着；没有提示不拦（交给外层）；
+ * - 还没走过（没有光标、提示也没开）：第一次按方向键只在起点（start）亮出提示，不挪；
+ * - 之后按 moveCell 走。
+ */
+export function punchKey(
+  st: { cursor: Pos | null; kbd: boolean; tip: boolean },
+  start: Pos,
+  key: string,
+  ctrl = false,
+): { cursor: Pos | null; kbd: boolean } | null {
+  if (key === "Escape") return st.tip ? { cursor: st.cursor, kbd: false } : null;
+  if (!st.kbd && !st.cursor) return NAV_KEYS.has(key) ? { cursor: start, kbd: true } : null;
+  const next = moveCell(st.cursor ?? start, key, ctrl);
+  return next ? { cursor: next, kbd: true } : null;
+}
+
 /* ---------------- 路径 ---------------- */
 
 /**

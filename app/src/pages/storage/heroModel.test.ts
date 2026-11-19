@@ -1,18 +1,17 @@
 /**
- * 头条的纯逻辑：90 天净增（和 projectRunway 同一套假设）、磁盘快满、整盘条的像素分配、时间与策略的说法。
+ * 头条的纯逻辑：90 天净增（和 projectRunway 同一套假设）、磁盘快满、整盘条的像素分配和键盘、年月与策略的说法。
  */
 import { describe, expect, it } from "vitest";
 import { addDays, projectRunway, recentRate, type MaintenancePolicy, type StorageDay, type StorageFrames } from "./model";
 import {
+  barKeyTarget,
   compressPhrase,
   diskSegments,
   expirePhrase,
-  fmtShare,
   isLowDisk,
   monthLabel,
   projectGrowth,
   splitBar,
-  whenLabel,
 } from "./heroModel";
 
 const KB = 1024;
@@ -102,30 +101,49 @@ describe("projectGrowth", () => {
     expect(keep).toBeCloseTo(-(frames.bytes - 40 * 10 * 300 * KB), -3);
   });
 
-  it("和 projectRunway 一致：推算 N 天后写满 ⇔ N 天后净增 ≥ 可用", () => {
+  it("和 projectRunway 一致：推算 N 天后写满 ⇔ N 天后净增 ≥ 可用（含过期线不晚于压缩线、改过单张目标体积）", () => {
     const cases: Partial<MaintenancePolicy>[] = [
       {},
       { compressAfterDays: 30, compressTargetKb: 150 },
       { compressAfterDays: 7, compressTargetKb: 80 },
       { compressAfterDays: 30, compressTargetKb: 200, expireAfterDays: 365 },
+      // E ≤ C：到不了压缩那天就删了
+      { compressAfterDays: 30, compressTargetKb: 150, expireAfterDays: 30 },
+      { compressAfterDays: 180, compressTargetKb: 100, expireAfterDays: 90 },
+      { compressAfterDays: 365, compressTargetKb: 100, expireAfterDays: 180 },
     ];
     const days = history(120, 1500, 320 * KB, 45, 130 * KB);
     const frames = framesOf(days);
     const rate = recentRate(days, TODAY);
     let checked = 0;
+    let checkedEC = 0;
     for (const c of cases) {
       const p = policy(c);
-      for (const free of [5 * GB, 40 * GB, 120 * GB]) {
-        const r = projectRunway({ days, frames, today: TODAY, free, policy: p, rate });
-        if (r.kind !== "fills" || r.capped) continue;
-        const at = projectGrowth({ days, frames, today: TODAY, policy: p, rate, horizon: r.days })!;
-        const before = projectGrowth({ days, frames, today: TODAY, policy: p, rate, horizon: r.days - 1 })!;
-        expect(at).toBeGreaterThanOrEqual(free - 1);
-        expect(before).toBeLessThan(free);
-        checked++;
+      for (const measuredTargetKb of [undefined, 150, 400]) {
+        for (const free of [2 * GB, 5 * GB, 40 * GB, 120 * GB]) {
+          const r = projectRunway({ days, frames, today: TODAY, free, policy: p, rate, measuredTargetKb });
+          if (r.kind !== "fills" || r.capped) continue;
+          const at = projectGrowth({ days, frames, today: TODAY, policy: p, rate, horizon: r.days, measuredTargetKb })!;
+          const before = projectGrowth({ days, frames, today: TODAY, policy: p, rate, horizon: r.days - 1, measuredTargetKb })!;
+          expect(at).toBeGreaterThanOrEqual(free - 1);
+          expect(before).toBeLessThan(free);
+          checked++;
+          if (p.expireAfterDays > 0 && p.expireAfterDays <= p.compressAfterDays) checkedEC++;
+        }
       }
     }
-    expect(checked).toBeGreaterThan(4);
+    expect(checked).toBeGreaterThan(12);
+    expect(checkedEC).toBeGreaterThan(2);
+  });
+
+  it("单张目标体积：已经压过时，按「现在的目标 / 当时的目标」缩放压缩后的大小", () => {
+    const days = history(120, 1500, 320 * KB, 45, 130 * KB);
+    const frames = framesOf(days);
+    const p = policy({ compressAfterDays: 30, compressTargetKb: 100 });
+    const at = (measuredTargetKb?: number) => projectGrowth({ days, frames, today: TODAY, policy: p, measuredTargetKb })!;
+    // 当时的目标越大，现在 100 KB 的目标压出来越小 → 净增越少
+    expect(at(400)).toBeLessThan(at(100));
+    expect(at(undefined)).toBeCloseTo(at(240), 6);
   });
 
   it("过期线早于压缩线：到不了压缩那天就删了，不重复算压缩省下的", () => {
@@ -182,23 +200,26 @@ describe("splitBar", () => {
   });
 });
 
-describe("fmtShare", () => {
-  it("一位小数，太小写 <0.1%", () => {
-    expect(fmtShare(43, 500)).toBe("8.6%");
-    expect(fmtShare(1, 10_000)).toBe("<0.1%");
-    expect(fmtShare(0, 10)).toBe("0%");
-    expect(fmtShare(5, 0)).toBe("0%");
+describe("barKeyTarget（整盘条的键盘）", () => {
+  it("← → 挪一段、到头停住；Home / End；还没选时 ← → 都落在第一段", () => {
+    expect(barKeyTarget("ArrowRight", -1, 4)).toBe(0);
+    expect(barKeyTarget("ArrowLeft", -1, 4)).toBe(0);
+    expect(barKeyTarget("ArrowRight", 1, 4)).toBe(2);
+    expect(barKeyTarget("ArrowRight", 3, 4)).toBe(3);
+    expect(barKeyTarget("ArrowLeft", 0, 4)).toBe(0);
+    expect(barKeyTarget("Home", 2, 4)).toBe(0);
+    expect(barKeyTarget("End", 0, 4)).toBe(3);
+  });
+  it("Escape → null（收起提示，在方向键的判断之前，没有段也一样）；别的键不处理", () => {
+    expect(barKeyTarget("Escape", 2, 4)).toBeNull();
+    expect(barKeyTarget("Escape", -1, 0)).toBeNull();
+    expect(barKeyTarget("Tab", 1, 4)).toBeUndefined();
+    expect(barKeyTarget("Enter", 1, 4)).toBeUndefined();
+    expect(barKeyTarget("ArrowRight", -1, 0)).toBeUndefined();
   });
 });
 
-describe("whenLabel / monthLabel", () => {
-  const now = new Date(2026, 10, 19, 15, 0).getTime();
-  it("今天 / 昨天写时分，今年写月/日，往年带年", () => {
-    expect(whenLabel(new Date(2026, 10, 19, 9, 5).getTime(), now)).toEqual({ kind: "today", hm: "09:05" });
-    expect(whenLabel(new Date(2026, 10, 18, 18, 26).getTime(), now)).toEqual({ kind: "yesterday", hm: "18:26" });
-    expect(whenLabel(new Date(2026, 10, 16, 8, 0).getTime(), now)).toEqual({ kind: "date", md: "11/16" });
-    expect(whenLabel(new Date(2025, 0, 3, 8, 0).getTime(), now)).toEqual({ kind: "year", ymd: "2025/1/3" });
-  });
+describe("monthLabel", () => {
   it("年月", () => {
     const ms = new Date(2027, 6, 4).getTime();
     expect(monthLabel(ms, "zh")).toBe("2027 年 7 月");
@@ -245,10 +266,12 @@ describe("Hero 渲染", async () => {
   const overviewOf = (days: StorageDay[]) => ({ generatedAt: Date.now(), frames: framesOf(days), days, apps: [], appDays: [], hours: [] });
   const fp = (disk: { total: number; free: number } | null) =>
     ({ dataDir: "C:\data", disk, footprint: { database: 0, databaseWal: 0, thumbnails: 0, backups: 0, models: 0, appCache: 0, other: 0 }, scannedAt: 0, backupFiles: [] }) as Props["footprint"];
+  const NOW = new Date(2026, 10, 19, 15, 0).getTime();
   const render = (p: Partial<Props>) =>
     renderToStaticMarkup(
       h(Hero, {
-        overview: null, footprint: null, total: 0, today: TODAY, recordedDays: 0, rate: null, runway: null, maintenance, ...p,
+        overview: null, footprint: null, total: 0, today: TODAY, recordedDays: 0, rate: null, runway: null, maintenance,
+        now: NOW, rawPerFrame: null, measuredTargetKb: 240, ...p,
       } as Props),
     );
 
@@ -302,9 +325,40 @@ describe("Hero 渲染", async () => {
       rate: recentRate(days, TODAY), runway: { kind: "plateau", ceiling: 20 * GB, reachedInDays: 180, fits: true },
       maintenance: { ...maintenance, settings: { ...settings, expireAfterDays: 180, autoMaintenance: false } } as Props["maintenance"],
     });
-    expect(html).toContain("占用会稳定在约 <b>20.00 GB</b>");
+    // 和头条同一个「占用」：截图的上限 20 GB + 截图以外的部分（18 GB − 60 天 × 1000 帧 × 300 KB ≈ 0.83 GB）
+    expect(html).toContain("占用会稳定在约 <b>20.83 GB</b>");
     expect(html).toContain("30 天后压缩、保留 180 天（自动维护关着，要手动维护才会这样）");
     expect(html).toContain("自动维护已关闭");
+  });
+
+  it("右上角的上次维护：和刻度卡同一个时刻（lastRun.finishedAt 优先）、同一个时钟（now）", () => {
+    const at = (s: { lastRunAt?: number; lastRun?: { finishedAt: number } }) =>
+      render({ maintenance: { ...maintenance, settings: { ...settings, ...s } } as Props["maintenance"] });
+    const yesterday = new Date(2026, 10, 18, 18, 26).getTime();
+    expect(at({ lastRunAt: new Date(2026, 10, 10).getTime(), lastRun: { finishedAt: yesterday } })).toContain("上次 昨天 18:26");
+    expect(at({ lastRunAt: new Date(2026, 10, 19, 3, 23).getTime() })).toContain("上次 今天 03:23");
+    expect(at({ lastRunAt: new Date(2026, 10, 16, 9, 5).getTime() })).toContain("上次 11/16");
+    expect(at({ lastRunAt: new Date(2025, 0, 3).getTime() })).toContain("上次 2025/1/3");
+    expect(at({})).toContain("还没维护过");
+    i18n.setLangPref("en");
+    expect(at({ lastRunAt: yesterday })).toContain("Last run yesterday 18:26");
+  });
+
+  it("依据行：每天新增按原始大小写（窗口里压过的日子折回原始大小），帧数用千分位", () => {
+    // 最近 7 天没压，更早的按 100 KB 压过：磁盘上的日均比写入速度小
+    const days = history(60, 1200, 300 * KB, 7, 100 * KB);
+    const html = render({
+      overview: overviewOf(days), footprint: fp({ total: 500 * GB, free: 200 * GB }), total: 10 * GB, recordedDays: 61,
+      rate: recentRate(days, TODAY), rawPerFrame: 300 * KB, runway: { kind: "fills", days: 900, capped: false, ceiling: null },
+    });
+    expect(html).toContain("平均每天 1,200 帧、351.6 MB；");
+  });
+
+  it("整盘条：键盘换段的读屏播报区；图例里「可用」和磁盘合计在一组（窄的时候一起折行）", () => {
+    const days = history(60, 1000, 300 * KB);
+    const html = render({ overview: overviewOf(days), footprint: fp({ total: 500 * GB, free: 200 * GB }), total: 18 * GB, recordedDays: 61, rate: recentRate(days, TODAY) });
+    expect(html).toContain('<span class="sg-sr" aria-live="polite"></span>');
+    expect(html).toMatch(/<span class="sg-hero-tail"><span class="sg-hero-li"><i class="sg-hero-key free"><\/i>可用 <b>200.00 GB<\/b><\/span><span class="sg-hero-li sg-hero-disk-total">数据所在磁盘 · 共 500.00 GB<\/span><\/span>/);
   });
 
   it("英文：时长写成形容词，策略的选项名在句中小写", () => {

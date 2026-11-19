@@ -8,11 +8,14 @@ import {
   ageParts,
   axisTicks,
   buildCols,
+  chartKey,
   colAt,
   colGeom,
   colLeft,
   colTotal,
-  keptStarred,
+  dayEdge,
+  daySlots,
+  fitText,
   laneRuns,
   md,
   monthStarts,
@@ -21,9 +24,10 @@ import {
   rangeOptions,
   stackOf,
   stackPx,
+  starsShown,
+  textW,
   tickLabel,
   weekly,
-  whenParts,
   ymd,
 } from "./rulerModel";
 
@@ -71,11 +75,13 @@ function history(n: number, olderThan = Infinity): StorageDay[] {
 }
 
 describe("范围", () => {
-  it("超过 30 天才给 30 天，超过 90 天才给 90 天；全部总在", () => {
+  it("满 45 天才给 30 天，满 120 天才给 90 天；全部总在", () => {
     expect(rangeOptions(13)).toEqual(["all"]);
-    expect(rangeOptions(30)).toEqual(["all"]);
-    expect(rangeOptions(31)).toEqual(["30", "all"]);
-    expect(rangeOptions(91)).toEqual(["30", "90", "all"]);
+    expect(rangeOptions(31)).toEqual(["all"]);
+    expect(rangeOptions(44)).toEqual(["all"]);
+    expect(rangeOptions(45)).toEqual(["30", "all"]);
+    expect(rangeOptions(119)).toEqual(["30", "all"]);
+    expect(rangeOptions(120)).toEqual(["30", "90", "all"]);
   });
 
   it("30 天 = 今天往前 30 个日历天（含今天）", () => {
@@ -154,8 +160,25 @@ describe("日历柱子", () => {
     expect(c.b.raw).toBe(2 * MB);
     expect(c.f.del).toBe(98);
     expect(stackOf(c, "bytes", true).map((s) => s.kind)).toEqual(["raw", "del"]);
-    expect(keptStarred(days, TODAY, policy)).toBe(2);
-    expect(keptStarred(days, TODAY, { ...policy, keepStarred: false })).toBe(0);
+  });
+
+  it("有斜线的柱子不画压缩前的帽（帽只叠在没有斜线的柱子上）", () => {
+    // 40 天前：一半已压缩、一半还是原图（下次维护压缩）
+    const half = day(addDays(TODAY, -40), 100, 200 * KB, { compressedCount: 50, compressedBytes: 50 * 100 * KB });
+    half.bytes = 50 * 100 * KB + 50 * 300 * KB;
+    const days = [half, day(TODAY, 10, 300 * KB)];
+    const cols = buildCols({ days, frames: frames(days), today: TODAY, policy: POLICY, rawPerFrame: 300 * KB, range: "all", recordedDays: 41 });
+    expect(cols[0].b.ghost).toBeGreaterThan(0);
+    expect(cols[0].b.save).toBeGreaterThan(0);
+    expect(stackOf(cols[0], "bytes", true).map((s) => s.kind)).toEqual(["cmp", "raw", "save"]);
+  });
+
+  it("单张目标体积影响预览估算（measuredTargetKb 传给 dayFates）", () => {
+    const days = [...history(60, 50)];
+    const a = buildCols({ days, frames: frames(days), today: TODAY, policy: POLICY, rawPerFrame: 300 * KB, range: "all", recordedDays: 60, measuredTargetKb: 240 });
+    const b = buildCols({ days, frames: frames(days), today: TODAY, policy: { ...POLICY, compressTargetKb: 120 }, rawPerFrame: 300 * KB, range: "all", recordedDays: 60, measuredTargetKb: 240 });
+    const save = (cols: typeof a) => cols.reduce((s, c) => s + c.compressSave, 0);
+    expect(save(b)).toBeGreaterThan(save(a));
   });
 });
 
@@ -295,6 +318,46 @@ describe("状态带", () => {
     expect(pv[1].frames).toBe(100);
   });
 
+  it("大小按状态加：各段加起来 = 图例（已压缩的日子里留着的原图收藏记到原图段上）", () => {
+    const days = history(60, 31).map((d, i) =>
+      i < 29 ? { ...d, count: d.count + 2, bytes: d.bytes + 2 * 300 * KB, starredCount: 2, starredBytes: 2 * 300 * KB } : d,
+    );
+    const cols = buildCols({ days, frames: frames(days), today: TODAY, policy: null, rawPerFrame: 300 * KB, range: "all", recordedDays: 60 });
+    const runs = laneRuns(cols, false);
+    expect(runs.map((r) => r.state)).toEqual(["compressed", "raw"]);
+    const legendCmp = cols.reduce((s, c) => s + c.compressedBytes, 0);
+    const legendRaw = cols.reduce((s, c) => s + c.bytes - c.compressedBytes, 0);
+    expect(runs[0].bytes).toBe(legendCmp);
+    expect(runs[1].bytes).toBe(legendRaw);
+    expect(runs[0].days + runs[1].days).toBe(60);
+  });
+
+  it("每周一根时段的边界按天数比例落在周柱子里：和刻度线同一个位置，天数不随宽度变", () => {
+    const days = history(200, 30);
+    const daily = buildCols({ days, frames: frames(days), today: TODAY, policy: POLICY, rawPerFrame: 300 * KB, range: "all", recordedDays: 200 });
+    const runs = laneRuns(daily, false);
+    expect(runs.map((r) => [r.state, r.days])).toEqual([
+      ["compressed", 170],
+      ["raw", 30],
+    ]);
+    const w = weekly(daily);
+    const slots = daySlots(w);
+    expect(slots).toHaveLength(200);
+    const g = colGeom(w.length, 600, 1);
+    // 压缩线在 30 天前那天的右边（RulerChart.lineX 的一周中间那支）
+    const cut = slots[runs[0].to];
+    expect(cut.k).toBeLessThan(cut.n - 1);
+    const lineX = Math.round((cut.col + (cut.k + 1) / cut.n) * g.step) - Math.ceil(g.gap / 2);
+    expect(dayEdge(cut, "r", g, 1)).toBe(lineX);
+    expect(dayEdge(slots[runs[1].from], "l", g, 1)).toBe(lineX + 1);
+    // 两头是柱子的边
+    expect(dayEdge(slots[0], "l", g, 1)).toBe(colLeft(0, g));
+    expect(dayEdge(slots[199], "r", g, 1)).toBe(colLeft(w.length - 1, g) + g.cw);
+    // 每天一根时就是每格自己的边
+    const dg = colGeom(daily.length, 1200, 1);
+    expect(dayEdge(daySlots(daily)[5], "l", dg, 1)).toBe(colLeft(5, dg));
+  });
+
   it("占位格不进状态带", () => {
     const days = [day(addDays(TODAY, -2), 10, KB), day(TODAY, 5, KB)];
     const cols = buildCols({ days, frames: frames(days), today: TODAY, policy: null, rawPerFrame: KB, range: "all", recordedDays: 3 });
@@ -364,14 +427,53 @@ describe("横轴与文字", () => {
     expect(md("2025-12-31", TODAY)).toBe("2025/12/31");
   });
 
-  it("上次维护的时间：今天 / 昨天 + 时分，今年 M/D 时分，更早只写日期", () => {
-    const at = (key: string, h: number, m: number) => {
-      const [y, mo, d] = key.split("-").map(Number);
-      return new Date(y, mo - 1, d, h, m).getTime();
-    };
-    expect(whenParts(at(TODAY, 3, 23), TODAY)).toEqual({ rel: "today", text: "03:23" });
-    expect(whenParts(at("2026-11-18", 18, 26), TODAY)).toEqual({ rel: "yesterday", text: "18:26" });
-    expect(whenParts(at("2026-11-16", 9, 5), TODAY)).toEqual({ rel: null, text: "11/16 09:05" });
-    expect(whenParts(at("2025-11-16", 9, 5), TODAY)).toEqual({ rel: null, text: "2025/11/16" });
+  it("状态带的字放不下就换短的：完整 → 去掉大小 → 只剩状态 → 不写（不截成「原…」）", () => {
+    const v = ["原图 · 31 天 · 12.25 GB", "原图 · 31 天", "原图"];
+    expect(fitText(v, 400)).toBe(v[0]);
+    expect(fitText(v, textW(v[1]))).toBe(v[1]);
+    expect(fitText(v, textW(v[2]) + 1)).toBe(v[2]);
+    // 校准过的估算：最常见的原图段（约 145px 可用）放得下带大小的完整说法
+    expect(textW("原图 · 32 天 · 12.25 GB")).toBeLessThanOrEqual(145);
+    expect(fitText(v, textW(v[2]) - 1)).toBeNull();
+  });
+});
+
+describe("像素星", () => {
+  const cols = (n: number, starred: number) =>
+    buildCols({
+      days: Array.from({ length: n }, (_, i) =>
+        day(addDays(TODAY, i - n + 1), 10, KB, i < starred ? { starredCount: 1, starredBytes: KB } : {}),
+      ),
+      frames: frames([]),
+      today: TODAY,
+      policy: null,
+      rawPerFrame: KB,
+      range: "all",
+      recordedDays: n,
+    });
+  it("只在每天一根、柱子够宽、而且稀少（≤ 5 个或 ≤ 10%）时画", () => {
+    expect(starsShown(cols(30, 5), false, true)).toBe(true);
+    expect(starsShown(cols(30, 6), false, true)).toBe(false);
+    expect(starsShown(cols(100, 10), false, true)).toBe(true);
+    expect(starsShown(cols(100, 11), false, true)).toBe(false);
+    expect(starsShown(cols(30, 1), true, true)).toBe(false); // 每周一根：每周都有收藏，成了一排珊瑚点
+    expect(starsShown(cols(30, 1), false, false)).toBe(false); // 柱子太窄
+  });
+});
+
+describe("键盘", () => {
+  it("←/→/Home/End 换格，Enter 打开，Esc 关掉提示（没有提示时不拦）", () => {
+    expect(chartKey("ArrowLeft", null, null, 9)).toEqual({ kind: "move", i: 8 });
+    expect(chartKey("ArrowLeft", 0, null, 9)).toEqual({ kind: "move", i: 0 });
+    expect(chartKey("ArrowRight", 9, null, 9)).toEqual({ kind: "move", i: 9 });
+    expect(chartKey("ArrowRight", null, 3, 9)).toEqual({ kind: "move", i: 4 });
+    expect(chartKey("Home", 5, null, 9)).toEqual({ kind: "move", i: 0 });
+    expect(chartKey("End", 5, null, 9)).toEqual({ kind: "move", i: 9 });
+    expect(chartKey("Enter", 5, null, 9)).toEqual({ kind: "open", i: 5 });
+    expect(chartKey("Escape", 5, null, 9)).toEqual({ kind: "close" });
+    expect(chartKey("Escape", null, 2, 9)).toEqual({ kind: "close" });
+    expect(chartKey("Escape", null, null, 9)).toBeNull();
+    expect(chartKey("a", 5, null, 9)).toBeNull();
+    expect(chartKey("ArrowLeft", null, null, -1)).toBeNull();
   });
 });

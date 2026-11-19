@@ -12,17 +12,26 @@ import { TriangleAlert } from "lucide-react";
 import { currentLang, tf, useT } from "../../i18n";
 import { useGeom } from "../../timeline/Scrubber";
 import { ChartTip } from "./ChartTip";
-import { MIN_HISTORY_DAYS, addDays, dayStart, fmtSize, roughDuration } from "./model";
 import {
+  MIN_HISTORY_DAYS,
+  addDays,
+  dayStart,
+  fmtCount,
+  fmtShare,
+  fmtSize,
+  lastRunTime,
+  rawBytesPerDay,
+  roughDuration,
+  whenParts, inSentence as inSentenceFor } from "./model";
+import {
+  barKeyTarget,
   compressPhrase,
   diskSegments,
   expirePhrase,
-  fmtShare,
   isLowDisk,
   monthLabel,
   projectGrowth,
   splitBar,
-  whenLabel,
   type DiskSegKey,
   type Phrase,
 } from "./heroModel";
@@ -43,31 +52,43 @@ function rich(template: string, vars: Record<string, ReactNode>): ReactNode {
 }
 
 /** 英文句中引用设置下拉的选项名（「Keep forever」）时首字母小写 */
-const inSentence = (s: string) => (currentLang() === "en" ? s.charAt(0).toLowerCase() + s.slice(1) : s);
+const inSentence = (s: string) => inSentenceFor(s, currentLang());
 
 const phrase = (p: Phrase) => (p.vars ? tf(p.key, p.vars) : tf(p.key, {}));
 
-export function Hero({ overview, footprint, total, today, recordedDays, rate, runway, maintenance }: HeroProps) {
+export function Hero({
+  overview,
+  footprint,
+  total,
+  today,
+  recordedDays,
+  rate,
+  runway,
+  maintenance,
+  now,
+  rawPerFrame,
+  measuredTargetKb,
+}: HeroProps) {
   const t = useT();
   const settings = maintenance.settings;
   const disk = footprint?.disk ?? null;
 
   const growth = useMemo(() => {
     if (!overview || !settings) return null;
-    return projectGrowth({ days: overview.days, frames: overview.frames, today, policy: settings, rate });
-  }, [overview, settings, today, rate]);
+    return projectGrowth({ days: overview.days, frames: overview.frames, today, policy: settings, rate, measuredTargetKb });
+  }, [overview, settings, today, rate, measuredTargetKb]);
 
   const low = isLowDisk(runway, disk);
 
   /* ---------- 右上角：维护状态 ---------- */
   let status: ReactNode = null;
   if (settings) {
-    const last = settings.lastRun?.finishedAt ?? settings.lastRunAt;
+    // 和刻度卡的「上次维护」同一个时刻、同一个时钟（now = overview.generatedAt）、同一种写法
+    const last = lastRunTime(settings);
     let when: string | null = null;
     if (last) {
-      const w = whenLabel(last, Date.now());
-      const time =
-        w.kind === "date" ? w.md : w.kind === "year" ? w.ymd : tf(w.kind === "today" ? "今天 {hm}" : "昨天 {hm}", { hm: w.hm });
+      const w = whenParts(last, now);
+      const time = w.kind === "date" ? w.text : inSentence(tf(w.kind === "today" ? "今天 {time}" : "昨天 {time}", { time: w.text }));
       when = tf("上次 {time}", { time });
     }
     const tail = maintenance.running ? t("正在维护…") : when ?? t("还没维护过");
@@ -133,7 +154,9 @@ export function Hero({ overview, footprint, total, today, recordedDays, rate, ru
     if (runway.kind === "idle") {
       sentence = tf("最近 {n} 天没有新的记录，占用不会再涨。", { n: rate?.windowDays ?? 30 });
     } else if (runway.kind === "plateau") {
-      sentence = rich(t("按现在的设置，占用会稳定在约 {size}，不会写满磁盘。"), { size: b(fmtSize(runway.ceiling)) });
+      // 「占用」和头条同一个定义：截图的上限 + 数据库、缓存等其他部分（按现在的大小）
+      const rest = Math.max(0, total - overview.frames.bytes);
+      sentence = rich(t("按现在的设置，占用会稳定在约 {size}，不会写满磁盘。"), { size: b(fmtSize(runway.ceiling + rest)) });
     } else if (runway.capped) {
       sentence = rich(t("可用的 {free} 够记 5 年以上。"), { free: b(fmtSize(disk?.free ?? 0)) });
     } else {
@@ -175,10 +198,11 @@ export function Hero({ overview, footprint, total, today, recordedDays, rate, ru
     const e = inSentence(phrase(expirePhrase(settings.expireAfterDays)));
     let policy = c ? tf("{compress}、{expire}", { compress: phrase(c), expire: e }) : tf("不压缩、{expire}", { expire: e });
     if (!settings.autoMaintenance && !maintenance.nothingEnabled) policy += t("（自动维护关着，要手动维护才会这样）");
+    // 每天新增按原始大小写（推算假设的写入速度）：窗口里已经压过的日子按原始单帧大小折回去
     const vars = {
       w: rate.windowDays,
-      frames: Math.round(rate.framesPerDay).toLocaleString(),
-      bytes: fmtSize(rate.bytesPerDay),
+      frames: fmtCount(rate.framesPerDay),
+      bytes: fmtSize(rawBytesPerDay(rate, rawPerFrame)),
       policy,
     };
     basis =
@@ -251,24 +275,24 @@ function DiskBar({ overview, footprint, total, growth, windowDays }: DiskBarProp
   }, [active]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (!placed.length || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    const next = barKeyTarget(e.key, placed.findIndex((s) => s.key === kbd), placed.length);
+    if (next === undefined) return;
+    if (next === null) {
+      // Escape：收起提示（键盘和鼠标悬停的都收）；本来就没有提示就不拦，留给外层
+      if (kbd == null && hover == null) return;
+      e.preventDefault();
+      setKbd(null);
+      setHover(null);
+      return;
+    }
     e.preventDefault();
-    const i = placed.findIndex((s) => s.key === kbd);
-    const next =
-      e.key === "Home"
-        ? 0
-        : e.key === "End"
-          ? placed.length - 1
-          : e.key === "ArrowLeft"
-            ? Math.max(0, (i < 0 ? 0 : i) - 1)
-            : Math.min(placed.length - 1, i + 1);
     setHover(null);
     setKbd(placed[next].key);
   };
 
   let tip: ReactNode = null;
   if (activeSeg && disk && split) {
-    const exact = (bytes: number) => tf("{bytes} 字节 · 占整盘 {pct}", { bytes: Math.round(bytes).toLocaleString(), pct: fmtShare(bytes, disk.total) });
+    const exact = (bytes: number) => tf("{bytes} 字节 · 占整盘 {pct}", { bytes: fmtCount(bytes), pct: fmtShare(bytes, disk.total) });
     const head = (title: string, value: string) => (
       <div className="sc-tip-head">
         <span className="sc-tip-t1">{title}</span>
@@ -319,10 +343,28 @@ function DiskBar({ overview, footprint, total, growth, windowDays }: DiskBarProp
       );
   }
 
+  // 读屏：焦点一直在条上，只换 aria-describedby 的内容读屏不会再念；键盘换段时在 live 区念一下这一段
+  const kbdSeg = kbd ? placed.find((s) => s.key === kbd) : undefined;
+  let announce = "";
+  if (kbdSeg && disk && split) {
+    const k = kbdSeg.key;
+    announce =
+      k === "app"
+        ? `ScreenMemo ${fmtSize(total)}`
+        : k === "other"
+          ? `${t("其他文件")} ${fmtSize(split.other)}`
+          : k === "growth"
+            ? `${t("90 天后约")} +${fmtSize(growth ?? 0)}`
+            : `${t("可用")} ${fmtSize(disk.free)}`;
+  }
+
   const ready = !!overview && !!footprint;
 
   return (
     <div className="sg-hero-disk">
+      <span className="sg-sr" aria-live="polite">
+        {announce}
+      </span>
       {/* 同一个元素：骨架和真条共用，useGeom 量的一直是它 */}
       <div
         ref={barRef}
@@ -376,11 +418,14 @@ function DiskBar({ overview, footprint, total, growth, windowDays }: DiskBarProp
             {split && notable && growth != null && growth < 0 && (
               <span className="sg-hero-li">{tf("90 天后约 −{size}", { size: fmtSize(-growth) })}</span>
             )}
-            <span className="sg-hero-li">
-              <i className="sg-hero-key free" />
-              {t("可用")} <b>{disk ? fmtSize(disk.free) : "—"}</b>
+            {/* 宽的时候「数据所在磁盘 · 共 …」靠右；窄的时候跟在「可用」后面，两个一起折行（hero.css 的容器查询） */}
+            <span className="sg-hero-tail">
+              <span className="sg-hero-li">
+                <i className="sg-hero-key free" />
+                {t("可用")} <b>{disk ? fmtSize(disk.free) : "—"}</b>
+              </span>
+              <span className="sg-hero-li sg-hero-disk-total">{tf("数据所在磁盘 · 共 {size}", { size: disk ? fmtSize(disk.total) : "—" })}</span>
             </span>
-            <span className="sg-hero-li sg-hero-disk-total">{tf("数据所在磁盘 · 共 {size}", { size: disk ? fmtSize(disk.total) : "—" })}</span>
           </>
         )}
       </div>

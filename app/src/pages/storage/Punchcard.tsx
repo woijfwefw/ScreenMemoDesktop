@@ -2,23 +2,24 @@
  * 存储页右栏 ·「一周里的记录时段」：星期 × 小时的打卡格（全部历史合计，按帧数）。
  * 规格：docs/redesign/storage/SPEC.md「Recording-time punchcard」。
  *
- * - 7 × 24 个正方格，边长按卡片宽度在 8–14px 之间取整到设备像素；非零按分位分 5 档墨色，0 = 空心格；
+ * - 7 × 24 个正方格，边长按卡片宽度在 8–16px 之间取整到设备像素；非零按分位分 5 档墨色，0 = 空心格；
  * - 一周从哪天开始跟界面语言 + 系统区域（Intl.Locale week info），星期名用 Intl 的短写；
  * - 格子上方一排细柱 = 每个小时全周合计（帧数）；
  * - 现在这个小时的格子描 1px 珊瑚边（这张图唯一的珊瑚）；
- * - 一个 Tab 停靠点：← → 换小时（到头接上一天 / 下一天），↑ ↓ 换天，Home / End 到这一天的头尾；提示框跟着走。
+ * - 一个 Tab 停靠点：← → 换小时（到头接上一天 / 下一天），↑ ↓ 换天，Home / End 到这一天的头尾；提示框跟着走，
+ *   Esc 收起；每一步在视觉隐藏的 aria-live 里念一遍这一格（焦点一直在图上，读屏不会重念 describedby）。
  */
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { currentLang, tf, useT } from "../../i18n";
 import { useGeom } from "../../timeline/Scrubber";
 import { ChartTip } from "./ChartTip";
-import { fmtSize } from "./model";
+import { fmtCount, fmtSize } from "./model";
 import {
   firstWeekday,
   hourTotals,
-  moveCell,
   peakSlot,
   punchGrid,
+  punchKey,
   punchShades,
   weekLocale,
   weekOrder,
@@ -33,7 +34,7 @@ import "./side.css";
 const LABEL_CSS = 30;
 const GAP_CSS = 2;
 const MIN_CELL = 8;
-const MAX_CELL = 14;
+const MAX_CELL = 16;
 /** 上方「每小时合计」细柱的最高高度 */
 const BAR_CSS = 16;
 const HOUR_TICKS = [0, 6, 12, 18];
@@ -82,6 +83,8 @@ export function Punchcard({ overview, now }: PunchcardProps) {
   /** 键盘在格子里走：提示框跟着 cursor（显示顺序里的第几行 + 小时） */
   const [cursor, setCursor] = useState<{ row: number; hour: number } | null>(null);
   const [kbd, setKbd] = useState(false);
+  /** 读屏播报：只在键盘挪动时写（悬停、聚焦不写） */
+  const [live, setLive] = useState("");
 
   // 键盘提示：点别处 / 滚轮时收起（焦点可能还在图上）
   useEffect(() => {
@@ -116,18 +119,22 @@ export function Punchcard({ overview, now }: PunchcardProps) {
     }
   };
 
+  /** 一格的纯文字说明（读屏播报）：「周二 10:00–11:00 · 900 帧 · 9.00 MB」 */
+  const cellText = (pos: { row: number; hour: number }) => {
+    const c = grid[order[pos.row]][pos.hour];
+    const what = c.count > 0 ? `${tf("{n} 帧", { n: fmtCount(c.count) })} · ${fmtSize(c.bytes)}` : t("没有记录");
+    return `${names[order[pos.row]]} ${hh(pos.hour)}–${hh(pos.hour + 1)} · ${what}`;
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (loading) return;
-    const from = cursor ?? startCursor();
-    const next = kbd || cursor ? moveCell(from, e.key, e.ctrlKey || e.metaKey) : ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key) ? from : null;
-    if (!next) {
-      if (e.key === "Escape" && kbd) setKbd(false);
-      return;
-    }
+    const r = punchKey({ cursor, kbd, tip: kbd || hover != null }, startCursor(), e.key, e.ctrlKey || e.metaKey);
+    if (!r) return;
     e.preventDefault();
     setHover(null);
-    setCursor(next);
-    setKbd(true);
+    setCursor(r.cursor);
+    setKbd(r.kbd);
+    setLive(r.kbd && r.cursor ? cellText(r.cursor) : "");
   };
 
   // 提示框的锚点（相对 .sg-pc-body 左上角）：格子 / 细柱的水平中点、上沿
@@ -147,7 +154,7 @@ export function Punchcard({ overview, now }: PunchcardProps) {
               <span className="sc-tip-t1">
                 {hh(active.hour)}–{hh(active.hour + 1)}
               </span>
-              <span className="sc-tip-total">{total.count > 0 ? `${tf("{n} 帧", { n: total.count.toLocaleString() })} · ${fmtSize(total.bytes)}` : t("没有记录")}</span>
+              <span className="sc-tip-total">{total.count > 0 ? `${tf("{n} 帧", { n: fmtCount(total.count) })} · ${fmtSize(total.bytes)}` : t("没有记录")}</span>
             </div>
             <div className="sc-tip-note">{t("一周七天合计")}</div>
           </>
@@ -165,7 +172,7 @@ export function Punchcard({ overview, now }: PunchcardProps) {
             <span className="sc-tip-t1">
               {names[w]} {hh(active.hour)}–{hh(active.hour + 1)}
             </span>
-            <span className="sc-tip-total">{c.count > 0 ? `${tf("{n} 帧", { n: c.count.toLocaleString() })} · ${fmtSize(c.bytes)}` : t("没有记录")}</span>
+            <span className="sc-tip-total">{c.count > 0 ? `${tf("{n} 帧", { n: fmtCount(c.count) })} · ${fmtSize(c.bytes)}` : t("没有记录")}</span>
           </div>
           {/* 数是全部历史的合计，不是某一周：写明，免得读成「上周二」 */}
           {c.count > 0 && <div className="sc-tip-note">{tf("全部历史里每个{day}的这一小时合计", { day: names[w] })}</div>}
@@ -209,7 +216,10 @@ export function Punchcard({ overview, now }: PunchcardProps) {
               setKbd(true);
             }
           }}
-          onBlur={() => setKbd(false)}
+          onBlur={() => {
+            setKbd(false);
+            setLive("");
+          }}
         >
           {/* 第一行：每小时全周合计的细柱 */}
           <span className="sg-pc-corner" aria-hidden />
@@ -250,14 +260,20 @@ export function Punchcard({ overview, now }: PunchcardProps) {
           </ChartTip>
         )}
       </div>
+      <div className="sg-sr" aria-live="polite">
+        {live}
+      </div>
       <div className="sg-pc-legend" style={{ paddingLeft: `calc(var(--sp-4) + ${g.label + g.gap}px)` }}>
-        <span>{t("少")}</span>
-        <span className="sg-pc-swatches" aria-hidden>
-          {[1, 2, 3, 4, 5].map((k) => (
-            <i key={k} className={`q${k}`} />
-          ))}
+        {/* 两组：「少 ■■■■■ 多」和说明；窄的时候说明整组折到下一行、和「少」左对齐 */}
+        <span className="sg-pc-scale">
+          <span>{t("少")}</span>
+          <span className="sg-pc-swatches" aria-hidden>
+            {[1, 2, 3, 4, 5].map((k) => (
+              <i key={k} className={`q${k}`} />
+            ))}
+          </span>
+          <span>{t("多")}</span>
         </span>
-        <span>{t("多")}</span>
         <span className="sg-pc-legend-note">
           {t("按帧数分 5 档")}
           <span className="sg-pc-sep"> · </span>

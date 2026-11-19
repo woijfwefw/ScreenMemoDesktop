@@ -10,11 +10,13 @@ vi.stubGlobal("localStorage", {
 import {
   backupSummary,
   barPercent,
-  fmtShare,
+  fmtTenths,
   footprintRows,
   freeable,
   freeableActions,
   largestRemainder,
+  listKey,
+  pinOrder,
   shotRows,
   sortBackups,
 } from "./footprintModel";
@@ -73,21 +75,65 @@ describe("largestRemainder", () => {
   });
 });
 
-describe("fmtShare", () => {
+describe("fmtTenths", () => {
   it("formats tenths with one decimal everywhere", () => {
-    expect(fmtShare(61, 100, 610)).toBe("61.0%");
-    expect(fmtShare(54, 1000, 54)).toBe("5.4%");
-    expect(fmtShare(1, 1, 1000)).toBe("100.0%");
+    expect(fmtTenths(61, 610)).toBe("61.0%");
+    expect(fmtTenths(54, 54)).toBe("5.4%");
+    expect(fmtTenths(1, 1000)).toBe("100.0%");
   });
 
-  it("writes <0.1% for real shares under one tenth of a percent", () => {
-    expect(fmtShare(9, 10_000, 1)).toBe("<0.1%");
-    expect(fmtShare(10, 10_000, 1)).toBe("0.1%");
+  it("writes <0.1% only for a non-empty row that got no tenth", () => {
+    expect(fmtTenths(9, 0)).toBe("<0.1%");
+    // 真实占比不到 0.1%，但最大余数法分到了 1 个千分位：照实写 0.1%，整列才加得到 100.0%
+    expect(fmtTenths(9, 1)).toBe("0.1%");
   });
 
-  it("writes — for empty rows or an empty total", () => {
-    expect(fmtShare(0, 100, 0)).toBe("—");
-    expect(fmtShare(5, 0, 0)).toBe("—");
+  it("writes — for empty rows", () => {
+    expect(fmtTenths(0, 0)).toBe("—");
+    expect(fmtTenths(-1, 3)).toBe("—");
+  });
+});
+
+/** 一列看得见的占比加起来（「<0.1%」「—」算 0），按千分位算免得浮点误差 */
+const visibleSum = (shown: readonly string[]) =>
+  shown.reduce((s, x) => s + (/^\d+\.\d%$/.test(x) ? Math.round(parseFloat(x) * 10) : 0), 0) / 10;
+
+describe("listKey", () => {
+  it("moves with arrows, clamps at the ends and starts from the right end", () => {
+    expect(listKey("ArrowDown", null, 5)).toBe(0);
+    expect(listKey("ArrowRight", 1, 5)).toBe(2);
+    expect(listKey("ArrowDown", 4, 5)).toBe(4);
+    expect(listKey("ArrowUp", null, 5)).toBe(4);
+    expect(listKey("ArrowLeft", 0, 5)).toBe(0);
+    expect(listKey("ArrowUp", 9, 5)).toBe(4); // 行变少了：夹回最后一行
+    expect(listKey("Home", 3, 5)).toBe(0);
+    expect(listKey("End", 0, 5)).toBe(4);
+  });
+
+  it("dismisses on Escape and ignores other keys", () => {
+    expect(listKey("Escape", 2, 5)).toBe("dismiss");
+    expect(listKey("Escape", null, 0)).toBe("dismiss");
+    expect(listKey("Enter", 2, 5)).toBeNull();
+    expect(listKey("Tab", 2, 5)).toBeNull();
+    expect(listKey("ArrowDown", null, 0)).toBeNull();
+  });
+});
+
+describe("pinOrder", () => {
+  it("keeps the order recorded when a clear started, even after the row shrank to 0", () => {
+    const before = footprintRows(frames(), fp());
+    const order = before.map((r) => r.key);
+    const after = footprintRows(frames(), fp({ thumbnails: 0 }));
+    expect(after.map((r) => r.key)).not.toEqual(order); // 按大小排，缩略图缓存会跳到底
+    expect(pinOrder(after, order).map((r) => r.key)).toEqual(order);
+    expect(pinOrder(after, order).find((r) => r.key === "thumbnails")?.bytes).toBe(0);
+  });
+
+  it("puts a row that appeared later next to its group sibling", () => {
+    const order = footprintRows(frames({ compressedCount: 0, compressedBytes: 0 }), fp()).map((r) => r.key);
+    const keys = pinOrder(footprintRows(frames(), fp()), order).map((r) => r.key);
+    expect(keys.indexOf("compressed")).toBe(keys.indexOf("raw") + 1);
+    expect(keys.filter((k) => k !== "compressed")).toEqual(order);
   });
 });
 
@@ -129,13 +175,23 @@ describe("shotRows / footprintRows", () => {
     expect(footprintRows(null, null)).toEqual([]);
   });
 
-  it("percentages of all rows add up to exactly 100.0%", () => {
+  it("the visible percentages of all rows add up to exactly 100.0%", () => {
     const rows = footprintRows(frames(), fp());
-    const total = rows.reduce((s, r) => s + r.bytes, 0);
     const tenths = largestRemainder(rows.map((r) => r.bytes));
     expect(tenths.reduce((s, v) => s + v, 0)).toBe(1000);
-    const shown = rows.map((r, i) => fmtShare(r.bytes, total, tenths[i]));
+    const shown = rows.map((r, i) => fmtTenths(r.bytes, tenths[i]));
     expect(shown).toContain("<0.1%"); // other = 459 字节
+    expect(visibleSum(shown)).toBe(100);
+  });
+
+  it("still adds up when the leftover tenth lands on a row under 0.1%", () => {
+    // 三个 0.06% 的小项：最大余数法把剩下的千分位给了它们，写「<0.1%」就会只加到 99.x%
+    const bytes = [99_820, 60, 60, 60];
+    const tenths = largestRemainder(bytes);
+    const shown = bytes.map((b, i) => fmtTenths(b, tenths[i]));
+    expect(tenths.slice(1).some((v) => v > 0)).toBe(true);
+    expect(visibleSum(shown)).toBe(100);
+    expect(shown.filter((x) => x === "<0.1%").length).toBe(tenths.filter((v) => v === 0).length);
   });
 });
 
@@ -216,6 +272,29 @@ describe("FootprintCard (static render)", async () => {
     expect(html).not.toContain("全部清理");
     expect(html).toContain("可以马上腾出 <b>1.42 GB</b>：清空缩略图缓存和应用缓存、删除旧数据库备份。");
     expect(html).toContain('tabindex="0"');
+    // 行内动作和设备卡的「管理 / 打开」同一个样子
+    expect(html.match(/data-variant="secondary" data-size="sm"/g)?.length).toBe(3);
+    expect(html).not.toContain('data-variant="ghost"');
+  });
+
+  it("links the title with a generated id, unique per card", () => {
+    const one = render({});
+    const id = one.match(/aria-labelledby="([^"]+)"/)?.[1];
+    expect(id).toBeTruthy();
+    expect(one).toContain(`<h2 class="sg-card-title" id="${id}">`);
+    expect(one).not.toContain("sg-fp-title");
+    const two = renderToStaticMarkup(
+      h("div", null, h(FootprintCard, { overview, footprint, total, onChanged: () => {} } as never), h(FootprintCard, { overview, footprint, total, onChanged: () => {} } as never)),
+    );
+    const ids = [...two.matchAll(/aria-labelledby="([^"]+)"/g)].map((m) => m[1]);
+    expect(new Set(ids).size).toBe(2);
+  });
+
+  it("prints a percentage column that adds up to 100.0%", () => {
+    const html = render({});
+    const shown = [...html.matchAll(/<span class="sg-fp-pct">([^<]*)<\/span>/g)].map((m) => m[1].replace("&lt;", "<"));
+    expect(shown.length).toBe(9);
+    expect(visibleSum(shown)).toBe(100);
   });
 
   it("hides the footer when nothing can be freed", () => {
@@ -240,6 +319,15 @@ describe("FootprintCard (static render)", async () => {
     const html = render({ overview: null, footprint: null, total: 0 });
     expect(html.match(/sg-fp-skel-row/g)?.length).toBe(6);
     expect(html).not.toContain("0 KB");
+  });
+
+  it("stays all skeleton when the directory scan lands before the frame stats", () => {
+    // 不然会拿少了截图的合计算占比（数据库 15%……），等 overview 到了又跳回去
+    const html = render({ overview: null, total: footprintTotal(footprintParts(0, footprint.footprint)) });
+    expect(html.match(/sg-fp-skel-row/g)?.length).toBe(6);
+    expect(html).not.toContain("%");
+    expect(html).not.toContain("ScreenMemo 一共");
+    expect(html).not.toContain('tabindex="0"');
   });
 
   it("has English for every string", () => {

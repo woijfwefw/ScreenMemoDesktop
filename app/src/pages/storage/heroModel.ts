@@ -1,18 +1,19 @@
 /**
- * 头条（Hero）的纯逻辑：90 天后 ScreenMemo 净增多少、磁盘快满的判断、整盘分段条的设备像素分配、
- * 「上次维护」时间、年月、维护策略的说法。不依赖 React / i18n / DOM，方便单测。
+ * 头条（Hero）的纯逻辑：90 天后 ScreenMemo 净增多少、磁盘快满的判断、整盘分段条的设备像素分配和键盘、
+ * 年月、维护策略的说法。不依赖 React / i18n / DOM，方便单测。
+ * 「上次维护」的时间、占比、计数用 model.ts 的 whenParts / lastRunTime / fmtShare / fmtCount（整页同一套）。
  *
  * 90 天净增（projectGrowth）和 model.ts 的 projectRunway 用同一套假设：
  * - 速度 = 最近一段的日历天平均（recentRate），新截图按原始大小写入；
- * - 满 compressAfterDays 天变成压缩后的大小，满 expireAfterDays 天删掉（新截图里的收藏占比很小，忽略）；
+ * - 满 compressAfterDays 天变成压缩后的大小（按 measuredTargetKb 缩放，见 compressedBytesPerFrame），
+ *   满 expireAfterDays 天删掉（新截图里的收藏占比很小，忽略）；
  * - 现有截图也按同样的规则老化：已过压缩线还没压的，下次维护就变小；已过过期线的，下次维护就删（保留收藏时收藏不删）；
  * - 记录不满 MIN_HISTORY_DAYS 天不推算（返回 null）；只算截图本身。
  * 所以「推算 N 天后写满」⇔「N 天后净增 ≥ 现在的可用空间」（单测核对）。
- * 唯一的区别：过期线不晚于压缩线（例如 180 天后压缩、保留 30 天）时，截图到不了压缩那天就删了，这里不再算压缩省下的那份。
+ * 过期线不晚于压缩线（例如 180 天后压缩、保留 30 天）时，截图到不了压缩那天就删了：两边都不算压缩省下的那份。
  */
 import {
   MIN_HISTORY_DAYS,
-  addDays,
   compressedBytesPerFrame,
   daysBetween,
   rawBytesPerFrame,
@@ -42,6 +43,8 @@ export function projectGrowth(input: {
   policy: MaintenancePolicy;
   rate?: Rate | null;
   horizon?: number;
+  /** 已压缩的那些帧当时用的单张目标体积（KB），见 compressedBytesPerFrame；和 projectRunway 传同一个 */
+  measuredTargetKb?: number;
 }): number | null {
   const { days, frames, today, policy } = input;
   const horizon = Math.max(0, Math.floor(input.horizon ?? GROWTH_HORIZON_DAYS));
@@ -52,7 +55,7 @@ export function projectGrowth(input: {
 
   const perDay = Math.max(0, rate.framesPerDay);
   const raw = rawBytesPerFrame(days, today) ?? (perDay > 0 ? rate.bytesPerDay / perDay : 0);
-  const small = Math.min(raw, compressedBytesPerFrame(frames, policy));
+  const small = Math.min(raw, compressedBytesPerFrame(frames, policy, input.measuredTargetKb));
   const C = policy.compressAfterDays > 0 ? policy.compressAfterDays : Infinity;
   const E = policy.expireAfterDays > 0 ? policy.expireAfterDays : Infinity;
   /** 压缩在过期之前发生，才有压缩这一步 */
@@ -153,35 +156,29 @@ export function splitBar(widthDev: number, gapDev: number, values: readonly numb
   return out;
 }
 
-/** 占整盘的百分比：一位小数，太小写 <0.1%（0 写 0%） */
-export function fmtShare(part: number, whole: number): string {
-  if (!(whole > 0) || part <= 0) return "0%";
-  const p = (part / whole) * 100;
-  if (p < 0.1) return "<0.1%";
-  return `${p >= 99.95 ? "100" : p.toFixed(1)}%`;
+/**
+ * 整盘条的键盘：← → 挪一段（到头停住），Home / End 到第一段 / 最后一段；Escape → null（收起提示）；
+ * 别的键 → undefined（不处理，交给浏览器）。i = 当前段（-1 = 还没选），count = 段数。
+ */
+export function barKeyTarget(key: string, i: number, count: number): number | null | undefined {
+  if (key === "Escape") return null;
+  if (count <= 0) return undefined;
+  const at = i < 0 ? 0 : Math.min(i, count - 1);
+  switch (key) {
+    case "Home":
+      return 0;
+    case "End":
+      return count - 1;
+    case "ArrowLeft":
+      return Math.max(0, at - 1);
+    case "ArrowRight":
+      return i < 0 ? 0 : Math.min(count - 1, at + 1);
+    default:
+      return undefined;
+  }
 }
 
-/* ---------------- 时间 ---------------- */
-
-const pad = (n: number) => String(n).padStart(2, "0");
-
-/** 「上次维护」的时间：今天 / 昨天写时分，更早写月/日，不是今年再带年 */
-export type WhenLabel =
-  | { kind: "today" | "yesterday"; hm: string }
-  | { kind: "date"; md: string }
-  | { kind: "year"; ymd: string };
-
-export function whenLabel(ms: number, now: number): WhenLabel {
-  const d = new Date(ms);
-  const n = new Date(now);
-  const key = (x: Date) => `${x.getFullYear()}-${pad(x.getMonth() + 1)}-${pad(x.getDate())}`;
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const today = key(n);
-  if (key(d) === today) return { kind: "today", hm };
-  if (key(d) === addDays(today, -1)) return { kind: "yesterday", hm };
-  if (d.getFullYear() === n.getFullYear()) return { kind: "date", md: `${d.getMonth() + 1}/${d.getDate()}` };
-  return { kind: "year", ymd: `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}` };
-}
+/* ---------------- 年月 ---------------- */
 
 /** 年月：中文「2027 年 7 月」，英文「Jul 2027」 */
 export function monthLabel(ms: number, lang: "zh" | "en"): string {

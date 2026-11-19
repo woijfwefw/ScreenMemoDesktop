@@ -1461,7 +1461,7 @@ const CORE_EN: Record<string, string> = {
   "已解除 {n} 张截图，它们之后可以发给 AI": "Screenshots released: {n}. They can be sent to the AI from now on",
   "需要更新 ScreenMemo 才能解除": "Update ScreenMemo to do this",
   "解除失败：{e}": "Couldn't release them: {e}",
-  // 浏览器扩展：存储页与历史维护（pages/StorageViz.tsx、HistoryMaintenance.tsx）
+  // 浏览器扩展：存储页与历史维护（pages/storage/*）
   "浏览器扩展记下的网址和标题，只占很少空间；在 设置 › 浏览器 里可以清除":
     "URLs and titles recorded by the browser extension; they take very little space. You can clear them in Settings › Browser",
   // 存储页「网页记录」一行的数值：标题已经说了是记录，英文只写数字（也免得 1 条时写成复数）
@@ -1471,7 +1471,7 @@ const CORE_EN: Record<string, string> = {
     "After the retention period, deletes screenshots, OCR text, related moments and browsing records from the same time; asks again before running",
   "确定永久删除 {n} 帧及同一时段的网页记录？": "Permanently delete {n} frames and the browsing records from the same time?",
   "确定永久删除所有已过期的截图和网页记录？": "Permanently delete all expired screenshots and browsing records?",
-  // 存储页 · 历史压缩与过期清理（pages/HistoryMaintenance.tsx）
+  // 存储页 · 历史压缩与过期清理（pages/storage/RulerMaintenance.tsx）
   "历史压缩与过期清理": "History compression and cleanup",
   "正在读取设置…": "Loading settings…",
   "历史压缩": "History compression",

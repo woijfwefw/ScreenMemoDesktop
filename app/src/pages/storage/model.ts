@@ -479,6 +479,12 @@ export function whenParts(ms: number, now: number): { kind: "today" | "yesterday
   return { kind: "date", text: fmtShortDate(ms, now) };
 }
 
+/**
+ * 放进句子中间的短语：英文首字母改小写（「今天 {time}」的译文 "Today 03:23" 在句中写成 "today 03:23"）；中文原样。
+ * lang 由调用方传（model.ts 不依赖 i18n）。
+ */
+export const inSentence = (s: string, lang: "zh" | "en") => (lang === "en" ? s.charAt(0).toLowerCase() + s.slice(1) : s);
+
 /** 上次维护的时间：优先用存下来的真实结果，没有再用 lastRunAt */
 export function lastRunTime(settings: { lastRunAt: number | null; lastRun?: { finishedAt: number } | null } | null): number | null {
   return settings?.lastRun?.finishedAt ?? settings?.lastRunAt ?? null;

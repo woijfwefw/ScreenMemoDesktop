@@ -9,8 +9,10 @@
   --sg-fp-x: var(--sp-4);
   container: sg-fp / inline-size;
   padding-bottom: var(--sp-1);
+  /* 和右栏拉成一样高：「可以马上腾出」那一行压到底（.sg-fp-foot 的 margin-top: auto），两栏底边对齐 */
+  display: flex;
+  flex-direction: column;
 }
-.sg-fp h2.sg-card-title { margin: 0; }
 .sg-fp-skel-sub { width: 220px; height: 12px; align-self: center; }
 
 /* 列：色键 · 名字和说明 · 占比条 · 大小 · 百分比 · 动作 */
@@ -22,7 +24,8 @@
   padding: 0;
   outline: none;
 }
-.sg-fp-list:focus-visible { box-shadow: inset 0 0 0 1px var(--ring), inset 0 0 0 4px var(--accent-soft); }
+/* [tabindex] 提高优先级，压过 theme.css 的全局 outline：只留一圈 1px 内描边，不叠、不被卡片边裁 */
+.sg-fp-list[tabindex]:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ring); }
 .sg-fp-row {
   display: grid;
   grid-template-columns: 8px minmax(0, 1fr) minmax(64px, 104px) 72px 48px 100px;
@@ -57,7 +60,6 @@
 .sg-fp-size { text-align: right; font-size: var(--fs-4); color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sg-fp-pct { text-align: right; font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sg-fp-act { display: flex; justify-content: flex-end; min-width: 0; }
-.sg-fp-act .ui-btn[data-size="sm"] { height: var(--ctl-sm); padding-inline: var(--sp-2); }
 
 .sg-fp-skel-size { display: inline-block; width: 52px; height: 12px; vertical-align: middle; }
 .sg-fp-skel-pct { display: inline-block; width: 32px; height: 10px; vertical-align: middle; }
@@ -88,10 +90,10 @@
   line-height: 18px;
   color: var(--text-secondary);
 }
-.sg-fp-confirm-q { margin: 0 0 6px; color: var(--text-primary); }
+.sg-fp-confirm-q { margin: 0 0 8px; color: var(--text-primary); }
 .sg-fp-files {
   list-style: none;
-  margin: 0 0 10px;
+  margin: 0 0 12px;
   padding: 4px 0;
   border-top: var(--hairline-w) solid var(--separator);
   border-bottom: var(--hairline-w) solid var(--separator);
@@ -116,8 +118,8 @@
 /* 页脚：可以马上腾出多少 */
 .sg-fp-foot {
   display: flex; align-items: flex-start; gap: var(--sp-2);
-  margin-top: 2px;
-  padding: 10px var(--sg-fp-x) 8px;
+  margin-top: auto;
+  padding: 12px var(--sg-fp-x) 8px;
   border-top: var(--hairline-w) solid var(--separator);
   font-size: var(--fs-3); line-height: 18px;
   color: var(--text-secondary);
@@ -128,7 +130,7 @@
 
 /* 窄卡片：说明挪到第二行，从名字那一列一直铺到右边（不再挤在名字后面被截断）；条变短 */
 @container sg-fp (max-width: 620px) {
-  .sg-fp-row { grid-template-columns: 8px minmax(0, 1fr) 56px 68px 44px 84px; grid-template-rows: minmax(34px, auto); column-gap: 10px; }
+  .sg-fp-row { grid-template-columns: 8px minmax(0, 1fr) 56px 68px 44px 84px; grid-template-rows: minmax(36px, auto); }
   .sg-fp-name { display: contents; }
   .sg-fp-key, .sg-fp-nm, .sg-fp-bar, .sg-fp-size, .sg-fp-pct, .sg-fp-act { grid-row: 1; }
   .sg-fp-nm { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

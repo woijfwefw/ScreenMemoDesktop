@@ -11,15 +11,15 @@
  */
 import { useEffect, useId, useState } from "react";
 import { RefreshCw, TriangleAlert } from "lucide-react";
-import { t, tf, useT } from "../../i18n";
+import { currentLang, t, tf, useT } from "../../i18n";
 import { Button } from "../../ui/Button";
 import { NumField } from "../../ui/NumField";
 import { Select } from "../../ui/Select";
 import { Switch } from "../../ui/Switch";
-import { addDays, fmtSize } from "./model";
+import { addDays, fmtCount, fmtSize, inSentence, lastRunTime, whenParts } from "./model";
 import type { MaintenanceRun, MaintenanceSettings, MaintenanceState } from "./useMaintenance";
-import { ageText } from "./RulerChart";
-import { whenParts, ymd } from "./rulerModel";
+import { ageTf } from "./RulerChart";
+import { ymd } from "./rulerModel";
 
 type DayOption = { value: string; label: string; n?: number };
 const COMPRESS_OPTIONS: DayOption[] = [
@@ -43,48 +43,63 @@ const options = (list: DayOption[]) => list.map((o) => ({ value: o.value, label:
 export type RulerMaintenanceProps = {
   maintenance: MaintenanceState;
   today: string;
+  /** 页面的「现在」：上次维护的今天 / 昨天按它算（和头条同一个时钟、同一种写法） */
+  now: number;
   /** 第一帧那天（确认句的起始日期）；还没有记录时 null */
   firstDay: string | null;
-  /** 过期范围里收藏、留下来的帧数 */
-  starredKept: number;
   compressedPerFrame: number;
   onEngage: (on: boolean) => void;
 };
 
-/** 「当前：…」那句话 */
+/** 「当前：…」那句话（天 / 年的单位写在整句模板里，英文才不会拼出「30 d」） */
 export function currentSentence(s: MaintenanceSettings): string {
   const a =
     s.compressAfterDays > 0
-      ? tf("{age}前的截图压缩到约 {kb} KB（文字照样能搜到）", { age: ageText(s.compressAfterDays), kb: s.compressTargetKb })
+      ? ageTf(
+          s.compressAfterDays,
+          ["{n} 天前的截图压缩到约 {kb} KB（文字照样能搜到）", "1 年前的截图压缩到约 {kb} KB（文字照样能搜到）", "{n} 年前的截图压缩到约 {kb} KB（文字照样能搜到）"],
+          { kb: s.compressTargetKb },
+        )
       : t("截图不压缩");
-  const b = s.expireAfterDays > 0 ? tf("{age}前的记录会被删除", { age: ageText(s.expireAfterDays) }) : t("记录永不过期");
+  const b =
+    s.expireAfterDays > 0
+      ? ageTf(s.expireAfterDays, ["{n} 天前的记录会被删除", "1 年前的记录会被删除", "{n} 年前的记录会被删除"])
+      : t("记录永不过期");
   const c = s.keepStarred ? t("收藏的截图不压缩也不删除") : t("收藏的截图也照常压缩和删除");
   return tf("当前：{a}，{b}；{c}。", { a, b, c });
 }
 
-/** 「上次维护 …」那句话（settings.lastRun 是后端存下的真实结果；只有时间时只写时间） */
-export function lastRunSentence(run: MaintenanceRun | null | undefined, at: number | null, today: string): string {
+/**
+ * 「上次维护 …」那句话（settings.lastRun 是后端存下的真实结果；只有时间时只写时间）。
+ * at = lastRunTime(settings)（头条用同一个），now = 页面的「现在」：两处写出来的时间一字不差。
+ */
+export function lastRunSentence(run: MaintenanceRun | null | undefined, at: number | null, now: number): string {
   const when = at ?? run?.finishedAt ?? null;
   if (!when) return t("还没维护过");
-  const w = whenParts(when, today);
-  const time = w.rel === "today" ? tf("今天 {t}", { t: w.text }) : w.rel === "yesterday" ? tf("昨天 {t}", { t: w.text }) : w.text;
+  const w = whenParts(when, now);
+  const time =
+    w.kind === "today"
+      ? inSentence(tf("今天 {time}", { time: w.text }), currentLang())
+      : w.kind === "yesterday"
+        ? inSentence(tf("昨天 {time}", { time: w.text }), currentLang())
+        : w.text;
   let s = tf("上次维护 {time}", { time });
   if (!run) return s;
   const bits: string[] = [];
-  if (run.compressedCount > 0) bits.push(tf("压缩了 {n} 帧", { n: run.compressedCount.toLocaleString() }));
-  if (run.deletedCount > 0) bits.push(tf("删除了 {n} 帧", { n: run.deletedCount.toLocaleString() }));
+  if (run.compressedCount > 0) bits.push(tf("压缩了 {n} 帧", { n: fmtCount(run.compressedCount) }));
+  if (run.deletedCount > 0) bits.push(tf("删除了 {n} 帧", { n: fmtCount(run.deletedCount) }));
   if (bits.length) {
     s += ` · ${bits.join(t("、"))}`;
     if (run.bytesFreed > 0) s += tf("，腾出 {size}", { size: fmtSize(run.bytesFreed) });
   } else s += ` · ${t("没有需要处理的记录")}`;
-  if (run.failedCount > 0) s += tf("；{n} 项未处理", { n: run.failedCount });
+  if (run.failedCount > 0) s += tf("；{n} 项未处理", { n: fmtCount(run.failedCount) });
   return s;
 }
 
-export function RulerMaintenance({ maintenance, today, firstDay, starredKept, compressedPerFrame, onEngage }: RulerMaintenanceProps) {
+export function RulerMaintenance({ maintenance, today, now, firstDay, compressedPerFrame, onEngage }: RulerMaintenanceProps) {
   const t = useT();
   const id = useId();
-  const { settings, preview, previous, update, revert, confirming, running, result, error, run, cancel, nothingEnabled } = maintenance;
+  const { settings, preview, previewError, previous, update, revert, confirming, running, result, error, run, cancel, nothingEnabled } = maintenance;
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   useEffect(() => onEngage(hovered || focused), [hovered, focused, onEngage]);
@@ -100,17 +115,21 @@ export function RulerMaintenance({ maintenance, today, firstDay, starredKept, co
   const C = settings.compressAfterDays;
   const E = settings.expireAfterDays;
   const hasExpire = !!preview && preview.expireCount > 0;
-  const kept = hasExpire ? starredKept : 0;
+  // 收藏留下几帧：后端按执行时同一条截止线数的
+  const kept = hasExpire ? preview.expireStarredKept : 0;
+  // 预览算失败：说清楚，不要一直「正在计算…」
+  const failed = !preview && !!previewError;
 
   let previewLine: string;
-  if (!preview) previewLine = t("正在计算…");
+  if (failed) previewLine = t("没法计算这次维护会处理什么");
+  else if (!preview) previewLine = t("正在计算…");
   else if (preview.compressCount + preview.expireCount <= 0) previewLine = t("没有需要处理的记录");
   else {
     const parts: string[] = [];
     if (preview.compressCount > 0)
       parts.push(
         tf("压缩 {n} 帧（{size} → ≈ {after}）", {
-          n: preview.compressCount.toLocaleString(),
+          n: fmtCount(preview.compressCount),
           size: fmtSize(preview.compressBytes),
           after: fmtSize(preview.compressCount * compressedPerFrame),
         }),
@@ -119,13 +138,13 @@ export function RulerMaintenance({ maintenance, today, firstDay, starredKept, co
       parts.push(
         preview.expireBrowserCount > 0
           ? tf("删除 {m} 帧和 {w} 条网页记录（{size}）", {
-              m: preview.expireCount.toLocaleString(),
-              w: preview.expireBrowserCount.toLocaleString(),
+              m: fmtCount(preview.expireCount),
+              w: fmtCount(preview.expireBrowserCount),
               size: fmtSize(preview.expireBytes),
             })
-          : tf("删除 {m} 帧（{size}）", { m: preview.expireCount.toLocaleString(), size: fmtSize(preview.expireBytes) }),
+          : tf("删除 {m} 帧（{size}）", { m: fmtCount(preview.expireCount), size: fmtSize(preview.expireBytes) }),
       );
-    if (kept > 0) parts.push(tf("收藏的 {k} 帧保留", { k: kept.toLocaleString() }));
+    if (kept > 0) parts.push(tf("收藏的 {k} 帧保留", { k: fmtCount(kept) }));
     previewLine = tf("下次维护：{what}", { what: parts.join(" · ") });
   }
   const hasWork = !!preview && preview.compressCount + preview.expireCount > 0;
@@ -140,19 +159,19 @@ export function RulerMaintenance({ maintenance, today, firstDay, starredKept, co
           ? tf("将永久删除 {from}–{to} 的 {n} 帧截图和它们的文字记录，以及这段时间的 {w} 条网页记录，腾出 {size}。", {
               from,
               to,
-              n: preview.expireCount.toLocaleString(),
-              w: preview.expireBrowserCount.toLocaleString(),
+              n: fmtCount(preview.expireCount),
+              w: fmtCount(preview.expireBrowserCount),
               size: fmtSize(preview.expireBytes),
             })
           : tf("将永久删除 {from}–{to} 的 {n} 帧截图和它们的文字记录，腾出 {size}。", {
               from,
               to,
-              n: preview.expireCount.toLocaleString(),
+              n: fmtCount(preview.expireCount),
               size: fmtSize(preview.expireBytes),
             })) +
-        (kept > 0 ? tf("收藏的 {k} 帧保留。", { k: kept.toLocaleString() }) : "") +
+        (kept > 0 ? tf("收藏的 {k} 帧保留。", { k: fmtCount(kept) }) : "") +
         t("删除后无法恢复。");
-    } else confirmText = preview ? t("没有到期的记录要删除。") : t("正在计算…");
+    } else confirmText = preview ? t("没有到期的记录要删除。") : failed ? t("没法计算这次维护会处理什么") : t("正在计算…");
   }
 
   return (
@@ -236,11 +255,15 @@ export function RulerMaintenance({ maintenance, today, firstDay, starredKept, co
 
       <div className="sg-ruler-foot">
         <div className="sg-ruler-pv">
-          <div className="sg-ruler-pv-line" onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}>
+          <div
+            className={`sg-ruler-pv-line${failed ? " st-error" : ""}`}
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
+          >
             {hasWork && <i className="sg-ruler-key hatch" aria-hidden />}
             {previewLine}
           </div>
-          <div className="sg-ruler-last">{lastRunSentence(settings.lastRun ?? result, settings.lastRunAt, today)}</div>
+          <div className="sg-ruler-last">{lastRunSentence(settings.lastRun ?? result, lastRunTime(settings), now)}</div>
         </div>
         <Button size="sm" variant="secondary" disabled={nothingEnabled || running} onClick={run} className="sg-ruler-run">
           <RefreshCw size={14} strokeWidth={1.9} aria-hidden className={running ? "spin" : undefined} />
@@ -256,7 +279,7 @@ export function RulerMaintenance({ maintenance, today, firstDay, starredKept, co
             {t("取消")}
           </Button>
           <Button size="sm" variant="danger" onClick={run} disabled={running}>
-            {preview && preview.expireCount > 0 ? tf("删除 {n} 帧并维护", { n: preview.expireCount.toLocaleString() }) : t("立即维护")}
+            {preview && preview.expireCount > 0 ? tf("删除 {n} 帧并维护", { n: fmtCount(preview.expireCount) }) : t("立即维护")}
           </Button>
         </div>
       )}

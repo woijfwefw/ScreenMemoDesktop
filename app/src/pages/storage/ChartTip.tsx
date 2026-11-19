@@ -21,6 +21,13 @@ export type ChartTipProps = {
   /** above：提示框底边在 y 上方 gap；below：顶边在 y 下方 gap */
   placement?: "above" | "below";
   gap?: number;
+  /**
+   * 可选：提示框顶边不能高过容器里的这条线（CSS px，相对容器顶部）。上方放不下时改放到锚点**旁边**
+   * （右侧，放不下就左侧，顶边对齐这条线），不往上伸去盖住卡片头部的切换按钮和图例。
+   */
+  avoidAbove?: number;
+  /** 放到旁边时离锚点多远（柱宽的一半 + 间距） */
+  sideGap?: number;
   children: ReactNode;
 };
 
@@ -33,7 +40,7 @@ function scrollTop(el: HTMLElement): number {
   return 0;
 }
 
-export function ChartTip({ id, x, y, width, placement = "above", gap = 8, children }: ChartTipProps) {
+export function ChartTip({ id, x, y, width, placement = "above", gap = 8, avoidAbove, sideGap = 8, children }: ChartTipProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -45,15 +52,26 @@ export function ChartTip({ id, x, y, width, placement = "above", gap = 8, childr
     const h = el.offsetHeight;
     const dpr = window.devicePixelRatio || 1;
     const snap = (v: number) => Math.round(v * dpr) / dpr;
-    const left = Math.max(0, Math.min(Math.max(0, width - w), x - w / 2));
+    let left = Math.max(0, Math.min(Math.max(0, width - w), x - w / 2));
     let top = placement === "above" ? y - gap - h : y + gap;
+    if (placement === "above" && avoidAbove != null && top < avoidAbove) {
+      // 上方放不下：放到锚点旁边（先右后左），顶边对齐 avoidAbove
+      const right = x + sideGap;
+      const leftSide = x - sideGap - w;
+      if (right + w <= width || leftSide >= 0) {
+        left = right + w <= width ? right : leftSide;
+        top = avoidAbove;
+        setPos({ left: snap(left), top: snap(top) });
+        return;
+      }
+    }
     if (placement === "above") {
       // 容器顶边在屏幕上的位置 + top = 提示框顶边；高出可见滚动区上沿 4px 以上才翻到下面
       const boxTop = box.getBoundingClientRect().top;
       if (boxTop + top < scrollTop(box) + 4) top = y + gap;
     }
     setPos({ left: snap(left), top: snap(top) });
-  }, [x, y, width, placement, gap, children]);
+  }, [x, y, width, placement, gap, avoidAbove, sideGap, children]);
 
   return (
     <div

@@ -115,17 +115,17 @@ describe("Windows 高对比（kit.css 的 forced-colors 块）", () => {
 });
 
 describe("页面对套件控件的覆盖（ui.css）", () => {
-  it("历史压缩的数字框用套件的描边框：没有盖掉 .ui-field-input 边框 / 圆角 / 高度 / 聚焦态的旧下划线规则", () => {
+  it("存储页「单张目标体积」的数字框用套件的描边框：页面样式不盖掉 .ui-field-input 的边框 / 圆角 / 聚焦态（旧的历史维护规则已删）", () => {
     const top = topLevel(ui);
-    expect(decls(top, ".history-size-field input")).toBe("");
-    expect(decls(top, ".history-size-field input:focus-visible")).toBe("");
-    const field = rule(top, ".history-size-field .ui-field-input", "ui.css");
-    for (const p of ["border", "border-bottom", "border-radius", "height", "padding", "box-shadow", "outline", "background"]) {
-      expect(prop(field, p), `.history-size-field .ui-field-input 不该改 ${p}`).toBeUndefined();
+    expect(top).not.toContain(".history-size-field");
+    // 存储页刻度卡（pages/storage/ruler.css）里所有命中 .ui-field-input 的规则
+    const ruler = source("../pages/storage/ruler.css");
+    const blocks = [...ruler.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([, sel]) => sel.includes("ui-field-input"));
+    for (const [, sel, body] of blocks) {
+      for (const p of ["border", "border-bottom", "border-radius", "box-shadow", "outline", "background"]) {
+        expect(new RegExp(`(^|;)\s*${p}\s*:`).test(body), `${sel.trim()} 不该改 ${p}`).toBe(false);
+      }
     }
-    expect(prop(field, "width")).toBe("70px");
-    // 外层不再限高（比 32px 的输入框矮会把它挤出去）
-    expect(prop(rule(top, ".history-size-field", "ui.css"), "height")).toBeUndefined();
   });
 
   it("MCP 编辑器里的「传输」下拉和同一表单的输入框上下内边距、字号、行高相同，高度随内容（不是套件默认的 32px）", () => {

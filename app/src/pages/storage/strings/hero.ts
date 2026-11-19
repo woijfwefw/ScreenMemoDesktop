@@ -8,10 +8,10 @@ export default {
 
   // 右上角：维护状态
   "自动维护已关闭": "Automatic maintenance off",
+  // {time}：今天 / 昨天用核心词典的「今天 {time}」「昨天 {time}」（句中首字母小写）
   "上次 {time}": "Last run {time}",
-  "今天 {hm}": "today {hm}",
-  "昨天 {hm}": "yesterday {hm}",
-  "还没维护过": "Never run yet",
+  // 和刻度卡（strings/ruler.ts）同一条、同一个译法
+  "还没维护过": "Never maintained yet",
 
   // 第二行：还能记多久
   "记录满 {need} 天后开始估算还能记多久（已记录 {n} 天）":

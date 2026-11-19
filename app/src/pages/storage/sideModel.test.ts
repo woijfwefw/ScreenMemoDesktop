@@ -7,6 +7,7 @@ import {
   peakSlot,
   platformInfo,
   punchGrid,
+  punchKey,
   punchShades,
   quantileThresholds,
   shadeOf,
@@ -219,6 +220,25 @@ describe("moveCell", () => {
   });
 });
 
+describe("punchKey", () => {
+  const start = { row: 1, hour: 10 };
+  it("first arrow press only shows the tip at the start cell", () => {
+    expect(punchKey({ cursor: null, kbd: false, tip: false }, start, "ArrowRight")).toEqual({ cursor: start, kbd: true });
+    expect(punchKey({ cursor: null, kbd: false, tip: false }, start, "Tab")).toBeNull();
+    expect(punchKey({ cursor: null, kbd: false, tip: false }, start, "a")).toBeNull();
+  });
+  it("moves once the tip is open, and from a kept cursor after Escape", () => {
+    expect(punchKey({ cursor: start, kbd: true, tip: true }, start, "ArrowDown")).toEqual({ cursor: { row: 2, hour: 10 }, kbd: true });
+    expect(punchKey({ cursor: { row: 3, hour: 4 }, kbd: false, tip: false }, start, "End")).toEqual({ cursor: { row: 3, hour: 23 }, kbd: true });
+    expect(punchKey({ cursor: start, kbd: true, tip: true }, start, "End", true)).toEqual({ cursor: { row: 6, hour: 23 }, kbd: true });
+  });
+  it("Escape closes a keyboard or hover tip and keeps the cursor; with nothing open it is not handled", () => {
+    expect(punchKey({ cursor: start, kbd: true, tip: true }, start, "Escape")).toEqual({ cursor: start, kbd: false });
+    expect(punchKey({ cursor: null, kbd: false, tip: true }, start, "Escape")).toEqual({ cursor: null, kbd: false });
+    expect(punchKey({ cursor: start, kbd: false, tip: false }, start, "Escape")).toBeNull();
+  });
+});
+
 describe("splitPath", () => {
   it("keeps the last segment whole", () => {
     expect(splitPath("C:\\Users\\Alex\\AppData\\Roaming\\ScreenMemoDesktop")).toEqual({
@@ -261,7 +281,10 @@ describe("Punchcard / DevicesCard render", async () => {
   const { Punchcard } = await import("./Punchcard");
   const { DevicesCard } = await import("./DevicesCard");
 
-  afterEach(() => i18n.setLangPref("zh"));
+  afterEach(() => {
+    i18n.setLangPref("zh");
+    vi.useRealTimers();
+  });
   /** 任何汉字（英文界面里不该出现） */
   const HAN = /\p{Script=Han}/u;
 
@@ -309,6 +332,7 @@ describe("Punchcard / DevicesCard render", async () => {
   });
 
   const base = {
+    now,
     devices: [
       { id: "a", name: "ALEX-DESKTOP", platform: "windows", count: 1200 },
       { id: "b", name: "Pixel", platform: "android", count: 34 },
@@ -320,14 +344,25 @@ describe("Punchcard / DevicesCard render", async () => {
     onOpenDataDir: () => {},
   };
 
-  it("lists devices, the total, web records and the middle-truncated path", () => {
+  it("lists devices, the total, web records and the middle-truncated path", async () => {
     i18n.setLangPref("zh");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
     const html = renderToStaticMarkup(h(DevicesCard, { ...base, onOpenBrowserSettings: () => {} }));
     expect(html).toContain("1,200 帧");
     expect(html).toContain("1,234 帧");
     expect(html).toContain("3.00 GB");
-    expect(html).toContain("网页记录 4,000 条");
-    expect(html).toContain("2026/5/23 起");
+    // 网页记录：名字 + 起始日期（今年写 M/D），条数单独靠右，在【管理】前面
+    expect(html).toContain('<span class="sg-side-name">网页记录</span><span class="sg-side-meta">5/23 起</span>');
+    expect(html).toMatch(/<span class="sg-side-v">4,000 条<\/span><button[^>]*>管理</);
+    const old = renderToStaticMarkup(h(DevicesCard, { ...base, web: { ...base.web, earliest: new Date(2025, 4, 23).getTime() } }));
+    expect(old).toContain("2025/5/23 起");
+    // 标题 id 来自 useId：同一棵树里放两张卡，id 不重复，各自指向自己的标题
+    const { Fragment } = await import("react");
+    const two = renderToStaticMarkup(h(Fragment, null, h(DevicesCard, base), h(DevicesCard, base)));
+    const ids = [...two.matchAll(/aria-labelledby="([^"]+)"/g)].map((m) => m[1]);
+    expect(new Set(ids).size).toBe(2);
+    for (const id of ids) expect(two).toContain(`id="${id}"`);
     expect(html).toContain("管理");
     expect(html).toContain(String.raw`<span class="sg-side-path-head">C:\Users\Alex\AppData\Roaming</span>`);
     expect(html).toContain(String.raw`<span class="sg-side-path-tail">\ScreenMemoDesktop</span>`);
@@ -349,7 +384,8 @@ describe("Punchcard / DevicesCard render", async () => {
     const html = renderToStaticMarkup(h(DevicesCard, { ...base, onOpenBrowserSettings: () => {} }));
     expect(html).toContain("Devices and location");
     expect(html).toContain("All screenshots");
-    expect(html).toContain("Browsing records: 4,000");
+    expect(html).toContain(">Browsing records<");
+    expect(html).toContain(">4,000<");
     expect(html).toContain("Data location");
     expect(html).not.toMatch(HAN);
   });

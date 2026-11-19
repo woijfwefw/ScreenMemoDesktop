@@ -6,11 +6,13 @@
  * 几何同时间线活动条（timeline/Scrubber.tsx 的 useGeom）：一张 SVG，viewBox 用设备像素，所有矩形落在整像素上
  * （crispEdges），CSS 尺寸 = 设备像素 / dpr。文字（刻度、标签、状态带）是 HTML，不进 SVG（ClearType）。
  *
- * 交互：整张图一个 Tab 停靠点；←/→ 换柱子、Home/End 到最早 / 今天、Enter 打开那天（提示框跟着走，焦点环只在键盘时出现）；
- * 悬停其余柱子淡到 .4，点柱子打开那天的时间线；提示框（ChartTip）一律放在图区**上方**，不盖住下面的维护设置。
+ * 交互：整张图一个 Tab 停靠点；←/→ 换柱子、Home/End 到最早 / 今天、Enter 打开那天、Esc 关掉提示（提示框跟着走，
+ * 焦点环只在键盘时出现；键盘移动时读屏播报那一格）；悬停其余柱子淡到 .4、选中的那格垫一条淡底，点柱子打开那天的时间线；
+ * 提示框（ChartTip）放在选中柱子的**上方**，不盖住下面的维护设置。
  */
 import {
   memo,
+  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -20,28 +22,34 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
-  type RefObject,
 } from "react";
 import { currentLang, t, tf, useT } from "../../i18n";
 import type { AppPalette } from "../../timeline/appColor";
 import type { Geom } from "../../timeline/Scrubber";
 import { AppIcon } from "../../timeline/TodayAside";
 import { ChartTip } from "./ChartTip";
-import { addDays, daysBetween, fmtSize, type Savings, type StorageAppDay } from "./model";
+import { addDays, daysBetween, fmtCount, fmtSize, type Savings, type StorageAppDay } from "./model";
 import type { MaintenancePreview, MaintenanceSettings } from "./useMaintenance";
 import {
   ageParts,
   axisTicks,
+  chartKey,
   colAt,
   colGeom,
   colLeft,
   colTotal,
+  dayEdge,
+  daySlots,
+  fitText,
   laneRuns,
   md,
   monthStarts,
   placeMarks,
   stackOf,
   stackPx,
+  starGlyph,
+  starsShown,
+  textW,
   tickLabel,
   type Col,
   type ColGeom,
@@ -63,7 +71,10 @@ const BOTTOM = 4;
 const PLACEHOLDER_H = 36;
 
 export type RulerChartProps = {
+  /** 画出来的柱子（每天一根，或每周合并后的） */
   cols: readonly Col[];
+  /** 每天一根的柱子（每周合并之前）：状态带按它分段，天数、大小不随窗口宽度变 */
+  daily: readonly Col[];
   weekly: boolean;
   mode: Mode;
   geom: Geom;
@@ -74,10 +85,10 @@ export type RulerChartProps = {
   previewing: boolean;
   settings: MaintenanceSettings | null;
   preview: MaintenancePreview | null;
+  /** 预览请求失败的原因（这时 preview 为 null，不写「正在计算…」） */
+  previewError: string;
   savings: Savings | null;
   compressedPerFrame: number;
-  /** 过期范围里收藏、留下来的帧数 */
-  starredKept: number;
   /** 最近 90 天每个应用每天的占用（按天分好） */
   appsByDay: Map<string, StorageAppDay[]>;
   appWindowStart: string;
@@ -85,6 +96,8 @@ export type RulerChartProps = {
   icons: Record<string, string>;
   appName: (id: string | null) => string;
   onOpenDay: (day: string) => void;
+  /** 图上画没画像素星（图例据此决定要不要带珊瑚色的星形：没画就只写文字，不给不存在的记号做说明） */
+  onStarsShown?: (shown: boolean) => void;
 };
 
 const locale = () => (currentLang() === "en" ? "en-US" : "zh-CN");
@@ -97,14 +110,23 @@ const monthOf = (key: string) => {
   if (m === 1) return String(y);
   return new Intl.DateTimeFormat(locale(), { month: "short" }).format(new Date(y, m - 1, 1));
 };
-const frames = (n: number) => tf("{n} 帧", { n: n.toLocaleString() });
-/** 文字宽度的粗估（横轴标签去重叠用）：拉丁 / 数字 6.5px，其他 12px */
-const textW = (s: string) => [...s].reduce((w, ch) => w + (/[\x20-\x7e]/.test(ch) ? 6.5 : 12), 0) + 4;
+const frames = (n: number) => tf("{n} 帧", { n: fmtCount(n) });
 
-export function ageText(days: number): string {
+/**
+ * 「{n} 天前 / 1 年前 / {n} 年前」三选一的整句模板：单位写在模板里（英文要 days / 1 year / years，
+ * 不能拼 CORE 里「{n} 天」的缩写 d）。keys = [按天, 1 年, 按年]，vars 是句子里别的占位。
+ */
+export function ageTf(days: number, keys: readonly [string, string, string], vars: Record<string, string | number> = {}): string {
   const a = ageParts(days);
-  if (a.unit === "year") return a.n === 1 ? t("1 年") : tf("{n} 年", { n: a.n });
-  return tf("{n} 天", { n: a.n });
+  if (a.unit === "year") return a.n === 1 ? tf(keys[1], vars) : tf(keys[2], { ...vars, n: a.n });
+  return tf(keys[0], { ...vars, n: a.n });
+}
+
+/** 柱子的标题：4/20 周一 · 今天；每周一根时 4/14–4/20 */
+function colTitle(col: Col, today: string): string {
+  return col.from === col.to
+    ? `${md(col.from, today)} ${weekdayOf(col.from)}${col.today ? ` · ${t("今天")}` : ""}`
+    : `${md(col.from, today)}–${md(col.to, today)}`;
 }
 
 /** 预览：下次维护压缩那些帧大约省多少（后端帧数 × 估算的压缩后单帧大小） */
@@ -230,13 +252,13 @@ const Columns = memo(function Columns({
   stacks,
   px,
   hatchId,
-  starOk,
+  stars,
 }: {
   cols: readonly Col[];
   stacks: readonly SegPx[][];
   px: Px;
   hatchId: string;
-  starOk: boolean;
+  stars: boolean;
 }) {
   return (
     <>
@@ -248,19 +270,21 @@ const Columns = memo(function Columns({
           left={px.x0 + colLeft(i, px.g)}
           px={px}
           hatchId={hatchId}
-          showStar={starOk && c.starredCount > 0 && (c.count - c.expireFrames > 0)}
+          showStar={stars && starGlyph(c)}
         />
       ))}
     </>
   );
 });
 
-type Mark = { key: string; x: number | null; line1: string; line2: ReactNode };
+/** 刻度线标签：第一行名称；第二行几段（em = 下次维护的数，i = 说明 / 已发生的数） */
+type Mark = { key: string; x: number | null; line1: string; line2: { em?: boolean; text: string }[] };
 
 export function RulerChart(props: RulerChartProps) {
   const t = useT();
   const {
     cols,
+    daily,
     weekly,
     mode,
     geom,
@@ -270,9 +294,9 @@ export function RulerChart(props: RulerChartProps) {
     previewing,
     settings,
     preview,
+    previewError,
     savings,
     compressedPerFrame,
-    starredKept,
     appsByDay,
     appWindowStart,
     palette,
@@ -286,7 +310,6 @@ export function RulerChart(props: RulerChartProps) {
   const [hover, setHover] = useState<number | null>(null);
   const [kbd, setKbd] = useState<number | null>(null);
   const [laneHover, setLaneHover] = useState<number | null>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
 
   const dpr = geom.dpr;
   const px: Px = useMemo(() => {
@@ -306,7 +329,10 @@ export function RulerChart(props: RulerChartProps) {
     const seam = Math.max(1, Math.round(dpr * 0.8));
     return cols.map((c) => (c.future ? [] : stackPx(stackOf(c, mode, showGhost), axis.max, px.ph, seam)));
   }, [cols, mode, showGhost, axis.max, px.ph, dpr]);
-  const starOk = px.g.cw / dpr >= 8;
+  // 像素星：每天一根、柱子 ≥ 8 CSS px、而且稀少时才画；否则收藏只在图例和提示里
+  const stars = useMemo(() => starsShown(cols, weekly, px.g.cw / dpr >= 8), [cols, weekly, px.g.cw, dpr]);
+  const { onStarsShown } = props;
+  useEffect(() => onStarsShown?.(stars), [stars, onStarsShown]);
   const real = useMemo(() => cols.reduce((n, c) => n + (c.future ? 0 : 1), 0), [cols]);
   const lastReal = real - 1;
 
@@ -331,60 +357,57 @@ export function RulerChart(props: RulerChartProps) {
     return right + Math.max(0, Math.floor((next - right - px.bw) / 2));
   };
   const marks: Mark[] = [];
-  const lines: number[] = [];
+  const lines: { key: string; x: number }[] = [];
+  /** 预览还没到：正在算；算失败了不写（失败的说明在维护区） */
+  const pending = (): Mark["line2"] => (previewError ? [] : [{ text: t("正在计算…") }]);
   if (settings) {
     const C = settings.compressAfterDays;
     const E = settings.expireAfterDays;
     if (E > 0) {
       const x = lineX(E);
-      const line1 = tf("过期 · {age}前", { age: ageText(E) });
-      let line2: ReactNode;
-      if (x === "before") line2 = <i>{t("过期线在最早的记录之前")}</i>;
+      const line1 = ageTf(E, ["过期 · {n} 天前", "过期 · 1 年前", "过期 · {n} 年前"]);
+      const kept = preview?.expireStarredKept ?? 0;
+      let line2: Mark["line2"];
+      if (x === "before") line2 = [{ text: t("过期线在最早的记录之前") }];
       else if (preview && preview.expireCount > 0) {
-        line2 = (
-          <>
-            <em>{tf("→ 下次释放 {size}", { size: fmtSize(preview.expireBytes) })}</em>
-            {starredKept > 0 && <i>{" · " + tf("留 {n} 帧收藏", { n: starredKept.toLocaleString() })}</i>}
-          </>
-        );
-      } else line2 = <i>{preview ? t("没有到期的记录") : t("正在计算…")}</i>;
-      if (typeof x === "number") lines.push(x);
+        line2 = [{ em: true, text: tf("→ 下次释放 {size}", { size: fmtSize(preview.expireBytes) }) }];
+        if (kept > 0) line2.push({ text: " · " + tf("留 {n} 帧收藏", { n: fmtCount(kept) }) });
+      } else line2 = preview ? [{ text: t("没有到期的记录") }] : pending();
+      if (typeof x === "number") lines.push({ key: "exp", x });
       marks.push({ key: "exp", x: typeof x === "number" ? x : null, line1: (x === "outside" ? "← " : "") + line1, line2 });
     }
-    if (C > 0) {
+    // 压缩线在过期线外面（C ≥ E）：那些记录到压缩的年纪前就删了，不画压缩线
+    if (C > 0 && !(E > 0 && C >= E)) {
       const x = lineX(C);
-      const line1 = tf("压缩 · {age}前", { age: ageText(C) });
+      const line1 = ageTf(C, ["压缩 · {n} 天前", "压缩 · 1 年前", "压缩 · {n} 年前"]);
       const next = previewSave(preview, compressedPerFrame);
       const done = savings?.savedBytes ?? 0;
-      let line2: ReactNode;
-      if (x === "before") line2 = <i>{t("压缩线在最早的记录之前")}</i>;
+      let line2: Mark["line2"];
+      if (x === "before") line2 = [{ text: t("压缩线在最早的记录之前") }];
       else if (next > 0 || done > 0) {
-        line2 = (
-          <>
-            {next > 0 && <em>{tf("→ 下次省 ≈ {size}", { size: fmtSize(next) })}</em>}
-            {next > 0 && done > 0 && <i>{" · "}</i>}
-            {done > 0 && <i>{tf("已省 ≈ {size}", { size: fmtSize(done) })}</i>}
-          </>
-        );
-      } else line2 = <i>{preview ? t("没有要压缩的截图") : t("正在计算…")}</i>;
-      if (typeof x === "number") lines.push(x);
+        line2 = [];
+        if (next > 0) line2.push({ em: true, text: tf("→ 下次省 ≈ {size}", { size: fmtSize(next) }) });
+        if (done > 0) line2.push({ text: (next > 0 ? " · " : "") + tf("已省 ≈ {size}", { size: fmtSize(done) }) });
+      } else line2 = preview ? [{ text: t("没有要压缩的截图") }] : pending();
+      if (typeof x === "number") lines.push({ key: "cmp", x });
       marks.push({ key: "cmp", x: typeof x === "number" ? x : null, line1: (x === "outside" ? "← " : "") + line1, line2 });
     }
-    if (E <= 0) marks.push({ key: "keep", x: null, line1: t("永不过期"), line2: <i>{t("全部记录都会留着")}</i> });
+    if (E <= 0) marks.push({ key: "keep", x: null, line1: t("永不过期"), line2: [{ text: t("全部记录都会留着") }] });
   }
 
-  // 标签量完宽度再摆（贴线左边；放不下 / 相撞换右边）
+  // 标签量完宽度再摆（贴线左边；放不下 / 相撞换右边）；只在标签的字、位置或宽度变了时重摆
   const markRefs = useRef<(HTMLDivElement | null)[]>([]);
   const [markPos, setMarkPos] = useState<string>("");
-  const markSig = marks.map((m) => `${m.key}:${m.x}:${m.line1}`).join("|") + `|${geom.w}`;
+  const markSig =
+    marks.map((m) => `${m.key}:${m.x}:${m.line1}:${m.line2.map((p) => p.text).join("")}`).join("|") +
+    `|${lines.map((l) => l.x).join(",")}|${geom.w}`;
   useLayoutEffect(() => {
     const boxes = marks.map((m, i) => ({ x: m.x == null ? null : toCss(m.x), w: markRefs.current[i]?.offsetWidth ?? 0 }));
-    const placed = placeMarks(boxes, GUTTER_L - 4, geom.w, 6, 16, lines.map(toCss));
-    const sig = JSON.stringify(placed);
-    if (sig !== markPos) setMarkPos(sig);
-  });
+    const placed = placeMarks(boxes, GUTTER_L - 4, geom.w, 6, 16, lines.map((l) => toCss(l.x)));
+    setMarkPos(JSON.stringify(placed));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [markSig]);
   const placedMarks: { left: number; side: string }[] = markPos ? JSON.parse(markPos) : [];
-  void markSig;
 
   /* ---------- 横轴标签 ---------- */
   const xLabels = useMemo(() => {
@@ -417,21 +440,30 @@ export function RulerChart(props: RulerChartProps) {
   }, [cols, px, weekly, today, lastReal]);
   const monthTicks = useMemo(() => (weekly || toCss(px.g.step) < 14 ? monthStarts(cols).map(([i]) => i) : []), [cols, px, weekly]);
 
-  /* ---------- 状态带 ---------- */
-  const runs = useMemo(() => laneRuns(cols, previewing), [cols, previewing]);
-  const runText = (r: LaneRun) => {
+  /* ---------- 状态带（按每天一根的柱子分段，边界按天数比例落到当前柱子上） ---------- */
+  const runs = useMemo(() => laneRuns(daily, previewing), [daily, previewing]);
+  const slots = useMemo(() => daySlots(cols), [cols]);
+  const runEdges = (r: LaneRun): [number, number] => [
+    px.x0 + dayEdge(slots[r.from], "l", px.g, px.bw),
+    px.x0 + dayEdge(slots[r.to], "r", px.g, px.bw),
+  ];
+  /** 一段的字，从长到短：完整 → 去掉大小 → 只剩状态 */
+  const runTexts = (r: LaneRun): [string, string, string] => {
     const single = (state: LaneRun["state"]) => runs.filter((x) => x.state === state).length === 1 && range === "all";
-    if (r.state === "compressed") return tf("已压缩 · {n} 天 · {size}", { n: r.days.toLocaleString(), size: fmtSize(r.bytes) });
-    if (r.state === "raw") return tf("原图 · {n} 天 · {size}", { n: r.days.toLocaleString(), size: fmtSize(r.bytes) });
+    const days = fmtCount(r.days);
+    if (r.state === "compressed")
+      return [tf("已压缩 · {n} 天 · {size}", { n: days, size: fmtSize(r.bytes) }), tf("已压缩 · {n} 天", { n: days }), t("已压缩")];
+    if (r.state === "raw")
+      return [tf("原图 · {n} 天 · {size}", { n: days, size: fmtSize(r.bytes) }), tf("原图 · {n} 天", { n: days }), t("原图")];
     if (r.state === "compress") {
       // 帧数以后端为准（整段都在图上时）；省多少是估算
-      const n = single("compress") && preview ? preview.compressCount : r.frames;
+      const n = fmtCount(single("compress") && preview ? preview.compressCount : r.frames);
       const save = single("compress") && preview ? previewSave(preview, compressedPerFrame) : r.save;
-      return tf("将压缩 · {n} 帧 · 省 ≈ {size}", { n: n.toLocaleString(), size: fmtSize(save) });
+      return [tf("将压缩 · {n} 帧 · 省 ≈ {size}", { n, size: fmtSize(save) }), tf("将压缩 · {n} 帧", { n }), t("将压缩")];
     }
-    const n = single("expire") && preview ? preview.expireCount : r.frames;
+    const n = fmtCount(single("expire") && preview ? preview.expireCount : r.frames);
     const size = single("expire") && preview ? preview.expireBytes : r.bytes;
-    return tf("将删除 · {n} 帧 · {size}", { n: n.toLocaleString(), size: fmtSize(size) });
+    return [tf("将删除 · {n} 帧 · {size}", { n, size: fmtSize(size) }), tf("将删除 · {n} 帧", { n }), t("将删除")];
   };
 
   /* ---------- 交互 ---------- */
@@ -449,42 +481,62 @@ export function RulerChart(props: RulerChartProps) {
     if (day) onOpenDay(day);
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (lastReal < 0) return;
-    const cur = kbd ?? hover ?? lastReal;
-    let next: number | null = null;
-    if (e.key === "ArrowLeft") next = Math.max(0, cur - 1);
-    else if (e.key === "ArrowRight") next = Math.min(lastReal, cur + 1);
-    else if (e.key === "Home") next = 0;
-    else if (e.key === "End") next = lastReal;
-    else if (e.key === "Enter") {
-      e.preventDefault();
-      open(kbd ?? hover);
-      return;
-    }
-    if (next === null) return;
+    const act = chartKey(e.key, kbd, hover, lastReal);
+    if (!act) return;
     e.preventDefault();
-    setHover(null);
-    setKbd(next);
+    if (act.kind === "open") open(act.i);
+    else if (act.kind === "close") {
+      e.stopPropagation();
+      setKbd(null);
+      setHover(null);
+    } else {
+      setHover(null);
+      setKbd(act.i);
+    }
   };
+  // 读屏：只在键盘移动时播报这一格（鼠标悬停不播）
+  const kc = kbd !== null ? cols[kbd] : null;
+  const live = kc && !kc.future ? `${colTitle(kc, today)} · ${kc.count ? `${frames(kc.count)} · ${fmtSize(kc.bytes)}` : t("无记录")}` : "";
 
   /* ---------- 提示框 ---------- */
+  // 只有一格要压缩 / 要删（「全部」范围里）时，那一格的帧数就是后端的数；否则客户端按天估，写「≈」
+  const pendingCmp = useMemo(() => cols.filter((c) => c.compressFrames > 0).length, [cols]);
+  const pendingExp = useMemo(() => cols.filter((c) => c.expireFrames > 0).length, [cols]);
   let tip: ReactNode = null;
   let tipX = 0;
   let tipY = toCss(px.barsTop) - 4;
   if (active !== null && cols[active] && !cols[active].future) {
     const c = cols[active];
     tipX = colCenterCss(active);
-    tip = <ColTip col={c} weekly={weekly} today={today} mode={mode} appsByDay={appsByDay} appWindowStart={appWindowStart} palette={palette} icons={icons} appName={appName} />;
+    // 贴着这根柱子的顶（矮柱子的提示不用一路伸到标题行、盖住范围切换）
+    const top = stacks[active].reduce((m, s) => Math.max(m, s.bottom + s.h), 0);
+    tipY = Math.min(toCss(px.base - top) - 4 - (stars && starGlyph(c) ? 10 : 0), toCss(px.base) - 12);
+    const exact = range === "all" && preview;
+    tip = (
+      <ColTip
+        col={c}
+        weekly={weekly}
+        today={today}
+        exactCmp={exact && pendingCmp === 1 ? { n: exact.compressCount, save: previewSave(exact, compressedPerFrame) } : null}
+        exactExp={exact && pendingExp === 1 ? exact.expireCount : null}
+        appsByDay={appsByDay}
+        appWindowStart={appWindowStart}
+        palette={palette}
+        icons={icons}
+        appName={appName}
+      />
+    );
   } else if (laneHover !== null && runs[laneHover]) {
     const r = runs[laneHover];
-    tipX = toCss((colX(r.from) + colX(r.to) + px.g.cw) / 2);
+    const [l, rr] = runEdges(r);
+    tipX = toCss((l + rr) / 2);
     tipY = toCss(px.base) + AXIS_H - 2;
+    const a = daily[r.from].from;
+    const b = daily[r.to].to;
     tip = (
       <div className="sc-tip-head">
-        <span className="sc-tip-t1">{runText(r)}</span>
-        <span className="sc-tip-total">
-          {cols[r.from].from === cols[r.to].to ? md(cols[r.from].from, today) : `${md(cols[r.from].from, today)}–${md(cols[r.to].to, today)}`}
-        </span>
+        <span className="sc-tip-t1">{runTexts(r)[0]}</span>
+        <span className="sc-tip-total">{a === b ? md(a, today) : `${md(a, today)}–${md(b, today)}`}</span>
       </div>
     );
   }
@@ -498,12 +550,15 @@ export function RulerChart(props: RulerChartProps) {
 
   return (
     <div
-      ref={rootRef}
       className="sg-ruler-chart"
       style={{ height }}
       tabIndex={0}
       role="group"
-      aria-label={t("存储刻度：每天一根柱子（← → 换一天，Home / End 到最早 / 今天，Enter 打开那天）")}
+      aria-label={
+        weekly
+          ? t("存储刻度：每周一根柱子（← → 换一周，Home / End 到最早 / 今天，Enter 打开那周最后一天）")
+          : t("存储刻度：每天一根柱子（← → 换一天，Home / End 到最早 / 今天，Enter 打开那天）")
+      }
       aria-describedby={tip ? tipId : undefined}
       onKeyDown={onKeyDown}
       onFocus={(e) => {
@@ -522,6 +577,10 @@ export function RulerChart(props: RulerChartProps) {
         <defs>
           <HatchPattern id={hatchId} dpr={dpr} />
         </defs>
+        {/* 选中的那格垫一条淡底：很矮的柱子在其余变淡时也找得到 */}
+        {active !== null && cols[active] && !cols[active].future && (
+          <rect className="sg-ruler-k-band" x={colX(active)} y={px.barsTop - Math.round(HEAD * dpr)} width={px.g.cw} height={px.base - px.barsTop + Math.round(HEAD * dpr)} />
+        )}
         {axis.ticks.map((v) =>
           v > 0 ? (
             <rect
@@ -536,7 +595,7 @@ export function RulerChart(props: RulerChartProps) {
         )}
         {/* 悬停 / 键盘选中：其余柱子淡到 .4，选中的那根在上面原样再画一遍 */}
         <g className={`sg-ruler-cols${active !== null ? " dim" : ""}`}>
-          <Columns cols={cols} stacks={stacks} px={px} hatchId={hatchId} starOk={starOk} />
+          <Columns cols={cols} stacks={stacks} px={px} hatchId={hatchId} stars={stars} />
         </g>
         {active !== null && cols[active] && (
           <Column
@@ -545,18 +604,18 @@ export function RulerChart(props: RulerChartProps) {
             left={colX(active)}
             px={px}
             hatchId={hatchId}
-            showStar={starOk && cols[active].starredCount > 0 && cols[active].count - cols[active].expireFrames > 0}
+            showStar={stars && starGlyph(cols[active])}
           />
         )}
         <rect className="sg-ruler-k-base" x={px.x0} y={px.base} width={px.plot} height={px.bw} />
         {monthTicks.map((i) => (
           <rect key={i} className="sg-ruler-k-tick" x={colX(i)} y={px.base + px.bw} width={px.bw} height={Math.round(4 * dpr)} />
         ))}
-        {lines.map((x) => {
+        {lines.map(({ key, x }) => {
           const halo = Math.max(1, Math.round(2 * dpr));
           const top = Math.round(2 * dpr);
           return (
-            <g key={x}>
+            <g key={key}>
               <rect className="sg-ruler-k-halo" x={x - halo} y={top} width={halo * 2 + px.bw} height={px.base - top} />
               <rect className="sg-ruler-k-mark" x={x} y={top} width={px.bw} height={px.base - top} />
             </g>
@@ -587,7 +646,9 @@ export function RulerChart(props: RulerChartProps) {
             style={{ left: p?.left ?? 0, visibility: p ? "visible" : "hidden" }}
           >
             <b>{m.line1}</b>
-            <span>{m.line2}</span>
+            <span>
+              {m.line2.map((p, k) => (p.em ? <em key={k}>{p.text}</em> : <i key={k}>{p.text}</i>))}
+            </span>
           </div>
         );
       })}
@@ -615,8 +676,12 @@ export function RulerChart(props: RulerChartProps) {
       />
 
       {runs.map((r, i) => {
-        const left = toCss(colX(r.from));
-        const width = toCss(colX(r.to) + px.g.cw) - left;
+        const [l, rr] = runEdges(r);
+        const left = toCss(l);
+        const width = toCss(rr) - left;
+        const texts = runTexts(r);
+        // 放不下就换短的（完整 → 去掉大小 → 只剩状态 → 不写），不截成「原…」；完整的在提示和读屏里
+        const label = fitText(texts, width - 12);
         return (
           <div
             key={`${r.state}-${r.from}`}
@@ -625,49 +690,33 @@ export function RulerChart(props: RulerChartProps) {
             onMouseEnter={() => setLaneHover(i)}
             onMouseLeave={() => setLaneHover((h) => (h === i ? null : h))}
           >
-            {width >= 28 && <span>{runText(r)}</span>}
+            {label && (
+              <span className="t" aria-hidden={label !== texts[0] || undefined}>
+                {label}
+              </span>
+            )}
+            {label !== texts[0] && <span className="sg-sr">{texts[0]}</span>}
           </div>
         );
       })}
 
-      {tip && (
-        <TipLayer chartRef={rootRef}>
-          {(lift) => (
-            <ChartTip id={tipId} x={tipX} y={tipY + lift} width={geom.w}>
-              {tip}
-            </ChartTip>
-          )}
-        </TipLayer>
-      )}
-    </div>
-  );
-}
+      <div className="sg-sr" aria-live="polite">
+        {live}
+      </div>
 
-/**
- * 提示框的定位层：从图区顶边往上伸到视口顶边（lift = 伸出去多少），ChartTip 在这一层里算位置。
- * ChartTip 只在「锚点上方放不下」时才翻到下面 —— 以图区为容器时锚点离容器顶太近，总会翻下去盖住柱子；
- * 换成这一层，只有图区真的贴着视口顶、上面确实放不下时才翻。
- */
-function TipLayer({ chartRef, children }: { chartRef: RefObject<HTMLDivElement | null>; children: (lift: number) => ReactNode }) {
-  const [lift, setLift] = useState(0);
-  useLayoutEffect(() => {
-    const el = chartRef.current;
-    if (!el) return;
-    // 可见区的顶边 = 最近的滚动容器的顶边（标题栏下面），没有就是视口顶
-    let edge = 0;
-    for (let p = el.parentElement; p; p = p.parentElement) {
-      const o = getComputedStyle(p).overflowY;
-      if (o === "auto" || o === "scroll") {
-        edge = p.getBoundingClientRect().top;
-        break;
-      }
-    }
-    const next = Math.max(0, Math.round(el.getBoundingClientRect().top - edge));
-    if (next !== lift) setLift(next);
-  });
-  return (
-    <div className="sg-ruler-tiplayer" style={{ top: -lift }}>
-      {children(lift)}
+      {tip && (
+        <ChartTip
+          id={tipId}
+          x={tipX}
+          y={tipY}
+          width={geom.w}
+          // 柱子的提示不往图表外面伸（会盖住范围切换、图例）：上面放不下就放到柱子旁边
+          avoidAbove={active !== null ? 0 : undefined}
+          sideGap={Math.ceil(toCss(px.g.cw) / 2) + 8}
+        >
+          {tip}
+        </ChartTip>
+      )}
     </div>
   );
 }
@@ -693,12 +742,16 @@ function HatchPattern({ id, dpr }: { id: string; dpr: number }) {
   );
 }
 
-/** 柱子的提示：日期 · 星期，「{n} 帧 · {size}」；原图 / 已压缩 / ≈压缩前（估算）/ 收藏；下次维护；那天占用最多的 3 个应用 */
+/**
+ * 柱子的提示：日期 · 星期，「{n} 帧 · {size}」；原图 / 已压缩 / 压缩前（估算）/ 收藏；下次维护；那天占用最多的 3 个应用。
+ * 下次维护的帧数是客户端按天估的（写「≈」）；只有这一格要处理时用后端的数（exactCmp / exactExp）。
+ */
 function ColTip({
   col,
   weekly,
   today,
-  mode,
+  exactCmp,
+  exactExp,
   appsByDay,
   appWindowStart,
   palette,
@@ -708,17 +761,15 @@ function ColTip({
   col: Col;
   weekly: boolean;
   today: string;
-  mode: Mode;
+  exactCmp: { n: number; save: number } | null;
+  exactExp: number | null;
   appsByDay: Map<string, StorageAppDay[]>;
   appWindowStart: string;
   palette: AppPalette;
   icons: Record<string, string>;
   appName: (id: string | null) => string;
 }) {
-  const title =
-    col.from === col.to
-      ? `${md(col.from, today)} ${weekdayOf(col.from)}${col.today ? ` · ${t("今天")}` : ""}`
-      : `${md(col.from, today)}–${md(col.to, today)}`;
+  const title = colTitle(col, today);
   const rawCount = col.count - col.compressedCount;
   const rawBytes = col.bytes - col.compressedBytes;
   const apps = useMemo(() => {
@@ -732,12 +783,20 @@ function ColTip({
       .sort((a, b) => b[1] - a[1])
       .slice(0, 3);
   }, [col, appsByDay, appWindowStart]);
-  void mode;
 
   const notes: string[] = [];
   if (col.compressFrames > 0)
-    notes.push(tf("下次维护：压缩 {n} 帧，省 ≈ {size}", { n: col.compressFrames.toLocaleString(), size: fmtSize(col.compressSave) }));
-  if (col.expireFrames > 0) notes.push(tf("下次维护：删除 {n} 帧", { n: col.expireFrames.toLocaleString() }));
+    notes.push(
+      exactCmp
+        ? tf("下次维护：压缩 {n} 帧，省 ≈ {size}", { n: fmtCount(exactCmp.n), size: fmtSize(exactCmp.save) })
+        : tf("下次维护：压缩 ≈ {n} 帧，省 ≈ {size}", { n: fmtCount(col.compressFrames), size: fmtSize(col.compressSave) }),
+    );
+  if (col.expireFrames > 0)
+    notes.push(
+      exactExp != null
+        ? tf("下次维护：删除 {n} 帧", { n: fmtCount(exactExp) })
+        : tf("下次维护：删除 ≈ {n} 帧", { n: fmtCount(col.expireFrames) }),
+    );
 
   return (
     <div className="sg-ruler-tip">
@@ -766,7 +825,7 @@ function ColTip({
           {col.compressedCount > 0 && col.original > col.compressedBytes && (
             <li>
               <i className="sg-ruler-key ghost" />
-              <span className="nm">{t("≈压缩前（估算）")}</span>
+              <span className="nm">{t("压缩前（估算）")}</span>
               <span className="m" />
               <span className="v">≈ {fmtSize(col.original)}</span>
             </li>

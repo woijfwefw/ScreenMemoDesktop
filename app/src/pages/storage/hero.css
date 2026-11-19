@@ -106,7 +106,8 @@
   outline: none;
 }
 .sg-hero-bar.empty { background: var(--bg-raised); }
-.sg-hero-bar:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+/* 键盘焦点：一圈 1px 的环，离条 2px（不贴着段）。带 [tabindex] 才压得过 theme.css 的全局焦点环，不叠两圈 */
+.sg-hero-bar[tabindex]:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 2px; box-shadow: none; }
 .sg-hero-seg {
   position: absolute;
   top: 0;
@@ -132,6 +133,7 @@
 
 /* 图例：■ ScreenMemo … ■ 其他文件 … ▨ 90 天后约 +… □ 可用 …        数据所在磁盘 · 共 … */
 .sg-hero-leg {
+  container: sg-hero-leg / inline-size;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -146,7 +148,15 @@
 .sg-hero-li { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .sg-hero-li b { font-weight: var(--fw-medium); color: var(--text-primary); }
 .sg-hero-muted { margin-left: -4px; color: var(--text-muted); }
+/* 「可用」和「数据所在磁盘 · 共 …」：宽的时候各是图例的一项，磁盘合计靠右 */
+.sg-hero-tail { display: contents; }
 .sg-hero-disk-total { margin-left: auto; }
+/* 窄（图例 ≤ 900px）：磁盘合计不再单独靠右占一行，跟在「可用」后面（· 隔开），两个一起折行 */
+@container sg-hero-leg (max-width: 900px) {
+  .sg-hero-tail { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .sg-hero-disk-total { margin-left: 0; }
+  .sg-hero-disk-total::before { content: "·"; }
+}
 .sg-hero-key { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 2px; }
 .sg-hero-key.app { background: rgb(var(--ink) / .86); }
 .sg-hero-key.other { background: rgb(var(--ink) / .22); }

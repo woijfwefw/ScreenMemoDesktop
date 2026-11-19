@@ -1,11 +1,11 @@
 /**
  * 「按应用」账本的纯数据层：每个应用的占用 / 占比（model.ts 的 appRows）+ 近 30 天每天的帧数（同一个对数刻度）、
- * 折叠、占比与「最近」的写法、键盘游标。不依赖 React / i18n / DOM，方便单测。
+ * 折叠、「最近」的写法、键盘游标。不依赖 React / i18n / DOM，方便单测。占比的写法用 model.ts 的 fmtShare（同头条 / 占用卡）。
  *
  * 近 30 天画帧数、不画字节：开了压缩的人，30 天前那几天的字节会突然矮一截（压缩线造成的假台阶），帧数没有这个问题。
  */
-import { addDays, appRows, type AppRow, type StorageOverview } from "./model";
-import { fmtClock, fmtDate, startOfLocalDay, zhFmt, type Fmt } from "../apps/model";
+import { addDays, appRows, whenParts, type AppRow, type StorageOverview } from "./model";
+import { zhFmt, type Fmt } from "../apps/model";
 
 /** 近多少天（含今天） */
 export const SPARK_DAYS = 30;
@@ -28,6 +28,8 @@ export type Ledger = {
   firstDay: string | null;
   /** 截图合计（= overview.frames.bytes） */
   totalBytes: number;
+  /** 有名有姓的应用个数（不算 appId 为空的「未知」那一行；副标题用） */
+  apps: number;
 };
 
 export function buildLedger(overview: StorageOverview, today: string, n = SPARK_DAYS): Ledger {
@@ -47,7 +49,8 @@ export function buildLedger(overview: StorageOverview, today: string, n = SPARK_
     .map((a) => ({ ...a, frames: frames.get(a.appId) ?? new Array<number>(n).fill(0) }))
     .sort((a, b) => b.bytes - a.bytes || b.count - a.count);
   const first = overview.days.length ? overview.days[0].day : null;
-  return { rows, keys, max, firstDay: first, totalBytes: overview.frames.bytes };
+  const apps = rows.reduce((c, r) => c + (r.appId ? 1 : 0), 0);
+  return { rows, keys, max, firstDay: first, totalBytes: overview.frames.bytes, apps };
 }
 
 export type FoldRest = { apps: number; bytes: number; count: number; share: number };
@@ -55,7 +58,7 @@ export type FoldRest = { apps: number; bytes: number; count: number; share: numb
 /**
  * 前 limit 行照常显示，其余合成一行。只多出 1 个时不折（「其余 1 个应用」比直接显示它还占地方）。
  */
-export function foldRows<T extends { bytes: number; count: number; share: number }>(
+export function foldRows<T extends { bytes: number; count: number; share: number; appId?: string }>(
   rows: readonly T[],
   limit = FOLD_AT,
 ): { shown: T[]; rest: FoldRest | null } {
@@ -64,7 +67,8 @@ export function foldRows<T extends { bytes: number; count: number; share: number
   return {
     shown: rows.slice(0, limit),
     rest: {
-      apps: tail.length,
+      // 只数有名有姓的应用（「未知」那一行的占用照样算进合计）：和副标题的「N 个应用」加得起来
+      apps: tail.filter((r) => r.appId !== "").length,
       bytes: tail.reduce((s, r) => s + r.bytes, 0),
       count: tail.reduce((s, r) => s + r.count, 0),
       share: tail.reduce((s, r) => s + r.share, 0),
@@ -72,22 +76,25 @@ export function foldRows<T extends { bytes: number; count: number; share: number
   };
 }
 
-/** 占比：<0.1% / 一位小数（< 10%）/ 整数 */
-export function fmtShare(share: number): string {
-  const p = share * 100;
-  if (!(p > 0)) return "0%";
-  if (p < 0.1) return "<0.1%";
-  if (p < 9.95) return `${p.toFixed(1)}%`;
-  return `${Math.round(p)}%`;
+/**
+ * 最近：今天 HH:mm / 昨天 HH:mm / M/D（今年）/ YYYY/M/D —— 同 model.ts 的 whenParts，和头条、刻度卡写法一致；
+ * 列里对得齐，不用「3 分钟前」这种会变长短的写法。f 只翻「今天 / 昨天」两句。
+ */
+export function fmtSeen(ms: number, now: number, f: Fmt = zhFmt): string {
+  const w = whenParts(Math.min(ms, now), now);
+  if (w.kind === "today") return f("今天 {time}", { time: w.text });
+  if (w.kind === "yesterday") return f("昨天 {time}", { time: w.text });
+  return w.text;
 }
 
-/** 最近：今天 HH:mm / 昨天 HH:mm / M月D日 / YYYY/M/D（列里对得齐，不用「3 分钟前」这种会变长短的写法） */
-export function fmtSeen(ms: number, now: number, f: Fmt = zhFmt): string {
-  const t = Math.min(ms, now);
-  const today = startOfLocalDay(now);
-  if (t >= today) return f("今天 {time}", { time: fmtClock(t) });
-  if (t >= startOfLocalDay(today - 1)) return f("昨天 {time}", { time: fmtClock(t) });
-  return fmtDate(t, now, f);
+/**
+ * 表头文字：核心词典里「占比 → share」「最近 → last」是句中用的小写，表头要自己的词条（「占比（表头）」→ Share）。
+ * 中文没有译文时 t() 原样返回 key，这里去掉「（表头）」这个语境后缀；英文缺词时同样回退成中文表头。
+ */
+export const HEAD_CTX = "（表头）";
+export function headText(key: string, t: (zh: string) => string): string {
+  const s = t(key);
+  return s === key ? key.replace(HEAD_CTX, "") : s;
 }
 
 /**

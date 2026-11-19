@@ -57,12 +57,16 @@ export type FootprintCardProps = {
   overview: StorageOverview | null;
   footprint: FootprintData | null;
   total: number;
+  /** 页面的「现在」（= overview.generatedAt）：日期只按它判断今年 / 往年 */
+  now: number;
   /** 清理完：重取数据（StoragePage 会发 sm-storage-updated） */
   onChanged: () => void;
 };
 
 /** 设备与位置 */
 export type DevicesCardProps = {
+  /** 页面的「现在」（= overview.generatedAt） */
+  now: number;
   devices: DeviceRow[];
   frames: number;
   bytes: number;

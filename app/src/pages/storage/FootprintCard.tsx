@@ -8,33 +8,45 @@
  * - 页脚：可以马上腾出多少（只在 > 0 时出现）；
  * - 目录还没扫完（footprint = null）：截图两行照常（来自 overview），其余是骨架；overview 也没到：整张骨架。
  *
- * 悬停 / 键盘：整张列表一个 Tab 停靠点，←/→/↑/↓/Home/End 换行，提示框（ChartTip，在行的上方）跟着走，写精确字节数。
+ * 悬停 / 键盘：整张列表一个 Tab 停靠点，←/→/↑/↓/Home/End 换行，Escape 收起，提示框（ChartTip，在行的上方）跟着走，写精确字节数。
+ * 清理时行的次序钉住（「已腾出 X」留在原地），下一次别的数据重取再按大小重排。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { Check, Sparkles } from "lucide-react";
 import { invoke } from "../../platform";
-import { currentLang, tf, useT } from "../../i18n";
+import { tf, useT } from "../../i18n";
 import { Button } from "../../ui/Button";
 import { ChartTip } from "./ChartTip";
-import { fmtSize } from "./model";
+import { fmtCount, fmtShortDate, fmtSize } from "./model";
 import type { BackupFile } from "./useStorage";
 import type { FootprintCardProps } from "./types";
 import {
   backupSummary,
   barPercent,
-  fmtShare,
+  fmtTenths,
   footprintRows,
   freeable,
   freeableActions,
   largestRemainder,
+  listKey,
+  pinOrder,
   sortBackups,
   type ClearableKey,
   type FpKey,
   type FpRow,
 } from "./footprintModel";
 import "./footprint.css";
-
-const TIP_ID = "sg-fp-tip";
 
 type ActState = {
   busy?: boolean;
@@ -64,33 +76,41 @@ const DESC: Partial<Record<FpKey, string>> = {
   other: "日志、设置等",
 };
 
-const locale = () => (currentLang() === "zh" ? "zh-CN" : "en");
-/** 说明里的日期：今年的只写月日（行里地方紧），往年的带年份 */
-const fmtDate = (ms: number) =>
-  new Date(ms).toLocaleDateString(
-    locale(),
-    new Date(ms).getFullYear() === new Date().getFullYear()
-      ? { month: "numeric", day: "numeric" }
-      : { year: "numeric", month: "numeric", day: "numeric" },
-  );
-const fmtDateTime = (ms: number) =>
-  new Date(ms).toLocaleString(locale(), {
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+const pad = (n: number) => String(n).padStart(2, "0");
+/** 确认框里每个备份的时间：短日期（今年 M/D，往年 Y/M/D）+ HH:mm */
+const fmtStamp = (ms: number, now: number) => {
+  const d = new Date(ms);
+  return `${fmtShortDate(ms, now)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
 
-export function FootprintCard({ overview, footprint, total, onChanged }: FootprintCardProps) {
+export function FootprintCard({ overview, footprint, total, now, onChanged }: FootprintCardProps) {
   const t = useT();
+  const uid = useId();
+  const tipId = `${uid}-tip`;
+  const titleId = `${uid}-title`;
   const fp = footprint?.footprint ?? null;
   const backupFiles = useMemo(() => sortBackups(footprint?.backupFiles ?? []), [footprint]);
 
-  const rows = useMemo(() => footprintRows(overview?.frames ?? null, fp), [overview, fp]);
+  /*
+   * 清理时行不跳走：点下「清空 / 删除」时记下当时的次序，清完那次重取（自己触发的）照旧摆，
+   * 「已腾出 X」留在原地；之后再来别的新数据（维护、导入……）才重新按大小排。
+   */
+  const [pinned, setPinned] = useState<FpKey[] | null>(null);
+  const ownReloads = useRef(0);
+  const seenFootprint = useRef(footprint);
+  useEffect(() => {
+    if (seenFootprint.current === footprint) return;
+    seenFootprint.current = footprint;
+    if (ownReloads.current > 0) ownReloads.current -= 1;
+    else setPinned(null);
+  }, [footprint]);
+
+  // overview 还没到（目录先扫完了）：整张骨架，不拿少了截图的合计去算占比
+  const sorted = useMemo(() => (overview ? footprintRows(overview.frames, fp) : []), [overview, fp]);
+  const rows = useMemo(() => (pinned ? pinOrder(sorted, pinned) : sorted), [sorted, pinned]);
   const rowsTotal = rows.reduce((s, r) => s + r.bytes, 0);
   const tenths = useMemo(() => largestRemainder(rows.map((r) => r.bytes)), [rows]);
-  const ready = !!fp; // 合计和占比要等目录扫完才算数
+  const ready = !!fp && !!overview; // 合计和占比要等目录扫完、帧统计也到了才算数
 
   const [acts, setActs] = useState<Partial<Record<ClearableKey, ActState>>>({});
   const [confirming, setConfirming] = useState(false);
@@ -103,8 +123,15 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
   }, []);
 
   const setAct = (key: ClearableKey, value: ActState) => live.current && setActs((a) => ({ ...a, [key]: value }));
+  const pin = () => setPinned((p) => p ?? rows.map((r) => r.key));
+  /** 让整页重取；这一次重取回来的数据不解开钉住的次序 */
+  const reload = () => {
+    ownReloads.current += 1;
+    onChanged();
+  };
 
   const clear = async (key: "thumbnails" | "appCache") => {
+    pin();
     setAct(key, { busy: true });
     try {
       const r = await invoke<{ bytesFreed?: number; failed?: number }>(
@@ -117,11 +144,12 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
     } catch (reason) {
       setAct(key, { error: String(reason) });
     } finally {
-      onChanged();
+      reload();
     }
   };
 
   const deleteBackups = async (files: readonly BackupFile[]) => {
+    pin();
     setAct("backups", { busy: true });
     try {
       const r = await invoke<{
@@ -139,7 +167,7 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
     } catch (reason) {
       setAct("backups", { error: String(reason) });
     } finally {
-      onChanged();
+      reload();
     }
   };
 
@@ -169,7 +197,8 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
     });
   }, []);
 
-  useEffect(() => measure(ready ? shown : null), [measure, shown, ready, rows, confirming]);
+  // 布局阶段量：提示框和新的一行同一帧画出来，不会先在上一行的位置闪一下
+  useLayoutEffect(() => measure(ready ? shown : null), [measure, shown, ready, rows, confirming]);
 
   // 卡片宽度变了（窗口缩放、两栏叠成一栏）：提示框跟着条的新位置走
   const shownRef = useRef<number | null>(null);
@@ -194,13 +223,17 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
 
   const onKeyDown = (e: KeyboardEvent<HTMLUListElement>) => {
     if (e.target !== e.currentTarget || !rows.length) return;
-    const last = rows.length - 1;
-    let next: number | null = null;
-    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = active === null ? 0 : Math.min(last, active + 1);
-    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = active === null ? last : Math.max(0, active - 1);
-    else if (e.key === "Home") next = 0;
-    else if (e.key === "End") next = last;
+    const next = listKey(e.key, active, rows.length);
     if (next === null) return;
+    if (next === "dismiss") {
+      // Escape 收起提示框（键盘的和鼠标的都收）；再按方向键从原来那一行接着走
+      if (shown === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setKbd(false);
+      setHover(null);
+      return;
+    }
     e.preventDefault();
     setKbd(true);
     setActive(next);
@@ -208,23 +241,23 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
 
   /* ---------- 文字 ---------- */
   const describe = (row: FpRow): string => {
-    if (row.key === "raw") return tf("{n} 帧，原画质", { n: (row.count ?? 0).toLocaleString() });
+    if (row.key === "raw") return tf("{n} 帧，原画质", { n: fmtCount(row.count ?? 0) });
     if (row.key === "compressed") {
       const n = row.count ?? 0;
       return n > 0
         ? tf("{n} 帧，平均每帧 {size}", {
-            n: n.toLocaleString(),
+            n: fmtCount(n),
             size: fmtSize(row.bytes / n),
           })
-        : tf("{n} 帧", { n: n.toLocaleString() });
+        : tf("{n} 帧", { n: fmtCount(n) });
     }
     if (row.key === "backups") {
       const b = backupSummary(backupFiles);
       if (row.bytes <= 0 && !b.count) return t("没有旧备份");
       if (b.count && b.earliest !== null)
         return tf("升级前自动留的副本，{n} 个，最早 {date}", {
-          n: b.count,
-          date: fmtDate(b.earliest),
+          n: fmtCount(b.count),
+          date: fmtShortDate(b.earliest, now),
         });
       return t("升级前自动留的副本");
     }
@@ -238,7 +271,7 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
     const st = acts[row.key];
     if (st?.busy) {
       return (
-        <Button variant="ghost" size="sm" disabled>
+        <Button variant="secondary" size="sm" disabled>
           {row.key === "backups" ? t("正在删除…") : t("正在清空…")}
         </Button>
       );
@@ -255,14 +288,14 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
     if (row.key === "backups") {
       if (!backupFiles.length) return null; // 列不出是哪几个文件就不给删
       return (
-        <Button variant="ghost" size="sm" aria-expanded={confirming} onClick={() => setConfirming((v) => !v)}>
+        <Button variant="secondary" size="sm" aria-expanded={confirming} onClick={() => setConfirming((v) => !v)}>
           {t("删除…")}
         </Button>
       );
     }
     const key = row.key;
     return (
-      <Button variant="ghost" size="sm" onClick={() => void clear(key)}>
+      <Button variant="secondary" size="sm" onClick={() => void clear(key)}>
         {t("清空")}
       </Button>
     );
@@ -286,14 +319,14 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
       >
         <p className="sg-fp-confirm-q">
           {tf("删除 {n} 个升级前的数据库备份（{size}）？当前数据库不受影响，删除后无法恢复。", {
-            n: sum.count.toLocaleString(),
+            n: fmtCount(sum.count),
             size: fmtSize(sum.bytes),
           })}
         </p>
         <ul className="sg-fp-files">
           {files.map((f) => (
             <li key={f.name}>
-              <span className="sg-fp-file-date">{f.modifiedAt > 0 ? fmtDateTime(f.modifiedAt) : "—"}</span>
+              <span className="sg-fp-file-date">{f.modifiedAt > 0 ? fmtStamp(f.modifiedAt, now) : "—"}</span>
               <span className="sg-fp-file-name">{f.name}</span>
               <span className="sg-fp-file-size">{fmtSize(f.bytes)}</span>
             </li>
@@ -315,8 +348,8 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
     const st = acts[key];
     if (!st?.failed) return null;
     return key === "backups"
-      ? tf("{n} 个备份正在使用，没能删除", { n: st.failed.toLocaleString() })
-      : tf("{n} 个文件正在使用，先跳过了", { n: st.failed.toLocaleString() });
+      ? tf("{n} 个备份正在使用，没能删除", { n: fmtCount(st.failed) })
+      : tf("{n} 个文件正在使用，先跳过了", { n: fmtCount(st.failed) });
   };
 
   const errors = (["thumbnails", "appCache", "backups"] as const).filter((k) => acts[k]?.error);
@@ -337,9 +370,9 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
   const tipRow = shown !== null && ready ? rows[shown] : null;
 
   return (
-    <section className="card st-card sg-fp" aria-labelledby="sg-fp-title">
+    <section className="card st-card sg-fp" aria-labelledby={titleId}>
       <div className="sg-card-head">
-        <h2 className="sg-card-title" id="sg-fp-title">
+        <h2 className="sg-card-title" id={titleId}>
           {t("每一个字节")}
         </h2>
         {ready ? (
@@ -358,7 +391,7 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
           className="sg-fp-list"
           tabIndex={rows.length && ready ? 0 : -1}
           aria-label={t("每一项占用（←/→ 切换，Home / End 到第一项 / 最后一项）")}
-          aria-describedby={tipRow ? TIP_ID : undefined}
+          aria-describedby={tipRow ? tipId : undefined}
           onMouseMove={onMove}
           onMouseLeave={() => setHover(null)}
           onKeyDown={onKeyDown}
@@ -396,7 +429,7 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
                 )}
                 <span className="sg-fp-size">{fmtSize(row.bytes)}</span>
                 <span className="sg-fp-pct">
-                  {ready ? fmtShare(row.bytes, rowsTotal, tenths[i]) : <span className="sg-skel sg-fp-skel-pct" aria-hidden />}
+                  {ready ? fmtTenths(row.bytes, tenths[i]) : <span className="sg-skel sg-fp-skel-pct" aria-hidden />}
                 </span>
                 <span className="sg-fp-act">{action(row)}</span>
                 {note && <span className="sg-fp-note">{note}</span>}
@@ -423,15 +456,19 @@ export function FootprintCard({ overview, footprint, total, onChanged }: Footpri
               </li>
             ))}
         </ul>
+        {/* 读屏：键盘移动时念一遍这一项（名称 · 大小 · 占比）；悬停不念 */}
+        <span className="sg-sr" aria-live="polite">
+          {kbd && tipRow ? `${t(NAME[tipRow.key])} · ${fmtSize(tipRow.bytes)} · ${fmtTenths(tipRow.bytes, tenths[shown!])}` : ""}
+        </span>
         {tipRow && anchor && (
-          <ChartTip id={TIP_ID} x={anchor.x} y={anchor.y} width={anchor.width}>
+          <ChartTip id={tipId} x={anchor.x} y={anchor.y} width={anchor.width}>
             <div className="sc-tip-head">
               <span className="sc-tip-t1">{t(NAME[tipRow.key])}</span>
               <span className="sc-tip-total">
-                {fmtSize(tipRow.bytes)} · {fmtShare(tipRow.bytes, rowsTotal, tenths[shown!])}
+                {fmtSize(tipRow.bytes)} · {fmtTenths(tipRow.bytes, tenths[shown!])}
               </span>
             </div>
-            <div className="sg-fp-tip-note">{tf("共 {n} 字节", { n: tipRow.bytes.toLocaleString() })}</div>
+            <div className="sg-fp-tip-note">{tf("共 {n} 字节", { n: fmtCount(tipRow.bytes) })}</div>
             <div className="sg-fp-tip-desc">{describe(tipRow)}</div>
           </ChartTip>
         )}

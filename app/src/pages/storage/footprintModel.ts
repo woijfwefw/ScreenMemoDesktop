@@ -1,7 +1,8 @@
 /**
  * 「每一个字节」的纯逻辑（不依赖 React / i18n / DOM，方便单测）：
  * - 逐项的行：截图拆成原图 / 已压缩（两行挨着），数据目录里的其他东西各一行，按大小排序；
- * - 占比用最大余数法取整到 0.1%：各行加起来正好 100.0%；不到 0.1% 写「<0.1%」；
+ * - 占比用最大余数法取整到 0.1%：各行看得见的数加起来正好 100.0%；分到 0 个千分位的写「<0.1%」；
+ * - 清理时行的次序钉住（pinOrder）、列表的键盘（listKey）；
  * - 可以马上腾出多少（缩略图缓存 + 应用缓存 + 旧数据库备份）、旧备份的个数和最早日期。
  */
 import type { StorageFootprint, StorageFrames } from "./model";
@@ -77,13 +78,46 @@ export function largestRemainder(values: readonly number[], unitsTotal = 1000): 
 }
 
 /**
- * 一行的占比文字：tenths 是最大余数法给的千分数。
- * 0 字节 → 「—」；真实占比不到 0.1% → 「<0.1%」；其余一律一位小数（61.3%、5.4%），整列同一个写法。
+ * 一行的占比文字：tenths 是最大余数法给的千分数，写出来的就是它——整列看得见的数加起来正好 100.0%
+ * （别处的占比用 model.ts 的 fmtShare；只有这一列要求加起来对得上）。
+ * 0 字节 → 「—」；有字节但分到 0 个千分位 → 「<0.1%」；其余一律一位小数（61.3%、5.4%、0.1%）。
  */
-export function fmtShare(bytes: number, total: number, tenths: number): string {
-  if (!(bytes > 0) || !(total > 0)) return "—";
-  if (bytes / total < 0.001) return "<0.1%";
+export function fmtTenths(bytes: number, tenths: number): string {
+  if (!(bytes > 0)) return "—";
+  if (!(tenths > 0)) return "<0.1%";
   return `${(tenths / 10).toFixed(1)}%`;
+}
+
+/**
+ * 清理时行不跳走：动作开始时记下的次序（order），之后来的行照它摆；
+ * 记下时还没有的行（只可能是「截图 · 已压缩」）挨着同组的另一行放，记下时有、现在没有的行自然消失。
+ */
+export function pinOrder(rows: readonly FpRow[], order: readonly FpKey[]): FpRow[] {
+  const rank = (r: FpRow): number => {
+    const i = order.indexOf(r.key);
+    if (i >= 0) return i;
+    const sibling = rows.find((o) => o !== r && o.group === r.group && order.includes(o.key));
+    return sibling ? order.indexOf(sibling.key) + 0.5 : order.length;
+  };
+  return rows
+    .map((r, i) => ({ r, i, k: rank(r) }))
+    .sort((a, b) => a.k - b.k || a.i - b.i)
+    .map((x) => x.r);
+}
+
+/**
+ * 列表的键盘：↓/→ 下一行、↑/← 上一行（还没选过时从头 / 从尾开始）、Home / End 第一行 / 最后一行，
+ * Escape 收起提示框（"dismiss"）；别的键不管（null）。
+ */
+export function listKey(key: string, active: number | null, count: number): number | "dismiss" | null {
+  if (key === "Escape") return "dismiss";
+  if (count <= 0) return null;
+  const last = count - 1;
+  if (key === "ArrowDown" || key === "ArrowRight") return active === null ? 0 : Math.min(last, active + 1);
+  if (key === "ArrowUp" || key === "ArrowLeft") return active === null ? last : Math.max(0, Math.min(last, active - 1));
+  if (key === "Home") return 0;
+  if (key === "End") return last;
+  return null;
 }
 
 /** 条的宽度（占合计的百分比，从 0 开始，线性）；非零的至少给一点点，由 CSS 的 max(2px, …) 兜底 */

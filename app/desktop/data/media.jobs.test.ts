@@ -123,6 +123,7 @@ describe("删帧、历史维护不占着数据 worker 的队列", () => {
       failedCount: run.failedCount,
       finishedAt: run.finishedAt,
       browserEventsDeleted: run.browserEventsDeleted,
+      compressTargetKb: 240,
     });
     expect(saved.lastRunAt).toBe(run.finishedAt);
   });

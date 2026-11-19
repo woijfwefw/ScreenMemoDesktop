@@ -38,7 +38,7 @@ const SETTINGS: MaintenanceSettings = {
 function state(patch: Partial<MaintenanceState> = {}): MaintenanceState {
   return {
     settings: SETTINGS,
-    preview: { compressCount: 1897, compressBytes: 556 * 1024 * 1024, expireCount: 36783, expireBytes: 4.58 * 1024 ** 3, expireBrowserCount: 120, expireStarredKept: 0 },
+    preview: { compressCount: 1897, compressBytes: 556 * 1024 * 1024, expireCount: 36783, expireBytes: 4.58 * 1024 ** 3, expireBrowserCount: 120, expireStarredKept: 30 },
     previewError: "",
     previous: null,
     update: () => {},
@@ -71,6 +71,7 @@ describe("记录不满 14 天", () => {
     const html = renderToStaticMarkup(
       h(RulerChart, {
         cols,
+        daily: cols,
         weekly: false,
         mode: "bytes",
         geom: { w: 1000, dpr: 1 },
@@ -80,9 +81,9 @@ describe("记录不满 14 天", () => {
         previewing: false,
         settings: SETTINGS,
         preview: null,
+        previewError: "",
         savings: null,
         compressedPerFrame: 200 * 1024,
-        starredKept: 0,
         appsByDay: new Map(),
         appWindowStart: addDays(TODAY, -89),
         palette: { color: () => null, colored: [] },
@@ -107,8 +108,8 @@ describe("维护区", () => {
       h(RulerMaintenance, {
         maintenance: state({ confirming: true, previous: { ...SETTINGS, expireAfterDays: 0 } }),
         today: TODAY,
+        now: new Date(2026, 10, 19, 12, 0).getTime(),
         firstDay: "2026-04-20",
-        starredKept: 30,
         compressedPerFrame: 129 * 1024,
         onEngage: () => {},
       }),
@@ -127,8 +128,8 @@ describe("维护区", () => {
       h(RulerMaintenance, {
         maintenance: state({ settings: off, nothingEnabled: true, preview: { compressCount: 0, compressBytes: 0, expireCount: 0, expireBytes: 0, expireBrowserCount: 0, expireStarredKept: 0 } }),
         today: TODAY,
+        now: new Date(2026, 10, 19, 12, 0).getTime(),
         firstDay: "2026-04-20",
-        starredKept: 0,
         compressedPerFrame: 0,
         onEngage: () => {},
       }),
@@ -150,14 +151,43 @@ describe("维护区", () => {
 
   it("上次维护：真实结果、失败项、只有时间", () => {
     const at = new Date(2026, 10, 18, 18, 26).getTime();
+    const now = new Date(2026, 10, 19, 9, 0).getTime();
     const run = { compressedCount: 1356, deletedCount: 20, bytesFreed: 283 * 1024 * 1024, failedCount: 2, finishedAt: at, browserEventsDeleted: 0 };
-    expect(lastRunSentence(run, at, TODAY)).toBe("上次维护 昨天 18:26 · 压缩了 1,356 帧、删除了 20 帧，腾出 283.0 MB；2 项未处理");
-    expect(lastRunSentence(null, at, TODAY)).toBe("上次维护 昨天 18:26");
-    expect(lastRunSentence({ ...run, compressedCount: 0, deletedCount: 0, failedCount: 0 }, at, TODAY)).toBe("上次维护 昨天 18:26 · 没有需要处理的记录");
+    expect(lastRunSentence(run, at, now)).toBe("上次维护 昨天 18:26 · 压缩了 1,356 帧、删除了 20 帧，腾出 283.0 MB；2 项未处理");
+    expect(lastRunSentence(null, at, now)).toBe("上次维护 昨天 18:26");
+    expect(lastRunSentence({ ...run, compressedCount: 0, deletedCount: 0, failedCount: 0 }, at, now)).toBe("上次维护 昨天 18:26 · 没有需要处理的记录");
+    expect(lastRunSentence(null, new Date(2026, 10, 16, 9, 5).getTime(), now)).toBe("上次维护 11/16");
+  });
+
+  it("预览算失败：写清楚，不一直「正在计算…」", () => {
+    const html = renderToStaticMarkup(
+      h(RulerMaintenance, {
+        maintenance: state({ preview: null, previewError: "boom" }),
+        today: TODAY,
+        now: Date.now(),
+        firstDay: "2026-04-20",
+        compressedPerFrame: 0,
+        onEngage: () => {},
+      }),
+    );
+    expect(html).toContain("没法计算这次维护会处理什么");
+    expect(html).not.toContain("正在计算…");
   });
 });
 
 describe("英文", () => {
+  it("刻度线标签、「当前」一句话不用 CORE 的缩写，收藏写 favorite", async () => {
+    setLangPref("en");
+    const { ageTf } = await import("./RulerChart");
+    expect(ageTf(30, ["压缩 · {n} 天前", "压缩 · 1 年前", "压缩 · {n} 年前"])).toBe("Compress · older than 30 days");
+    expect(ageTf(365, ["过期 · {n} 天前", "过期 · 1 年前", "过期 · {n} 年前"])).toBe("Expire · older than 1 year");
+    expect(ageTf(730, ["过期 · {n} 天前", "过期 · 1 年前", "过期 · {n} 年前"])).toBe("Expire · older than 2 years");
+    expect(currentSentence({ ...SETTINGS, expireAfterDays: 365 })).toBe(
+      "Now: screenshots older than 30 days are compressed to about 240 KB (text stays searchable), records older than 1 year are deleted; favorite screenshots are never compressed or deleted.",
+    );
+    setLangPref("zh");
+  });
+
   it("卡片里每句中文都有译文", async () => {
     const keys = new Set<string>();
     for (const file of ["./RulerCard.tsx", "./RulerChart.tsx", "./RulerMaintenance.tsx"]) {

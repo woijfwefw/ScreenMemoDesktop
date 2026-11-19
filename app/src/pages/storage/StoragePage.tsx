@@ -159,9 +159,10 @@ export default function StoragePage({
         onOpenDay={onOpenDay}
       />
       <div className="sg-grid">
-        <FootprintCard overview={overview} footprint={footprint} total={derived.total} onChanged={onChanged} />
+        <FootprintCard overview={overview} footprint={footprint} total={derived.total} now={now} onChanged={onChanged} />
         <div className="sg-side">
           <DevicesCard
+            now={now}
             devices={devices}
             frames={overview?.frames.count ?? 0}
             bytes={overview?.frames.bytes ?? 0}

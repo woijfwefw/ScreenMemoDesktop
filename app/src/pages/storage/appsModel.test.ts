@@ -1,9 +1,9 @@
 /**
- * 「按应用」账本：近 30 天帧数、共用刻度、按占用排序、折叠、占比 / 最近的写法、键盘游标。
+ * 「按应用」账本：近 30 天帧数、共用刻度、按占用排序、应用个数、折叠、最近的写法、表头、键盘游标。
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { addDays, type StorageOverview } from "./model";
-import { FOLD_AT, SPARK_DAYS, buildLedger, fmtSeen, fmtShare, foldRows, moveCursor, sparkBarPx } from "./appsModel";
+import { FOLD_AT, SPARK_DAYS, buildLedger, fmtSeen, foldRows, headText, moveCursor, sparkBarPx } from "./appsModel";
 
 const TODAY = "2026-11-19";
 const MB = 1 << 20;
@@ -64,6 +64,15 @@ describe("buildLedger", () => {
     expect(g.frames).toHaveLength(SPARK_DAYS);
     expect(g.frames.every((v) => v === 0)).toBe(true);
   });
+
+  it("应用个数不算「未知」（appId 为空）那一行，但那一行照样在表里", () => {
+    const o = overview();
+    o.apps.push({ appId: "", count: 50, bytes: 50 * MB, first: 0, last: 0 });
+    const l = buildLedger(o, TODAY);
+    expect(l.rows).toHaveLength(3);
+    expect(l.rows.some((r) => r.appId === "")).toBe(true);
+    expect(l.apps).toBe(2);
+  });
 });
 
 describe("foldRows", () => {
@@ -77,36 +86,43 @@ describe("foldRows", () => {
     expect(shown).toHaveLength(FOLD_AT);
     expect(rest).toEqual({ apps: 8, bytes: 22 + 23 + 24 + 25 + 26 + 27 + 28 + 29, count: 8, share: expect.closeTo(0.08) });
   });
-});
-
-describe("fmtShare", () => {
-  it("<0.1% / 一位小数 / 整数", () => {
-    expect(fmtShare(0)).toBe("0%");
-    expect(fmtShare(0.0004)).toBe("<0.1%");
-    expect(fmtShare(0.008)).toBe("0.8%");
-    expect(fmtShare(0.054)).toBe("5.4%");
-    expect(fmtShare(0.0996)).toBe("10%");
-    expect(fmtShare(0.312)).toBe("31%");
-    expect(fmtShare(1)).toBe("100%");
+  it("「其余 N 个应用」不算「未知」那一行（和副标题的应用数加得起来），占用照样算进合计", () => {
+    const list = [...rows(14).map((r, i) => ({ ...r, appId: `a${i}` })), { bytes: 5, count: 1, share: 0.01, appId: "" }];
+    const { rest } = foldRows(list);
+    expect(rest!.apps).toBe(2);
+    expect(rest!.bytes).toBe(22 + 23 + 5);
   });
 });
 
 describe("fmtSeen", () => {
   const now = new Date(2026, 10, 19, 15, 0).getTime();
-  it("今天 / 昨天带时刻，更早写日期，跨年写年份", () => {
+  it("今天 / 昨天带时刻，今年写 M/D，跨年写年份（同 whenParts）", () => {
     expect(fmtSeen(new Date(2026, 10, 19, 9, 5).getTime(), now)).toBe("今天 09:05");
     expect(fmtSeen(new Date(2026, 10, 18, 23, 59).getTime(), now)).toBe("昨天 23:59");
-    expect(fmtSeen(new Date(2026, 10, 2, 8, 0).getTime(), now)).toBe("11月2日");
+    expect(fmtSeen(new Date(2026, 10, 17, 23, 59).getTime(), now)).toBe("11/17");
+    expect(fmtSeen(new Date(2026, 10, 2, 8, 0).getTime(), now)).toBe("11/2");
     expect(fmtSeen(new Date(2025, 11, 31, 8, 0).getTime(), now)).toBe("2025/12/31");
   });
   it("比现在还晚（时钟偏差）按现在算", () => {
     expect(fmtSeen(now + 3_600_000, now)).toBe("今天 15:00");
   });
-  it("翻译函数接管占位符", () => {
+  it("翻译函数只接管今天 / 昨天", () => {
     const en = (zh: string, vars: Record<string, string | number> = {}) =>
-      ({ "今天 {time}": "Today {time}", "{m}月{d}日": "{m}/{d}" })[zh]!.replace(/\{(\w+)\}/g, (_, k) => String(vars[k]));
+      ({ "今天 {time}": "Today {time}", "昨天 {time}": "Yesterday {time}" })[zh]!.replace(/\{(\w+)\}/g, (_, k) => String(vars[k]));
     expect(fmtSeen(new Date(2026, 10, 19, 9, 5).getTime(), now, en)).toBe("Today 09:05");
+    expect(fmtSeen(new Date(2026, 10, 18, 7, 30).getTime(), now, en)).toBe("Yesterday 07:30");
     expect(fmtSeen(new Date(2026, 10, 2).getTime(), now, en)).toBe("11/2");
+  });
+});
+
+describe("headText", () => {
+  it("中文去掉「（表头）」后缀；英文用表头自己的译文；英文缺词回退成中文表头", () => {
+    const zh = (k: string) => k;
+    const en = (k: string) => ({ "占比（表头）": "Share" })[k] ?? k;
+    expect(headText("占比（表头）", zh)).toBe("占比");
+    expect(headText("占比（表头）", en)).toBe("Share");
+    expect(headText("最近（表头）", en)).toBe("最近");
+    expect(headText("应用", zh)).toBe("应用");
   });
 });
 
@@ -147,5 +163,76 @@ describe("moveCursor", () => {
     expect(moveCursor({ row: 20, day: 3 }, "Home", 12, 30)).toEqual({ row: 11, day: 0 });
     expect(moveCursor({ row: 1, day: 1 }, "Enter", 5, 30)).toBeNull();
     expect(moveCursor({ row: 1, day: 1 }, "ArrowLeft", 0, 30)).toBeNull();
+  });
+});
+
+/* ---------------- 组件静态渲染（冒烟）：表头、副标题的应用个数、占比 / 最近的写法，中英文 ---------------- */
+
+// i18n.ts 载入时读 localStorage（node 里没有）：同 sideModel.test，不用 vi.stubGlobal
+const store = new Map<string, string>([["sm_lang", "zh"]]);
+(globalThis as { localStorage?: unknown }).localStorage ??= {
+  getItem: (key: string) => store.get(key) ?? null,
+  setItem: (key: string, value: string) => void store.set(key, String(value)),
+  removeItem: (key: string) => void store.delete(key),
+};
+
+describe("AppLedger render", async () => {
+  const { createElement: h } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const i18n = await import("../../i18n");
+  const { AppLedger } = await import("./AppLedger");
+
+  afterEach(() => {
+    i18n.setLangPref("zh");
+    vi.unstubAllGlobals();
+  });
+  const HAN = /\p{Script=Han}/u;
+  const at = (d: number, hh: number, mm: number) => new Date(2026, 10, d, hh, mm).getTime();
+
+  function render() {
+    vi.stubGlobal("window", { devicePixelRatio: 1 });
+    const o = overview();
+    o.apps = [
+      { appId: "big", count: 500, bytes: 400 * MB, first: 0, last: at(19, 9, 5) },
+      { appId: "", count: 60, bytes: 150 * MB, first: 0, last: at(18, 7, 30) },
+      { appId: "small", count: 40, bytes: 50 * MB, first: 0, last: at(2, 8, 0) },
+    ];
+    return renderToStaticMarkup(
+      h(AppLedger, {
+        overview: o,
+        today: TODAY,
+        palette: { color: (id) => (id === "big" ? "#3366cc" : null), colored: ["big"] },
+        icons: {},
+        appName: (id) => id ?? "unknown",
+        requestIcons: () => {},
+        onOpenApps: () => {},
+      }),
+    );
+  }
+  const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+  it("中文：表头不带「（表头）」，副标题不算未知，占比一位小数，最近写 M/D", () => {
+    const s = text(render());
+    expect(s).toContain("占比");
+    expect(s).toContain("最近");
+    expect(s).not.toContain("（表头）");
+    expect(s).toContain("2 个应用");
+    expect(s).toContain("66.7%");
+    expect(s).toContain("8.3%");
+    expect(s).toContain("今天 09:05");
+    expect(s).toContain("昨天 07:30");
+    expect(s).toContain("11/2");
+    expect(s).not.toContain("11月2日");
+  });
+
+  it("英文：表头首字母大写（Share / Last seen），没有残留中文", () => {
+    i18n.setLangPref("en");
+    const s = text(render());
+    expect(s).toContain("Share");
+    expect(s).toContain("Last seen");
+    expect(s).toContain("Apps: 2");
+    expect(s).toContain("Today 09:05");
+    expect(s).toContain("Yesterday 07:30");
+    expect(s.match(HAN)).toBeNull();
   });
 });

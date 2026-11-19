@@ -1,6 +1,6 @@
 /**
  * 存储刻度（RulerCard）的纯数据层：按范围截取的日历柱子、每周合并、每根柱子自下而上的几段、
- * 设备像素的堆叠、整齐的纵轴刻度、状态带、刻度线标签的避让、月份刻度、上次维护的时间。
+ * 设备像素的堆叠、整齐的纵轴刻度、状态带、刻度线标签的避让、月份刻度、像素星、键盘。
  * 不依赖 React / i18n / DOM（rulerModel.test.ts 直接测）。
  *
  * 几条约定（docs/redesign/storage/SPEC.md「Ruler card」）：
@@ -68,11 +68,11 @@ export type Col = {
 const ZERO: Parts = Object.freeze({ cmp: 0, raw: 0, save: 0, del: 0, ghost: 0 });
 const KINDS: readonly SegKind[] = ["cmp", "raw", "save", "del", "ghost"];
 
-/** 记录天数下有意义的范围：超过 30 天才给「30 天」，超过 90 天才给「90 天」；「全部」总在 */
+/** 记录天数下有意义的范围：满 45 天才给「30 天」，满 120 天才给「90 天」（差得不多时两个标签几乎一样）；「全部」总在 */
 export function rangeOptions(recordedDays: number): RangeKey[] {
   const out: RangeKey[] = [];
-  if (recordedDays > 30) out.push("30");
-  if (recordedDays > 90) out.push("90");
+  if (recordedDays >= 45) out.push("30");
+  if (recordedDays >= 120) out.push("90");
   out.push("all");
   return out;
 }
@@ -162,11 +162,13 @@ export function buildCols(input: {
   rawPerFrame: number | null;
   range: RangeKey;
   recordedDays: number;
+  /** 已压缩的帧当时用的单张目标体积（KB）：传给 dayFates，「单张目标体积」影响预览估算 */
+  measuredTargetKb?: number;
 }): Col[] {
-  const { days, frames, today, policy, rawPerFrame, range, recordedDays } = input;
+  const { days, frames, today, policy, rawPerFrame, range, recordedDays, measuredTargetKb } = input;
   const filled = fillDays(days, today);
   if (!filled.length) return [];
-  const fates = policy ? dayFates(filled, frames, today, policy) : null;
+  const fates = policy ? dayFates(filled, frames, today, policy, measuredTargetKb) : null;
   const from = rangeStart(range, today, filled[0].day);
   const cols: Col[] = [];
   filled.forEach((d, i) => {
@@ -265,12 +267,16 @@ export function colAt(x: number, n: number, g: ColGeom): number {
 
 export type Seg = { kind: SegKind; v: number };
 
-/** 一根柱子自下而上的段（值 > 0 的）；帧数模式没有「省」的斜线和压缩前的帽；showGhost = false 时不画帽（预览时） */
+/**
+ * 一根柱子自下而上的段（值 > 0 的）；帧数模式没有「省」的斜线和压缩前的帽；showGhost = false 时不画帽（预览时）；
+ * 有斜线（下次维护要省 / 要删）的柱子也不画帽：轮廓叠在斜线上读不出来
+ */
 export function stackOf(col: Col, mode: Mode, showGhost: boolean): Seg[] {
   const p = mode === "bytes" ? col.b : col.f;
+  const hatched = p.save + p.del > 0;
   const out: Seg[] = [];
   for (const kind of KINDS) {
-    if (kind === "ghost" && (!showGhost || mode !== "bytes")) continue;
+    if (kind === "ghost" && (!showGhost || mode !== "bytes" || hatched)) continue;
     if (p[kind] > 0) out.push({ kind, v: p[kind] });
   }
   return out;
@@ -385,6 +391,10 @@ export type LaneRun = {
 /**
  * 横轴下面的状态带：一段一段的「已压缩 / 原图」，预览时再分出「将压缩 / 将删除」。
  * 没记录的日子跟前一段（开头的跟后一段）；占位格不进状态带。
+ * cols 一律是**每天一根**的柱子（每周合并之前）：段的天数、大小不随窗口宽度变；每周一根时由 dayEdge 把段的边界
+ * 按天数比例落到周柱子里（和刻度线同一个位置）。
+ * 大小按状态加：「已压缩」段加已压缩的字节，「原图」段加原图的字节；已压缩的日子里剩下的原图（收藏等）记到最近的
+ * 「原图」段上，反过来也一样 —— 各段加起来 = 同一范围的图例。
  */
 export function laneRuns(cols: readonly Col[], previewing: boolean): LaneRun[] {
   const states: (LaneState | null)[] = cols.map((c) => {
@@ -400,6 +410,8 @@ export function laneRuns(cols: readonly Col[], previewing: boolean): LaneRun[] {
   let prev: LaneState = firstState;
   const filled = states.slice(0, real).map((s) => (prev = s ?? prev));
   const runs: LaneRun[] = [];
+  /** 别的状态那一半：[第几段, 记到哪种状态, 帧, 字节] */
+  const rest: [number, LaneState, number, number][] = [];
   filled.forEach((state, i) => {
     const c = cols[i];
     let run = runs[runs.length - 1];
@@ -409,6 +421,8 @@ export function laneRuns(cols: readonly Col[], previewing: boolean): LaneRun[] {
     }
     run.to = i;
     run.days += c.days;
+    const rawN = c.count - c.compressedCount;
+    const rawB = c.bytes - c.compressedBytes;
     if (state === "expire") {
       run.frames += c.expireFrames;
       run.bytes += c.expireBytes;
@@ -416,12 +430,101 @@ export function laneRuns(cols: readonly Col[], previewing: boolean): LaneRun[] {
       run.frames += c.compressFrames;
       run.save += c.compressSave;
       run.bytes += c.bytes;
+    } else if (state === "compressed") {
+      run.frames += c.compressedCount;
+      run.bytes += c.compressedBytes;
+      if (rawB > 0) rest.push([runs.length - 1, "raw", rawN, rawB]);
     } else {
-      run.frames += c.count;
-      run.bytes += c.bytes;
+      run.frames += rawN;
+      run.bytes += rawB;
+      if (c.compressedBytes > 0) rest.push([runs.length - 1, "compressed", c.compressedCount, c.compressedBytes]);
     }
   });
+  for (const [at, state, n, b] of rest) {
+    let best = -1;
+    runs.forEach((r, j) => {
+      if (r.state === state && (best < 0 || Math.abs(j - at) < Math.abs(best - at))) best = j;
+    });
+    if (best >= 0) {
+      runs[best].frames += n;
+      runs[best].bytes += b;
+    }
+  }
   return runs;
+}
+
+/** 每日格 → 它落在当前哪根柱子里、是那根的第几天（共几天）；每天一根时就是自己 */
+export type DaySlot = { col: number; k: number; n: number };
+export function daySlots(cols: readonly Col[]): DaySlot[] {
+  const out: DaySlot[] = [];
+  cols.forEach((c, j) => {
+    for (let k = 0; k < c.days; k++) out.push({ col: j, k, n: c.days });
+  });
+  return out;
+}
+
+/**
+ * 一个每日格的左 / 右边（设备像素，相对图区左边）：在柱子的边上就是柱子的边；在一周中间时按天数比例落在格里，
+ * 位置和刻度线（RulerChart 的 lineX）一样 —— 右边 = 线的左边，左边 = 线的右边（线宽 bw）。
+ */
+export function dayEdge(s: DaySlot, side: "l" | "r", g: ColGeom, bw: number): number {
+  if (side === "l" && s.k === 0) return colLeft(s.col, g);
+  if (side === "r" && s.k === s.n - 1) return colLeft(s.col, g) + g.cw;
+  const x = Math.round((s.col + (side === "l" ? s.k : s.k + 1) / s.n) * g.step) - Math.ceil(g.gap / 2);
+  return side === "l" ? x + bw : x;
+}
+
+/**
+ * 文字宽度的粗估（CSS px，12px 字），按页面字体实测校准：空格 ≈ 3.5、「·」≈ 4、拉丁 / 数字 / ≈ – ≈ 6.6、中文 12，另加 4。
+ * 以前空格和「·」都按 6.5 算，「原图 · 32 天 · 12.25 GB」实际约 125px 却估成 150px，最常见的宽度下就退成了不带大小的短句。
+ */
+export const textW = (s: string) =>
+  [...s].reduce((w, ch) => w + (ch === " " ? 3.5 : ch === "·" ? 4 : /[!-~≈–]/.test(ch) ? 6.6 : 12), 0) + 4;
+
+/** 从长到短挑第一个放得下的（状态带的字：完整 → 去掉大小 → 只剩状态 → 不写），都放不下 = null */
+export function fitText(variants: readonly string[], avail: number): string | null {
+  return variants.find((v) => textW(v) <= avail) ?? null;
+}
+
+/* ---------------- 像素星 ---------------- */
+
+/** 这根柱子有没有资格画星：有收藏、而且不是整根都要删 */
+export const starGlyph = (c: Col) => c.starredCount > 0 && c.count - c.expireFrames > 0;
+
+/**
+ * 像素星只在每天一根、柱子够宽、而且稀少时画（≤ 5 个，或不超过可见柱子的 10%）；
+ * 每周一根 / 30、90 天里几乎每格都有收藏时星星就成了一排珊瑚点，这时收藏只写在图例和提示里
+ */
+export function starsShown(cols: readonly Col[], weekly: boolean, wide: boolean): boolean {
+  if (weekly || !wide) return false;
+  let real = 0;
+  let n = 0;
+  for (const c of cols) {
+    if (c.future) continue;
+    real += 1;
+    if (starGlyph(c)) n += 1;
+  }
+  return n <= Math.max(5, real * 0.1);
+}
+
+/* ---------------- 键盘 ---------------- */
+
+export type KeyAct = { kind: "move"; i: number } | { kind: "open"; i: number | null } | { kind: "close" } | null;
+
+/**
+ * 图区的键盘：←/→ 换一格、Home / End 到最早 / 今天、Enter 打开那天、Esc 关掉提示（没有提示时不管，让上层处理）。
+ * kbd / hover = 现在键盘 / 鼠标选中的格；lastReal = 最后一个有数据的格（之后是占位格）。
+ */
+export function chartKey(key: string, kbd: number | null, hover: number | null, lastReal: number): KeyAct {
+  if (lastReal < 0) return null;
+  const cur = kbd ?? hover ?? lastReal;
+  if (key === "ArrowLeft") return { kind: "move", i: Math.max(0, cur - 1) };
+  if (key === "ArrowRight") return { kind: "move", i: Math.min(lastReal, cur + 1) };
+  if (key === "Home") return { kind: "move", i: 0 };
+  if (key === "End") return { kind: "move", i: lastReal };
+  if (key === "Enter") return { kind: "open", i: kbd ?? hover };
+  if (key === "Escape") return kbd !== null || hover !== null ? { kind: "close" } : null;
+  return null;
 }
 
 /* ---------------- 刻度线标签 ---------------- */
@@ -500,18 +603,6 @@ export function ageParts(days: number): { n: number; unit: "day" | "year" } {
   return { n: days, unit: "day" };
 }
 
-/** 上次维护的时间：今天 / 昨天 + HH:mm；今年 M/D HH:mm；更早 YYYY/M/D */
-export function whenParts(ms: number, today: string): { rel: "today" | "yesterday" | null; text: string } {
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  if (key === today) return { rel: "today", text: hm };
-  if (key === addDays(today, -1)) return { rel: "yesterday", text: hm };
-  if (key.slice(0, 4) === today.slice(0, 4)) return { rel: null, text: `${d.getMonth() + 1}/${d.getDate()} ${hm}` };
-  return { rel: null, text: `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}` };
-}
-
 /** 日期键 → 2026/4/20 */
 export function ymd(key: string): string {
   const [y, m, d] = key.split("-").map(Number);
@@ -522,13 +613,4 @@ export function ymd(key: string): string {
 export function md(key: string, today: string): string {
   const [y, m, d] = key.split("-").map(Number);
   return key.slice(0, 4) === today.slice(0, 4) ? `${m}/${d}` : `${y}/${m}/${d}`;
-}
-
-/** 过期范围里收藏、保留下来的帧数（客户端按天的数据算：确认句、预览句里「收藏的 {k} 帧保留」） */
-export function keptStarred(days: readonly StorageDay[], today: string, policy: MaintenancePolicy | null): number {
-  if (!policy || !policy.keepStarred || policy.expireAfterDays <= 0) return 0;
-  const cutoff = addDays(today, -policy.expireAfterDays);
-  let n = 0;
-  for (const d of days) if (d.day <= cutoff) n += d.starredCount;
-  return n;
 }

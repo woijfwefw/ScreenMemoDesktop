@@ -8,10 +8,13 @@
  * - 整张表是一个 Tab 停靠点：←/→ 换日期、↑/↓ 换应用、Home/End 第一天 / 今天，提示框（ChartTip，锚在柱子上方）跟着走。
  *   焦点环只在键盘操作时出现（全局 [tabindex]:focus-visible）。
  * - 行只有悬停底色，没有任何删除类操作（删应用的历史在应用页）。
+ * - 每行是 memo 的 <Row>：悬停换日期只重画游标所在（离开 / 进入）的那一两行。
  */
 import {
+  memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -28,15 +31,14 @@ import { AppIcon } from "../../timeline/TodayAside";
 import { useGeom } from "../../timeline/Scrubber";
 import { sparkGeometry, type SparkGeometry } from "../apps/model";
 import { ChartTip } from "./ChartTip";
-import { fmtSize } from "./model";
-import { FOLD_AT, SPARK_DAYS, buildLedger, fmtSeen, fmtShare, foldRows, moveCursor, sparkBarPx, type Cursor, type LedgerRow } from "./appsModel";
+import { fmtCount, fmtShare, fmtShortDate, fmtSize } from "./model";
+import { FOLD_AT, SPARK_DAYS, buildLedger, fmtSeen, foldRows, headText, moveCursor, sparkBarPx, type Cursor, type LedgerRow } from "./appsModel";
 import type { AppLedgerProps } from "./types";
 import "./apps.css";
 
 type Active = Cursor & { src: "hover" | "key" };
 type TipPos = { x: number; y: number; w: number };
 
-const TIP_ID = "sg-apps-tip";
 const fmt = (zh: string, vars: Record<string, string | number> = {}) => tf(zh, vars);
 
 /** 卡片宽度 → 每天几个 CSS 像素（窄卡片缩一档） */
@@ -44,6 +46,7 @@ const dayCssFor = (w: number) => (w > 0 && w < 760 ? 4 : 5);
 
 export function AppLedger({ overview, today, palette, icons, appName, requestIcons, onOpenApps }: AppLedgerProps) {
   const t = useT();
+  const tipId = useId();
   const cardRef = useRef<HTMLElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
   const geom = useGeom(cardRef);
@@ -51,6 +54,11 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
   const geo = useMemo(() => sparkGeometry(dayCssFor(geom?.w ?? 0), dpr), [geom?.w, dpr]);
 
   const ledger = useMemo(() => (overview ? buildLedger(overview, today) : null), [overview, today]);
+  /** 开始记录之前的日子（迷你图里空着）；跟着 ledger 走，每行拿到的是同一个数组，memo 的行才不会白重画 */
+  const pre = useMemo(() => {
+    const first = ledger?.firstDay;
+    return first ? ledger.keys.map((k) => k < first) : null;
+  }, [ledger]);
   const fold = useMemo(() => (ledger ? foldRows(ledger.rows, FOLD_AT) : null), [ledger]);
   const [open, setOpen] = useState(false);
   const rows: LedgerRow[] = useMemo(() => (!ledger || !fold ? [] : open ? ledger.rows : fold.shown), [ledger, fold, open]);
@@ -84,7 +92,8 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
     const c = card.getBoundingClientRect();
     const s = svg.getBoundingClientRect();
     setTip({ x: s.left - c.left + (shown.day * geo.pitch + geo.bar / 2) / geo.dpr, y: s.top - c.top, w: c.width });
-  }, [shown?.row, shown?.day, geo, rows.length]); // eslint-disable-line react-hooks/exhaustive-deps
+    // geom.w：卡片宽度变了（窗口缩放、侧栏收起）柱子跟着挪，提示框也要重新对齐
+  }, [shown?.row, shown?.day, geo, geom?.w, rows.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 展开 / 收起、数据刷新：游标夹回范围内
   useEffect(() => {
@@ -142,7 +151,7 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
       {ledger ? (
         <span className="sg-card-sub">
           {fmt("{n} 个应用 · 截图共 {size} · 颜色同时间线", {
-            n: ledger.rows.length.toLocaleString(),
+            n: fmtCount(ledger.apps),
             size: fmtSize(ledger.totalBytes),
           })}
         </span>
@@ -189,7 +198,7 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
   }
 
   const rest = fold?.rest ?? null;
-  const pre = ledger.firstDay ? ledger.keys.map((k) => k < ledger.firstDay!) : null;
+  const lang = currentLang();
   const tipRow = shown ? rows[shown.row] : null;
 
   return (
@@ -202,7 +211,7 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
           role="table"
           tabIndex={0}
           aria-label={t("按应用：↑↓ 换应用，←→ 换日期")}
-          aria-describedby={shown && tip ? TIP_ID : undefined}
+          aria-describedby={shown && tip ? tipId : undefined}
           onMouseMove={onMouseMove}
           onMouseLeave={onMouseLeave}
           onKeyDown={onKeyDown}
@@ -211,38 +220,23 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
         >
           <ColumnHeads t={t} />
           <div role="rowgroup">
-            {rows.map((r, i) => {
-              const color = r.appId ? palette.color(r.appId) : null;
-              const name = nameOf(r.appId);
-              return (
-                <div className="sg-apps-tr" role="row" data-row={i} key={r.appId || "\u0000unknown"}>
-                  <span className="sg-apps-c c-app" role="cell">
-                    <AppIcon id={r.appId || null} icons={icons} name={name} size={16} />
-                    <span className="sg-apps-name">{name}</span>
-                  </span>
-                  <span className="sg-apps-c c-size" role="cell">{fmtSize(r.bytes)}</span>
-                  <span className="sg-apps-c c-share" role="cell">
-                    <ShareBar share={r.share} color={color} />
-                    <em>{fmtShare(r.share)}</em>
-                  </span>
-                  <span className="sg-apps-c c-frames" role="cell">{r.count.toLocaleString()}</span>
-                  <span className="sg-apps-c c-spark" role="cell">
-                    <Spark
-                      frames={r.frames}
-                      max={ledger.max}
-                      geo={geo}
-                      pre={pre}
-                      cursor={shown && shown.row === i ? shown.day : -1}
-                      label={fmt("近 30 天 {d} 天有记录，共 {n} 帧", {
-                        d: r.frames.filter((n) => n > 0).length,
-                        n: r.frames.reduce((a, n) => a + n, 0).toLocaleString(),
-                      })}
-                    />
-                  </span>
-                  <span className="sg-apps-c c-last" role="cell">{fmtSeen(r.last, now, fmt)}</span>
-                </div>
-              );
-            })}
+            {rows.map((r, i) => (
+              <Row
+                key={r.appId || "\u0000unknown"}
+                row={r}
+                index={i}
+                name={nameOf(r.appId)}
+                color={r.appId ? palette.color(r.appId) : null}
+                icons={icons}
+                total={ledger.totalBytes}
+                max={ledger.max}
+                geo={geo}
+                pre={pre}
+                cursor={shown && shown.row === i ? shown.day : -1}
+                now={now}
+                lang={lang}
+              />
+            ))}
           </div>
         </div>
         {rest && (
@@ -253,14 +247,14 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
             aria-label={
               open
                 ? t("收起")
-                : fmt("其余 {n} 个应用 · {size}", { n: rest.apps.toLocaleString(), size: fmtSize(rest.bytes) })
+                : fmt("其余 {n} 个应用 · {size}", { n: fmtCount(rest.apps), size: fmtSize(rest.bytes) })
             }
             onClick={() => setOpen((v) => !v)}
           >
             <span className="sg-apps-c c-app">
               <ChevronRight size={14} strokeWidth={1.75} aria-hidden className="sg-apps-chev" />
               <span className="sg-apps-name">
-                {open ? t("收起") : fmt("其余 {n} 个应用", { n: rest.apps.toLocaleString() })}
+                {open ? t("收起") : fmt("其余 {n} 个应用", { n: fmtCount(rest.apps) })}
               </span>
             </span>
             {open ? null : (
@@ -268,9 +262,9 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
                 <span className="sg-apps-c c-size">{fmtSize(rest.bytes)}</span>
                 <span className="sg-apps-c c-share">
                   <ShareBar share={rest.share} color={null} />
-                  <em>{fmtShare(rest.share)}</em>
+                  <em>{fmtShare(rest.bytes, ledger.totalBytes)}</em>
                 </span>
-                <span className="sg-apps-c c-frames">{rest.count.toLocaleString()}</span>
+                <span className="sg-apps-c c-frames">{fmtCount(rest.count)}</span>
                 <span className="sg-apps-c c-spark" />
                 <span className="sg-apps-c c-last">{t("展开")}</span>
               </>
@@ -278,11 +272,18 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
           </button>
         )}
       </div>
+      {/* 读屏：焦点一直在表格上，describedby 变了也不会重念；键盘移动时在这里念一遍（应用 · 日期 · 帧数 · 大小） */}
+      <span className="sg-sr" aria-live="polite">
+        {shown?.src === "key" && tipRow
+          ? `${nameOf(tipRow.appId)} · ${fmtShortDate(ledger.keys[shown.day], now)} · ${fmt("{n} 帧", { n: fmtCount(tipRow.frames[shown.day] ?? 0) })} · ${fmtSize(tipRow.trend[shown.day] ?? 0)}`
+          : ""}
+      </span>
       {shown && tip && tipRow && (
-        <ChartTip id={TIP_ID} x={tip.x} y={tip.y} width={tip.w}>
+        <ChartTip id={tipId} x={tip.x} y={tip.y} width={tip.w}>
           <SparkTip
             row={tipRow}
             day={ledger.keys[shown.day]}
+            now={now}
             isToday={shown.day === SPARK_DAYS - 1}
             pre={!!ledger.firstDay && ledger.keys[shown.day] < ledger.firstDay}
             count={tipRow.frames[shown.day]}
@@ -298,15 +299,72 @@ export function AppLedger({ overview, today, palette, icons, appName, requestIco
   );
 }
 
+/** 一行应用。memo：悬停 / 键盘换日期时只有 cursor 变了的行重画；lang 跟着传，换语言时整表重画 */
+const Row = memo(function Row({
+  row: r,
+  index,
+  name,
+  color,
+  icons,
+  total,
+  max,
+  geo,
+  pre,
+  cursor,
+  now,
+}: {
+  row: LedgerRow;
+  index: number;
+  name: string;
+  color: string | null;
+  icons: Record<string, string>;
+  total: number;
+  max: number;
+  geo: SparkGeometry;
+  pre: boolean[] | null;
+  cursor: number;
+  now: number;
+  lang: string;
+}) {
+  return (
+    <div className="sg-apps-tr" role="row" data-row={index}>
+      <span className="sg-apps-c c-app" role="cell">
+        <AppIcon id={r.appId || null} icons={icons} name={name} size={16} />
+        <span className="sg-apps-name">{name}</span>
+      </span>
+      <span className="sg-apps-c c-size" role="cell">{fmtSize(r.bytes)}</span>
+      <span className="sg-apps-c c-share" role="cell">
+        <ShareBar share={r.share} color={color} />
+        <em>{fmtShare(r.bytes, total)}</em>
+      </span>
+      <span className="sg-apps-c c-frames" role="cell">{fmtCount(r.count)}</span>
+      <span className="sg-apps-c c-spark" role="cell">
+        <Spark
+          frames={r.frames}
+          max={max}
+          geo={geo}
+          pre={pre}
+          cursor={cursor}
+          label={fmt("近 30 天 {d} 天有记录，共 {n} 帧", {
+            d: r.frames.filter((n) => n > 0).length,
+            n: fmtCount(r.frames.reduce((a, n) => a + n, 0)),
+          })}
+        />
+      </span>
+      <span className="sg-apps-c c-last" role="cell">{fmtSeen(r.last, now, fmt)}</span>
+    </div>
+  );
+});
+
 function ColumnHeads({ t }: { t: (zh: string) => string }) {
   return (
     <div className="sg-apps-tr sg-apps-th" role="row">
       <span className="sg-apps-c c-app" role="columnheader">{t("应用")}</span>
       <span className="sg-apps-c c-size" role="columnheader">{t("占用")}</span>
-      <span className="sg-apps-c c-share" role="columnheader">{t("占比")}</span>
+      <span className="sg-apps-c c-share" role="columnheader">{headText("占比（表头）", t)}</span>
       <span className="sg-apps-c c-frames" role="columnheader">{t("帧数")}</span>
       <span className="sg-apps-c c-spark" role="columnheader">{t("近 30 天")}</span>
-      <span className="sg-apps-c c-last" role="columnheader">{t("最近")}</span>
+      <span className="sg-apps-c c-last" role="columnheader">{headText("最近（表头）", t)}</span>
     </div>
   );
 }
@@ -372,6 +430,7 @@ function Spark({
 function SparkTip({
   row,
   day,
+  now,
   isToday,
   pre,
   count,
@@ -383,6 +442,7 @@ function SparkTip({
 }: {
   row: LedgerRow;
   day: string;
+  now: number;
   isToday: boolean;
   pre: boolean;
   count: number;
@@ -398,7 +458,7 @@ function SparkTip({
     <>
       <div className="sc-tip-head">
         <span className="sc-tip-t1">
-          {fmt("{m}月{d}日", { m, d })} {weekday}
+          {fmtShortDate(day, now)} {weekday}
         </span>
         {isToday && <span className="sc-tip-total">{t("今天")}</span>}
       </div>
@@ -411,7 +471,7 @@ function SparkTip({
           <AppIcon id={row.appId || null} icons={icons} name={name} size={14} />
           <span className="sc-tip-name">{name}</span>
           <span className="sc-tip-n">
-            {count > 0 ? fmt("{n} 帧 · {size}", { n: count.toLocaleString(), size: fmtSize(bytes) }) : pre ? t("还没开始记录") : t("没有记录")}
+            {count > 0 ? fmt("{n} 帧 · {size}", { n: fmtCount(count), size: fmtSize(bytes) }) : pre ? t("还没开始记录") : t("没有记录")}
           </span>
         </li>
       </ul>

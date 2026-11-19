@@ -1,10 +1,9 @@
 /** 存储页（side）的英文词典：中文原文 → English。i18n.ts 经 strings/index.ts 合并进 EN。不要 import 任何东西。 */
 export default {
-  // 设备与位置（「打开」「管理」「{n} 帧」沿用 CORE_EN）
+  // 设备与位置（「打开」「管理」「{n} 帧」「网页记录」「{n} 条」沿用 CORE_EN）
   "设备与位置": "Devices and location",
   "未命名设备": "Unnamed device",
   "全部截图": "All screenshots",
-  "网页记录 {n} 条": "Browsing records: {n}",
   "{date} 起": "since {date}",
   "数据位置": "Data location",
 
