@@ -82,6 +82,17 @@ export const CLI_TOOL_TIMEOUT_GRACE_MS = 30_000;
 export const TOOL_OUTPUT_TOKENS = 60_000;
 /** 带工具的 Claude 轮次的 --max-turns（再加上本轮附的图片数：每张图一次 Read） */
 export const CLAUDE_TOOL_TURNS = 24;
+/**
+ * Codex 的根线程写完 phase = final_answer 的回答（协议原文：「the assistant's declared terminal answer text for the current turn」）
+ * 之后，最多等这么久的 turn/completed。正常是几毫秒内就到；不到多半是模型请求的流卡在最后一个事件上（实测 Codex 2026-11-19 会话 9 #24：
+ * 回答全部写完，turn/completed 一直没来，界面停在「正在写回答」直到渲染进程 4 分钟的看门狗）。过了这段还没到就按写完收尾
+ */
+export const CODEX_QUIET_FINISH_MS = 10_000;
+/**
+ * 同上，但回答没标 phase（或是 partial_answer：协议说后面还可能有输出 / 工具）：等久一点。模型写完一段文字以后可能还在生成下一段
+ * exec 脚本（这段时间 app-server 什么都不发），10 秒太短；仍然比渲染进程 4 分钟的看门狗早得多
+ */
+export const CODEX_QUIET_FINISH_UNKNOWN_MS = 60_000;
 
 /** 今天就关掉的 Codex 功能（插件、应用、浏览器、电脑操作、hooks、子代理） */
 export const CODEX_DISABLE_FEATURES = ["plugins", "apps", "browser_use", "computer_use", "hooks", "multi_agent"] as const;
@@ -640,10 +651,14 @@ export interface CodexStep {
   leak?: string;
   /** 我们服务的 mcpToolCall 开始了（item.id = 工具桥那边的 _meta.callId）：见 ClaudeStep.toolUses */
   toolUses?: string[];
+  /** Codex 起了子代理（多代理没关掉）：只报条目类型，cli.ts 记一行日志；子代理的文字、轮次结束都不算我们的 */
+  subAgent?: string;
 }
 
-/** 这些条目出现说明锁定漏了（模型在读文件、跑命令、上网、生成图片） */
+/** 这些条目出现说明锁定漏了（模型在读文件、跑命令、上网、生成图片）。不管出现在哪个线程（子代理和根线程共用一台 app-server 的锁定） */
 const LEAK_ITEMS: ReadonlySet<string> = new Set(["commandExecution", "fileChange", "webSearch", "imageGeneration", "imageView", "dynamicToolCall"]);
+/** 多代理的条目（spawn_agent / send_message … 和子代理的活动）：模型目录关掉多代理以后不该再出现 */
+const SUB_AGENT_ITEMS: ReadonlySet<string> = new Set(["collabAgentToolCall", "subAgentActivity"]);
 
 function startupMessage(params: any): string | undefined {
   const error = params?.error;
@@ -654,13 +669,19 @@ function startupMessage(params: any): string | undefined {
 
 /**
  * Codex 的通知 → 事件：
+ * - 只认我们的根线程 / 这一轮（threadId、turnId 定下来以后）：同一台 app-server 上还可能有子代理的线程（Codex 的多代理，
+ *   spawn_agent 起的 /root/xxx），它们的回答、轮次结束、错误、用量一律不算我们的——不然子代理写给根代理的「建议怎么写」会被当成回答
+ *   流给用户，子代理的 turn/completed 会提前结束这一轮（实测 2026-11-19 会话 9 #28）。锁定检查（LEAK_ITEMS、别的 MCP 服务）不分线程；
  * - agentMessage 的 phase 记在 item/started（增量只带 itemId）：commentary 当推理（id = itemId），final_answer / 没写 phase 的当回答；
  * - 我们服务的 mcpToolCall 只看失败（CLI 先放弃了这次调用 → tool-cancel）；item.result 是回显的整张截图，碰都不碰；
- * - 用量、错误、轮次结束。
+ * - 用量、错误、轮次结束；回答写完、没有开着的条目时报 quietFinish（cli.ts 按它决定等多久的 turn/completed）。
  */
 export class CodexChatParser {
   /** config/read 之后才定下来（screenmemo_local / _2 …）；不带工具的一轮是 null */
   serverName: string | null = null;
+  /** 我们的根线程（thread/start 的答复）、这一轮（turn/start 的答复）。没定下来、或者通知里没带 id 的都当是我们的（旧版 / 假 CLI） */
+  threadId: string | null = null;
+  turnId: string | null = null;
   /** 最后一条完整的回答（没有逐字增量时用它） */
   answer = "";
   answerId: string | undefined;
@@ -675,27 +696,68 @@ export class CodexChatParser {
   /** 每次模型请求的输入和上下文窗口（累计；「模型上下文」用），每条 tokenUsage 通知出一个 requests 事件 */
   requests: CliRequestStats = { ...NO_REQUESTS };
   private readonly phases = new Map<string, string>();
+  /** 根线程上开始了还没结束的条目（工具调用、exec、回答本身 …） */
+  private readonly open = new Set<string>();
+  /** 根线程最近写完的一段回答：final = phase final_answer；unknown = 没标 phase / partial_answer。之后又开始了新条目就清掉 */
+  private answerDone: "final" | "unknown" | null = null;
+  /** 回答写完以后根线程又报了一次用量（= 这次模型请求整个结束了，同一次回复里要是还有工具调用，这时已经开始了） */
+  private sampledAfterAnswer = false;
+  private sawSubAgent = false;
 
   constructor(private readonly opts: { structured?: boolean } = {}) {}
+
+  /**
+   * 回答写完了、根线程上没有开着的条目：这时 turn/completed 随时该到。
+   * final = 模型自己声明的最终回答（phase final_answer）；unknown = 没标 phase / partial_answer，还要等这次模型请求结束（用量到了）才算。
+   * 工具桥上还有没回的调用由 cli.ts 自己再看
+   */
+  get quietFinish(): "final" | "unknown" | null {
+    if (!this.answerDone || this.open.size > 0) return null;
+    return this.answerDone === "final" || this.sampledAfterAnswer ? this.answerDone : null;
+  }
+
+  /** 这条通知属于别的线程 / 别的轮次（子代理）：id 都定下来了、通知里也带了 id 才判断，否则当是我们的 */
+  private foreign(params: any): boolean {
+    const thread = params?.threadId;
+    if (this.threadId && typeof thread === "string" && thread !== this.threadId) return true;
+    const turn = typeof params?.turnId === "string" ? params.turnId : typeof params?.turn?.id === "string" ? params.turn.id : undefined;
+    return !!(this.turnId && turn && turn !== this.turnId);
+  }
+
+  /** 第一次见到子代理的东西时报一次（cli.ts 记日志） */
+  private subAgent(type: string): Pick<CodexStep, "subAgent"> {
+    if (this.sawSubAgent) return {};
+    this.sawSubAgent = true;
+    return { subAgent: type };
+  }
 
   notification(method: string, params: any): CodexStep {
     switch (method) {
       case "mcpServer/startupStatus/updated": {
+        // 服务按名字认（报 starting 时 thread/start 还没答复）
         if (!this.serverName || params?.name !== this.serverName || typeof params?.status !== "string") return { events: [] };
         return { events: [], startup: { status: params.status, message: startupMessage(params) } };
       }
       case "item/started": {
         const item = params?.item;
         const type = typeof item?.type === "string" ? item.type : "";
+        // 锁定不分线程：子代理读文件、跑命令一样是漏了
+        if (LEAK_ITEMS.has(type) || (type === "mcpToolCall" && item.server !== this.serverName)) return { events: [], leak: type };
+        const toolUses = type === "mcpToolCall" && typeof item.id === "string" ? { toolUses: [item.id as string] } : {};
+        if (this.foreign(params)) return { events: [], ...toolUses, ...this.subAgent(type || "item") };
+        if (SUB_AGENT_ITEMS.has(type)) Object.assign(toolUses, this.subAgent(type));
+        if (typeof item?.id === "string" && type !== "userMessage" && type !== "contextCompaction") {
+          this.open.add(item.id);
+          this.answerDone = null;
+        }
         if (type === "agentMessage" && typeof item.id === "string") {
           this.phases.set(item.id, typeof item.phase === "string" ? item.phase : "");
           return { events: [] };
         }
-        if (LEAK_ITEMS.has(type) || (type === "mcpToolCall" && item.server !== this.serverName)) return { events: [], leak: type };
-        if (type === "mcpToolCall" && typeof item.id === "string") return { events: [], toolUses: [item.id] };
-        return { events: [] };
+        return { events: [], ...toolUses };
       }
       case "item/agentMessage/delta": {
+        if (this.foreign(params)) return { events: [], ...this.subAgent("agentMessage") };
         const delta = params?.delta;
         if (typeof delta !== "string" || !delta) return { events: [] };
         const itemId = typeof params.itemId === "string" ? params.itemId : undefined;
@@ -707,22 +769,34 @@ export class CodexChatParser {
       case "item/completed": {
         const item = params?.item;
         const type = typeof item?.type === "string" ? item.type : "";
+        // CLI 先放弃了的调用：按 callId 认，哪个线程发起的都一样（界面上那张调用卡要收起来）
+        const cancel: CliEvent[] = type === "mcpToolCall" && this.serverName && item.server === this.serverName && item.status === "failed" && typeof item.id === "string"
+          ? [{ type: "tool-cancel", callId: item.id, reason: "cli-failed", ...(typeof item.error?.message === "string" ? { message: item.error.message } : {}) }]
+          : [];
+        if (this.foreign(params)) return { events: cancel, ...this.subAgent(type || "item") };
+        if (typeof item?.id === "string") this.open.delete(item.id);
         if (type === "agentMessage") {
           const id = typeof item.id === "string" ? item.id : undefined;
           const phase = typeof item.phase === "string" ? item.phase : id ? this.phases.get(id) : undefined;
           if (phase !== "commentary" && typeof item.text === "string") {
             this.answer = item.text;
             this.answerId = id;
+            this.answerDone = phase === "final_answer" ? "final" : "unknown";
+            this.sampledAfterAnswer = false;
           }
           return { events: [] };
         }
-        if (type === "mcpToolCall" && this.serverName && item.server === this.serverName && item.status === "failed" && typeof item.id === "string") {
-          const detail = typeof item.error?.message === "string" ? item.error.message : undefined;
-          return { events: [{ type: "tool-cancel", callId: item.id, reason: "cli-failed", ...(detail ? { message: detail } : {}) }] };
-        }
+        return { events: cancel };
+      }
+      case "turn/started": {
+        // turn/start 的答复里已经有轮次 id；这里只补没拿到的情况（只认根线程的）
+        const id = params?.turn?.id;
+        if (!this.turnId && typeof id === "string" && !(this.threadId && params?.threadId && params.threadId !== this.threadId)) this.turnId = id;
         return { events: [] };
       }
       case "thread/tokenUsage/updated": {
+        if (this.foreign(params)) return { events: [] };
+        if (this.answerDone) this.sampledAfterAnswer = true;
         this.usageLast = codexUsage(params?.tokenUsage?.last) ?? this.usageLast;
         this.usageTotal = codexUsage(params?.tokenUsage?.total) ?? this.usageTotal;
         // 每次模型请求一条：last.inputTokens 是这一次请求的输入，modelContextWindow 是 Codex 实际用的窗口
@@ -734,12 +808,17 @@ export class CodexChatParser {
         return { events: [{ type: "requests", stats: { ...this.requests } }] };
       }
       case "error": {
+        // 子代理自己的错误不让我们这一轮失败
+        if (this.foreign(params)) return { events: [] };
         this.lastError = typeof params?.error?.message === "string" ? params.error.message : "Codex 生成失败";
         return params?.willRetry === true ? { events: [] } : { events: [], fail: this.lastError };
       }
       case "turn/failed":
+        if (this.foreign(params)) return { events: [] };
         return { events: [], fail: typeof params?.error?.message === "string" ? params.error.message : "Codex 生成失败" };
       case "turn/completed": {
+        // 子代理的轮次结束不是我们的：实测会话 9 #28 就是子代理写完「建议覆盖清单」、它的轮次结束，把我们这一轮也收了
+        if (this.foreign(params)) return { events: [] };
         const status = params?.turn?.status;
         if (status === "interrupted") return { events: [], fail: "已取消" };
         if (status === "failed" || (this.opts.structured && status !== "completed")) {
@@ -793,9 +872,14 @@ export interface CodexOwnServer {
  *   Codex 0.167.2 直接拒掉没标 readOnlyHint 的 MCP 调用（「MCP tool call requires approval, but approval policy is never」，
  *   不发 elicitation）；加了这一项照常执行（实测，规格 §11 V3）。只读工具不受影响，只读的一轮不加；
  * - Codex 认识 web_search 键时关掉联网搜索；带工具时放宽工具结果的 token 上限。
+ * - trim（默认开）：不发和我们无关的 Codex 上下文——协作模式说明（<collaboration_mode>，讲 Plan / Default 模式和 request_user_input）、
+ *   skills 清单（含用户自己装的）、沙箱 / 审批说明、request_user_input 两个工具。只加 config/read 里有的键（实测 0.167.2：
+ *   aiux/prefix R1-recommended）。类型一变 thread/start 会报 failed to load configuration，cli.ts 那边不精简再开一次线程。
+ * 绝不能放 features：线程配置里只要出现 features 表（哪怕只是 {multi_agent:false}），app-server 命令行上的 --disable 全部失效，
+ * exec_command / write_stdin / view_image / goals / sleep 都回来了（实测 C1 / C2）。功能开关只走 argv；多代理靠模型目录（codexCatalogWithoutMultiAgent）
  * 服务名可能带点号，所以全用嵌套对象，不用带点的键
  */
-export function codexThreadConfig(opts: { userServers: readonly string[]; ours?: CodexOwnServer | null; knownKeys: ReadonlySet<string> }): Record<string, unknown> {
+export function codexThreadConfig(opts: { userServers: readonly string[]; ours?: CodexOwnServer | null; knownKeys: ReadonlySet<string>; trim?: boolean }): Record<string, unknown> {
   const entries: [string, unknown][] = opts.userServers.filter((name) => name !== opts.ours?.name).map((name) => [name, { enabled: false }]);
   if (opts.ours) {
     entries.push([opts.ours.name, {
@@ -814,7 +898,67 @@ export function codexThreadConfig(opts: { userServers: readonly string[]; ours?:
   if (entries.length > 0) config.mcp_servers = Object.fromEntries(entries);
   if (opts.knownKeys.has("web_search")) config.web_search = "disabled";
   if (opts.ours && opts.knownKeys.has("tool_output_token_limit")) config.tool_output_token_limit = TOOL_OUTPUT_TOKENS;
+  if (opts.trim !== false) Object.assign(config, codexTrimConfig(opts.knownKeys));
   return config;
+}
+
+/** codexThreadConfig 的精简部分（只含 Codex 认识的键；一个都不认识就是空对象，cli.ts 据此判断被拒时值不值得不精简再试） */
+export function codexTrimConfig(knownKeys: ReadonlySet<string>): Record<string, unknown> {
+  const config: Record<string, unknown> = {};
+  if (knownKeys.has("include_collaboration_mode_instructions")) config.include_collaboration_mode_instructions = false;
+  if (knownKeys.has("skills")) config.skills = { include_instructions: false };
+  if (knownKeys.has("include_permissions_instructions")) config.include_permissions_instructions = false;
+  // 必须是表（{enabled:false}）：写成 false 会让 thread/start 报 failed to load configuration（实测 D3）
+  if (knownKeys.has("tools")) config.tools = { experimental_request_user_input: { enabled: false } };
+  return config;
+}
+
+/* ---------------- Codex：模型目录（关掉多代理） ---------------- */
+
+type CatalogModel = Record<string, unknown> & { slug: string };
+
+function catalogModels(text: string | null | undefined): CatalogModel[] | null {
+  if (!text) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const models = (value as { models?: unknown } | null)?.models;
+  if (!Array.isArray(models)) return null;
+  // display_name 是 Codex 解析目录时的必填字段（缺了 app-server 一启动就退出，实测 D4）
+  return models.filter((m): m is CatalogModel => !!m && typeof m === "object" && typeof m.slug === "string" && !!m.slug && typeof m.display_name === "string");
+}
+
+/**
+ * 给 app-server 的 -c model_catalog_json：每个模型都 multi_agent_version: null。Codex 0.167.2 的多代理（collaboration 命名空间里
+ * spawn_agent / send_message / wait_agent …，<multi_agent_role> 和「Proactive multi-agent delegation is active」）只跟模型元数据走，
+ * --disable multi_agent / multi_agent_v2、features.multi_agent_v2.* 都关不掉（实测 aiux/prefix s01–s23）；目录里改成 null 就没了（A2 / R1）。
+ * - debugText：`codex debug models` 的输出（Codex 这一刻按自己的规则用的目录：远端 / 缓存 / 内置）；
+ * - cacheText：~/.codex/models_cache.json（只读）。目录里没有、缓存里有的模型补进来：Codex 的远端刷新超时又碰上缓存版本对不上时
+ *   （两个版本的 Codex 轮流写这个文件），debug models 只剩内置目录，用户选的新模型就成了「Unknown model … fallback metadata」。
+ * 必须是整份目录：选中的模型不在里面时 Codex 退回通用元数据（不是 code mode、换一份基础指令，实测 D6），所以 cli.ts 只在选中的模型在目录里时才传。
+ * 认不出 / 一个模型都没有：null（不传目录，照旧跑；ScreenMemo 这边仍只认根线程的输出）
+ */
+export function codexCatalogWithoutMultiAgent(debugText: string, cacheText?: string | null): { json: string; slugs: string[] } | null {
+  let base: Record<string, unknown>;
+  try {
+    base = JSON.parse(debugText);
+  } catch {
+    return null;
+  }
+  const models = catalogModels(debugText);
+  if (!models || models.length === 0 || !base || typeof base !== "object" || Array.isArray(base)) return null;
+  const seen = new Set(models.map((m) => m.slug));
+  const extra = (catalogModels(cacheText) ?? []).filter((m) => !seen.has(m.slug) && (seen.add(m.slug), true));
+  const all = [...models, ...extra].map((m) => ({ ...m, multi_agent_version: null }));
+  return { json: JSON.stringify({ ...base, models: all }), slugs: all.map((m) => m.slug) };
+}
+
+/** app-server 的 -c：TOML 基本字符串（JSON.stringify 的 \\ \" \uXXXX 转义 TOML 都认；路径里有空格、单引号、中文也行） */
+export function codexCatalogFlag(file: string): string[] {
+  return ["-c", `model_catalog_json=${JSON.stringify(file)}`];
 }
 
 export type CodexFeatures = Map<string, { stage: string; enabled: boolean }>;

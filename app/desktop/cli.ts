@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, normalize } from "node:path";
@@ -51,11 +52,16 @@ import {
   CODEX_CONFIG_TEXT,
   CODEX_LEAK_TEXT,
   CODEX_LOCKDOWN_TEXT,
+  CODEX_QUIET_FINISH_MS,
+  CODEX_QUIET_FINISH_UNKNOWN_MS,
   CodexChatParser,
+  codexCatalogFlag,
+  codexCatalogWithoutMultiAgent,
   codexConfigInfo,
   codexDisableFlags,
   codexSpawnEnv,
   codexThreadConfig,
+  codexTrimConfig,
   EMPTY_MCP_CONFIG,
   MCP_STARTUP_TIMEOUT_SEC,
   parseFeatureList,
@@ -177,6 +183,11 @@ export function __setCliLog(log: ((line: string) => void) | null): void {
 }
 
 /** 测试用：等 Codex 报我们的服务 ready 的上限（null 恢复 22 秒） */
+/** 回答写完后等 turn/completed 的上限（final_answer / 没标 phase）；测试可以缩短 */
+let codexQuietMs = { final: CODEX_QUIET_FINISH_MS, unknown: CODEX_QUIET_FINISH_UNKNOWN_MS };
+export function __setCodexQuietFinish(ms: { final: number; unknown: number } | null): void {
+  codexQuietMs = ms ?? { final: CODEX_QUIET_FINISH_MS, unknown: CODEX_QUIET_FINISH_UNKNOWN_MS };
+}
 let codexReadyWaitMs = CODEX_READY_WAIT_MS;
 export function __setCodexReadyWait(ms: number | null): void {
   codexReadyWaitMs = ms ?? CODEX_READY_WAIT_MS;
@@ -1049,6 +1060,73 @@ async function readCodexFeatures(path: string): Promise<CodexFeatures | null> {
   }
 }
 
+/** app-server 带着关掉多代理的模型目录一启动就退出（目录文件坏了 / 被删了 / 新版 Codex 不认这个格式）：不带目录再跑一次 */
+class RejectedCatalog extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RejectedCatalog";
+  }
+}
+
+/**
+ * 关掉多代理的模型目录文件（-c model_catalog_json，见 codexCatalogWithoutMultiAgent）。来源是 `codex debug models`（不调模型；
+ * 可能顺手刷新一次远端目录，最多等 FEATURE_LIST_TIMEOUT_MS），加上 ~/.codex/models_cache.json 里它没列的模型（只读）。
+ * 按可执行文件 + 1 小时记住；读不到 / 认不出就 null（照旧跑，只是多代理还开着——ScreenMemo 这边仍只认根线程的输出）。
+ * 每份快照一个新文件名（数据目录下 cli-catalog/）：别的轮次的 app-server 可能正开着旧文件，Windows 上不能原地替换；旧的顺手删掉
+ */
+const catalogMemo = new Map<string, { stamp: string; at: number; file: Promise<{ path: string; slugs: Set<string> } | null> }>();
+const CATALOG_TTL_MS = 60 * 60_000;
+
+async function codexNoMultiAgentCatalog(path: string): Promise<{ path: string; slugs: Set<string> } | null> {
+  const key = pathKey("codex", path);
+  const stamp = await fileStamp(path);
+  const cached = catalogMemo.get(key);
+  if (cached && cached.stamp === stamp && Date.now() - cached.at < CATALOG_TTL_MS) return cached.file;
+  const entry = { stamp, at: Date.now(), file: writeNoMultiAgentCatalog(path, key).catch(() => null) };
+  catalogMemo.set(key, entry);
+  const file = await entry.file;
+  if (!file && catalogMemo.get(key) === entry) catalogMemo.delete(key);
+  return file;
+}
+
+function forgetCatalog(path: string): void {
+  catalogMemo.delete(pathKey("codex", path));
+}
+
+async function writeNoMultiAgentCatalog(path: string, key: string): Promise<{ path: string; slugs: Set<string> } | null> {
+  const shell = await loginShellPath();
+  const cwd = await cliSandboxDir();
+  const owned = startProcess(path, ["debug", "models"], { cwd, env: codexSpawnEnv(process.env, { path: shell }) });
+  let text = "";
+  owned.child.stdout.on("data", (chunk: string) => { text += chunk; });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await owned.started;
+    owned.child.stdin.end();
+    const result = await Promise.race([
+      owned.closed,
+      new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), FEATURE_LIST_TIMEOUT_MS))),
+    ]);
+    if (!result || result.code !== 0) return null;
+    const catalog = codexCatalogWithoutMultiAgent(text, await readText(join(codexHomeDir(), "models_cache.json")));
+    if (!catalog) return null;
+    const dir = join(dataDir(), "cli-catalog");
+    await mkdir(dir, { recursive: true });
+    const prefix = createHash("sha1").update(key).digest("hex").slice(0, 12);
+    const file = join(dir, `${prefix}-${Date.now()}.json`);
+    await writeFile(file, catalog.json, "utf8");
+    // 同一个可执行文件的旧快照：一小时前的才删（可能还有轮次的 app-server 开着它）
+    for (const name of await readdir(dir).catch(() => [] as string[])) {
+      const at = Number(/^([0-9a-f]{12})-(\d+)\.json$/.exec(name)?.[2] ?? NaN);
+      if (name.startsWith(`${prefix}-`) && Date.now() - at > CATALOG_TTL_MS * 2) await rm(join(dir, name), { force: true }).catch(() => {});
+    }
+    return { path: file, slugs: new Set(catalog.slugs) };
+  } finally {
+    if (timer) clearTimeout(timer);
+    await stopChild(owned);
+  }
+}
+
 function rpcError(value: any): string | undefined {
   if (value.error === undefined || value.error === null) return undefined;
   return typeof value.error.message === "string" ? value.error.message : typeof value.error === "string" ? value.error : "Codex app-server 返回错误";
@@ -1069,7 +1147,7 @@ async function runCodexOnce(
   structured: boolean,
   effort: string,
   bridge: RunBridge | null,
-  opts: { freshFeatures?: boolean } = {},
+  opts: { freshFeatures?: boolean; noCatalog?: boolean; model?: string } = {},
 ): Promise<CliJsonResult> {
   const path = await loginShellPath();
   const cwd = await cliSandboxDir();
@@ -1078,6 +1156,9 @@ async function runCodexOnce(
     try { schema = JSON.parse((args as CliJsonArgs).schema); }
     catch (error) { throw new Error(`JSON Schema 无效: ${message(error)}`); }
   }
+  // 关掉多代理的模型目录和功能清单一起读（各起一个不调模型的 codex 进程）。只在这一轮的模型在目录里时才传：
+  // 不在目录里的模型 Codex 会退回通用元数据（实测 D6），比开着多代理更糟
+  const catalogJob = opts.noCatalog || !opts.model ? Promise.resolve(null) : codexNoMultiAgentCatalog(args.path);
   // 锁定（关 shell / exec / view_image / memories …）靠功能清单：读不到就不跑，不能只带那六个基本的 --disable 去跑
   // （read-only 沙箱照样能读 cwd 旁边的 screenmemo.db 和截图，绕过排除规则）
   const features = await codexLockdownFeatures(args.path, { fresh: opts.freshFeatures });
@@ -1087,8 +1168,13 @@ async function runCodexOnce(
     if (bridge) throw new BridgeUnavailable("lockdown_unavailable", CODEX_LOCKDOWN_TEXT);
     throw new Error(CODEX_LOCKDOWN_TEXT);
   }
-  // 档位只在选了的时候按轮次传（turn/start.effort）；没选就不覆盖，用 Codex 自己的 config.toml
-  const argv = ["app-server", "--stdio", ...codexDisableFlags(features)];
+  const catalogFile = await catalogJob;
+  assertActive(request);
+  const catalog = catalogFile && opts.model && catalogFile.slugs.has(opts.model) ? catalogFile.path : null;
+  if (!catalog && !opts.noCatalog) cliLog(`cli: codex model catalog without multi-agent unavailable for ${opts.model || "(default model)"}; sub-agents stay possible, only the root thread is read`);
+  // 档位只在选了的时候按轮次传（turn/start.effort）；没选就不覆盖，用 Codex 自己的 config.toml。
+  // 模型目录只能走 argv（放进 thread/start 的 config 不生效，实测 aiux/prefix B2）
+  const argv = ["app-server", "--stdio", ...codexDisableFlags(features), ...(catalog ? codexCatalogFlag(catalog) : [])];
   assertActive(request);
   const owned = startProcess(args.path, argv, { cwd, env: codexSpawnEnv(process.env, { path, bridgeEnv: bridge?.endpoint.env }) });
   const lines = createInterface({ input: owned.child.stdout, crlfDelay: Infinity });
@@ -1101,6 +1187,34 @@ async function runCodexOnce(
   let readyTimer: NodeJS.Timeout | undefined;
   /** 等 ready 超时（计时器里写，循环里读） */
   const startup: { failure: BridgeUnavailable | null } = { failure: null };
+  /** 精简用的线程配置被这个版本的 Codex 拒了：不精简再开一次线程（只一次） */
+  let threadTrim = true;
+  let startThread: ((trim: boolean) => Promise<void>) | null = null;
+  /**
+   * 回答写完后等 turn/completed（见 CODEX_QUIET_FINISH_MS）。规则：根线程写完了一段回答（final_answer 等 10 秒，没标 phase 等 60 秒）、
+   * 根线程上没有开着的条目（工具调用、exec、等子代理 …）、工具桥上没有没回的调用——三条一直成立到时间到，就关掉读取、按写完收尾。
+   * 中间又开始了新条目 / 来了新的工具调用就撤掉计时，重新等
+   */
+  const quiet: { timer?: NodeJS.Timeout; kind: "final" | "unknown" | null; fired: boolean } = { kind: null, fired: false };
+  const watchQuiet = (): void => {
+    const kind = request.calls.size === 0 ? parser.quietFinish : null;
+    if (kind === quiet.kind) return;
+    if (quiet.timer) clearTimeout(quiet.timer);
+    quiet.timer = undefined;
+    quiet.kind = kind;
+    if (!kind) return;
+    const ms = kind === "final" ? codexQuietMs.final : codexQuietMs.unknown;
+    quiet.timer = setTimeout(() => {
+      quiet.timer = undefined;
+      if (request.calls.size > 0 || parser.quietFinish !== kind) {
+        quiet.kind = null;
+        return;
+      }
+      quiet.fired = true;
+      cliLog(`cli: codex sent no turn/completed within ${ms} ms after the ${kind === "final" ? "final answer" : "answer"}; finishing the turn`);
+      lines.close();
+    }, ms);
+  };
   const startTurn = async (): Promise<void> => {
     if (turnStarted || !threadId || !ready) return;
     turnStarted = true;
@@ -1152,34 +1266,43 @@ async function runCodexOnce(
             }
             const info = codexConfigInfo(route.result);
             parser.serverName = bridge ? pickServerName(info.servers) : null;
-            const config = codexThreadConfig({
-              userServers: info.servers,
-              ours: bridge && parser.serverName
-                ? { name: parser.serverName, command: bridge.command, args: bridge.args, toolTimeoutMs: bridge.toolTimeoutMs, actionTools: bridge.actionTools }
-                : null,
-              knownKeys: info.keys,
-            });
-            await writeJsonLine(owned.child, {
-              method: "thread/start",
-              id: RPC.threadStart,
-              params: {
-                model: args.model?.trim() || null,
-                cwd,
-                approvalPolicy: "never",
-                sandbox: "read-only",
-                ephemeral: true,
-                ...(Object.keys(config).length > 0 ? { config } : {}),
-                ...(structured ? {
-                  // 语言中立：输出语言由提示词决定（用户来自世界各地，界面语言不一定是中文）
-                  baseInstructions: "You are ScreenMemo's local summarisation executor. Complete only the current structured task; do not call tools.",
-                  developerInstructions: "Follow the outputSchema exactly. Use only the input text and any attached images. Do not call tools or read other files. Write in the language the task asks for.",
-                } : bridge && args.system?.trim() ? { developerInstructions: args.system } : {}),
-              },
-            });
+            const ours = bridge && parser.serverName
+              ? { name: parser.serverName, command: bridge.command, args: bridge.args, toolTimeoutMs: bridge.toolTimeoutMs, actionTools: bridge.actionTools }
+              : null;
+            // 没有一个精简用的键是这个 Codex 认识的：被拒也不是精简的锅，不用再试
+            if (Object.keys(codexTrimConfig(info.keys)).length === 0) threadTrim = false;
+            startThread = async (trim: boolean) => {
+              const config = codexThreadConfig({ userServers: info.servers, ours, knownKeys: info.keys, trim });
+              await writeJsonLine(owned.child, {
+                method: "thread/start",
+                id: RPC.threadStart,
+                params: {
+                  model: args.model?.trim() || null,
+                  cwd,
+                  approvalPolicy: "never",
+                  sandbox: "read-only",
+                  ephemeral: true,
+                  ...(Object.keys(config).length > 0 ? { config } : {}),
+                  ...(structured ? {
+                    // 语言中立：输出语言由提示词决定（用户来自世界各地，界面语言不一定是中文）
+                    baseInstructions: "You are ScreenMemo's local summarisation executor. Complete only the current structured task; do not call tools.",
+                    developerInstructions: "Follow the outputSchema exactly. Use only the input text and any attached images. Do not call tools or read other files. Write in the language the task asks for.",
+                  } : bridge && args.system?.trim() ? { developerInstructions: args.system } : {}),
+                },
+              });
+            };
+            await startThread(threadTrim);
             break;
           }
           case RPC.threadStart: {
             if (route.error) {
+              // 这个版本的 Codex 改了某个精简用配置项的类型（failed to load configuration）：不精简再开一次线程，只一次
+              if (threadTrim && startThread && /failed to load configuration/i.test(route.error)) {
+                threadTrim = false;
+                cliLog(`cli: codex rejected the trimmed thread config; starting the thread without it (${route.error.split("\n")[0]})`);
+                await startThread(false);
+                break;
+              }
               // 带工具时线程配置被拒（多半是 CLI 太旧、不认这些配置）：工具没能启动
               if (bridge && /config|mcp_servers|web_search|tool_output/i.test(route.error)) throw new BridgeUnavailable("protocol_unsupported", route.error);
               throw new Error(route.error);
@@ -1187,6 +1310,8 @@ async function runCodexOnce(
             const id = (route.result as { thread?: { id?: unknown } } | undefined)?.thread?.id;
             if (typeof id !== "string" || !id) throw new Error("Codex app-server 未返回 thread id");
             threadId = id;
+            // 之后只认这个线程的回答 / 轮次结束（子代理在别的线程上）
+            parser.threadId = id;
             if (!structured) out({ type: "progress", text: "正在连接模型" });
             if (!ready && !readyTimer) {
               readyTimer = setTimeout(() => {
@@ -1199,6 +1324,8 @@ async function runCodexOnce(
           }
           case RPC.turnStart: {
             if (route.error) throw new Error(route.error);
+            const turn = (route.result as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+            if (typeof turn === "string" && turn) parser.turnId = turn;
             break;
           }
           default:
@@ -1224,6 +1351,7 @@ async function runCodexOnce(
         cliLog(`cli: Codex produced a ${step.leak} item despite the lockdown; the run is stopped`);
         throw new Error(CODEX_LEAK_TEXT);
       }
+      if (step.subAgent) cliLog(`cli: Codex started a sub-agent (${step.subAgent}); only the root thread's answer and turn end are used`);
       for (const event of step.events) out(event);
       markToolUses(request, step.toolUses);
       if (step.fail) throw new Error(step.fail);
@@ -1231,7 +1359,10 @@ async function runCodexOnce(
         completed = true;
         break events;
       }
+      watchQuiet();
     }
+    // 回答写完后迟迟没有 turn/completed，按写完收尾（见 watchQuiet）
+    if (quiet.fired && !startup.failure) completed = true;
     if (startup.failure) throw startup.failure;
     // stdout 在 turn/completed 之前就断了 = 进程真的退出了。先等它自己退出拿到退出码（杀掉的话退出码就不是它的了）。
     // 原因只从 stderr 里挑：Codex 每次启动都会在那儿打日志 / 配置提示，开头那段不是退出的原因。
@@ -1265,10 +1396,13 @@ async function runCodexOnce(
     if (!threadId && !request.streamed && !request.cancelled && !(error instanceof BridgeUnavailable)) {
       if (!owned.isClosed) await waitClosed(owned, 500);
       if (owned.isClosed && /unknown feature flag/i.test(owned.stderr)) throw new StaleFeatureList(message(error));
+      // 带着模型目录、线程还没开就退出了（文件坏了 / 没了 / 新版不认；stderr 里不一定有 model_catalog_json 字样）：不带目录再跑一次
+      if (owned.isClosed && catalog) throw new RejectedCatalog(message(error));
     }
     throw error;
   } finally {
     if (readyTimer) clearTimeout(readyTimer);
+    if (quiet.timer) clearTimeout(quiet.timer);
     lines.close();
     await releaseChild(request, owned);
   }
@@ -1307,16 +1441,28 @@ async function runCodexWithEffort(
   const info = known.models.find((m) => m.id === model);
   const requested = args.effort?.trim() ?? "";
   const effort = effortForRun(info, requested, known.config.effort);
-  // 记住的功能清单过时了（app-server 不认里面的某个名字，一启动就退出）：重读清单再跑一次，只一次
+  // 记住的功能清单过时了（app-server 不认里面的某个名字，一启动就退出）：重读清单再跑一次，只一次。
+  // 带着关掉多代理的模型目录一启动就退出：忘掉这份目录，不带目录再跑一次
   const once = async (runEffort: string): Promise<CliJsonResult> => {
-    try {
-      return await runCodexOnce(args, request, out, structured, runEffort, bridge);
-    } catch (error) {
-      if (!(error instanceof StaleFeatureList)) throw error;
-      assertActive(request);
-      cliLog("cli: codex rejected a remembered feature name; reading the feature list again");
-      return runCodexOnce(args, request, out, structured, runEffort, bridge, { freshFeatures: true });
-    }
+    const attempt = async (opts: { freshFeatures?: boolean; noCatalog?: boolean }): Promise<CliJsonResult> => {
+      try {
+        return await runCodexOnce(args, request, out, structured, runEffort, bridge, { ...opts, model });
+      } catch (error) {
+        if (error instanceof RejectedCatalog && !opts.noCatalog) {
+          assertActive(request);
+          forgetCatalog(args.path);
+          cliLog(`cli: codex exited at startup with the model catalog; running once more without it (${error.message.split("\n")[0]})`);
+          return attempt({ ...opts, noCatalog: true });
+        }
+        if (error instanceof StaleFeatureList && !opts.freshFeatures) {
+          assertActive(request);
+          cliLog("cli: codex rejected a remembered feature name; reading the feature list again");
+          return attempt({ ...opts, freshFeatures: true });
+        }
+        throw error;
+      }
+    };
+    return attempt({});
   };
   try {
     return await once(effort);
@@ -1397,6 +1543,7 @@ export async function __resetCliModels(opts: { disk?: boolean } = {}): Promise<v
   listInflight.clear();
   helpEfforts.clear();
   featureMemo.clear();
+  catalogMemo.clear();
   if (opts.disk !== false) await writeFile(memoFile(), "", "utf8").catch(() => {});
 }
 

@@ -83,7 +83,10 @@ const CLI_INIT: RecorderInit = { path: "cli", cliKind: "codex", protocol: "cli",
 const usage = (input: number) => ({ inputTokens: { total: input, noCache: input, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } });
 const TODOS = { items: [{ text: "先查动态", status: "pending" }] };
 
-/** 两步的 API 轮次：第 1 步调 update_todos（不碰数据层），第 2 步写回答 */
+/** 第 1 步调的工具：current_time（不碰数据层；update_todos 已经不给模型了） */
+const NOW_INPUT = {};
+
+/** 两步的 API 轮次：第 1 步调 current_time，第 2 步写回答 */
 function twoStepModel() {
   let calls = 0;
   return new MockLanguageModelV4({
@@ -93,7 +96,7 @@ function twoStepModel() {
         calls === 1
           ? [
               { type: "stream-start", warnings: [] },
-              { type: "tool-call", toolCallId: "call_1", toolName: "update_todos", input: JSON.stringify(TODOS) },
+              { type: "tool-call", toolCallId: "call_1", toolName: "current_time", input: JSON.stringify(NOW_INPUT) },
               { type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage: usage(120) },
             ]
           : [
@@ -125,8 +128,13 @@ async function collect(stream: ReadableStream<any>) {
   return { chunks, message: last! };
 }
 
-/** 耗时字段（duration_ms）每次不一样，比较前抹掉 */
-const normalize = (value: unknown) => JSON.parse(JSON.stringify(value).replace(/"duration_ms":\d+/g, '"duration_ms":0'));
+/** 耗时字段（duration_ms）和 current_time 的结果每次不一样，比较前抹掉 */
+const normalize = (value: unknown) =>
+  JSON.parse(
+    JSON.stringify(value)
+      .replace(/"duration_ms":\d+/g, '"duration_ms":0')
+      .replace(/"now_local":"[^"]*"/g, '"now_local":""'),
+  );
 
 /** 同 Ai.tsx 的 messageMetadata：finish-step 记服务商报告的输入；清单变了（rev 变大）才多发一个 message-metadata */
 function metadataWith(recorder: ContextRecorder) {
@@ -179,12 +187,15 @@ describe("API 轮次：onStepStart", () => {
     const instructions = String(recorded.agent.settings.instructions);
     expect(s.system).toEqual({ tokens: tok(instructions), text: { hash: textHash("system", instructions), truncated: false } });
     expect(texts.find((t) => t.kind === "system")?.body).toBe(instructions);
-    expect(s.tools.count).toBe(Object.keys(recorded.agent.tools).length);
-    expect(parseToolCatalog(texts.find((t) => t.kind === "tools")!.body)?.map((e) => e.name)).toEqual(Object.keys(recorded.agent.tools));
+    // 工具个数 = 给模型的工具数（update_todos 只为旧对话留着定义，不给模型、不算）
+    const offered: string[] = recorded.agent.settings.activeTools;
+    expect(offered).not.toContain("update_todos");
+    expect(s.tools.count).toBe(offered.length);
+    expect(parseToolCatalog(texts.find((t) => t.kind === "tools")!.body)?.map((e) => e.name)).toEqual(offered);
     expect(Object.keys(s.results.calls)).toEqual(["call_1"]);
     expect(s.requests.count).toBe(2);
     expect(s.requests.last).toBeGreaterThan(s.requests.first);
-    expect(s.results.own).toBe(tok(JSON.stringify(TODOS)));
+    expect(s.results.own).toBe(tok(JSON.stringify(NOW_INPUT)));
     // 最新一条用户消息没有 sentAt：transport 按现在补上 <turn_time>
     expect(s.user.text).toBe(tok("帮我列个计划"));
     expect(s.user.time).toBeGreaterThan(0);
