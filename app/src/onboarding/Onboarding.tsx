@@ -6,7 +6,14 @@ import { tf, useT } from "../i18n";
 import logoUrl from "../assets/logo.png";
 
 const IS_MAC = navigator.userAgent.includes("Mac");
-const TOTAL = 6;
+
+/**
+ * 引导的步骤（按顺序）。用户反馈 2026-11-19：去掉「搜一个词，跳回那一刻」演示和最后的「准备就绪」，
+ * 「哪些画面可以被记录」点继续就直接进入主页
+ */
+type StepKind = "welcome" | "privacy" | "permission" | "apps";
+const STEPS: readonly StepKind[] = ["welcome", "privacy", "permission", "apps"];
+const TOTAL = STEPS.length;
 
 type AppInfo = { id: string; name: string; path?: string | null };
 /** 浏览器预览环境（无桌面后端）时的演示列表 */
@@ -66,23 +73,6 @@ const IconDisplay = (
     <rect x="2.5" y="3.5" width="17" height="12" rx="2.5" {...STROKE} strokeWidth={2} />
     <path d="M8 19 h6" {...STROKE} strokeWidth={2} />
     <circle cx="16" cy="7" r="1.6" fill="var(--accent)" stroke="none" />
-  </svg>
-);
-const IconPlay = (
-  <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden>
-    <path d="M7 5 L17 11 L7 17 Z" {...STROKE} strokeWidth={2} />
-  </svg>
-);
-const IconImport = (
-  <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden>
-    <rect x="6" y="2.5" width="10" height="17" rx="2.5" {...STROKE} strokeWidth={2} />
-    <path d="M11 7 v6 M8.5 10.5 L11 13 l2.5-2.5" {...STROKE} strokeWidth={2} />
-  </svg>
-);
-const IconMagnifier = (
-  <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden style={{ color: "var(--text-muted)" }}>
-    <circle cx="9" cy="9" r="5.5" {...STROKE} />
-    <path d="M13.5 13.5 L17.5 17.5" {...STROKE} strokeWidth={2.2} />
   </svg>
 );
 const BadgeEyeOff = (
@@ -367,19 +357,18 @@ function CharTitle({ text }: { text: string }) {
   );
 }
 
-const STEP_MODES: StripMode[] = [
-  "drift",
-  "privacy",
-  "search",
-  IS_MAC ? "paused" : "drift",
-  "privacy",
-  "drift",
-];
+/** 每一步下面那条记忆带的样子（记录范围那步不画） */
+const STEP_MODES: Record<StepKind, StripMode> = {
+  welcome: "drift",
+  privacy: "privacy",
+  permission: IS_MAC ? "paused" : "drift",
+  apps: "privacy",
+};
 
 export default function Onboarding({ onDone }: { onDone: () => void }) {
   const t = useT();
   const [step, setStep] = useState(0);
-  const [query, setQuery] = useState("");
+  const kind = STEPS[step];
   const [pct, setPct] = useState(0);
   const [permGranted, setPermGranted] = useState<boolean | null>(null);
   const [apps, setApps] = useState<AppInfo[] | null>(null);
@@ -389,7 +378,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
 
   // 记录范围步：拉取本机已安装应用 + 已保存的排除规则
   useEffect(() => {
-    if (step !== 4 || apps !== null) return;
+    if (kind !== "apps" || apps !== null) return;
     (async () => {
       try {
         const [list, saved] = await Promise.all([
@@ -411,7 +400,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
         setApps(DEMO_APPS); // 浏览器预览环境
       }
     })();
-  }, [step, apps]);
+  }, [kind, apps]);
 
   const saveExcluded = (next: Set<string>) => {
     invoke("save_capture_rules", { excluded: [...next] }).catch(() => {});
@@ -457,7 +446,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
 
   // 权限步：每 2 秒向系统查询屏幕录制权限的真实状态
   useEffect(() => {
-    if (step !== 3 || !IS_MAC) return;
+    if (kind !== "permission" || !IS_MAC) return;
     let alive = true;
     const check = () =>
       invoke<boolean>("screen_permission_granted")
@@ -469,8 +458,9 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
       alive = false;
       clearInterval(timer);
     };
-  }, [step]);
+  }, [kind]);
 
+  // 最后一步（记录范围）点继续 = 直接进入主页
   const next = useCallback(
     () => (step === TOTAL - 1 ? onDone() : setStep((s) => s + 1)),
     [step, onDone],
@@ -491,14 +481,9 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [next, back]);
 
-  // 离开搜索步时清空演示查询
-  useEffect(() => {
-    if (step !== 2) setQuery("");
-  }, [step]);
-
   // 隐私步：100% 数字动态涨到位
   useEffect(() => {
-    if (step !== 1) { setPct(0); return; }
+    if (kind !== "privacy") { setPct(0); return; }
     let raf = 0;
     const t0 = performance.now();
     const tick = (now: number) => {
@@ -508,7 +493,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [step]);
+  }, [kind]);
 
   const openScreenPermission = async () => {
     try {
@@ -526,36 +511,29 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
       <Sparkle size={12} style={{ bottom: "38%", right: "22%", animationDelay: "3s" }} />
       <Sparkle size={8} style={{ bottom: "44%", left: "18%", animationDelay: "2.2s" }} />
 
-      <div className={`ob-stage${step === 4 ? " no-strip" : ""}`} key={step}>
-        {step === 0 && (
+      <div className={`ob-stage${kind === "apps" ? " no-strip" : ""}`} key={step}>
+        {kind === "welcome" && (
           <div className="ob-center">
             <img src={logoUrl} className="ob-logo ob-anim"
               style={{ "--i": 0, marginBottom: 24 } as React.CSSProperties} alt="" />
             <CharTitle text="屏幕无痕，记忆有痕" />
-            <p className="ob-sub ob-anim" style={{ "--i": 3 } as React.CSSProperties}>
-              自动记录、本地识别，把你的每一天变成一条可检索的时间线。
-            </p>
           </div>
         )}
 
-        {step === 1 && (
+        {kind === "privacy" && (
           <div className="ob-center">
             <p className="ob-bignum ob-anim" style={{ "--i": 0 } as React.CSSProperties}>
               {pct}% 本地 · 0 上传
             </p>
-            <p className="ob-bignum-note ob-anim" style={{ "--i": 1 } as React.CSSProperties}>
-              这不是宣传语，是架构事实——下面时间线里被排除的帧，根本不会被记录。
-            </p>
             <div className="ob-trio">
               {[
-                { icon: IconLock, title: "全部在本机完成", desc: "截屏、OCR、索引不依赖任何云服务，断网也完整可用。" },
-                { icon: IconOff, title: "零网络请求", desc: "除检查更新外不联网；AI 功能仅在你主动配置后使用。" },
-                { icon: IconEye, title: "随时暂停与排除", desc: "按应用排除、敏感内容规则、锁屏自动暂停。" },
+                { icon: IconLock, title: "全部在本机完成" },
+                { icon: IconOff, title: "零网络请求" },
+                { icon: IconEye, title: "随时暂停与排除" },
               ].map((it, i) => (
-                <div className="ob-trio-cell ob-anim" style={{ "--i": i + 2 } as React.CSSProperties} key={it.title}>
+                <div className="ob-trio-cell ob-anim" style={{ "--i": i + 1 } as React.CSSProperties} key={it.title}>
                   <div className="ob-item-icon">{it.icon}</div>
                   <p className="ob-item-title">{it.title}</p>
-                  <p className="ob-item-desc">{it.desc}</p>
                 </div>
               ))}
             </div>
@@ -567,32 +545,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
           </div>
         )}
 
-        {step === 2 && (
-          <div className="ob-center">
-            <h1 className="ob-title ob-anim" style={{ "--i": 0 } as React.CSSProperties}>
-              搜一个词，跳回那一刻
-            </h1>
-            <p className="ob-sub ob-anim" style={{ "--i": 1 } as React.CSSProperties}>
-              引擎持续截屏并在本地 OCR 成索引。<strong>试试输入任何内容</strong>
-              ——时间线会把命中的那一帧推到播放头下。
-            </p>
-            <div className="ob-search ob-anim" style={{ "--i": 2 } as React.CSSProperties}>
-              {IconMagnifier}
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索你的屏幕记忆…"
-                autoFocus
-                spellCheck={false}
-              />
-            </div>
-            <p className="ob-search-hint ob-anim" style={{ "--i": 3 } as React.CSSProperties}>
-              {query ? "找到了——14:10 的那一帧正在向你走来" : " "}
-            </p>
-          </div>
-        )}
-
-        {step === 3 && (
+        {kind === "permission" && (
           <div className="ob-center">
             <h1 className="ob-title ob-anim" style={{ "--i": 0 } as React.CSSProperties}>
               {IS_MAC ? "屏幕录制权限" : "无需额外权限"}
@@ -638,7 +591,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
           </div>
         )}
 
-        {step === 4 && (
+        {kind === "apps" && (
           <div className="ob-center">
             <h1 className="ob-title ob-anim" style={{ "--i": 0 } as React.CSSProperties}>
               哪些画面可以被记录
@@ -692,39 +645,9 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
           </div>
         )}
 
-        {step === 5 && (
-          <div className="ob-center">
-            <h1 className="ob-title ob-anim" style={{ "--i": 0 } as React.CSSProperties}>
-              准备就绪
-            </h1>
-            <p className="ob-sub ob-anim" style={{ "--i": 1 } as React.CSSProperties}>
-              两条路开始积累你的屏幕记忆。
-            </p>
-            <div className="ob-choices">
-              <div className="card ob-choice ob-anim" style={{ "--i": 2 } as React.CSSProperties}>
-                <div className="ob-choice-icon">{IconPlay}</div>
-                <p className="ob-item-title">
-                  录制这台电脑 <span className="tag" style={{ marginLeft: 4 }}>即将可用</span>
-                </p>
-                <p className="ob-item-desc" style={{ marginTop: 4 }}>
-                  启动常驻引擎，从现在开始记录桌面。
-                </p>
-              </div>
-              <div className="card ob-choice ob-anim" style={{ "--i": 3 } as React.CSSProperties}>
-                <div className="ob-choice-icon">{IconImport}</div>
-                <p className="ob-item-title">
-                  导入手机数据 <span className="tag" style={{ marginLeft: 4 }}>即将可用</span>
-                </p>
-                <p className="ob-item-desc" style={{ marginTop: 4 }}>
-                  读取 Android 端导出的备份，在大屏上统一回顾。
-                </p>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
 
-      {step !== 4 && <MemoryStrip mode={STEP_MODES[step]} query={step === 2 ? query : ""} />}
+      {kind !== "apps" && <MemoryStrip mode={STEP_MODES[kind]} query="" />}
 
       <div className="ob-nav">
         <div className="ob-ruler" aria-label={`第 ${step + 1} 步，共 ${TOTAL} 步`}>

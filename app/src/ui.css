@@ -141,38 +141,6 @@
   pointer-events: none;
 }
 
-/* 搜索演示（第 3 步） */
-.ob-search {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 340px;
-  height: 46px;
-  padding: 0 16px;
-  border-radius: var(--r-4);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-/* 光晕只跟 :focus-visible 走（键盘或鼠标直接点进输入框才画；挂载时自动聚焦不画，见 focusPolicy.ts） */
-.ob-search:has(:focus-visible) {
-  border-color: var(--accent);
-}
-.ob-search input {
-  flex: 1;
-  border: none;
-  background: transparent;
-  font-size: var(--fs-4);
-  color: var(--text-primary);
-}
-.ob-search input::placeholder { color: var(--text-muted); }
-.ob-search-hint {
-  font-size: var(--fs-3);
-  color: var(--accent-text-on-soft);
-  min-height: 18px;
-  margin: 12px 0 0;
-}
-
 /* 记忆胶片条：产品时间线的预告，横贯窗口底部，可拖动滑洗 */
 .ob-strip {
   position: absolute;
@@ -382,9 +350,8 @@ body.ob-noselect, body.ob-noselect * {
   letter-spacing: 0;
   color: var(--accent);
   line-height: 1.1;
-  margin: 0 0 6px;
+  margin: 0 0 32px;
 }
-.ob-bignum-note { font-size: var(--fs-4); color: var(--text-muted); margin: 0 0 32px; }
 
 .ob-item-icon {
   width: 34px; height: 34px; flex: none;
@@ -527,28 +494,6 @@ body.ob-noselect, body.ob-noselect * {
 .ob-perm-body { flex: 1; }
 .ob-note { font-size: var(--fs-3); color: var(--text-muted); line-height: 1.6; margin: 10px 0 0; }
 
-/* 起点选择：分叉卡片 */
-.ob-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 36px; }
-.ob-choice {
-  text-align: left;
-  padding: 20px;
-  cursor: default;
-  transition: transform 0.15s ease-out, box-shadow 0.15s ease-out,
-    border-color 0.15s ease-out;
-  position: relative;
-}
-.ob-choice:hover {
-  box-shadow: var(--shadow-2);
-}
-.ob-choice-icon {
-  width: 40px; height: 40px;
-  border-radius: var(--r-4);
-  background: var(--accent-soft);
-  color: var(--accent-text-on-soft);
-  display: flex; align-items: center; justify-content: center;
-  margin-bottom: 12px;
-}
-
 /* 底部导航：时间刻度尺进度 + 按钮槽（位置全程固定） */
 .ob-nav {
   width: 100%;
@@ -597,7 +542,7 @@ body.ob-noselect, body.ob-noselect * {
 }
 .ob-skip:hover { opacity: 1; }
 
-/* 640px 是桌面窗口声明的最小高度。内容较多的第 2/4/6 步要压缩
+/* 640px 是桌面窗口声明的最小高度。内容较多的步骤（隐私、记录范围）要压缩
    舞台节奏，而不是依赖 flex 的默认 min-height:auto 把导航挤出视口。 */
 @media (max-height: 700px) {
   .ob-stage:not(.no-strip) {
@@ -608,11 +553,9 @@ body.ob-noselect, body.ob-noselect * {
   .ob-stage:not(.no-strip) .ob-center { width: 100%; }
   .ob-stage:not(.no-strip) .ob-title { margin-bottom: 8px; }
   .ob-stage:not(.no-strip) .ob-sub { margin-bottom: 20px; }
-  .ob-stage:not(.no-strip) .ob-bignum-note { margin-bottom: 20px; }
+  .ob-stage:not(.no-strip) .ob-bignum { margin-bottom: 20px; }
   .ob-stage:not(.no-strip) .ob-trio { gap: 16px; margin-bottom: 18px; }
   .ob-stage:not(.no-strip) .ob-trio-cell .ob-item-icon { margin-bottom: 8px; }
-  .ob-stage:not(.no-strip) .ob-choices { margin-bottom: 18px; }
-  .ob-stage:not(.no-strip) .ob-choice { padding: 16px; }
   .ob-nav { padding-bottom: 20px; }
 }
 

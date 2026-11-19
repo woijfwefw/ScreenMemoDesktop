@@ -8,6 +8,12 @@
       "port": 1420
     },
     {
+      "name": "app-web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev:web", "--prefix", "app"],
+      "port": 5173
+    },
+    {
       "name": "redesign-mockups",
       "runtimeExecutable": "python",
       "runtimeArgs": ["-m", "http.server", "5199", "--bind", "127.0.0.1"],
