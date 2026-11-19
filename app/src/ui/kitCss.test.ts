@@ -10,8 +10,14 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-/** 读文件并去掉注释，只查真正生效的规则 */
-const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+/**
+ * 读文件并去掉注释，只查真正生效的规则。
+ * 换行统一成 \n：Windows 上 core.autocrlf=true 检出的是 CRLF，下面按 "\n" 拼的选择器（多行选择器列表）否则对不上。
+ */
+const source = (path: string) =>
+  readFileSync(new URL(path, import.meta.url), "utf8")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
 const kit = source("./kit.css");
 const ui = source("../ui.css");
 const theme = source("../theme.css");
@@ -118,12 +124,13 @@ describe("页面对套件控件的覆盖（ui.css）", () => {
   it("存储页「单张目标体积」的数字框用套件的描边框：页面样式不盖掉 .ui-field-input 的边框 / 圆角 / 聚焦态（旧的历史维护规则已删）", () => {
     const top = topLevel(ui);
     expect(top).not.toContain(".history-size-field");
-    // 存储页刻度卡（pages/storage/ruler.css）里所有命中 .ui-field-input 的规则
+    // 存储页刻度卡（pages/storage/ruler.css）里所有命中 .ui-field-input 的规则（声明块里不含花括号：@media 里的规则也单独匹配到）
     const ruler = source("../pages/storage/ruler.css");
-    const blocks = [...ruler.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([, sel]) => sel.includes("ui-field-input"));
+    const blocks = [...ruler.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel]) => sel.includes("ui-field-input"));
+    expect(blocks.length, "ruler.css 里应有 .ui-field-input 的规则").toBeGreaterThan(0);
     for (const [, sel, body] of blocks) {
       for (const p of ["border", "border-bottom", "border-radius", "box-shadow", "outline", "background"]) {
-        expect(new RegExp(`(^|;)\s*${p}\s*:`).test(body), `${sel.trim()} 不该改 ${p}`).toBe(false);
+        expect(new RegExp(`(^|;)\\s*${p}\\s*:`).test(body), `${sel.trim()} 不该改 ${p}`).toBe(false);
       }
     }
   });
