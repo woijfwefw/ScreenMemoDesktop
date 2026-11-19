@@ -17,6 +17,7 @@ import { dataDir } from "./shared/paths.js";
 import { appIcon, disposeNative, listInstalledApps, requestScreenPermission, screenPermissionGranted } from "./shared/native.js";
 import type { CommandMap } from "./shared/commands.js";
 import { migrateLegacyPreferences } from "./legacy-preferences.js";
+import { createFootprintService } from "./storage-footprint.js";
 
 const desktopDir = dirname(fileURLToPath(import.meta.url));
 const applicationDir = resolve(desktopDir, "..");
@@ -92,6 +93,8 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 const windows = new Set<number>();
+// 存储页：数据目录里截图以外的东西各占多少 + 磁盘容量（扫几万个小文件，放主进程异步扫，不占数据 worker 的队列）
+const storageFootprint = createFootprintService(dataDir);
 const commands: CommandMap = {
   ...settingsCommands,
   ...engineCommands,
@@ -110,6 +113,7 @@ const commands: CommandMap = {
   app_icon: (args) => appIcon(String(args.id ?? ""), String(args.path ?? "")),
   data_dir_path: () => dataDir(),
   open_data_dir: () => openDirectory(dataDir()),
+  storage_footprint: (args) => storageFootprint.footprint({ refresh: args.refresh === true }),
   reveal_frame: (args) => revealInDataDir(String(args.path ?? "")),
   open_generated_images_dir: () => openDirectory(join(dataDir(), "generated-images")),
   open_ai_skills_dir: () => openDirectory(skillsDir()),

@@ -1,0 +1,80 @@
+/**
+ * storage_footprint：数据目录里截图以外的东西各占多少 + 磁盘容量（主进程）。临时目录，不碰真实数据目录。
+ * 核对：分类规则（数据库 / WAL / 备份 / 缩略图 / 模型 / 应用缓存 / 其他，screenshots/ 不扫）、深层子目录、
+ * 并发 stat 合计不丢（以前写成 total += await … 会互相覆盖）、缓存 10 分钟 / refresh 重扫 / 同时只扫一遍、目录不存在。
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createFootprintService, directoryBytes, scanFootprint } from "./storage-footprint.js";
+
+let root = "";
+const put = (rel: string, bytes: number) => {
+  const full = join(root, rel);
+  mkdirSync(join(full, ".."), { recursive: true });
+  writeFileSync(full, Buffer.alloc(bytes));
+};
+
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), "sm-footprint-test-"));
+  put("screenmemo.db", 4096);
+  put("screenmemo.db-wal", 300);
+  put("screenmemo.db-shm", 32);
+  put("screenmemo.db.before-schema17.bak", 2000);
+  put("screenmemo.db.before-schema18.bak", 3000);
+  put("screenshots/2026/11/19/a.webp", 99_999); // 不扫：截图以库为准
+  for (let i = 0; i < 200; i++) put(`thumb-cache/${i}_480.jpg`, 10); // 并发 stat：200 个文件合计不能丢
+  put("models/ocr/det.onnx", 500);
+  put("desktop-profile/Cache/Cache_Data/data_0", 800);
+  put("desktop-profile/Code Cache/js/index", 70);
+  put("GPUPersistentCache/data", 5);
+  put("engine.log", 30);
+  put("skills/x/SKILL.md", 9);
+});
+
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+describe("storage_footprint", () => {
+  it("按数据目录顶层的名字分类；screenshots/ 不扫", async () => {
+    expect(await scanFootprint(root)).toEqual({
+      database: 4096,
+      databaseWal: 332,
+      thumbnails: 2000,
+      backups: 5000,
+      models: 500,
+      appCache: 875,
+      other: 39,
+    });
+  });
+
+  it("directoryBytes 递归；目录不存在是 0", async () => {
+    expect(await directoryBytes(join(root, "desktop-profile"))).toBe(870);
+    expect(await directoryBytes(join(root, "nope"))).toBe(0);
+    expect(await scanFootprint(join(root, "nope"))).toEqual({
+      database: 0, databaseWal: 0, thumbnails: 0, backups: 0, models: 0, appCache: 0, other: 0,
+    });
+  });
+
+  it("带磁盘容量；缓存 10 分钟，refresh 重扫，同一时刻只扫一遍", async () => {
+    let clock = 1_000;
+    const service = createFootprintService(() => root, () => clock);
+    const [a, b] = await Promise.all([service.footprint(), service.footprint()]);
+    expect(a.dataDir).toBe(root);
+    expect(a.scannedAt).toBe(1_000);
+    expect(b.scannedAt).toBe(1_000);
+    expect(a.disk).not.toBeNull();
+    expect(a.disk!.total).toBeGreaterThan(0);
+    expect(a.disk!.free).toBeLessThanOrEqual(a.disk!.total);
+
+    put("thumb-cache/new.jpg", 1000);
+    clock = 1_000 + 5 * 60_000;
+    expect((await service.footprint()).footprint.thumbnails).toBe(2000); // 缓存里的
+    expect((await service.footprint({ refresh: true })).footprint.thumbnails).toBe(3000);
+    rmSync(join(root, "thumb-cache/new.jpg"));
+    clock += 11 * 60_000;
+    const expired = await service.footprint();
+    expect(expired.footprint.thumbnails).toBe(2000);
+    expect(expired.scannedAt).toBe(clock);
+  });
+});
