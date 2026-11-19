@@ -19,7 +19,11 @@
  *    引用的带珊瑚钉），翻页合成一行，update_todos 一行「定了 N 步计划」+ 编号列表，失败并进后面同名成功的那一行
  *    （琥珀色重试图标 +「参数不对，已重试」），推理和说明直接摊开（空心圆点，13px 次级色），不打断合并。
  *    有东西可看的工具行（完成的、失败的调用：rowHasContext）整条头部是一个开关（aria-expanded、旋转箭头）：点开就在这一行下面
- *    就地展开「这一步交给 AI 的内容」（StepContext.tsx 的 RowContext，没有自己的滚动区），再点收起；可以同时开几行，流式中不会被收起。
+ *    就地展开「这一步交给 AI 的内容」——S05 的三线表（RowTable.tsx 按工具选列，StepTable.tsx 画表：排序、视图、10 行上限、
+ *    点开一行看重点步骤 / 命中裁切 / 截图）；没有灰底板，首列和步骤文字对齐；S05 没设计的工具（生成图、技能、子代理、外部 MCP）
+ *    RowTable 里退回旧的 RowContext 面板。表的排序、视图、显示全部、展开的行按行记在 ToolRow 里，收起再展开还在。
+ *    这一行展开后，头部下面的关键词表、64×36 缩略图条、「已重试」小注、没恢复的失败那句不再画（表里都有，失败说明进 caption）。
+ *    再点收起；可以同时开几行，流式中不会被收起。
  *    计划、改 MCP 设置、还在跑 / 等确认的调用不是开关。不列「理解问题」，current_time 也不成步。
  *    右栏「模型上下文」里的「在过程里看 ›」（processReveal.ts，按 toolCallId 定位）：展开列表、展开包含这次调用的那一行，
  *    滚进视口，那一行闪 600ms（中性底）；焦点要是跟着关掉的覆盖式右栏丢了，放到那一行的开关上。
@@ -89,7 +93,9 @@ import type { TimeAxis } from "./timeAxis";
 import { turnStartOf, type TimeRange } from "./turnTimeline";
 import { LiveTitleView, ScanGlyph, useEscToStop, useTurnLivePublisher } from "./LiveTitle";
 import { lastSentence, liveLineOf } from "./liveText";
-import { RowContext } from "./StepContext";
+import { RowTable } from "./RowTable";
+import { turnSegTitles, type TurnSegTitles } from "./stepModel";
+import type { StepTableState } from "./stepTableTypes";
 import { clearProcessReveal, rowForToolCall, useProcessRevealConsumer, useProcessRevealRequest } from "./processReveal";
 import {
   autoExpanded,
@@ -290,6 +296,10 @@ export type RowEnv = {
   /** 工具结果里没有时刻的帧再查证据缓存 */
   timeOf(id: number): number | null;
   onPreview(path: string): void;
+  /** 这一轮开始的时刻（labelNow）：表里「范围」没写结束的调用算到这里 */
+  startedAt: number | null;
+  /** 这一轮里每段动态的标题 / 起止（看动态截图、按画面内容找的「所属动态」用） */
+  segTitles: TurnSegTitles;
 };
 
 /** 截图文字整轮聚合那一行的关键词表：关键词 | ×次数（只有多次才写）| 命中数（右对齐、等宽）；0 处的整格变淡 */
@@ -358,7 +368,9 @@ export function barVisible(window: TimeRange, ranges: readonly TimeRange[], tick
 /**
  * 一行（一个桶）：头部 = 图标 | 一句话 · 命中数 | 范围条 + 用时；头部下面：重试句、没恢复的失败那句人话、计划、关键词表、缩略图、子代理、生成图。
  * 有东西可看的行（rowHasContext）整条头部是开关（按钮里不能套按钮：缩略图、生成图、关键词表在头部下面），
- * 点开在这一行下面就地展开这一行交给 AI 的内容（RowContext）；没有内容的行头部是静态的一条。
+ * 点开在这一行下面就地展开这一行交给 AI 的内容（RowTable：S05 的三线表）；没有内容的行头部是静态的一条。
+ * 展开时头部下面的重试句、失败那句、关键词表、缩略图条不画（表已经包含它们；计划、子代理、生成图照旧）。
+ * 表的状态（视图、排序、显示全部、展开的行）记在这里：收起再展开还在；ToolRow 按 item.key 挂，流式中不换人。
  * open / onToggle 由 TurnProcess 给（开着的行按 row.key 记，流式中稳定）；不给 onToggle 时（单测）整行静态
  */
 export const ToolRow: FC<{ row: ProcessRow; env: RowEnv; open?: boolean; onToggle?(): void; flash?: boolean }> = ({
@@ -370,6 +382,7 @@ export const ToolRow: FC<{ row: ProcessRow; env: RowEnv; open?: boolean; onToggl
 }) => {
   useT();
   const ctxId = useId();
+  const [tableState, setTableState] = useState<StepTableState | undefined>(undefined);
   const live = row.status === "running";
   const runningMember = live ? row.members.find((step) => step.status === "running") : undefined;
   const elapsed = live
@@ -411,14 +424,15 @@ export const ToolRow: FC<{ row: ProcessRow; env: RowEnv; open?: boolean; onToggl
       </span>
     </>
   );
+  // 展开后表里都有的（重试的原话在 caption 的「已重试」里、失败那句在「结果」格、关键词表 = 按词视图、缩略图 = 表里的行）不再画
   const sub: ReactNode[] = [
-    row.retry && (
+    !expanded && row.retry && (
       <div key="retry" className="aip-retry-note">
         <RotateCw size={12} aria-hidden />
         {retryText(row.retry)}
       </div>
     ),
-    row.status === "error" && row.error && (
+    !expanded && row.status === "error" && row.error && (
       <div key="error" className="aip-step-ds is-error">
         {row.error}
       </div>
@@ -430,8 +444,8 @@ export const ToolRow: FC<{ row: ProcessRow; env: RowEnv; open?: boolean; onToggl
         ))}
       </ol>
     ),
-    row.queries && row.queries.length > 0 && <QueryGrid key="queries" queries={row.queries} />,
-    row.frameIds && row.frameIds.length > 0 && env.page && <RowThumbs key="thumbs" ids={row.frameIds} page={env.page} cited={env.cited} />,
+    !expanded && row.queries && row.queries.length > 0 && <QueryGrid key="queries" queries={row.queries} />,
+    !expanded && row.frameIds && row.frameIds.length > 0 && env.page && <RowThumbs key="thumbs" ids={row.frameIds} page={env.page} cited={env.cited} />,
     subagents.length > 0 && <SubagentList key="subagents" rows={subagents} />,
     gen && (gen.images.length > 0 || gen.generating) && <GeneratedImagesFromParts key="gen" parts={genParts} active={live} onPreview={env.onPreview} />,
   ].filter(Boolean);
@@ -454,12 +468,15 @@ export const ToolRow: FC<{ row: ProcessRow; env: RowEnv; open?: boolean; onToggl
       )}
       {sub.length > 0 && <div className="aip-step-sub">{sub}</div>}
       {expanded && env.page && (
-        <div className="aip-ctx aip-step-ctx" id={ctxId} role="group" aria-label={t("交给 AI 的内容")}>
-          <RowContext
-            members={row.members}
+        <div className="aip-step-ctx" id={ctxId} role="group" aria-label={t("交给 AI 的内容")}>
+          <RowTable
+            row={row}
             page={env.page}
-            paged={row.kind === "segSearch" && (row.paging?.pages ?? 0) > 1}
             turnId={env.messageId}
+            startedAt={env.startedAt}
+            segTitles={env.segTitles}
+            state={tableState}
+            onStateChange={setTableState}
           />
         </div>
       )}
@@ -906,11 +923,24 @@ export const TurnProcess: FC = () => {
 
   /* ---------- 行里要用的 ---------- */
   const listId = useId();
+  // 这一轮里每段动态的标题（表里「所属动态」用；摘要没发的不取标题）
+  const segTitles = useMemo(() => turnSegTitles(rawParts), [rawParts]);
   const onPreview = (path: string) => previewImage?.(path);
   const cited = useMemo(() => new Set(citedIds(model.answerText).frames), [model.answerText]);
   const timeOf = (id: number) => page?.evidence.getFrame(id)?.capturedAt ?? null;
   // 范围条和时间带共用一条轴：只在时间带真的画在正文里时画（stripMountStore），不画在看不见的轴上
-  const env: RowEnv = { page, now, running, messageId, cited, axis: stripMounted ? (strip?.axis ?? null) : null, timeOf, onPreview };
+  const env: RowEnv = {
+    page,
+    now,
+    running,
+    messageId,
+    cited,
+    axis: stripMounted ? (strip?.axis ?? null) : null,
+    timeOf,
+    onPreview,
+    startedAt: labelNow,
+    segTitles,
+  };
 
   /* ---------- 要不要显示 ---------- */
   const hasParts = rawParts.length > 0;

@@ -5,7 +5,9 @@
  * - 「调用日志 ›」「全部原始调用 ›」、每步的「原始调用」这类调试入口都不显示；
  * - 步骤列表左边一条 1px 中性竖线（不画边框卡片、不加底色、下面不再画分隔线）；一行一个动作，15px 图标按工具种类区分；
  * - fix2 §8：有东西可看的工具行整条头部是开关（button.aip-step-tog、aria-expanded、14px 箭头），点开在这一行里就地展开
- *   「这一步交给 AI 的内容」（.aip-ctx.aip-step-ctx，带名字的 group，id 是开关的 aria-controls）；计划行等没有内容的行是静态的一条；
+ *   「这一步交给 AI 的内容」（.aip-step-ctx，带名字的 group，id 是开关的 aria-controls）；计划行等没有内容的行是静态的一条；
+ * - S05：.aip-step-ctx 里是 RowTable（三线表，这里换成把 props 写进 data-* 的假组件），没有 .aip-ctx 灰底板；
+ *   展开后头部下面不再画关键词表、缩略图条、「已重试」小注、没恢复的失败那句（表里都有），收起时照旧；
  * - 细读那一行下面放 64×36 缩略图（引用的带珊瑚钉），别的行不放；
  * - 失败并进重试成功的那一行：「参数不对，已重试」+ 琥珀色重试图标；截图文字聚合那一行下面是三列关键词表；
  * - 范围条（A 的 RangeBar）接在行尾：这里换成把 props 写进 data-* 的假组件，只断言传过去的 ranges / ticks；
@@ -30,6 +32,21 @@ vi.mock("./AnswerMarkdown", async () => {
   return { AnswerMarkdown: ({ text }: { text: string }) => createElement("div", { className: "aim-md" }, text) };
 });
 vi.mock("../../platform", () => ({ invoke: vi.fn(async () => null), convertFileSrc: (p: string) => p, Channel: class {} }));
+// S05 的表（RowTable.tsx）：换成把 props 写进 data-* 的假组件——这里只看 ToolRow 交给它什么（表本身在 rowTable / stepTable 的测试里）
+vi.mock("./RowTable", async () => {
+  const { createElement } = await import("react");
+  return {
+    RowTable: (props: any) =>
+      createElement("div", {
+        className: "stub-rowtable",
+        "data-row": props.row.key,
+        "data-turn": props.turnId,
+        "data-started": String(props.startedAt),
+        "data-segs": String(props.segTitles?.size ?? "none"),
+        "data-controlled": typeof props.onStateChange === "function" ? "yes" : "no",
+      }),
+  };
+});
 // 范围条是 A 的组件：换成把 props 写进 data-* 的假组件（不断言 SVG）
 vi.mock("./RangeBar", async () => {
   const { createElement } = await import("react");
@@ -54,7 +71,17 @@ type TimeAxis = import("./timeAxis").TimeAxis;
 const src = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const env = { now: Date.now(), messageId: "m1" };
 type RowEnv = import("./TurnProcess").RowEnv;
-const rowEnv: RowEnv = { ...env, page: null, running: false, cited: new Set<number>(), axis: null, timeOf: () => null, onPreview: () => {} };
+const rowEnv: RowEnv = {
+  ...env,
+  page: null,
+  running: false,
+  cited: new Set<number>(),
+  axis: null,
+  timeOf: () => null,
+  onPreview: () => {},
+  startedAt: null,
+  segTitles: new Map(),
+};
 /** 选择器正好是 selector 的那条规则的内容 */
 const ruleOf = (css: string, selector: string) => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -200,11 +227,19 @@ describe("步骤列表：一条 1px 中性竖线、一行一个动作", () => {
   });
 
   it("「交给 AI 的内容」不另开滚动区（每一行点开的 .aip-step-ctx 也一样）", () => {
-    for (const selector of [".aip-ctx", ".aip-step-ctx", ".aip-ctx.aip-step-ctx"]) {
+    for (const selector of [".aip-ctx", ".aip-step-ctx"]) {
       const ctx = ruleOf(css, selector) ?? "";
       expect(ctx, selector).not.toBe("");
       expect(ctx, selector).not.toMatch(/max-height|overflow/);
     }
+  });
+
+  it("S05：点开的 .aip-step-ctx 没有灰底板、内边距，从文字那一列开始（上 4px、下 12px）；旧面板 .aip-ctx 留给没设计表格的工具和模型上下文", () => {
+    const ctx = ruleOf(css, ".aip-step-ctx") ?? "";
+    expect(ctx).toMatch(/margin:\s*var\(--sp-1\) 0 var\(--sp-3\) calc\(16px \+ var\(--sp-3\)\)/);
+    expect(ctx).not.toMatch(/background|padding|border/);
+    expect(ruleOf(css, ".aip-ctx.aip-step-ctx")).toBeNull();
+    expect(ruleOf(css, ".aip-ctx")).toMatch(/background:\s*var\(--bg-inset\)/);
   });
 
   it("工具行根节点带 .aip-tool；15px 图标按工具种类；没有 onToggle（或没有页面）时整行静态、没有箭头；只有细读 / 查看截图那一行放缩略图", () => {
@@ -328,8 +363,11 @@ describe("每一行「交给 AI 的内容」的开关（fix2 §8）", () => {
     expect(controls).toBeTruthy();
     // 展开时不再给「查看这次…」的提示
     expect(html).not.toContain('title="查看这次交给 AI 的内容"');
-    expect(html).toContain(`<div class="aip-ctx aip-step-ctx" id="${controls}" role="group" aria-label="交给 AI 的内容">`);
-    expect(html).toContain("这次没有结果，AI 拿到的是空列表");
+    expect(html).toContain(`<div class="aip-step-ctx" id="${controls}" role="group" aria-label="交给 AI 的内容">`);
+    // 不再是灰底板（旧面板只在 RowTable 里给没设计表格的工具用）
+    expect(html).not.toMatch(/class="aip-ctx[ "]/);
+    // 里面是这一行的表：行、这一轮的 id、这一轮开始的时刻、动态标题表；状态由 ToolRow 记（收起再展开还在）
+    expect(html).toContain(`<div class="stub-rowtable" data-row="${row.key}" data-turn="m1" data-started="null" data-segs="0" data-controlled="yes"></div>`);
     expect(html).toMatch(/data-open="true"/);
     // 按钮里没有别的按钮
     const button = html.match(/<button type="button" class="aip-step-tog"[\s\S]*?<\/button>/)?.[0] ?? "";
@@ -357,6 +395,62 @@ describe("每一行「交给 AI 的内容」的开关（fix2 §8）", () => {
     expect(ruleOf(css, ".aip-steps > .aip-step:last-child[data-open]::after")).toMatch(/width:\s*16px/);
     // 没有聚合入口的样式
     expect(css).not.toMatch(/\.aip-given/);
+  });
+});
+
+describe("展开后头部下面不再画表里已有的（S05：关键词表、缩略图条、「已重试」小注、没恢复的失败那句）", () => {
+  const T0 = new Date(2026, 10, 14, 16, 55, 15).getTime();
+  const frame1: FrameRow = { id: 1, capturedAt: T0, absPath: "/f/1.jpg", appId: "chrome.exe", ocrText: null, deviceId: "d", starred: false, note: null, ocrRegions: null, fileSize: 1 };
+  const page = {
+    evidence: { getFrame: (id: number) => (id === 1 ? frame1 : undefined), collectFrames: () => {}, framesVersion: 0 },
+    appName: (id: string | null) => id ?? "",
+    nav: { openViewer: vi.fn(), openSegment: vi.fn() },
+  } as unknown as AiPageValue;
+  const render = (row: ProcessRow, open: boolean) => renderToStaticMarkup(h(ToolRow, { row, env: { ...rowEnv, page }, open, onToggle: () => {} }));
+  /** 头部下面那一块（.aip-step-sub）；没有时空串 */
+  const subOf = (html: string) => html.match(/<div class="aip-step-sub">[\s\S]*?(?=<div class="aip-step-ctx"|$)/)?.[0] ?? "";
+
+  it("截图文字整轮聚合 + 重试：收起时有关键词表和「已重试」，展开时都没有（表里有按词视图、caption 里有重试）", () => {
+    const [row] = rowsOf([
+      { type: "tool-search_screenshots_ocr", toolCallId: "x0", state: "output-error", rawInput: { query: "本周", limit: 500 }, errorText: "Invalid input for search_screenshots_ocr: limit: Too big" },
+      tool("search_screenshots_ocr", { query: "本周" }, { count: 20, total_count: 62 }),
+      tool("search_screenshots_ocr", { query: "近7天" }, { count: 1, total_count: 1317 }),
+    ]);
+    expect(row.queries?.length).toBe(2);
+    expect(row.retry).toBeTruthy();
+    const closed = render(row, false);
+    expect(closed).toContain('class="aip-qgrid"');
+    expect(closed).toContain('class="aip-retry-note"');
+    const opened = render(row, true);
+    expect(opened).toContain("stub-rowtable");
+    expect(opened).not.toMatch(/aip-qgrid|aip-retry-note|aip-step-ds/);
+    expect(opened).not.toContain('class="aip-step-sub"');
+  });
+
+  it("细读：收起时有 64×36 缩略图条，展开时没有", () => {
+    frameStatusStore.set({ key: "k", map: new Map([[1, "ok"]]) });
+    try {
+      const row = rowOf(tool("get_frame_text", { ids: [1] }, { count: 1, frames: [{ id: 1, time_local: "2026-11-14 16:55:15" }] }));
+      expect(render(row, false)).toContain('class="aip-thumbs"');
+      const opened = render(row, true);
+      expect(opened).toContain("stub-rowtable");
+      expect(opened).not.toMatch(/aip-thumbs|aip-thumb\b/);
+    } finally {
+      frameStatusStore.set({ key: null, map: new Map() });
+    }
+  });
+
+  it("没恢复的失败：收起时头部下面一句人话，展开时那句不画（只在表的「结果」格出现一次）", () => {
+    const row = rowOf({ type: "tool-search_segments", toolCallId: "e9", state: "output-error", rawInput: { limit: 100 }, errorText: "Invalid input for search_segments: limit: Too big" });
+    expect(subOf(render(row, false))).toContain('<div class="aip-step-ds is-error">参数不对，没有执行</div>');
+    const opened = render(row, true);
+    expect(opened).toContain("stub-rowtable");
+    expect(opened).not.toContain("aip-step-ds");
+  });
+
+  it("计划、子代理、生成图照旧画在头部下面（它们不是开关，也不进表）", () => {
+    const plan = rowOf(tool("update_todos", { items: [{ text: "核对" }] }, { count: 1, items: [{ text: "核对" }] }));
+    expect(render(plan, true)).toContain('<ol class="aip-plan"><li>核对</li></ol>');
   });
 });
 

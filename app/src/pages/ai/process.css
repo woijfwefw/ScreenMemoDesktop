@@ -343,8 +343,9 @@ button.aip-step-tog:hover .aip-step-chev { color: var(--text-secondary); }
   padding-bottom: 5px;
   min-width: 0;
 }
-/* 这一行交给 AI 的内容：从文字那一列开始，就地展开（不另开滚动区） */
-.aip-step-ctx { margin: var(--sp-2) 0 var(--sp-2) calc(16px + var(--sp-3)); }
+/* 这一行交给 AI 的内容（S05：一张三线表，RowTable.tsx → StepTable.tsx）：从文字那一列开始，就地展开；没有灰底板、内边距，
+   表的首列和步骤文字对齐（上 4px、下 12px）。不另开滚动区（行数上限和「显示全部」后的 360px 在表自己里面） */
+.aip-step-ctx { margin: var(--sp-1) 0 var(--sp-3) calc(16px + var(--sp-3)); }
 /* 最后一行点开时：左边那条竖线停在它的图标处，不顺着展开的内容往下拖一条尾巴（垫页面底色盖住图标以下那一段） */
 .aip-steps > .aip-step:last-child[data-open]::after {
   content: "";
@@ -510,7 +511,8 @@ button.aip-thumb:hover { box-shadow: var(--hairline-strong); }
 }
 .aip-narr-more { justify-self: start; margin-inline-start: calc(-1 * var(--sp-1)); }
 
-/* 交给 AI 的内容（每一行点开后的 .aip-step-ctx，内容是 StepContext.tsx）：嵌入底色、--r-2；不另开滚动区（条数靠「先列 8 条」控制）；
+/* 交给 AI 的内容的旧面板（StepContext.tsx 的 RowContext）：S05 没设计的工具（生成图、技能、子代理、外部 MCP…）点开后
+   RowTable 仍用它（.aip-ctx.aip-ctx-legacy），右栏「模型上下文」也用它。嵌入底色、--r-2；不另开滚动区（条数靠「先列 8 条」控制）；
    条目之间是分隔线，不是彩色竖条 */
 .aip-ctx {
   padding: var(--sp-2) var(--sp-3);
@@ -520,7 +522,6 @@ button.aip-thumb:hover { box-shadow: var(--hairline-strong); }
   line-height: var(--lh-ui);
   color: var(--text-secondary);
 }
-.aip-ctx.aip-step-ctx { padding: var(--sp-3) var(--sp-4); }
 /* 一节（AI 收到的报错、每次调用一节；只有一次调用时那一节 .aip-ctx-one 没有标题行）：节与节之间一条分隔线 */
 .aip-ctx-sec + .aip-ctx-sec {
   margin-top: var(--sp-2);

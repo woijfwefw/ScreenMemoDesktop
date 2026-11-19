@@ -31,6 +31,18 @@ const done = (name: string, output: unknown, input: unknown = {}, id = name) => 
   output,
 });
 const ctxOf = (name: string, output: unknown, input: unknown = {}, opts: Opts = API) => stepContext(done(name, output, input) as any, opts) as Ctx;
+/** S05 之前的那一份：去掉只加的字段（facts、usage、segmentResult 的 stepItems 等、描述的 frameIds、动态的 sampleCount 等），旧字段照旧逐个比 */
+const old = (ctx: any): any => {
+  if (!ctx) return ctx;
+  const { facts: _f, usage: _u, stepItems: _s, truncated: _t, maxChars: _m, startMs: _a, endMs: _b, appNames: _n, ...rest } = ctx;
+  if (rest.kind === "descriptions") rest.items = rest.items.map(({ frameIds: _i, ...d }: any) => d);
+  if (rest.kind === "segments") rest.segments = rest.segments.map(({ sampleCount: _c, status: _st, categories: _cat, ...seg }: any) => seg);
+  if (rest.kind === "segmentResult") {
+    const { sampleCount: _c, status: _st, categories: _cat, ...seg } = rest.segment;
+    rest.segment = seg;
+  }
+  return rest;
+};
 const notesOf = (name: string, output: unknown, input: unknown = {}, opts: Opts = API) => ctxOf(name, output, input, opts).notes;
 const at = (h: number, m: number) => new Date(2026, 10, 16, h, m).getTime();
 
@@ -184,7 +196,7 @@ describe("界面上的条目只读发给模型的那一份", () => {
   });
   it("其它工具：条目就是 modelVisibleOutput 的可读版", () => {
     const output = { tool: "sync_mcp_server", tools_changed: true, count: 2, exclusion_key: "k", duration_ms: 3 };
-    expect(ctxOf("sync_mcp_server", output)).toEqual({ kind: "text", blocks: [{ text: readableText(modelVisibleOutput(output)) }], notes: [] });
+    expect(old(ctxOf("sync_mcp_server", output))).toEqual({ kind: "text", blocks: [{ text: readableText(modelVisibleOutput(output)) }], notes: [] });
   });
 });
 
@@ -222,7 +234,7 @@ describe("每个工具", () => {
     expect(ctx.frames[1].note).toBe("");
     expect(ctx.notes).toEqual([fill(N.excludedN, { count: 2 }), fill(N.deletedN, { count: 3 })]);
     expect(ctxOf("get_frame_text", { count: 1, frames: [frames[0]], skipped_excluded: 1 })).toMatchObject({ kind: "frames", full: true, notes: [N.excluded1] });
-    expect(ctxOf("get_segment_samples", { count: 0, frames: [] })).toEqual({ kind: "frames", frames: [], full: false, notes: [] });
+    expect(old(ctxOf("get_segment_samples", { count: 0, frames: [] }))).toEqual({ kind: "frames", frames: [], full: false, notes: [] });
   });
 
   it("get_segment_result：v2 给标题、正文（总结 + 记下的）和经过；截断时写字数；摘要没发时什么文字都没有", () => {
@@ -302,7 +314,7 @@ describe("每个工具", () => {
     });
     expect(ctx.kind).toBe("descriptions");
     if (ctx.kind !== "descriptions") return;
-    expect(ctx.items[0]).toEqual({
+    expect(old(ctx).items[0]).toEqual({
       segmentId: 3,
       startLocal: "2026-11-16 13:00:00",
       endLocal: "2026-11-16 13:05:00",
@@ -313,23 +325,23 @@ describe("每个工具", () => {
     });
     expect(ctx.notes).toEqual([N.excluded1, fill(N.descN, { count: 2 }), N.deleted1, fill(N.unverifiedN, { count: 2 }), fill(N.totalN, { total: 5, count: 1 })]);
     // 老结果没有筛查依据
-    const old = ctxOf("search_ai_image_meta", { count: 1, matches: [{ segment_id: 3, description: "x" }] });
-    expect(old.kind === "descriptions" && old.items[0].check).toBeNull();
+    const legacy = ctxOf("search_ai_image_meta", { count: 1, matches: [{ segment_id: 3, description: "x" }] });
+    expect(legacy.kind === "descriptions" && legacy.items[0].check).toBeNull();
   });
 
   it("查看截图：这次会话记下了发了哪几张就按记下的写；没记下（重开过）写成「请求发送的」上限；不能看图只有一句", () => {
     const output = { count: 2, frame_ids: [4, 5], exclusion_key: "k", skipped_excluded: 1 };
     const sent = { ids: [4, 5], skipped: 1, gone: 2, unchecked: false, unsure: false };
-    expect(ctxOf("get_images", output, {}, { ...API, imagesSent: sent })).toEqual({
+    expect(old(ctxOf("get_images", output, {}, { ...API, imagesSent: sent }))).toEqual({
       kind: "images",
       frameIds: [4, 5],
       notes: [fill(N.sentN, { count: 2 }), fill(N.goneN, { count: 2 }), N.excluded1, N.apiImages],
     });
-    expect(ctxOf("get_images", output)).toEqual({ kind: "images", frameIds: [4, 5], notes: [N.requested, N.excluded1, N.apiImages] });
+    expect(old(ctxOf("get_images", output))).toEqual({ kind: "images", frameIds: [4, 5], notes: [N.requested, N.excluded1, N.apiImages] });
     expect(notesOf("get_images", output, {}, { ...API, imagesSent: { ...sent, ids: [], gone: 0, skipped: 0, unchecked: true } })).toEqual([N.noneSent, N.unchecked, N.apiImages]);
     expect(notesOf("get_images", output, {}, { ...API, imagesSent: { ...sent, ids: [4], gone: 0, skipped: 0 } })).toEqual([N.sent1, N.apiImages]);
     const noVision = ctxOf("get_images", output, {}, { ...API, imagesSent: { ids: [], skipped: 0, gone: 0, unchecked: false, unsure: false, noVision: true } });
-    expect(noVision).toEqual({ kind: "images", frameIds: [], notes: [N.noVision] });
+    expect(old(noVision)).toEqual({ kind: "images", frameIds: [], notes: [N.noVision] });
     // 本机 CLI：CLI 之后拿不到；换成 API 模型接着聊时只告诉它看过几张
     const cli = notesOf("get_images", output, {}, { cli: true, rulesChanged: false, imagesSent: sent });
     expect(cli).toContain(N.cliImages);
@@ -366,7 +378,7 @@ describe("每个工具", () => {
       days: [{ date: "2026-11-16", minutes: 125.4, screenshots: 420, top_apps: [] }],
       method_note: "给模型的原句",
     });
-    expect(ctx).toEqual({
+    expect(old(ctx)).toEqual({
       kind: "text",
       blocks: [
         { label: N.usageApps, text: "Figma · 1 小时 5 分 · 300 张截图\ncom.example.tool · 1 小时 0 分 · 119 张截图\nNotes · 不到 1 分钟 · 1 张截图" },
@@ -381,16 +393,16 @@ describe("每个工具", () => {
       N.usageUntimed,
       N.usageMethod,
     ]);
-    expect(ctxOf("get_app_usage", { count: 0, screenshots: 0, total_minutes: 0, apps: [] })).toEqual({ kind: "text", blocks: [], notes: [N.usageEmpty, N.usageMethod] });
+    expect(old(ctxOf("get_app_usage", { count: 0, screenshots: 0, total_minutes: 0, apps: [] }))).toEqual({ kind: "text", blocks: [], notes: [N.usageEmpty, N.usageMethod] });
   });
 
   it("生成图片、技能、外部 MCP、子代理、其它工具", () => {
-    expect(ctxOf("generate_image", { count: 1, prompt: "a cat", images: [{ path: "/x.png" }] })).toEqual({
+    expect(old(ctxOf("generate_image", { count: 1, prompt: "a cat", images: [{ path: "/x.png" }] }))).toEqual({
       kind: "text",
       blocks: [{ label: P.prompt, text: "a cat" }],
       notes: [N.generate],
     });
-    expect(ctxOf("use_skill", { ok: true, name: "daily", content: "# Daily\nsteps", files: ["a.md", { path: "b.md" }] })).toEqual({
+    expect(old(ctxOf("use_skill", { ok: true, name: "daily", content: "# Daily\nsteps", files: ["a.md", { path: "b.md" }] }))).toEqual({
       kind: "text",
       blocks: [
         { label: "daily", text: "# Daily\nsteps" },
@@ -400,10 +412,10 @@ describe("每个工具", () => {
     });
     expect(ctxOf("use_skill", { name: "daily", content: "x", files: [] })).toMatchObject({ blocks: [{ label: "daily", text: "x" }] });
     const mcp = ctxOf("mcp__notion__search", { tool: "mcp__notion__search", ok: true, result: { content: [{ type: "text", text: "Page A" }, { type: "image", data: "AAAA" }] } });
-    expect(mcp).toEqual({ kind: "text", blocks: [{ text: `Page A\n\n${P.image}` }], notes: [] });
+    expect(old(mcp)).toEqual({ kind: "text", blocks: [{ text: `Page A\n\n${P.image}` }], notes: [] });
     // 只给了 structuredContent（content 是空的）：模型收到的是它，不能说成空列表
     const structured = ctxOf("mcp__notion__search", { ok: true, result: { content: [], structuredContent: { items: [{ title: "Q3 plan" }] } } });
-    expect(structured).toEqual({ kind: "text", blocks: [{ text: "items:\n  - title: Q3 plan" }], notes: [] });
+    expect(old(structured)).toEqual({ kind: "text", blocks: [{ text: "items:\n  - title: Q3 plan" }], notes: [] });
     const subagents = ctxOf("delegate_subagents", {
       ok: false,
       count: 2,
@@ -414,7 +426,7 @@ describe("每个工具", () => {
       ],
     });
     // 推理也交回给了主模型（这个工具没有 toModelOutput，整份结果都发了）：一起列出来
-    expect(subagents).toEqual({
+    expect(old(subagents)).toEqual({
       kind: "text",
       blocks: [
         { label: "助手 A", text: "找到 3 段" },
@@ -531,5 +543,103 @@ describe("英文", () => {
     expect(notesOf("get_images", { frame_ids: [1, 2] }, {}, { ...API, imagesSent: { ids: [1, 2], skipped: 0, gone: 0, unchecked: false, unsure: false } })[0]).toBe(
       "Sent these 2 screenshots to the AI in this turn",
     );
+  });
+});
+
+describe("S05 表格用的字段（只加不改）", () => {
+  it("search_segments：样本数、有没有摘要（summary_status）、类别；摘要没发的也算有摘要", () => {
+    const ctx = ctxOf("search_segments", {
+      count: 3,
+      total_count: 9,
+      has_more: true,
+      segments: [
+        { segment_id: 1, start_local: "2026-11-16 13:00:00", end_local: "2026-11-16 13:30:00", apps: ["Chrome"], sample_count: 12, categories: ["开发"], summary: "标题\n正文" },
+        { segment_id: 2, start_local: "2026-11-16 14:00:00", end_local: "2026-11-16 14:05:00", apps: [], sample_count: 3, summary_status: "failed" },
+        { segment_id: 3, start_local: "2026-11-16 15:00:00", end_local: "2026-11-16 15:05:00", apps: ["Chrome"], sample_count: 1, summary_withheld: true },
+      ],
+    });
+    if (ctx.kind !== "segments") throw new Error(ctx.kind);
+    expect(ctx.segments.map((s) => [s.sampleCount, s.status, s.categories])).toEqual([
+      [12, "summarized", ["开发"]],
+      [3, "failed", []],
+      [1, "summarized", []],
+    ]);
+    expect(ctx.facts).toMatchObject({ count: 3, total: 9, hasMore: true, cliNote: null, notLoaded: 0 });
+    // 旧字段不变
+    expect(ctx.segments[0]).toMatchObject({ id: 1, title: "标题", body: "正文", withheld: false });
+    expect(ctxOf("search_segments", { segments: [{ segment_id: 4, start_local: "x", end_local: "y" }] })).toMatchObject({
+      segments: [{ sampleCount: null, status: "none", categories: [] }],
+    });
+  });
+
+  it("图片描述带 frame_ids；查看截图 / 细读带 not_loaded 个数", () => {
+    const ctx = ctxOf("search_ai_image_meta", { count: 1, matches: [{ segment_id: 3, description: "海报", frame_ids: [7, 7, 8, "x"] }] });
+    expect(ctx.kind === "descriptions" && ctx.items[0].frameIds).toEqual([7, 8]);
+    expect(ctxOf("get_frame_text", { count: 1, frames: [], not_loaded_ids: [4, 5] }).facts.notLoaded).toBe(2);
+  });
+
+  it("get_segment_result：每一步（重点、起止截图）、应用、起止；截断读不成 JSON 时取截断前完整的那几步", () => {
+    const steps = [
+      { start_ms: at(13, 5), end_ms: at(13, 20), label: "看视频", detail: "特征值", highlight: true, from_frame: "11", to_frame: "12" },
+      { start_ms: at(13, 20), end_ms: at(13, 30), label: "做测验", detail: "", highlight: false },
+    ];
+    const json = JSON.stringify({ v: 2, title: "学线代", overall_summary: "总结", steps, apps: ["Chrome", "Notes"] });
+    const ctx = ctxOf("get_segment_result", { segment_id: 7, start_local: "2026-11-16 13:00:00", end_local: "2026-11-16 14:00:00", structured_json: json });
+    if (ctx.kind !== "segmentResult") throw new Error(ctx.kind);
+    expect(ctx.stepItems).toEqual([
+      { start: at(13, 5), end: at(13, 20), label: "看视频", detail: "特征值", highlight: true, fromFrame: 11, toFrame: 12 },
+      { start: at(13, 20), end: at(13, 30), label: "做测验", detail: "", highlight: false, fromFrame: null, toFrame: null },
+    ]);
+    expect(ctx).toMatchObject({ truncated: false, maxChars: null, startMs: at(13, 0), endMs: at(14, 0), appNames: ["Chrome", "Notes"] });
+    // 截断：structured_json 在第二步中间断开 → 只有第一步
+    const cut = json.slice(0, json.indexOf("做测验") + 2);
+    const truncated = ctxOf("get_segment_result", { segment_id: 7, structured_json: cut, truncated: true }, { max_chars: 5000 });
+    if (truncated.kind !== "segmentResult") throw new Error(truncated.kind);
+    expect(truncated.stepItems.map((s) => s.label)).toEqual(["看视频"]);
+    expect(truncated).toMatchObject({ truncated: true, maxChars: 5000 });
+    // 摘要没发：不给应用名（标题、正文本来就没有）
+    const withheld = ctxOf("get_segment_result", { segment_id: 7, summary_withheld: true, structured_json: json });
+    expect(withheld).toMatchObject({ appNames: [], segment: { title: "", status: "summarized", sampleCount: null } });
+  });
+
+  it("get_app_usage：结构化读数（应用、按天、其余截图、没对上应用）；写给模型的说明不在里面", () => {
+    const ctx = ctxOf("get_app_usage", {
+      start_local: "2026-11-16 00:00",
+      end_local: "2026-11-17 00:00",
+      screenshots: 420,
+      summarized_segments: 5,
+      total_minutes: 125.4,
+      apps: [{ app: "Figma", app_id: "com.figma", minutes: 64.6, screenshots: 300, segments: 4 }],
+      days: [{ date: "2026-11-16", minutes: 125.4, screenshots: 420, top_apps: [{ app: "Figma", minutes: 64.6 }] }],
+      other_screenshots: 120,
+      method_note: "给模型的原句",
+    });
+    if (ctx.kind !== "text") throw new Error(ctx.kind);
+    expect(ctx.usage).toEqual({
+      start: new Date(2026, 10, 16).getTime(),
+      end: new Date(2026, 10, 17).getTime(),
+      totalMinutes: 125.4,
+      screenshots: 420,
+      summarizedSegments: 5,
+      apps: [{ appId: "com.figma", app: "Figma", minutes: 64.6, screenshots: 300, segments: 4 }],
+      days: [{ date: "2026-11-16", minutes: 125.4, screenshots: 420, topApps: [{ app: "Figma", minutes: 64.6 }] }],
+      other: 120,
+      appNote: false,
+    });
+    expect(JSON.stringify(ctx.usage)).not.toContain("给模型的原句");
+    const none = ctxOf("get_app_usage", { screenshots: 3, total_minutes: null, apps: [], app_note: "没有" });
+    expect(none.kind === "text" && none.usage).toMatchObject({ totalMinutes: null, appNote: true, apps: [] });
+    expect(none.kind === "text" && none.usage?.days).toBeUndefined();
+    // 别的文字工具没有 usage
+    expect(ctxOf("generate_image", { prompt: "x" })).not.toHaveProperty("usage");
+  });
+
+  it("facts 里的 CLI / 规则句子和 notes 里的同一句", () => {
+    const keyed = { count: 1, frames: [], exclusion_key: "k" };
+    const ctx = ctxOf("get_frame_text", keyed, {}, { cli: true, rulesChanged: true });
+    expect(ctx.facts).toMatchObject({ cliNote: N.cliKeyed, cliCut: null, rulesChanged: N.rulesChanged });
+    expect(ctx.notes).toEqual([N.cliKeyed, N.rulesChanged]);
+    const api = ctxOf("get_frame_text", keyed);
+    expect(api.facts).toMatchObject({ cliNote: null, cliCut: null, rulesChanged: null });
   });
 });

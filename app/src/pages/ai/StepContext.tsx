@@ -48,7 +48,7 @@ const LIST_CAP = 8;
 type Gate = "show" | "pending" | "gone";
 
 /** 要确认能不能显示的帧 */
-function frameIdsOf(ctx: StepContext | null): number[] {
+export function frameIdsOf(ctx: StepContext | null): number[] {
   if (!ctx) return [];
   if (ctx.kind === "frames") return ctx.frames.map((f) => f.id);
   if (ctx.kind === "images") return ctx.frameIds;
@@ -56,17 +56,18 @@ function frameIdsOf(ctx: StepContext | null): number[] {
 }
 
 /** 动态文字的显示标记：有标题用标题，没有就用正文（守卫只看「有没有字」和筛查依据，不看写的是什么） */
-const segMark = (title: string, body: string, steps: readonly string[] = []) => title || body || steps.join("\n");
+export const segMark = (title: string, body: string, steps: readonly string[] = []) => title || body || steps.join("\n");
 
 /** 要按现在的规则确认还干不干净的筛查依据（动态文字、图片描述、摘要没发时发出去的那几步经过） */
-function checksOf(ctx: StepContext | null): SegCheck[] {
+export function checksOf(ctx: StepContext | null): SegCheck[] {
   if (!ctx) return [];
   let list: (SegCheck | null)[] = [];
   if (ctx.kind === "segments") {
     list = ctx.segments.filter((s) => !s.withheld && segMark(s.title, s.body)).map((s) => s.check);
   } else if (ctx.kind === "segmentResult") {
     const s = ctx.segment;
-    if (s.withheld ? ctx.steps.length > 0 : segMark(s.title, s.body, ctx.steps)) list = [s.check];
+    // 摘要没发：发出去的经过（v2 拆出来的、或截断前完整的那几步）要按现在的规则重筛
+    if (s.withheld ? ctx.steps.length > 0 || ctx.stepItems.length > 0 : segMark(s.title, s.body, ctx.steps)) list = [s.check];
   } else if (ctx.kind === "descriptions") {
     list = ctx.items.filter((d) => d.text).map((d) => d.check);
   }
@@ -84,7 +85,7 @@ const flip = <K,>(set: ReadonlySet<K>, key: K): ReadonlySet<K> => {
 const appsText = (apps: readonly string[]) => (apps.length === 0 ? "" : `${apps.slice(0, 3).join(t("、"))}${apps.length > 3 ? ` +${apps.length - 3}` : ""}`);
 
 /** 一段时间：读得出来写「11/15 13:05–14:20」，读不出来原样 */
-function spanText(startLocal: string, endLocal: string): string {
+export function spanText(startLocal: string, endLocal: string): string {
   const start = parseLocalTime(startLocal);
   if (start == null) return [startLocal, endLocal].filter(Boolean).join("–");
   const end = parseLocalTime(endLocal);
@@ -177,7 +178,7 @@ export const RowContext: FC<{ members: readonly ToolStep[]; page: AiPageValue; p
 const NO_SECTIONS: ReadonlySet<string> = new Set();
 
 /** 这次调用结果里的动态 id（抽屉里的上一段 / 下一段在里面走） */
-function segIdsOf(ctx: StepContext | null): number[] {
+export function segIdsOf(ctx: StepContext | null): number[] {
   if (!ctx) return [];
   if (ctx.kind === "segments") return ctx.segments.map((s) => s.id).filter((id) => id > 0);
   if (ctx.kind === "segmentResult") return ctx.segment.id > 0 ? [ctx.segment.id] : [];

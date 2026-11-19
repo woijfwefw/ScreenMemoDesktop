@@ -773,6 +773,68 @@ describe("英文词条：过程区用到的每一句都有英文（扫源码里�
     });
   });
 
+  // S05：每一行点开后的表（引擎 + 每个工具的列 / 展开内容）。引号里的每句中文都是界面文案（注释除外）。
+  // 引擎的纯逻辑在 stepTableLogic.ts（不叫 stepTable.ts：不分大小写的文件系统上 "./StepTable" 会先解析到它）
+  const S05_FILES = ["./StepTable.tsx", "./stepTableLogic.ts", "./RowTable.tsx", "./stepColumns.tsx", "./stepCells.tsx", "./stepDetails.tsx", "./stepModel.ts"];
+
+  it("S05 表格：StepTable / stepTableLogic / RowTable / stepColumns / stepCells / stepDetails / stepModel 里引号中的每句中文都有英文", () => {
+    const keys = S05_FILES.flatMap((path) => keysIn(read(path), true));
+    expect(keys.length).toBeGreaterThan(60);
+    en(() => {
+      for (const key of keys) {
+        const english = i18n.t(key);
+        expect(english, key).not.toBe(key);
+        expect(english, key).not.toMatch(CJK);
+      }
+    });
+  });
+
+  it("S05 表格的新词条在这个模块的词典里；表头不借核心词典里意思不同的「截图 / 重点 / 范围 / 查看截图」", () => {
+    const keys = [
+      "复制表格",
+      "按{col}降序",
+      "时长",
+      "标题",
+      "截图数",
+      "命中处",
+      "交给 AI",
+      "范围 / 应用",
+      "按词",
+      "按截图",
+      "重点步骤",
+      "有摘要",
+      "按开始时间倒序",
+      "按命中数降序",
+      "没有摘要",
+      "0 · 没找到",
+      "交给 AI {count} 段",
+      "1 条现在不再显示",
+      "{count} 条现在不再显示",
+      "1 次，没有恢复",
+      "{count} 次，没有恢复",
+      "AI 收到的原话就是这一句",
+      "都来自动态",
+      "AI 想看",
+      "AI 标了 {k} 步 / 共 {n} 步",
+      "摘录里没有「{q}」：命中处在截图的后半部分",
+    ];
+    for (const key of keys) expect(PROCESS_EN[key], key).toBeTruthy();
+    expect(PROCESS_EN["截图数"]).toBe("Shots");
+    expect(PROCESS_EN["标题"]).toBe("Moment");
+    expect(PROCESS_EN["重点步骤"]).toBe("Key steps");
+    en(() => {
+      // 核心 / 别的模块里已有、表里直接用的（同一句中文全应用一种英文）
+      expect(i18n.t("时间范围")).toBe("Time range");
+      expect(i18n.t("查看这张截图")).not.toBe("Looked at screenshots");
+      expect(i18n.t("显示全部 {n} 行")).toBe("Show all {n} rows");
+    });
+    // 这几个中文在核心词典里是别的意思，S05 的源码不拿它们当 t() 的 key
+    for (const path of S05_FILES) {
+      const code = read(path).replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+      for (const bad of ["截图", "重点", "范围", "查看截图"]) expect(code.includes(`t("${bad}")`), `${path} t("${bad}")`).toBe(false);
+    }
+  });
+
   it("附录 C 的新词条在这个模块的词典里（核心词典已有的「停止」「、」「用时 {d}」不重写）", () => {
     const keys = [
       "翻本周的动态",

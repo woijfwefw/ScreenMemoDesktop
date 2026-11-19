@@ -293,6 +293,9 @@ describe("原生 title 气泡（CSS 糊不到）", () => {
     // 动态范围 chip 的 ×（「移除「动态标题」」）和「将带上：…」整行的提示
     expect(m.PRIVATE_TITLE_SELECTORS).toContain(".aic-chip:has(> .lucide-activity) .aic-x[title]");
     expect(m.PRIVATE_TITLE_SELECTORS).toContain(".aic-carry-tx[title]");
+    // S05 过程表：单行省略的个人内容格把完整文字放在自己的 title 上；表上方一行的动态标题 / AI 的理由
+    expect(m.PRIVATE_TITLE_SELECTORS).toContain(".stb-private[title]");
+    expect(m.PRIVATE_TITLE_SELECTORS).toContain(".stb-lift-t[title]");
     // 侧栏图标栏的 logo / 后台归纳按钮：Sidebar.tsx 自己换成不带个人内容的提示，收掉的话图标栏里就没有提示了
     for (const sel of m.PRIVATE_TITLE_SELECTORS) expect(sel, sel).not.toMatch(/\.sh-team\b|\.sh-running\b/);
   });
@@ -371,6 +374,11 @@ describe("privacy.css", () => {
     expect(crop).toContain("--media-blur: var(--privacy-blur-img-lg);");
     expect(crop).toContain("clip-path");
     expect(crop).not.toMatch(/(^|;)\s*filter:/);
+    // S05 过程表里的命中裁切（展开区 / 悬停预览）同一档，同样只改变量
+    const stbCrop = rules.find(([s]) => s === `${ON} .stb .frame-thumbnail.aim-crop-img`)?.[1] ?? "";
+    expect(stbCrop).toContain("--media-blur: var(--privacy-blur-img-lg);");
+    expect(stbCrop).toContain("clip-path");
+    expect(stbCrop).not.toMatch(/(^|;)\s*filter:/);
     const lg = /--privacy-blur-img-lg:\s*(\d+)px/.exec(noComments);
     expect(Number(lg?.[1])).toBeGreaterThanOrEqual(18);
   });
@@ -455,6 +463,9 @@ describe("privacy.css", () => {
       ".aia-cx-text",
       ".aia-cx-step-l",
       ".aia-cx-private",
+      // S05 过程表：每个个人内容格（标题、窗口标题、OCR、画面描述、词、理由、原话…）都包 .stb-private；命中裁切比缩略图大
+      ".stb-private",
+      ".stb .frame-thumbnail.aim-crop-img",
     ];
     for (const s of must) expect(noComments, s).toContain(s);
     // 复制框只糊本机路径：chrome://extensions 这类地址是操作说明
@@ -501,7 +512,9 @@ describe("privacy.css", () => {
       // fix2：正文里的时间带块（.aim-tlb）、工具行的开关（.aip-step-tog：标签另有 .aip-tool .aip-step-label 糊，开关本身不糊）
       ".aim-ts-legend", ".aim-ts-tick", ".aim-ts-wk", ".aim-src-seg-m", ".aim-src-seg-d", ".aip-line-meta", ".aim-tlb", ".aip-step-tog",
       // 模型上下文：数字和占比、段名那一行、轮次选择器
-      ".aia-cx-n", ".aia-cx-row", ".aia-cx-pick"];
+      ".aia-cx-n", ".aia-cx-row", ".aia-cx-pick",
+      // S05 过程表：时间格、应用、应用图标组、数据条的数字、caption、表头（个人内容格另有 .stb-private 糊）
+      ".stb-when", ".stb-app", ".stb-ics", ".stb-v", ".stb-cap", ".stb-th"];
     for (const sel of blurSelectors) {
       for (const k of keep) expect(sel, k).not.toMatch(new RegExp(`${k.replace(/\./g, "\\.")}(?![\\w-])`));
       // 每个 img 前面都得有限定它的祖先或类名（`, img` / `( img` 这种裸的不行）

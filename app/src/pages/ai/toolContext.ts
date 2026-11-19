@@ -11,7 +11,8 @@
 import { currentLang, t, tf } from "../../i18n";
 import { chatErrorText } from "../../ai/chatErrors";
 import { idsInRange } from "../../ai/segmentExclusion";
-import { readV2 } from "../../ai/segmentResult";
+import { readSteps, readV2, type StepV2 } from "../../ai/segmentResult";
+import { parseLocal } from "../../ai/toolArgs";
 import { CLI_RESULT_CHARS, modelVisibleOutput, type ImagesSent } from "../../ai/toolPayload";
 import { counted, formatClock, formatDuration, maskUrl, toolErrorOf, toolKind, toolNameOf, type RawPart } from "./toolPresenter";
 
@@ -31,6 +32,12 @@ export type CtxSegment = {
    * get_segment_result 摘要没发（withheld）时是发出去的那几步经过的依据：只含它们截图范围里看过的截图
    */
   check: SegCheck | null;
+  /** S05：样本数（output sample_count；get_segment_result 里没有 → null） */
+  sampleCount: number | null;
+  /** S05：有摘要 → summarized（摘要没发的也算：它有，只是没发）；否则 output summary_status（pending / failed），都没有 → none */
+  status: "summarized" | "pending" | "failed" | "none";
+  /** S05：动态类别（output categories，模型拿到的那份） */
+  categories: string[];
 };
 export type CtxDescription = {
   segmentId: number;
@@ -40,14 +47,61 @@ export type CtxDescription = {
   text: string;
   keywords: string[];
   check: SegCheck | null;
+  /** S05：这条描述可引用的截图（output matches[].frame_ids） */
+  frameIds: number[];
 };
-export type StepContext =
+/** S05：完整总结的一步（v2 steps；structured_json 被截断时只有截断前完整的那几步） */
+export type CtxStepItem = { start: number; end: number; label: string; detail: string; highlight: boolean; fromFrame: number | null; toFrame: number | null };
+/** S05：应用用时（get_app_usage 的 output，模型拿到的那份） */
+export type UsageData = {
+  start: number | null;
+  end: number | null;
+  totalMinutes: number | null;
+  screenshots: number;
+  summarizedSegments: number;
+  apps: { appId: string; app: string; minutes: number | null; screenshots: number; segments: number }[];
+  days?: { date: string; minutes: number | null; screenshots: number; topApps: { app: string; minutes: number | null }[] }[];
+  other: number;
+  appNote: boolean;
+};
+/** S05：每一种都带的读数（表格 caption / ⓘ 用；notes 照旧） */
+export type CtxFacts = {
+  count: number | null;
+  total: number | null;
+  hasMore: boolean | null;
+  /** 本机 CLI 模型那句（trailingNotes 里的原句） */
+  cliNote: string | null;
+  /** CLI 截断那句 */
+  cliCut: string | null;
+  /** 排除规则后来改过那句 */
+  rulesChanged: string | null;
+  /** not_loaded_ids 的个数 */
+  notLoaded: number;
+};
+export type StepContext = (
   | { kind: "frames"; frames: CtxFrame[]; full: boolean; highlight?: string; notes: string[] }
   | { kind: "segments"; segments: CtxSegment[]; notes: string[] }
-  | { kind: "segmentResult"; segment: CtxSegment; steps: string[]; notes: string[] }
+  | {
+      kind: "segmentResult";
+      segment: CtxSegment;
+      steps: string[];
+      notes: string[];
+      /** S05：每一步（v2 steps；读不出 → []） */
+      stepItems: CtxStepItem[];
+      truncated: boolean;
+      /** truncated 时给 AI 的字数上限（input max_chars，默认 12000）；没截断 → null */
+      maxChars: number | null;
+      startMs: number | null;
+      endMs: number | null;
+      /** v2 apps（显示名，按帧数降序）；摘要没发时 [] */
+      appNames: string[];
+    }
   | { kind: "descriptions"; items: CtxDescription[]; notes: string[] }
   | { kind: "images"; frameIds: number[]; notes: string[] }
-  | { kind: "text"; blocks: { label?: string; text: string }[]; notes: string[] };
+  | { kind: "text"; blocks: { label?: string; text: string }[]; notes: string[]; usage?: UsageData }
+) & { facts: CtxFacts };
+/** 不带 facts 的那一份（各工具先拼它，stepContext 最后统一补 facts） */
+type Bare<K extends StepContext["kind"]> = Omit<Extract<StepContext, { kind: K }>, "facts">;
 export type StepContextOptions = {
   /** 本机 CLI 模型的调用（part.providerExecuted） */
   cli: boolean;
@@ -175,7 +229,7 @@ const deletedFramesNote = (n: number) =>
   counted(n, "另有 1 帧截图已删除，无法确认来源，没有发给 AI", "另有 {count} 帧截图已删除，无法确认来源，没有发给 AI");
 
 /** 共匹配 N 条、这次交给 AI 几条（total_count 和 count 都是数字、而且 total > count 时） */
-function totalNote(o: Record<string, any>): string | null {
+export function totalNote(o: Record<string, any>): string | null {
   const total = o.total_count;
   const shown = o.count;
   if (typeof total !== "number" || typeof shown !== "number" || !Number.isFinite(total) || !Number.isFinite(shown) || !(total > shown)) return null;
@@ -206,7 +260,7 @@ function minutesText(value: unknown): string {
 }
 
 /** get_app_usage：每个应用一行「应用 · 时长 · 张数」，按天细分的每天一行；结果里写给模型的说明（method_note 等）不显示 */
-function usageOf(o: Record<string, any>): Extract<StepContext, { kind: "text" }> {
+function usageOf(o: Record<string, any>): Bare<"text"> {
   const apps = arr(o.apps).map((a) =>
     [str(a?.app) || str(a?.app_id), minutesText(a?.minutes), counted(count(a?.screenshots), "1 张截图", "{count} 张截图")].filter(Boolean).join(" · "),
   );
@@ -235,30 +289,80 @@ function usageOf(o: Record<string, any>): Extract<StepContext, { kind: "text" }>
   return { kind: "text", blocks, notes };
 }
 
+/** S05：get_app_usage 的结构化读数（表格用；blocks / notes 照旧） */
+export function usageDataOf(o: Record<string, any>): UsageData {
+  const minutes = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const days = Array.isArray(o.days)
+    ? arr(o.days).map((d) => ({
+        date: str(d?.date),
+        minutes: minutes(d?.minutes),
+        screenshots: count(d?.screenshots),
+        topApps: arr(d?.top_apps).map((a) => ({ app: str(a?.app), minutes: minutes(a?.minutes) })).filter((a) => a.app !== ""),
+      }))
+    : undefined;
+  const start = parseLocal(str(o.start_local));
+  const end = parseLocal(str(o.end_local));
+  return {
+    start,
+    end,
+    totalMinutes: minutes(o.total_minutes),
+    screenshots: count(o.screenshots),
+    summarizedSegments: count(o.summarized_segments),
+    apps: arr(o.apps).map((a) => ({
+      appId: str(a?.app_id),
+      app: str(a?.app) || str(a?.app_id),
+      minutes: minutes(a?.minutes),
+      screenshots: count(a?.screenshots),
+      segments: count(a?.segments),
+    })),
+    ...(days ? { days } : {}),
+    other: count(o.other_screenshots),
+    appNote: typeof o.app_note === "string" && o.app_note.trim() !== "",
+  };
+}
+
 /**
  * 非图片工具末尾的说明：本机 CLI 模型之后的轮次不再拿到（换成 API 模型接着聊时会重新带上：agent.ts normalizeProviderExecuted
  * 把它当普通的工具调用、经 toModelOutput 按那时的规则重放）、CLI 截断、之后改过排除规则（API 模型的重放、换模型后的重放都按新规则重筛）
  */
-function trailingNotes(o: Record<string, any>, raw: unknown, opts: StepContextOptions): string[] {
-  const notes: string[] = [];
+function trailingFacts(o: Record<string, any>, raw: unknown, opts: StepContextOptions): Pick<CtxFacts, "cliNote" | "cliCut" | "rulesChanged"> {
+  let cliNote: string | null = null;
+  let cliCut: string | null = null;
+  let rulesChanged: string | null = null;
   if (opts.cli) {
-    notes.push(
+    cliNote =
       typeof o.exclusion_key === "string"
         ? t("本机 CLI 模型之后的轮次不会再拿到；换成 API 模型接着聊时会按那时的排除规则重新带上")
-        : t("本机 CLI 模型之后的轮次不会再拿到；换成 API 模型接着聊时会重新带上"),
-    );
+        : t("本机 CLI 模型之后的轮次不会再拿到；换成 API 模型接着聊时会重新带上");
     let size = 0;
     try {
       size = JSON.stringify(modelVisibleOutput(raw) ?? null).length;
     } catch {
       size = 0;
     }
-    if (size > CLI_RESULT_CHARS) notes.push(t("内容太长，本机 CLI 模型只拿到了前面一部分"));
+    if (size > CLI_RESULT_CHARS) cliCut = t("内容太长，本机 CLI 模型只拿到了前面一部分");
   }
   if (opts.rulesChanged && typeof o.exclusion_key === "string") {
-    notes.push(t("排除规则后来改过：之后的轮次会按新规则重新筛，发给 AI 的可能比这里少"));
+    rulesChanged = t("排除规则后来改过：之后的轮次会按新规则重新筛，发给 AI 的可能比这里少");
   }
-  return notes;
+  return { cliNote, cliCut, rulesChanged };
+}
+
+function trailingNotes(o: Record<string, any>, raw: unknown, opts: StepContextOptions): string[] {
+  const f = trailingFacts(o, raw, opts);
+  return [f.cliNote, f.cliCut, f.rulesChanged].filter((n): n is string => !!n);
+}
+
+/** S05：每一种都带的读数（数字字段原样；CLI / 规则那几句和 notes 里的同一句） */
+function factsOf(o: Record<string, any>, raw: unknown, opts: StepContextOptions): CtxFacts {
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  return {
+    count: n(o.count),
+    total: n(o.total_count),
+    hasMore: typeof o.has_more === "boolean" ? o.has_more : null,
+    ...trailingFacts(o, raw, opts),
+    notLoaded: numList(o.not_loaded_ids).length,
+  };
 }
 
 /* ---------------- 每个工具 ---------------- */
@@ -290,10 +394,81 @@ function segmentsOf(o: Record<string, any>): CtxSegment[] {
         body,
         withheld,
         check: checkOf(o.exclusion_key, checks[String(id)]),
+        sampleCount: typeof s.sample_count === "number" && Number.isFinite(s.sample_count) ? s.sample_count : null,
+        status: segStatusOf(s),
+        categories: strList(s.categories),
       },
     ];
   });
 }
+
+/** S05：一段有没有摘要（摘要没发的也是有：它有，只是没发） */
+function segStatusOf(s: Record<string, any>): CtxSegment["status"] {
+  if (s.summary_withheld || str(s.summary).trim()) return "summarized";
+  return s.summary_status === "pending" || s.summary_status === "failed" ? s.summary_status : "none";
+}
+
+/**
+ * S05：被 max_chars 截断的 structured_json 读不成 JSON（readV2 → null）：从 "steps": [ 开始逐个取出完整的 {…}
+ * （字符串里的括号不算），截断处不完整的那一个不要；"apps": [ … ] 完整时也取。没有 steps → null
+ */
+export function salvageSteps(json: string): { steps: StepV2[]; apps: string[] } | null {
+  const m = /"steps"\s*:\s*\[/.exec(json);
+  if (!m) return null;
+  const objects: unknown[] = [];
+  let depth = 0;
+  let start = -1;
+  let inStr = false;
+  let escaped = false;
+  for (let i = m.index + m[0].length; i < json.length; i++) {
+    const c = json[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (c === "}") {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        try {
+          objects.push(JSON.parse(json.slice(start, i + 1)));
+        } catch {
+          // 坏的一步跳过
+        }
+        start = -1;
+      }
+    } else if (c === "]" && depth === 0) break;
+  }
+  let apps: string[] = [];
+  const a = /"apps"\s*:\s*(\[[^\]]*\])/.exec(json);
+  if (a) {
+    try {
+      apps = strList(JSON.parse(a[1]));
+    } catch {
+      apps = [];
+    }
+  }
+  return { steps: readSteps(objects), apps };
+}
+
+const frameNum = (id: string | undefined): number | null => (id == null ? null : validId(id));
+const stepItemsOf = (steps: readonly StepV2[]): CtxStepItem[] =>
+  steps
+    .filter((step) => Number.isFinite(step.start_ms))
+    .map((step) => ({
+      start: step.start_ms,
+      end: Number.isFinite(step.end_ms) ? step.end_ms : step.start_ms,
+      label: step.label,
+      detail: step.detail,
+      highlight: step.highlight,
+      fromFrame: frameNum(step.from_frame),
+      toFrame: frameNum(step.to_frame),
+    }));
 
 function stepLine(step: { start_ms: number; end_ms: number; label: string; detail: string }): string {
   const text = [step.label, step.detail].filter(Boolean).join(" — ");
@@ -301,7 +476,7 @@ function stepLine(step: { start_ms: number; end_ms: number; label: string; detai
   return `${formatClock(step.start_ms)}–${formatClock(step.end_ms)} ${text}`;
 }
 
-function segmentResultOf(o: Record<string, any>, i: Record<string, any>): Extract<StepContext, { kind: "segmentResult" }> {
+function segmentResultOf(o: Record<string, any>, i: Record<string, any>): Bare<"segmentResult"> {
   const withheld = !!o.summary_withheld;
   let title = "";
   let body = "";
@@ -310,6 +485,8 @@ function segmentResultOf(o: Record<string, any>, i: Record<string, any>): Extrac
   let check = checkOf(o.exclusion_key, o.exclusion_check);
   const json = str(o.structured_json);
   const v2 = readV2(json || null);
+  // S05：被 max_chars 截断的 structured_json 读不成 JSON 时，取截断前完整的那几步
+  const salvage = !v2 && json ? salvageSteps(json) : null;
   if (!withheld) {
     if (v2) {
       parsed = true;
@@ -328,6 +505,10 @@ function segmentResultOf(o: Record<string, any>, i: Record<string, any>): Extrac
       const seen = check.ids;
       check = { key: check.key, ids: [...new Set(v2.steps.flatMap((step) => idsInRange(step.from_frame, step.to_frame, seen)))] };
     }
+  } else if (salvage && salvage.steps.length > 0 && check) {
+    // 摘要没发、而且发出去的那份被截断读不成 JSON：表里列的是截断前完整的那几步，筛查依据同样收窄到它们的截图范围
+    const seen = check.ids;
+    check = { key: check.key, ids: [...new Set(salvage.steps.flatMap((step) => idsInRange(step.from_frame, step.to_frame, seen)))] };
   }
   const notes: string[] = [];
   if (withheld) {
@@ -356,6 +537,9 @@ function segmentResultOf(o: Record<string, any>, i: Record<string, any>): Extrac
     notes.push(tf("内容较长，只给了 AI 前 {n} 个字", { n: max.toLocaleString(currentLang() === "zh" ? "zh-CN" : "en-US") }));
   }
   if (parsed) notes.push(t("这里只列主要内容"));
+  const truncated = o.truncated === true;
+  const startMs = parseLocal(str(o.start_local));
+  const endMs = parseLocal(str(o.end_local));
   return {
     kind: "segmentResult",
     segment: {
@@ -367,9 +551,18 @@ function segmentResultOf(o: Record<string, any>, i: Record<string, any>): Extrac
       body,
       withheld,
       check,
+      sampleCount: null,
+      status: "summarized",
+      categories: [],
     },
     steps,
     notes,
+    stepItems: stepItemsOf(v2?.steps ?? salvage?.steps ?? []),
+    truncated,
+    maxChars: truncated ? Number(i.max_chars) || 12_000 : null,
+    startMs,
+    endMs: endMs != null && startMs != null && endMs < startMs ? startMs : endMs,
+    appNames: withheld ? [] : (v2?.apps ?? salvage?.apps ?? []),
   };
 }
 
@@ -387,12 +580,13 @@ function descriptionsOf(o: Record<string, any>): CtxDescription[] {
         text: str(m.description),
         keywords: strList(m.keywords),
         check: checkOf(o.exclusion_key, bySegment[String(segmentId)]),
+        frameIds: [...new Set(numList(m.frame_ids).filter((id) => id > 0))],
       },
     ];
   });
 }
 
-function imagesOf(o: Record<string, any>, opts: StepContextOptions): Extract<StepContext, { kind: "images" }> {
+function imagesOf(o: Record<string, any>, opts: StepContextOptions): Bare<"images"> {
   const sent = opts.imagesSent;
   const notes: string[] = [];
   let frameIds: number[];
@@ -435,6 +629,20 @@ export function stepContext(part: RawPart, opts: StepContextOptions): StepContex
   const raw: unknown = part.output;
   const o: Record<string, any> = isObject(raw) ? raw : {};
   const i: Record<string, any> = isObject(part.input) ? part.input : {};
+  // S05：每一种都补上读数（只加字段：原有的条目和说明不变）
+  return { ...bareContext(name, kind, raw, o, i, opts), facts: factsOf(o, raw, opts) } as StepContext;
+}
+
+type BareContext = { [K in StepContext["kind"]]: Bare<K> }[StepContext["kind"]];
+
+function bareContext(
+  name: string,
+  kind: ReturnType<typeof toolKind>,
+  raw: unknown,
+  o: Record<string, any>,
+  i: Record<string, any>,
+  opts: StepContextOptions,
+): BareContext {
   const tail = () => trailingNotes(o, raw, opts);
   switch (name) {
     case "search_segments":
@@ -491,7 +699,7 @@ export function stepContext(part: RawPart, opts: StepContextOptions): StepContex
       return imagesOf(o, opts);
     case "get_app_usage": {
       const usage = usageOf(o);
-      return { ...usage, notes: [...usage.notes, ...tail()] };
+      return { ...usage, notes: [...usage.notes, ...tail()], usage: usageDataOf(o) };
     }
     case "generate_image":
       return {

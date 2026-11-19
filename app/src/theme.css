@@ -132,6 +132,10 @@
   --a-muted: .60;
   --a-faint: .37;     /* ≈2.4:1，仅装饰与禁用，禁止承载信息 */
   --a-hover: .055; --a-active: .10; --a-line: .075; --a-line-strong: .14;
+  /* S05 每一步的三线表（pages/ai/stepTable.css）：行线 / 数据条底轨的墨色占比；应用图标描边、应用色不透明度；命中词底色（琥珀，同 OCR 命中框） */
+  --a-stline: .06; --a-trk: .06;
+  --icon-ring: transparent; --app-op: 1;
+  --mark-bg: rgb(255 200 0 / .38);
   --bg-window:  #FAF9F5;
   --bg-sidebar: #FAF9F5;
   --bg-canvas:  #EFECE3;  /* 档案画布：比窗口深，让卡片浮起来 */
@@ -174,6 +178,10 @@
   --a-muted: .47;     /* ≈4.6:1  */
   --a-faint: .27;     /* ≈2.4:1  */
   --a-hover: .07; --a-active: .12; --a-line: .08; --a-line-strong: .16;
+  /* S05 三线表：深色下 6% 行线几乎看不见；深色应用图标加一圈 10% 白描边，应用色 70% 不透明 */
+  --a-stline: .085; --a-trk: .09;
+  --icon-ring: rgb(255 255 255 / .10); --app-op: .7;
+  --mark-bg: rgb(255 200 0 / .30);
   --bg-window:  #141413;
   --bg-sidebar: #141413;
   --bg-canvas:  #0A0A09;  /* 近黑画布，让截图自己发光 */
@@ -393,7 +401,7 @@ select:focus-visible {
   }
 }
 @media (prefers-contrast: more) {
-  :root { --a-line: .28; --a-line-strong: .45; --a-muted: .70; --a-faint: .50; }
+  :root { --a-line: .28; --a-line-strong: .45; --a-muted: .70; --a-faint: .50; --a-stline: .28; }
 }
 @media (forced-colors: active) {
   /* Windows 高对比：alpha 线全部消失，退回系统色 */

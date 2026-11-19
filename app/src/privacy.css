@@ -54,6 +54,12 @@
   --media-blur: var(--privacy-blur-img-lg);
   clip-path: inset(0 round var(--r-2));
 }
+/* S05 过程表（.stb）里的命中裁切（展开区 320×180 / 210×118、悬停预览 160×90）：放大过的局部，字比同尺寸缩略图大，同一档 22px；
+   缩略图 / 大图 / 代表截图都是普通 FrameThumbnail，走上面 .frame-thumbnail 那条 */
+:root[data-privacy="on"] .stb .frame-thumbnail.aim-crop-img {
+  --media-blur: var(--privacy-blur-img-lg);
+  clip-path: inset(0 round var(--r-1));
+}
 
 /* ---------- 其他图片：附件大图 / 生成图（缩略图和大图）/ 回答里的 markdown 图 ----------
    不写裸 img：应用图标也是 <img>（.aim-appic / .aim-share-ic / .tw-icon / .hm-appicon img），必须看得清 */
@@ -246,6 +252,8 @@
   .aip-ctx-title,
   .aip-ctx-private,                           /* 备注 / 关键词（StepContext 标了类，和遮挡说明等提示区分开） */
   .aip-ctx-steps li,
+  .stb-private,                               /* S05 过程表：动态标题 / 正文、步骤、窗口标题、OCR（命中处、摘录、全文）、画面描述、
+                                                 关键词、搜索词、所属动态、AI 的理由、失败原话和参数；时间、时长、数字、应用名、表头、caption 不糊 */
   .aip-appr-url
 ) {
   -webkit-text-fill-color: transparent;

@@ -83,6 +83,9 @@ export const PRIVATE_TITLE_SELECTORS = [
   // 过程（D03）：省略的关键词 / 步骤标签若带完整文字的提示，同样收起（工具行开关的提示是固定文案，不收）
   ".aip-q[title]",
   ".aip-step-label[title]",
+  // 过程表（S05）：单行省略的个人内容格（标题、窗口标题、描述、原话…）完整文字在 title 上；表上方一行的动态标题 / AI 的理由
+  ".stb-private[title]",
+  ".stb-lift-t[title]",
 ] as const;
 export const PRIVATE_TITLE_SELECTOR = PRIVATE_TITLE_SELECTORS.join(", ");
 

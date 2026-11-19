@@ -133,6 +133,10 @@ describe("过程列表接「在过程里看 ›」", () => {
     const toggle = row.querySelector("button.aip-step-tog")!;
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(row.querySelectorAll(".aip-step-ctx")).toHaveLength(1);
+    // S05：展开的是那一步的表（.stb），不是旧的灰底面板
+    const ctx = row.querySelectorAll(".aip-step-ctx")[0];
+    expect(ctx.className.split(/\s+/)).not.toContain("aip-ctx");
+    expect(ctx.querySelectorAll(".stb")).toHaveLength(1);
     expect(row.getAttribute("data-flash")).toBe("true");
     // 另一行（搜索动态）没被打开、不闪
     expect(other.querySelector("button.aip-step-tog")?.getAttribute("aria-expanded")).toBe("false");
