@@ -93,6 +93,11 @@ export const CODEX_QUIET_FINISH_MS = 10_000;
  * exec 脚本（这段时间 app-server 什么都不发），10 秒太短；仍然比渲染进程 4 分钟的看门狗早得多
  */
 export const CODEX_QUIET_FINISH_UNKNOWN_MS = 60_000;
+/**
+ * 兜底：回答写完了，但一直等不到上面两种情况的条件——没标 phase 的回答之后连用量都没来（流卡在最后一个事件上，response.completed
+ * 和用量都不来；不产生 phase 的自定义 provider 就是这样）。等更久，仍然早于渲染进程 4 分钟（CLI_STALL_MS）的看门狗
+ */
+export const CODEX_QUIET_FINISH_STALLED_MS = 120_000;
 
 /** 今天就关掉的 Codex 功能（插件、应用、浏览器、电脑操作、hooks、子代理） */
 export const CODEX_DISABLE_FEATURES = ["plugins", "apps", "browser_use", "computer_use", "hooks", "multi_agent"] as const;
@@ -659,6 +664,13 @@ export interface CodexStep {
 const LEAK_ITEMS: ReadonlySet<string> = new Set(["commandExecution", "fileChange", "webSearch", "imageGeneration", "imageView", "dynamicToolCall"]);
 /** 多代理的条目（spawn_agent / send_message … 和子代理的活动）：模型目录关掉多代理以后不该再出现 */
 const SUB_AGENT_ITEMS: ReadonlySet<string> = new Set(["collabAgentToolCall", "subAgentActivity"]);
+/**
+ * 不算「开着」的条目：userMessage / contextCompaction 不是模型在干活；reasoning 只是这次回复流的一部分（不会在回答写完以后还在跑），
+ * 有的版本、summary none 时它只报 item/started 不报 item/completed，记成开着就永远收不了尾
+ */
+const NOT_OPEN_ITEMS: ReadonlySet<string> = new Set(["userMessage", "contextCompaction", "reasoning"]);
+/** 开着时连兜底的计时也不起：工具调用、exec、等子代理真的可能要跑很久（结束了自然会再报） */
+const WORK_ITEM = /tool|exec|command|agent(?!Message)/i;
 
 function startupMessage(params: any): string | undefined {
   const error = params?.error;
@@ -696,9 +708,12 @@ export class CodexChatParser {
   /** 每次模型请求的输入和上下文窗口（累计；「模型上下文」用），每条 tokenUsage 通知出一个 requests 事件 */
   requests: CliRequestStats = { ...NO_REQUESTS };
   private readonly phases = new Map<string, string>();
-  /** 根线程上开始了还没结束的条目（工具调用、exec、回答本身 …） */
-  private readonly open = new Set<string>();
-  /** 根线程最近写完的一段回答：final = phase final_answer；unknown = 没标 phase / partial_answer。之后又开始了新条目就清掉 */
+  /** 根线程上开始了还没结束的条目（工具调用、exec、回答本身 …）：id → 类型 */
+  private readonly open = new Map<string, string>();
+  /**
+   * 根线程最近写完的一段回答：final = phase final_answer；unknown = 没标 phase / partial_answer。
+   * 之后又开始了新条目、或者又有一次模型请求结束了（回答之后的第二条用量）就清掉
+   */
   private answerDone: "final" | "unknown" | null = null;
   /** 回答写完以后根线程又报了一次用量（= 这次模型请求整个结束了，同一次回复里要是还有工具调用，这时已经开始了） */
   private sampledAfterAnswer = false;
@@ -714,6 +729,16 @@ export class CodexChatParser {
   get quietFinish(): "final" | "unknown" | null {
     if (!this.answerDone || this.open.size > 0) return null;
     return this.answerDone === "final" || this.sampledAfterAnswer ? this.answerDone : null;
+  }
+
+  /**
+   * 兜底（CODEX_QUIET_FINISH_STALLED_MS）：回答写完了，quietFinish 却还是 null——没标 phase 的回答之后一直没有用量，
+   * 或者根线程上还有开始了没报结束的条目（不是工具调用 / exec / 等子代理这种真可能跑很久的）
+   */
+  get quietFallback(): boolean {
+    if (!this.answerDone || this.quietFinish) return false;
+    for (const type of this.open.values()) if (WORK_ITEM.test(type)) return false;
+    return true;
   }
 
   /** 这条通知属于别的线程 / 别的轮次（子代理）：id 都定下来了、通知里也带了 id 才判断，否则当是我们的 */
@@ -734,8 +759,10 @@ export class CodexChatParser {
   notification(method: string, params: any): CodexStep {
     switch (method) {
       case "mcpServer/startupStatus/updated": {
-        // 服务按名字认（报 starting 时 thread/start 还没答复）
+        // 服务按名字认（报 starting 时 thread/start 还没答复，那时也不会有子代理）
         if (!this.serverName || params?.name !== this.serverName || typeof params?.status !== "string") return { events: [] };
+        // 子代理的线程按继承来的配置也起一份同名服务（工具桥的连接数满了就起不来、子代理关掉时报 cancelled）：不是我们的服务
+        if (this.threadId && typeof params?.threadId === "string" && params.threadId !== this.threadId) return { events: [], ...this.subAgent("mcpServer") };
         return { events: [], startup: { status: params.status, message: startupMessage(params) } };
       }
       case "item/started": {
@@ -747,7 +774,7 @@ export class CodexChatParser {
         if (this.foreign(params)) return { events: [], ...toolUses, ...this.subAgent(type || "item") };
         if (SUB_AGENT_ITEMS.has(type)) Object.assign(toolUses, this.subAgent(type));
         if (typeof item?.id === "string" && type !== "userMessage" && type !== "contextCompaction") {
-          this.open.add(item.id);
+          if (!NOT_OPEN_ITEMS.has(type)) this.open.set(item.id, type);
           this.answerDone = null;
         }
         if (type === "agentMessage" && typeof item.id === "string") {
@@ -796,7 +823,12 @@ export class CodexChatParser {
       }
       case "thread/tokenUsage/updated": {
         if (this.foreign(params)) return { events: [] };
-        if (this.answerDone) this.sampledAfterAnswer = true;
+        // 回答之后的第一条用量 = 写回答的那次请求结束了；再来一条 = 之后又跑完了一次模型请求（code mode 的 exec、没摘要的推理都可能
+        // 不报条目），那段回答已经不是这一轮最后的话了：清掉，等下一段回答
+        if (this.answerDone && this.sampledAfterAnswer) {
+          this.answerDone = null;
+          this.sampledAfterAnswer = false;
+        } else if (this.answerDone) this.sampledAfterAnswer = true;
         this.usageLast = codexUsage(params?.tokenUsage?.last) ?? this.usageLast;
         this.usageTotal = codexUsage(params?.tokenUsage?.total) ?? this.usageTotal;
         // 每次模型请求一条：last.inputTokens 是这一次请求的输入，modelContextWindow 是 Codex 实际用的窗口
@@ -917,15 +949,26 @@ export function codexTrimConfig(knownKeys: ReadonlySet<string>): Record<string, 
 
 type CatalogModel = Record<string, unknown> & { slug: string };
 
-function catalogModels(text: string | null | undefined): CatalogModel[] | null {
+/** 目录的 JSON 对象。经 .cmd 起的 CLI 在 Windows 上可能先打一行「Active code page: 65001」（features list 的实测输出就有）：从第一行以 { 开头的地方起再认一次 */
+function catalogObject(text: string | null | undefined): Record<string, unknown> | null {
   if (!text) return null;
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return null;
+  const parse = (value: string): unknown => {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  };
+  let value = parse(text);
+  if (value === undefined) {
+    const at = text.search(/^[ \t]*\{/m);
+    if (at > 0) value = parse(text.slice(at));
   }
-  const models = (value as { models?: unknown } | null)?.models;
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function catalogModels(value: Record<string, unknown> | null): CatalogModel[] | null {
+  const models = value?.models;
   if (!Array.isArray(models)) return null;
   // display_name 是 Codex 解析目录时的必填字段（缺了 app-server 一启动就退出，实测 D4）
   return models.filter((m): m is CatalogModel => !!m && typeof m === "object" && typeof m.slug === "string" && !!m.slug && typeof m.display_name === "string");
@@ -935,30 +978,33 @@ function catalogModels(text: string | null | undefined): CatalogModel[] | null {
  * 给 app-server 的 -c model_catalog_json：每个模型都 multi_agent_version: null。Codex 0.167.2 的多代理（collaboration 命名空间里
  * spawn_agent / send_message / wait_agent …，<multi_agent_role> 和「Proactive multi-agent delegation is active」）只跟模型元数据走，
  * --disable multi_agent / multi_agent_v2、features.multi_agent_v2.* 都关不掉（实测 aiux/prefix s01–s23）；目录里改成 null 就没了（A2 / R1）。
- * - debugText：`codex debug models` 的输出（Codex 这一刻按自己的规则用的目录：远端 / 缓存 / 内置）；
- * - cacheText：~/.codex/models_cache.json（只读）。目录里没有、缓存里有的模型补进来：Codex 的远端刷新超时又碰上缓存版本对不上时
- *   （两个版本的 Codex 轮流写这个文件），debug models 只剩内置目录，用户选的新模型就成了「Unknown model … fallback metadata」。
+ * - debugText：`codex debug models` 的输出（Codex 这一刻按自己的规则用的目录：远端 / 缓存 / 内置），整份照用；
+ * - cacheText + selected：~/.codex/models_cache.json（只读）。只在这一轮选的模型 debug models 里没有时，从缓存补它这一个：Codex 的远端刷新
+ *   超时又碰上缓存版本对不上时（两个版本的 Codex 轮流写这个文件），debug models 只剩内置目录，用户选的新模型就成了「Unknown model … fallback metadata」。
+ *   别的缓存条目一概不补：它们是另一个版本的 Codex 写的，字段对不上的话一条就让整份目录被拒（Codex 整份严格解析）；
+ *   用户自己在 config.toml 里指定了目录时，也不该把他删掉的模型加回去。
  * 必须是整份目录：选中的模型不在里面时 Codex 退回通用元数据（不是 code mode、换一份基础指令，实测 D6），所以 cli.ts 只在选中的模型在目录里时才传。
  * 认不出 / 一个模型都没有：null（不传目录，照旧跑；ScreenMemo 这边仍只认根线程的输出）
  */
-export function codexCatalogWithoutMultiAgent(debugText: string, cacheText?: string | null): { json: string; slugs: string[] } | null {
-  let base: Record<string, unknown>;
-  try {
-    base = JSON.parse(debugText);
-  } catch {
-    return null;
-  }
-  const models = catalogModels(debugText);
-  if (!models || models.length === 0 || !base || typeof base !== "object" || Array.isArray(base)) return null;
-  const seen = new Set(models.map((m) => m.slug));
-  const extra = (catalogModels(cacheText) ?? []).filter((m) => !seen.has(m.slug) && (seen.add(m.slug), true));
+export function codexCatalogWithoutMultiAgent(debugText: string, cacheText?: string | null, selected?: string | null): { json: string; slugs: string[] } | null {
+  const base = catalogObject(debugText);
+  const models = catalogModels(base);
+  if (!base || !models || models.length === 0) return null;
+  const extra = selected && !models.some((m) => m.slug === selected)
+    ? (catalogModels(catalogObject(cacheText)) ?? []).filter((m) => m.slug === selected).slice(0, 1)
+    : [];
   const all = [...models, ...extra].map((m) => ({ ...m, multi_agent_version: null }));
   return { json: JSON.stringify({ ...base, models: all }), slugs: all.map((m) => m.slug) };
 }
 
-/** app-server 的 -c：TOML 基本字符串（JSON.stringify 的 \\ \" \uXXXX 转义 TOML 都认；路径里有空格、单引号、中文也行） */
+/**
+ * app-server 的 -c model_catalog_json=<TOML 字符串>。路径里没有单引号（和控制字符）时用 TOML 字面字符串 '<路径>'：参数里没有内嵌的双引号。
+ * npm 装的 codex.cmd 用 %* 把参数再交给 cmd 解析一遍，内嵌的 \" 会切换引号状态，路径里的 & 就成了命令分隔符、^ 被吞掉
+ * （数据目录在用户目录下，用户名里可以有 & ^）。只有路径里有单引号时才退回基本字符串（JSON.stringify 的 \\ \" \uXXXX 转义 TOML 都认）
+ */
 export function codexCatalogFlag(file: string): string[] {
-  return ["-c", `model_catalog_json=${JSON.stringify(file)}`];
+  const literal = !/['\u0000-\u001f\u007f]/.test(file);
+  return ["-c", `model_catalog_json=${literal ? `'${file}'` : JSON.stringify(file)}`];
 }
 
 export type CodexFeatures = Map<string, { stage: string; enabled: boolean }>;
