@@ -809,8 +809,8 @@ export const TurnProcess: FC = () => {
   useEscToStop(canStop, stop);
 
   /* ---------- 开合 ----------
-     默认收起、用户点开才开（fix2 §4）：运行中出现工具行不展开，正文开始也不收（用户开过的以用户为准）。
-     例外：等你确认（要用户动作）；工具没能启动的那一轮没有正文，原因那一行默认就露出来 */
+     默认展开（用户反馈 2026-11-19：思考过程默认展开，不要收起来）：运行中、完成后、历史消息都展开；
+     用户手动收起 / 展开过的以用户为准（按这条回答记），正文开始也不替用户收起 */
   const hasList = model.items.length > 0 || cliReason != null;
   // 用户开合过的状态按这条回答记（和 openRows 一样）：组件按下标复用到另一条回答（载入更早的消息、重答）时当作没动过
   const [userOpenState, setUserOpenState] = useState<{ turnId: string; value: boolean | null }>(() => ({ turnId: messageId, value: null }));

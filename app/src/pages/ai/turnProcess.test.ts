@@ -596,12 +596,9 @@ describe("状态", () => {
   });
 });
 
-describe("自动展开（fix2 §4 / R21）：默认收起、用户点开才开；只有等你确认自动展开", () => {
-  it("运行中出现工具行也不替用户展开；完成后、历史消息默认收起", () => {
-    expect(autoExpanded({ waiting: false })).toBe(false);
-  });
-
-  it("等你确认（要用户动作）照旧展开", () => {
+describe("默认展开（用户反馈 2026-11-19：思考过程默认展开，不要收起来）", () => {
+  it("运行中、完成后、历史消息、等你确认都默认展开（用户手动开合过的以用户为准，在组件里）", () => {
+    expect(autoExpanded({ waiting: false })).toBe(true);
     expect(autoExpanded({ waiting: true })).toBe(true);
   });
 });

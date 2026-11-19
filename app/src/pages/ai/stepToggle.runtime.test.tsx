@@ -1,7 +1,8 @@
 /**
  * fix2 §8 + S05：每一行工具自己能点开「这一步交给 AI 的内容」，内容是一张三线表（RowTable → StepTable）——
  * 真的 TurnProcess 挂在 assistant-ui 的 external store 运行时下（react-dom/client，DOM 是 testing/miniDom；时间带模型给 null）：
- * - 展开列表后，有内容的行头部是 button.aip-step-tog（aria-expanded），计划行 / 在跑的行是静态的 .aip-step-tog.is-static；
+ * - 步骤列表默认展开（运行中、写完都是；用户收起的按这条回答记）：有内容的行头部是 button.aip-step-tog（aria-expanded），
+ *   计划行 / 在跑的行是静态的 .aip-step-tog.is-static；
  * - 点一行：表（.aip-step-ctx 里的 table.stb-t，没有 .aip-ctx 灰底）就在这一行的 .aip-step 里，aria-controls 指向它；
  *   再点收起，焦点留在开关上；两行可以同时开；
  * - 表里一行一条（.stb-row），能点开的行带 aria-expanded；点开的行里「打开这段动态」写 segDrawerStore（页内抽屉），截图打开查看器；
@@ -118,15 +119,20 @@ function mountTurn(initial: TurnState) {
   const root = createRoot(container as any);
   flushSync(() => root.render(h(Harness)));
   const $$ = (selector: string) => container.querySelectorAll(selector) as MiniElement[];
+  const lineToggle = () => (container.querySelector("button.aip-line") ?? container.querySelector("button.aip-line-btn")) as MiniElement;
   return {
     container,
     nav,
     $$,
     toggles: () => $$("button.aip-step-tog"),
-    /** 点第一层（完成行 / 活标题）展开步骤列表 */
-    openList: async () => {
-      const line = (container.querySelector("button.aip-line") ?? container.querySelector("button.aip-line-btn")) as MiniElement;
-      flushSync(() => line.click());
+    /** 步骤列表默认展开（运行中、写完都是）：不用点第一层就在；断言它在、第一层的开关写着 aria-expanded=true */
+    expectListOpen: () => {
+      expect(container.querySelectorAll("div.aip-steps"), "步骤列表默认展开").toHaveLength(1);
+      expect(lineToggle().getAttribute("aria-expanded")).toBe("true");
+    },
+    /** 点第一层（完成行 / 活标题）：开着就收起、收着就展开 */
+    toggleList: async () => {
+      flushSync(() => lineToggle().click());
       await settle();
     },
     click: async (el: MiniElement) => {
@@ -178,11 +184,10 @@ const hasGiven = (root: MiniElement) => root.querySelectorAll("*").some((el) => 
 const ready = () => frameStatusStore.set({ key: "unknown", map: new Map([[5, "ok"], [6, "ok"]]) });
 
 describe("每一行「交给 AI 的内容」：行自己是开关，内容是这一行下面的一张表", () => {
-  it("展开列表：有内容的行是 button.aip-step-tog（aria-expanded=false），计划行是静态的一条；没有聚合入口", async () => {
+  it("列表默认展开：有内容的行是 button.aip-step-tog（aria-expanded=false），计划行是静态的一条；没有聚合入口；用户收起列表时行跟着收起", async () => {
     const t = mountTurn({ parts: completeTurn(), running: false });
     await settle();
-    expect(t.toggles(), "列表收着时没有行").toHaveLength(0);
-    await t.openList();
+    t.expectListOpen();
     const toggles = t.toggles();
     expect(toggles).toHaveLength(2);
     for (const button of toggles) {
@@ -195,6 +200,12 @@ describe("每一行「交给 AI 的内容」：行自己是开关，内容是这
     expect(statics[0].textContent).toContain("定了 1 步计划");
     expect(t.$$(".aip-step-ctx")).toHaveLength(0);
     expect(hasGiven(t.container)).toBe(false);
+    // 用户点第一层收起列表：行都不在了；再点展开回来
+    await t.toggleList();
+    expect(t.$$("div.aip-steps")).toHaveLength(0);
+    expect(t.toggles(), "列表收着时没有行").toHaveLength(0);
+    await t.toggleList();
+    expect(t.toggles()).toHaveLength(2);
     t.unmount();
   });
 
@@ -202,7 +213,7 @@ describe("每一行「交给 AI 的内容」：行自己是开关，内容是这
     ready();
     const t = mountTurn({ parts: completeTurn(), running: false });
     await settle();
-    await t.openList();
+    t.expectListOpen();
     const [segToggle, frameToggle] = t.toggles();
     segToggle.focus();
     await t.click(segToggle);
@@ -247,7 +258,7 @@ describe("每一行「交给 AI 的内容」：行自己是开关，内容是这
     ready();
     const t = mountTurn({ parts: completeTurn(), running: false });
     await settle();
-    await t.openList();
+    t.expectListOpen();
     const [segToggle, frameToggle] = t.toggles();
     await t.click(segToggle);
     await settle();
@@ -317,7 +328,7 @@ describe("每一行「交给 AI 的内容」：行自己是开关，内容是这
     } as any);
     const t = mountTurn({ parts: completeTurn(), running: false });
     await settle();
-    await t.openList();
+    t.expectListOpen();
     const [segToggle] = t.toggles();
     await t.click(segToggle);
     const step = stepOf(segToggle);
@@ -337,7 +348,7 @@ describe("每一行「交给 AI 的内容」：行自己是开关，内容是这
     ready();
     const t = mountTurn({ parts: completeTurn(), running: false });
     await settle();
-    await t.openList();
+    t.expectListOpen();
     const [segToggle] = t.toggles();
     await t.click(segToggle);
     const step = stepOf(segToggle);
@@ -377,7 +388,7 @@ describe("每一行「交给 AI 的内容」：行自己是开关，内容是这
     const p3 = { type: "tool-search_segments", toolCallId: "p3", state: "input-available", input: input(100) };
     const t = mountTurn({ parts: [r, p1], running: true });
     await settle();
-    await t.openList();
+    t.expectListOpen();
     const [toggle] = t.toggles();
     expect(toggle, "第一页已经完成：是开关").toBeTruthy();
     await t.click(toggle);
@@ -418,7 +429,7 @@ describe("流式中翻页（S05 复核）", () => {
       const p2 = { type: "tool-search_segments", toolCallId: "q2", state: "output-available", input: input(50), output: segOutput([pendingSeg], { total_count: 120, has_more: true }) };
       const t = mountTurn({ parts: [r, p1], running: true });
       await settle();
-      await t.openList();
+      t.expectListOpen();
       const [toggle] = t.toggles();
       await t.click(toggle);
       const step = () => stepOf(t.toggles()[0]);
@@ -448,7 +459,7 @@ describe("流式中翻页（S05 复核）", () => {
     const bad = { type: "tool-search_segments", toolCallId: "f1", state: "output-error", input: { limit: 999 }, errorText: "数据库暂时读不了" };
     const t = mountTurn({ parts: [r, bad], running: true });
     await settle();
-    await t.openList();
+    t.expectListOpen();
     const [toggle] = t.toggles();
     await t.click(toggle);
     const step = () => stepOf(t.toggles()[0]);
@@ -480,7 +491,7 @@ describe("流式中用户开着的不被打乱（复核 F7 / F8 / F10）", () =>
     });
     const t = mountTurn({ parts: [r, ocr("o1", "invoice", 6, false), ocr("o2", "receipt", 5, true)], running: true });
     await settle();
-    await t.openList();
+    t.expectListOpen();
     const [toggle] = t.toggles();
     await t.click(toggle);
     const step = () => stepOf(t.toggles()[0]);
@@ -535,13 +546,14 @@ describe("流式中用户开着的不被打乱（复核 F7 / F8 / F10）", () =>
     expect(rowOpen(merged, new Set([failRow.key, ...failRow.members.map((m: any) => m.key)]))).toBe(true);
   });
 
-  it("步骤列表的开合按回答记：组件按下标复用到另一条回答时不带过去（重答 / 载入更早的消息）", async () => {
+  it("步骤列表的开合按回答记：用户收起的不带到组件按下标复用的另一条回答上（重答 / 载入更早的消息），那一条照默认展开", async () => {
     const t = mountTurn({ parts: completeTurn(), running: false });
     await settle();
-    await t.openList();
-    expect(t.$$(".aip-steps")).toHaveLength(1);
+    t.expectListOpen();
+    await t.toggleList();
+    expect(t.$$(".aip-steps"), "用户收起了这一条").toHaveLength(0);
     await t.update({ parts: completeTurn(), running: false, id: "a2" });
-    expect(t.$$(".aip-steps"), "另一条回答：默认收着").toHaveLength(0);
+    expect(t.$$(".aip-steps"), "另一条回答：照默认展开，不带用户在 a1 上的收起").toHaveLength(1);
     t.unmount();
   });
 });

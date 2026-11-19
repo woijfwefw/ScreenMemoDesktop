@@ -261,9 +261,17 @@ describe("TimeStrip · 图例量尺", () => {
 describe("TimeStrip · 占位和就绪一样高（任何语言、栏宽）", () => {
   const code = readFileSync(join(HERE, "strip.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   const theme = readFileSync(join(HERE, "../../theme.css"), "utf8");
-  /** 第一条只由这个选择器开头的规则的声明（容器查询块单独取） */
+  /**
+   * 第一条只由这个选择器开头的规则的声明（容器查询块单独取）。
+   * 选择器里的空白（含逗号后的换行）按任意空白匹配：core.autocrlf 下检出的 strip.css 是 CRLF，
+   * 字面 "\n" 对不上 "\r\n"。
+   */
   const decls = (selector: string, src: string) => {
-    const re = new RegExp(`(?:^|[}\\n])\\s*${selector.replace(/[.[\]()*+?^$|\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`);
+    const pattern = selector
+      .split(",")
+      .map((part) => part.trim().replace(/[.[\]()*+?^$|\\]/g, "\\$&").replace(/\s+/g, "\\s+"))
+      .join("\\s*,\\s*");
+    const re = new RegExp(`(?:^|[}\\n])\\s*${pattern}\\s*\\{([^}]*)\\}`);
     return re.exec(src)?.[1] ?? "";
   };
   const px = (block: string, prop: string) => {

@@ -1264,10 +1264,10 @@ export function buildTurnModel(rawParts: readonly RawPart[], opts: BuildOptions)
 export const rowHasContext = (row: Pick<ProcessRow, "members">): boolean => row.members.some((step) => step.hasContext);
 
 /**
- * 要不要自动展开步骤列表（规格 fix2 §4 / R21）：只有等你确认（要用户动作）才展开；运行中不替用户展开——
- * 默认收起、用户点开才开（用户手动开合过的以用户为准，在组件里）。本机 CLI「工具没能启动」那一行在组件里单独露出
+ * 要不要默认展开步骤列表（用户反馈 2026-11-19：思考过程默认展开，不要收起来）：运行中、完成后、历史消息都默认展开；
+ * 用户手动收起 / 展开过的以用户为准（在组件里，按这条回答记）。state 留着给以后按状态区分用
  */
-export const autoExpanded = (state: { waiting: boolean }): boolean => state.waiting;
+export const autoExpanded = (_state: { waiting: boolean }): boolean => true;
 
 /* =====================================================================
    第一层的一句话

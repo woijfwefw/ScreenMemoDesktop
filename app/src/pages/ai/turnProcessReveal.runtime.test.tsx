@@ -2,9 +2,9 @@
  * 「在过程里看 ›」的过程列表那一边（TurnProcess 消费 processReveal.ts 的请求，spec 5.4 / F11）——真的 TurnProcess 挂在 assistant-ui 的
  * external store 运行时下（react-dom/client，DOM 是 testing/miniDom）：
  * - 挂着就登记（useCanRevealInProcess 为真，链接才出现），卸载就注销；
- * - 按 toolCallId 找那一行（合并进同一桶的后一次调用也找得到）：展开列表、展开那一行就地的「交给 AI 的内容」，
- *   滚进视口、那一行闪一下（data-flash，600ms 后撤掉），请求清掉；焦点丢在 body 上时放到那一行的开关上；
- * - 找不到那一行：请求照样清掉，列表不动；别的回答的请求不碰。
+ * - 按 toolCallId 找那一行（合并进同一桶的后一次调用也找得到）：展开列表（列表默认开着；用户收起过的也重新展开）、
+ *   展开那一行就地的「交给 AI 的内容」，滚进视口、那一行闪一下（data-flash，600ms 后撤掉），请求清掉；焦点丢在 body 上时放到那一行的开关上；
+ * - 找不到那一行：请求照样清掉，列表不动（开着的还开着、用户收起的还收着）；别的回答的请求不碰。
  */
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { installMiniDom, type MiniElement } from "../../testing/miniDom";
@@ -112,13 +112,18 @@ describe("过程列表接「在过程里看 ›」", () => {
     expect(processRevealConsumers.get()).toEqual({});
   });
 
-  it("按 toolCallId：展开列表和那一行的「交给 AI 的内容」，滚进视口、闪一下，请求清掉；焦点丢在 body 上时放到那一行的开关上", async () => {
+  it("按 toolCallId：用户收起过的列表重新展开、展开那一行的「交给 AI 的内容」，滚进视口、闪一下，请求清掉；焦点丢在 body 上时放到那一行的开关上", async () => {
     frameStatusStore.set({ key: "unknown", map: new Map([[5, "ok"]]) });
     const proto = Object.getPrototypeOf(document.createElement("div"));
     const scrolled = vi.spyOn(proto, "scrollIntoView");
     const t = mount("a1");
     await settle();
-    expect(t.$$(".aip-steps"), "列表默认收着").toHaveLength(0);
+    expect(t.$$(".aip-steps"), "列表默认开着").toHaveLength(1);
+    expect(t.$$(".aip-step-ctx"), "没有哪一行的内容开着").toHaveLength(0);
+    // 用户把列表收起：「在过程里看」要能把它重新展开
+    flushSync(() => (t.container.querySelector("button.aip-line") as MiniElement).click());
+    await settle();
+    expect(t.$$(".aip-steps")).toHaveLength(0);
     (document.activeElement as MiniElement | null)?.blur?.();
 
     const closeAside = vi.fn();
@@ -153,13 +158,25 @@ describe("过程列表接「在过程里看 ›」", () => {
     t.unmount();
   });
 
-  it("找不到那一行：请求照样清掉，列表不动；别的回答的请求不碰", async () => {
+  it("找不到那一行：请求照样清掉，列表不动（默认开着的还开着、没有哪一行被展开或闪；用户收起的还收着）；别的回答的请求不碰", async () => {
     const t = mount("a1");
     await settle();
+    expect(t.$$(".aip-steps"), "列表默认开着").toHaveLength(1);
+    revealInProcess({ asideMode: "docked", closeAside: () => {} }, "a1", "nope");
+    await settle();
+    expect(processRevealStore.get()).toBeNull();
+    expect(t.$$(".aip-steps")).toHaveLength(1);
+    expect(t.$$(".aip-step-ctx")).toHaveLength(0);
+    expect(t.$$(".aip-tool").filter((row) => row.getAttribute("data-flash") != null)).toHaveLength(0);
+    // 用户收起之后：找不到的请求也不把它展开
+    flushSync(() => (t.container.querySelector("button.aip-line") as MiniElement).click());
+    await settle();
+    expect(t.$$(".aip-steps")).toHaveLength(0);
     revealInProcess({ asideMode: "docked", closeAside: () => {} }, "a1", "nope");
     await settle();
     expect(processRevealStore.get()).toBeNull();
     expect(t.$$(".aip-steps")).toHaveLength(0);
+    // 别的回答的请求：不碰（不清、不展开）
     revealInProcess({ asideMode: "docked", closeAside: () => {} }, "other-turn", "f1");
     await settle();
     expect(processRevealStore.get()?.turnId).toBe("other-turn");
