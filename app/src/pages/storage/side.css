@@ -1,1 +1,163 @@
-/* 存储页 · side（类名前缀见 SPEC.md） */
+/* 存储页 · side：「设备与位置」(.sg-side-*) +「一周里的记录时段」(.sg-pc-*)。规格 docs/redesign/storage/SPEC.md */
+
+/* ---------------- 设备与位置 ---------------- */
+.sg-side-card { padding-bottom: var(--sp-1); }
+.sg-side-list { list-style: none; margin: 0; padding: 0; }
+.sg-side-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 6px var(--sp-4);
+  border-top: var(--hairline-w, 1px) solid var(--separator);
+  font-size: var(--fs-4);
+  color: var(--text-secondary);
+}
+.sg-side-row:first-child { border-top: 0; }
+.sg-side-ic { flex: none; color: var(--text-muted); }
+.sg-side-t {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.sg-side-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary); }
+.sg-side-total .sg-side-name { font-weight: var(--fw-medium); }
+.sg-side-meta {
+  flex: none;
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sg-side-v {
+  flex: none;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sg-side-sep { color: var(--text-muted); }
+.sg-side-row > .ui-btn { flex: none; }
+.sg-side-skel { width: 120px; height: 12px; }
+.sg-side-skel.wide { width: 100%; max-width: 240px; }
+
+/* 数据位置：标题一行、路径一行（等宽 12px），路径中间省略——头部可缩成「C:\Users\Al…」，最后一段「\ScreenMemoDesktop」永远完整 */
+.sg-side-stack { flex-direction: column; align-items: stretch; gap: 2px; padding: 2px 0; }
+.sg-side-path {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-muted);
+  border-radius: var(--r-1);
+  cursor: default;
+}
+.sg-side-path-head { flex: 0 1 auto; min-width: 2.5em; overflow: hidden; text-overflow: ellipsis; }
+.sg-side-path-tail { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.sg-side-path:hover { color: var(--text-secondary); }
+.sg-side-fullpath { font-family: var(--font-mono); overflow-wrap: break-word; white-space: normal; }
+
+/* ---------------- 一周里的记录时段 ---------------- */
+/* 提示框挂在卡片里、默认在格子上方：卡片不能裁掉它（.st-card 默认 overflow: hidden） */
+.sg-pc.st-card { overflow: visible; padding-bottom: var(--sp-3); }
+.sg-pc-subskel { width: 140px; height: 12px; align-self: center; }
+.sg-pc-body { position: relative; margin: 0 var(--sp-4); }
+
+/* 5 档墨色：不透明（墨按卡片底色合成），最深一档 = 刻度尺原图那一档，整张图比刻度尺轻 */
+.sg-pc {
+  --pc-q1: color-mix(in srgb, rgb(var(--ink)) 11%, var(--bg-surface));
+  --pc-q2: color-mix(in srgb, rgb(var(--ink)) 22%, var(--bg-surface));
+  --pc-q3: color-mix(in srgb, rgb(var(--ink)) 34%, var(--bg-surface));
+  --pc-q4: color-mix(in srgb, rgb(var(--ink)) 47%, var(--bg-surface));
+  --pc-q5: color-mix(in srgb, rgb(var(--ink)) 62%, var(--bg-surface));
+  --pc-hollow: rgb(var(--ink) / .14);
+}
+
+.sg-pc-plot {
+  display: grid;
+  justify-content: start;
+  align-items: stretch;
+  width: max-content;
+  max-width: 100%;
+  border-radius: var(--r-1);
+  outline-offset: 3px;
+}
+.sg-pc-plot.loading { pointer-events: none; }
+.sg-pc-wd {
+  align-self: center;
+  font-size: var(--fs-3);
+  line-height: 1;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.sg-pc-cell {
+  display: block;
+  border-radius: 2px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--pc-hollow);
+}
+.sg-pc-cell.q1 { background: var(--pc-q1); box-shadow: none; }
+.sg-pc-cell.q2 { background: var(--pc-q2); box-shadow: none; }
+.sg-pc-cell.q3 { background: var(--pc-q3); box-shadow: none; }
+.sg-pc-cell.q4 { background: var(--pc-q4); box-shadow: none; }
+.sg-pc-cell.q5 { background: var(--pc-q5); box-shadow: none; }
+.sg-pc-cell.sk { background: var(--bg-raised); box-shadow: none; }
+/* 现在这个小时：1px 珊瑚描边（这张图唯一的珊瑚）；悬停 / 键盘停在的格子：1px 主文字色描边，压在珊瑚上面 */
+.sg-pc-cell.now { position: relative; z-index: 1; box-shadow: 0 0 0 1px var(--accent-fill); }
+.sg-pc-cell.on { position: relative; z-index: 2; box-shadow: 0 0 0 1px var(--text-primary); }
+.sg-pc-cell.now.on { box-shadow: 0 0 0 1px var(--text-primary), 0 0 0 2px var(--accent-fill); }
+
+/* 上方一排：每小时全周合计（帧数），底对齐的细柱，墨色同刻度尺的「已压缩」档 */
+.sg-pc-bar { display: flex; align-items: flex-end; }
+.sg-pc-bar > i { display: block; width: 100%; background: rgb(var(--ink) / .30); }
+.sg-pc-bar.on > i { background: rgb(var(--ink) / .55); }
+
+.sg-pc-tick {
+  height: 14px;
+  margin-top: 2px;
+  font-size: var(--fs-2);
+  line-height: 14px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: visible;
+}
+
+.sg-pc-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 6px;
+  row-gap: 4px;
+  padding: var(--sp-2) var(--sp-4) 0;
+  font-size: var(--fs-3);
+  line-height: 16px;
+  color: var(--text-muted);
+}
+.sg-pc-swatches { display: inline-flex; gap: 2px; }
+.sg-pc-swatches > i { display: block; width: 10px; height: 10px; border-radius: 2px; }
+.sg-pc-swatches > .q1 { background: var(--pc-q1); }
+.sg-pc-swatches > .q2 { background: var(--pc-q2); }
+.sg-pc-swatches > .q3 { background: var(--pc-q3); }
+.sg-pc-swatches > .q4 { background: var(--pc-q4); }
+.sg-pc-swatches > .q5 { background: var(--pc-q5); }
+.sg-pc-legend-note { display: inline-flex; align-items: center; margin-left: 10px; white-space: nowrap; }
+.sg-pc-sep { white-space: pre; }
+.sg-pc-hollow {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px var(--pc-hollow);
+}
+
+/* 提示框里的中文说明不小于 12px（时间线的 .sc-tip-note 是 11px） */
+.sg-pc .sc-tip-note { font-size: var(--fs-3); line-height: 16px; }

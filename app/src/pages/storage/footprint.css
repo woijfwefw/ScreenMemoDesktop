@@ -1,1 +1,141 @@
-/* 存储页 · footprint（类名前缀见 SPEC.md） */
+/* 存储页 · 每一个字节（FootprintCard.tsx，类名前缀 sg-fp-）
+ * 色键 / 条：截图两行用刻度尺的同两档墨色（原图 ink .62、已压缩 ink .30），其余各项一个中性墨色；轨道 --bg-raised。
+ * 没有彩色左边条、没有着色的面板；行 hover 只给 --bg-hover。 */
+.sg-fp {
+  --sg-fp-raw: rgb(var(--ink) / .62);
+  --sg-fp-cmp: rgb(var(--ink) / .30);
+  --sg-fp-dir: rgb(var(--ink) / .44);
+  --sg-fp-track: var(--bg-raised);
+  --sg-fp-x: var(--sp-4);
+  container: sg-fp / inline-size;
+  padding-bottom: var(--sp-1);
+}
+.sg-fp h2.sg-card-title { margin: 0; }
+.sg-fp-skel-sub { width: 220px; height: 12px; align-self: center; }
+
+/* 列：色键 · 名字和说明 · 占比条 · 大小 · 百分比 · 动作 */
+/* 定位容器：提示框（ChartTip）挂在这里，left / top 相对它算 */
+.sg-fp-body { position: relative; }
+.sg-fp-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  outline: none;
+}
+.sg-fp-list:focus-visible { box-shadow: inset 0 0 0 1px var(--ring), inset 0 0 0 4px var(--accent-soft); }
+.sg-fp-row {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) minmax(64px, 104px) 72px 48px 100px;
+  /* 第一行永远 40px 高：下面展开确认 / 跳过说明时，名字那一行不被挤扁 */
+  grid-template-rows: minmax(40px, auto);
+  align-items: center;
+  column-gap: var(--sp-3);
+  padding: 0 var(--sg-fp-x);
+  border-top: var(--hairline-w) solid var(--separator);
+}
+.sg-fp-row:first-child { border-top: 0; }
+.sg-fp-row.on { background: var(--bg-hover); }
+
+.sg-fp-key { display: block; width: 8px; height: 8px; border-radius: 2px; background: var(--sg-fp-dir); }
+.sg-fp-key.raw { background: var(--sg-fp-raw); }
+.sg-fp-key.cmp { background: var(--sg-fp-cmp); }
+.sg-fp-key.skel { background: var(--bg-raised); }
+
+.sg-fp-name { min-width: 0; display: flex; align-items: baseline; gap: var(--sp-2); overflow: hidden; white-space: nowrap; }
+.sg-fp-nm { flex: none; font-size: var(--fs-4); color: var(--text-primary); }
+.sg-fp-desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.sg-fp-row.zero .sg-fp-nm,
+.sg-fp-row.zero .sg-fp-size { color: var(--text-muted); }
+
+/* 4px 条：占合计的比例，从 0 开始；非零的至少 2px（行内 style 用 max(2px, x%)） */
+.sg-fp-bar { position: relative; display: block; height: 4px; border-radius: 2px; background: var(--sg-fp-track); overflow: hidden; }
+.sg-fp-bar > i { display: block; height: 100%; border-radius: 2px; background: var(--sg-fp-dir); }
+.sg-fp-bar.raw > i { background: var(--sg-fp-raw); }
+.sg-fp-bar.cmp > i { background: var(--sg-fp-cmp); }
+.sg-fp-bar-skel { background: var(--bg-raised); }
+
+.sg-fp-size { text-align: right; font-size: var(--fs-4); color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sg-fp-pct { text-align: right; font-size: var(--fs-3); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sg-fp-act { display: flex; justify-content: flex-end; min-width: 0; }
+.sg-fp-act .ui-btn[data-size="sm"] { height: var(--ctl-sm); padding-inline: var(--sp-2); }
+
+.sg-fp-skel-size { display: inline-block; width: 52px; height: 12px; vertical-align: middle; }
+.sg-fp-skel-pct { display: inline-block; width: 32px; height: 10px; vertical-align: middle; }
+.sg-fp-skel-row .sg-fp-name { align-items: center; }
+
+/* 做完的结果：在动作那一格，一个勾 + 「已腾出 X」 */
+.sg-fp-done {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: var(--fs-3); color: var(--text-secondary);
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.sg-fp-done > svg { flex: none; color: var(--text-muted); }
+
+/* 跳过的文件：名字那一列下面一行小字 */
+.sg-fp-note {
+  grid-column: 2 / -1;
+  margin: -4px 0 8px;
+  font-size: var(--fs-3); line-height: 16px;
+  color: var(--text-muted);
+}
+
+/* 删除旧备份的确认：就在这一行里展开，不着色；列出每个文件的时间、名字、大小 */
+.sg-fp-row.open { background: none; }
+.sg-fp-confirm {
+  grid-column: 2 / -1;
+  padding: 2px 0 12px;
+  font-size: var(--fs-3);
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+.sg-fp-confirm-q { margin: 0 0 6px; color: var(--text-primary); }
+.sg-fp-files {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 4px 0;
+  border-top: var(--hairline-w) solid var(--separator);
+  border-bottom: var(--hairline-w) solid var(--separator);
+}
+.sg-fp-files li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: var(--sp-3);
+  align-items: baseline;
+  padding: 2px 0;
+  font-variant-numeric: tabular-nums;
+}
+.sg-fp-file-date { color: var(--text-secondary); white-space: nowrap; }
+.sg-fp-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; }
+.sg-fp-file-size { text-align: right; color: var(--text-primary); white-space: nowrap; }
+.sg-fp-confirm-btns { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+
+/* 提示框里：精确字节数 + 完整说明（行里被截断时看这里） */
+.sg-fp-tip-note { margin-top: 4px; font-size: var(--fs-3); line-height: 16px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.sg-fp-tip-desc { max-width: 280px; white-space: normal; font-size: var(--fs-3); line-height: 16px; color: var(--text-muted); }
+
+/* 页脚：可以马上腾出多少 */
+.sg-fp-foot {
+  display: flex; align-items: flex-start; gap: var(--sp-2);
+  margin-top: 2px;
+  padding: 10px var(--sg-fp-x) 8px;
+  border-top: var(--hairline-w) solid var(--separator);
+  font-size: var(--fs-3); line-height: 18px;
+  color: var(--text-secondary);
+}
+.sg-fp-foot > svg { flex: none; margin-top: 2px; color: var(--text-muted); }
+.sg-fp-foot b { font-weight: var(--fw-medium); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.sg-fp .st-error { margin-top: var(--sp-2); }
+
+/* 窄卡片：说明挪到第二行，从名字那一列一直铺到右边（不再挤在名字后面被截断）；条变短 */
+@container sg-fp (max-width: 620px) {
+  .sg-fp-row { grid-template-columns: 8px minmax(0, 1fr) 56px 68px 44px 84px; grid-template-rows: minmax(34px, auto); column-gap: 10px; }
+  .sg-fp-name { display: contents; }
+  .sg-fp-key, .sg-fp-nm, .sg-fp-bar, .sg-fp-size, .sg-fp-pct, .sg-fp-act { grid-row: 1; }
+  .sg-fp-nm { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sg-fp-desc { grid-column: 2 / -1; grid-row: 2; margin: -6px 0 8px; white-space: normal; line-height: 16px; }
+  .sg-fp-skel-row .sg-fp-name { display: flex; grid-column: 2; grid-row: 1; }
+}
+@container sg-fp (max-width: 460px) {
+  .sg-fp-row { grid-template-columns: 8px minmax(0, 1fr) 64px 44px 72px; }
+  .sg-fp-bar { display: none; }
+}

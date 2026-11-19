@@ -1,1 +1,150 @@
-/* 存储页 · apps（类名前缀见 SPEC.md） */
+/* 存储页 · 按应用（类名前缀 sg-apps-；规格见 docs/redesign/storage/SPEC.md「By app」）
+ *
+ * 表头和每一行各是一个同列宽的 grid（--sg-apps-cols）。卡片是容器（container: sg-apps），
+ * 窄卡片先收帧数列、再收近 30 天；近 30 天的柱宽由 AppLedger.tsx 按卡片宽度定（< 760 → 每天 4px），两边的分界一致：
+ * 卡片有 1px 边框，border-box 760 = content-box 758。
+ */
+.sg-apps {
+  position: relative; /* ChartTip 相对卡片定位 */
+  container: sg-apps / inline-size;
+  padding-bottom: var(--sp-1);
+}
+.sg-apps .sg-card-title { margin: 0; }
+.sg-apps .sg-card-head { align-items: center; }
+.sg-apps-link { margin: -6px -8px -6px auto; }
+.sg-apps-skel-sub { width: 220px; height: 12px; }
+
+.sg-apps-body {
+  --sg-apps-cols:
+    minmax(160px, 1fr)       /* 应用 */
+    92px                     /* 占用 */
+    minmax(140px, 220px)     /* 占比 */
+    84px                     /* 帧数 */
+    176px                    /* 近 30 天（每天 5px：149 + 左右内边距） */
+    112px;                   /* 最近 */
+  margin-top: var(--sp-1);
+}
+/* 整张表是一个 Tab 停靠点；焦点环画在里面（卡片 overflow: hidden 会裁掉外沿） */
+.sg-apps-table { border-radius: var(--r-2); }
+.sg-apps-table:focus-visible { outline-offset: -2px; }
+
+.sg-apps-tr {
+  display: grid;
+  grid-template-columns: var(--sg-apps-cols);
+  align-items: center;
+  height: 36px;
+  padding: 0 var(--sp-2);
+  border-top: var(--hairline-w, 1px) solid var(--separator);
+  font-size: var(--fs-4);
+  color: var(--text-secondary);
+}
+.sg-apps-tr:not(.sg-apps-th):not(.sg-apps-skel):hover { background: var(--bg-hover); }
+
+.sg-apps-c {
+  min-width: 0;
+  padding: 0 var(--sp-3);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sg-apps-c:is(.c-size, .c-frames, .c-last) { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* 表头：12px 弱化字；英文表头首字母大写（复用的词条里有小写的 share / last） */
+.sg-apps-th {
+  height: 30px;
+  border-top: 0;
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+}
+.sg-apps-th > .sg-apps-c::first-letter { text-transform: uppercase; }
+/* 按占用排序：占用列的表头用主字色 */
+.sg-apps-th > .c-size { color: var(--text-primary); }
+
+/* 应用：16px 图标 + 名称 */
+.sg-apps-tr .c-app { display: flex; align-items: center; gap: var(--sp-2); }
+.sg-apps-tr .c-app > .tw-icon { border-radius: 3px; }
+.sg-apps-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary); }
+.sg-apps-tr .c-size { color: var(--text-primary); }
+.sg-apps-tr .c-last { color: var(--text-muted); }
+
+/* 占比：4px 条（从 0 开始，宽 = 占全部截图的比例）+ 百分比 */
+.sg-apps-tr .c-share { display: flex; align-items: center; gap: var(--sp-2); }
+.sg-apps-bar {
+  flex: 1;
+  min-width: 0;
+  display: block;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+.sg-apps-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--c);
+  opacity: var(--app-op);
+}
+.sg-apps-bar > i.o { opacity: 1; }
+.sg-apps-tr .c-share > em {
+  flex: none;
+  width: 40px;
+  text-align: right;
+  font-style: normal;
+  font-size: var(--fs-3);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 近 30 天：帧数，全表同一对数刻度；今天珊瑚色；记录范围内没帧的日子一道底 */
+.sg-apps-tr .c-spark { display: flex; align-items: center; height: 100%; overflow: visible; }
+.sg-apps-spark { display: block; flex: none; }
+.sg-apps-spark .z { fill: rgb(var(--ink) / .14); }
+.sg-apps-spark .on { fill: rgb(var(--ink) / .36); }
+.sg-apps-spark .on.a { fill: rgb(var(--ink) / .62); }
+.sg-apps-spark .t { fill: var(--accent-fill); }
+.sg-apps-spark .cur { fill: rgb(var(--ink) / .07); }
+
+/* 其余 N 个应用：整行是按钮 */
+.sg-apps-more {
+  width: 100%;
+  margin: 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--fs-4);
+  text-align: left;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.sg-apps-more .sg-apps-name { color: var(--text-secondary); }
+.sg-apps-chev {
+  flex: none;
+  width: 16px;
+  color: var(--text-muted);
+  transition: transform var(--dur-fast, 120ms) ease;
+}
+.sg-apps-more.open .sg-apps-chev { transform: rotate(-90deg); }
+.sg-apps-more:focus-visible { outline-offset: -2px; }
+
+.sg-apps-empty {
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+  font-size: var(--fs-4);
+  color: var(--text-muted);
+}
+
+/* 提示框里的色键：深色模式按 --app-op 压一档（同条的颜色） */
+.sg-apps-key { opacity: var(--app-op); }
+.sg-apps-key.o { opacity: 1; }
+
+/* 窄卡片：先收帧数列（每天 4px 的迷你图），再收近 30 天 */
+@container sg-apps (max-width: 757.98px) {
+  .sg-apps-body { --sg-apps-cols: minmax(120px, 1fr) 88px minmax(110px, 160px) 0 148px 104px; }
+  .sg-apps-c.c-frames { padding: 0; visibility: hidden; }
+}
+@container sg-apps (max-width: 599.98px) {
+  .sg-apps-body { --sg-apps-cols: minmax(120px, 1fr) 84px minmax(90px, 140px) 0 0 96px; }
+  .sg-apps-c.c-spark { padding: 0; visibility: hidden; }
+}
