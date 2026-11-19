@@ -166,6 +166,34 @@ export async function deleteBackups(root: string, names?: readonly string[]): Pr
   return { deleted, bytesFreed, failed };
 }
 
+/**
+ * 清空一个缓存目录里的文件（缩略图缓存：按需重新生成，删了不影响任何记录）。目录本身留着。
+ * 删不掉的（正被读着）跳过，算进 failed。返回实际腾出的字节。
+ */
+export async function clearDirectory(path: string): Promise<{ deleted: number; bytesFreed: number; failed: number }> {
+  let deleted = 0;
+  let bytesFreed = 0;
+  let failed = 0;
+  let entries: Dirent[];
+  try {
+    entries = await readdir(path, { withFileTypes: true });
+  } catch {
+    return { deleted, bytesFreed, failed };
+  }
+  for (const entry of entries) {
+    const full = join(path, entry.name);
+    try {
+      const size = entry.isDirectory() ? await directoryBytes(full) : (await stat(full)).size;
+      await rm(full, { recursive: true, force: false });
+      deleted += 1;
+      bytesFreed += size;
+    } catch {
+      failed += 1;
+    }
+  }
+  return { deleted, bytesFreed, failed };
+}
+
 /** 缓存 + 同一时刻只扫一遍。now 只给测试用 */
 export function createFootprintService(getRoot: () => string, now: () => number = Date.now) {
   let cache: { root: string; result: Omit<StorageFootprintResult, "disk"> } | null = null;

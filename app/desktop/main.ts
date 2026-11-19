@@ -17,7 +17,7 @@ import { dataDir } from "./shared/paths.js";
 import { appIcon, disposeNative, listInstalledApps, requestScreenPermission, screenPermissionGranted } from "./shared/native.js";
 import type { CommandMap } from "./shared/commands.js";
 import { migrateLegacyPreferences } from "./legacy-preferences.js";
-import { createFootprintService, deleteBackups, directoryBytes } from "./storage-footprint.js";
+import { clearDirectory, createFootprintService, deleteBackups, directoryBytes } from "./storage-footprint.js";
 
 const desktopDir = dirname(fileURLToPath(import.meta.url));
 const applicationDir = resolve(desktopDir, "..");
@@ -118,6 +118,12 @@ const commands: CommandMap = {
   storage_delete_backups: async (args) => {
     const names = Array.isArray(args.names) ? args.names.map(String) : undefined;
     const result = await deleteBackups(dataDir(), names);
+    storageFootprint.invalidate();
+    return result;
+  },
+  // 清缩略图缓存（时间线 / 应用页的小图，按需重新生成）；界面随后发 sm-storage-updated，FrameThumbnail 清掉内存里的地址
+  storage_clear_thumbnails: async () => {
+    const result = await clearDirectory(join(dataDir(), "thumb-cache"));
     storageFootprint.invalidate();
     return result;
   },

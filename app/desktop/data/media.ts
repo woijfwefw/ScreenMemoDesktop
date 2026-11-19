@@ -4,7 +4,7 @@ import { browserFamilyOf, LOOKBACK_MS } from "../shared/browser-align.js";
 import { addCleanFrameRanges, idRuns, openDatabase } from "../shared/db.js";
 import { dataDir } from "../shared/paths.js";
 import { nativeModule } from "../shared/runtime.js";
-import { getHistorySettings, persistHistorySettings } from "../settings.js";
+import { getHistorySettings, persistHistoryLastRun, persistHistorySettings } from "../settings.js";
 import { browserEventScope } from "./queries.js";
 import {
   browserFrameExclusionCount, clearBrowserFrameExclusions, deleteBrowserEventsKeepingExclusions, deleteInBatchesAsync,
@@ -563,6 +563,7 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
 
     result.finishedAt = Date.now();
     persistHistorySettings({ ...settings, lastRunAt: result.finishedAt });
+    persistHistoryLastRun(result);
     return result;
   } finally {
     thumbs.close();

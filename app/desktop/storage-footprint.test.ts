@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createFootprintService, deleteBackups, directoryBytes, listBackups, scanFootprint } from "./storage-footprint.js";
+import { clearDirectory, createFootprintService, deleteBackups, directoryBytes, listBackups, scanFootprint } from "./storage-footprint.js";
 
 let root = "";
 const put = (rel: string, bytes: number) => {
@@ -112,5 +112,16 @@ describe("数据库备份", () => {
     expect(fp.database).toBe(4096);
     expect(fp.other).toBe(39);
     expect(await deleteBackups(join(root, "nope"))).toEqual({ deleted: 0, bytesFreed: 0, failed: [] });
+  });
+});
+
+describe("清空缓存目录", () => {
+  it("删掉目录里的文件和子目录，目录本身留着；返回腾出的字节", async () => {
+    put("cache-x/a.jpg", 100);
+    put("cache-x/sub/b.jpg", 50);
+    const r = await clearDirectory(join(root, "cache-x"));
+    expect(r).toEqual({ deleted: 2, bytesFreed: 150, failed: 0 });
+    expect(await directoryBytes(join(root, "cache-x"))).toBe(0);
+    expect(await clearDirectory(join(root, "nope"))).toEqual({ deleted: 0, bytesFreed: 0, failed: 0 });
   });
 });

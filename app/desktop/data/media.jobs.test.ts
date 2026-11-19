@@ -23,6 +23,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "../shared/db.js";
 import { createDispatcher, setTurnYielder, type DataReply } from "./dispatch.js";
 import { mediaCommands, mediaJobCommands } from "./media.js";
+import { getHistorySettings } from "../settings.js";
 
 const DAY = 86_400_000;
 const OLD = 450;
@@ -112,6 +113,18 @@ describe("删帧、历史维护不占着数据 worker 的队列", () => {
     expect(String(replies[2].result)).toMatch(/420_480\.jpg$/);
     expect(existsSync(join(tmp.dir, "thumb-cache", "420_480.jpg"))).toBe(false);
     expect(existsSync(join(tmp.dir, "thumb-cache", "1_480.jpg"))).toBe(false);
+    // 存储页「上次维护」用的是存下来的真实结果，不是推算
+    const saved = getHistorySettings() as unknown as { lastRunAt: number; lastRun: Record<string, number> };
+    const run = replies[3].result as Record<string, number>;
+    expect(saved.lastRun).toEqual({
+      compressedCount: run.compressedCount,
+      deletedCount: OLD - 1,
+      bytesFreed: run.bytesFreed,
+      failedCount: run.failedCount,
+      finishedAt: run.finishedAt,
+      browserEventsDeleted: run.browserEventsDeleted,
+    });
+    expect(saved.lastRunAt).toBe(run.finishedAt);
   });
 
   it("删应用：排着的查询在删除中途就跑了，删完的结果照旧", async () => {
