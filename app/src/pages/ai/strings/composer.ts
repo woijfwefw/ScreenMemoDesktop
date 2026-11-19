@@ -115,6 +115,11 @@ export default {
   "立即压缩": "Condense now",
   "正在压缩…": "Condensing…",
   "回复结束后才能压缩": "Available after the reply",
+  // 输入框上一直显示的上下文用量（用户反馈 2026-11-19）
+  "上下文已用 {p}%": "{p}% of context used",
+  "{used} / {cap} tokens": "{used} / {cap} tokens",
+  "压缩后，前面的内容会变成一份摘要，AI 之后只看摘要。": "Condensing turns earlier messages into a summary, and AI reads only the summary from then on.",
+  "查看模型上下文": "View model context",
 
   // 用户气泡
   "截图已删除": "Screenshot deleted",

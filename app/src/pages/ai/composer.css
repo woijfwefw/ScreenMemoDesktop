@@ -319,18 +319,39 @@ button.aic-ctx-thumb { cursor: zoom-in; }
 .aic-tpl:hover .aic-tpl-del,
 .aic-tpl:has(:focus-visible) .aic-tpl-del { visibility: visible; }
 
-/* ---------------- 上下文圆环（≥70% 才出现；≥90% --warn） ---------------- */
+/* ---------------- 上下文用量（一直显示：圆环 + 百分比；≥90% --warn） ---------------- */
 .aic-ring {
-  display: grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex: none;
-  width: 24px;
   height: 24px;
-  padding: 0;
+  padding: 0 var(--sp-2) 0 5px;
   border-radius: var(--r-full);
   background: none;
+  color: var(--text-muted);
   cursor: pointer;
 }
+.aic-ring-pct { font-size: var(--fs-3); font-variant-numeric: tabular-nums; line-height: 1; }
+.aic-ring.warn .aic-ring-pct { color: var(--warn); }
+.aic-ring:hover .aic-ring-pct,
+.aic-ring.open .aic-ring-pct { color: var(--text-secondary); }
+.aic-ring-meter { height: 4px; margin: var(--sp-2) 0 var(--sp-1); border-radius: var(--r-full); background: var(--bg-raised); overflow: hidden; }
+.aic-ring-meter-bar { display: block; height: 100%; border-radius: inherit; background: var(--text-secondary); }
+.aic-ring-meter-bar.warn { background: var(--warn); }
+.aic-ring-usage { margin: 0; font-size: var(--fs-3); font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.aic-ring-more {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--fs-3);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.aic-ring-more:hover { color: var(--text-primary); text-decoration: underline; }
+.aic-ring-more:focus-visible { outline: none; box-shadow: 0 0 0 1px var(--ring); border-radius: var(--r-1); }
 .aic-ring:hover,
 .aic-ring.open { background: var(--bg-hover); }
 .aic-ring:focus-visible { outline: none; box-shadow: 0 0 0 1px var(--ring); }
