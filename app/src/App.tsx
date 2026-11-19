@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Button } from "./ui/Button";
-import { t } from "./i18n";
 import { invoke } from "./platform";
 import Onboarding from "./onboarding/Onboarding";
 import Settings, { type EngineStatus, type EngineSettings } from "./pages/Settings";
@@ -12,9 +10,7 @@ import type { AppInfo, FrameRow, HomeStats } from "./types";
 import { autoRunDay, getDynamicsRuntime, subscribeDynamicsRuntime } from "./ai/segments";
 import { loadAiSettings } from "./ai/settingsStore";
 import { openSettingsSection } from "./settings/model";
-import { fmtSize } from "./format";
-import StorageViz from "./pages/StorageViz";
-import HistoryMaintenance from "./pages/HistoryMaintenance";
+import StoragePage from "./pages/storage/StoragePage";
 import { initTheme } from "./theme";
 import { initMediaProtection } from "./mediaPrivacy";
 import { initPrivacy } from "./privacy";
@@ -800,54 +796,22 @@ function MainApp() {
 
         {page === "storage" && (
           <main className="page-canvas">
-            <div className="st-page">
-              <h1 className="st-title">存储</h1>
-              <section className="card st-card">
-                <div className="st-card-head">数据位置</div>
-                <div className="st-row">
-                  <div className="st-row-main">
-                    <div className="st-row-title">本地数据目录</div>
-                    <div className="st-row-desc ob-path">{dataDir || "…"}</div>
-                  </div>
-                  <Button onClick={() => invoke("open_data_dir").catch(() => {})}>
-                    {t("打开")}
-                  </Button>
-                </div>
-              </section>
-              <section className="card st-card">
-                <div className="st-card-head">设备与记录</div>
-                {devices.map((d) => (
-                  <div className="st-row" key={d.id}>
-                    <div className="st-row-main">
-                      <div className="st-row-title">
-                        {d.platform === "macos" || d.platform === "windows" ? "💻 " : "📱 "}
-                        <span className="st-device-name">{d.name}</span>
-                      </div>
-                      <div className="st-row-desc">{d.platform}</div>
-                    </div>
-                    <span className="st-row-value">{d.count} 帧</span>
-                  </div>
-                ))}
-                <div className="st-row">
-                  <div className="st-row-main">
-                    <div className="st-row-title">全部记录</div>
-                  </div>
-                  <span className="st-row-value">
-                    {stats?.totalCount ?? 0} 帧 · {fmtSize(stats?.totalSize ?? 0)}
-                  </span>
-                </div>
-              </section>
-              <StorageViz
-                appName={appName}
-                icons={icons}
-                requestIcons={requestIcons}
-                onOpenBrowserSettings={() => {
-                  openSettingsSection("browser", "set-b-browser-data");
-                  setPage("settings");
-                }}
-              />
-              <HistoryMaintenance />
-            </div>
+            <StoragePage
+              appName={appName}
+              icons={icons}
+              requestIcons={requestIcons}
+              devices={devices}
+              dataDir={dataDir}
+              onOpenDay={(day) => {
+                pickDay(day);
+                setPage("timeline");
+              }}
+              onOpenApps={openAppsPage}
+              onOpenBrowserSettings={() => {
+                openSettingsSection("browser", "set-b-browser-data");
+                setPage("settings");
+              }}
+            />
           </main>
         )}
 

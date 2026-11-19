@@ -1,0 +1,38 @@
+/*
+ * 存储页的页面骨架（各部分自己的样式在 hero / ruler / footprint / side / apps.css，类名前缀 sg-hero- / sg-ruler- / sg-fp- / sg-side- / sg-pc- / sg-apps-）。
+ * 列宽：比设置类页面（.st-page 1080）宽一档，刻度尺要横向空间；两侧留白同 .st-page。
+ */
+.sg-page {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 32px 24px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+/* 第三排：左「每一个字节」，右「设备与位置」+「记录时段」；窄窗口叠成一列 */
+.sg-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 400px);
+  gap: 16px;
+  align-items: start;
+}
+.sg-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+@media (max-width: 1180px) {
+  .sg-grid { grid-template-columns: minmax(0, 1fr); }
+}
+/* 卡片标题行：标题（12px 半粗次级色，同 .st-card-head）+ 同行的弱化说明 */
+.sg-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: var(--sp-3) var(--sp-4) var(--sp-2);
+}
+.sg-card-title { font-size: var(--fs-4); font-weight: var(--fw-semibold); color: var(--text-primary); white-space: nowrap; }
+.sg-card-sub { font-size: var(--fs-3); color: var(--text-muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-card-head > .sg-card-aside { margin-left: auto; flex: none; }
+/* 骨架：数据没到时占位的灰条（不闪：刷新时保留旧数据，只有第一次加载才出现） */
+.sg-skel { display: block; border-radius: var(--r-1); background: var(--bg-raised); }
+/* 共用提示框：.sc-tip 默认挂在活动条下面（top 写死），这里由 ChartTip 自己算位置 */
+.sc-tip.sg-tip { top: 0; }

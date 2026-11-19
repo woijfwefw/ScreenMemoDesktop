@@ -422,3 +422,21 @@ export function sizeParts(bytes: number): [string, string] {
 
 /** 每天多少：≥1 GB 写 GB，否则 MB */
 export const fmtRate = (bytesPerDay: number) => fmtSize(bytesPerDay);
+
+/* ---------------- 天数 / 时长 ---------------- */
+
+/** 记录了几天：从第一帧那天到今天（含今天），按日历算。整页只用这一个定义（标题、14 天门槛都用它） */
+export function recordedDays(days: readonly StorageDay[], today: string): number {
+  return days.length ? daysBetween(days[0].day, today) + 1 : 0;
+}
+
+/**
+ * 粗略时长（只往下取整，不往上凑：232 天说「7 个月」，不说「8 个月」）：
+ * < 60 天 → 天；< 2 年 → 月（30 天一月）；否则 → 年（365 天一年）。
+ */
+export function roughDuration(days: number): { n: number; unit: "day" | "month" | "year" } {
+  const d = Math.max(0, Math.floor(days));
+  if (d < 60) return { n: d, unit: "day" };
+  if (d < 730) return { n: Math.floor(d / 30), unit: "month" };
+  return { n: Math.floor(d / 365), unit: "year" };
+}

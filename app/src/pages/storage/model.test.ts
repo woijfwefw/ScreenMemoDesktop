@@ -14,6 +14,8 @@ import {
   fillDays,
   projectRunway,
   rawBytesPerFrame,
+  recordedDays,
+  roughDuration,
   recentRate,
   sizeParts,
   type MaintenancePolicy,
@@ -243,5 +245,21 @@ describe("应用行 / 大号数字", () => {
     expect(sizeParts(476.9 * GB)).toEqual(["477", "GB"]);
     expect(sizeParts(612 * MB)).toEqual(["612", "MB"]);
     expect(sizeParts(51.7 * MB)).toEqual(["51.7", "MB"]);
+  });
+});
+
+describe("天数 / 时长", () => {
+  it("记录天数 = 第一帧那天到今天（含今天）", () => {
+    expect(recordedDays([day(addDays(TODAY, -11), 1, 1)], TODAY)).toBe(12);
+    expect(recordedDays([day(TODAY, 1, 1)], TODAY)).toBe(1);
+    expect(recordedDays([], TODAY)).toBe(0);
+  });
+
+  it("粗略时长只往下取整", () => {
+    expect(roughDuration(45.9)).toEqual({ n: 45, unit: "day" });
+    expect(roughDuration(232)).toEqual({ n: 7, unit: "month" });
+    expect(roughDuration(729)).toEqual({ n: 24, unit: "month" });
+    expect(roughDuration(800)).toEqual({ n: 2, unit: "year" });
+    expect(roughDuration(-3)).toEqual({ n: 0, unit: "day" });
   });
 });

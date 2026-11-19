@@ -15,6 +15,7 @@ import AI_COMPOSER_EN from "./pages/ai/strings/composer";
 import AI_HOME_EN from "./pages/ai/strings/home";
 import AI_VIEWER_EN from "./pages/ai/strings/viewer";
 import { UI_EN } from "./ui/strings";
+import STORAGE_EN from "./pages/storage/strings";
 
 export type LangPref = "auto" | "zh" | "en";
 const KEY = "sm_lang";
@@ -1687,6 +1688,7 @@ const EN: Record<string, string> = {
   ...AI_HOME_EN,
   ...AI_VIEWER_EN,
   ...UI_EN,
+  ...STORAGE_EN,
   ...CORE_EN,
 };
 
