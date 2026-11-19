@@ -86,7 +86,20 @@ export function useStorage(): StorageState {
     window.addEventListener("sm-storage-updated", onUpdated);
     window.addEventListener("focus", onVisible);
     document.addEventListener("visibilitychange", onVisible);
+    // 过了零点：「今天」换了一天，帧统计重取（各部分的「今天 / 昨天」都从 overview.generatedAt 来），维护预览也重算
+    let midnight = 0;
+    const armMidnight = () => {
+      const now = new Date();
+      const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5).getTime();
+      midnight = window.setTimeout(() => {
+        loadOverview();
+        window.dispatchEvent(new Event("sm-storage-midnight"));
+        armMidnight();
+      }, next - now.getTime());
+    };
+    armMidnight();
     return () => {
+      window.clearTimeout(midnight);
       live.current = false;
       window.removeEventListener("sm-storage-updated", onUpdated);
       window.removeEventListener("focus", onVisible);

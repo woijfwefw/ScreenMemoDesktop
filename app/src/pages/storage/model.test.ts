@@ -18,6 +18,13 @@ import {
   roughDuration,
   recentRate,
   sizeParts,
+  fmtCount,
+  fmtShare,
+  fmtShortDate,
+  fmtSize,
+  whenParts,
+  lastRunTime,
+  compressedBytesPerFrame,
   type MaintenancePolicy,
   type StorageDay,
   type StorageFrames,
@@ -139,7 +146,7 @@ describe("按策略推算还能用多久", () => {
   it("用实测的压缩后大小（有压过的帧时）", () => {
     // 前 100 天都压过（每帧 100 KB），最近 30 天每帧 1 MB
     const days = history(130, 1000, MB, 31, 100 * 1024);
-    const r = projectRunway({ days, frames: framesOf(days), today: TODAY, free: 50 * GB, policy: policy({ compressAfterDays: 30, compressTargetKb: 900 }) });
+    const r = projectRunway({ days, frames: framesOf(days), today: TODAY, free: 50 * GB, policy: policy({ compressAfterDays: 30, compressTargetKb: 900 }), measuredTargetKb: 900 });
     expect(r.kind).toBe("fills");
     if (r.kind !== "fills") return;
     // 稳态净增 ≈ 1000 × 100 KB ≈ 97.7 MB/天：50 GB 的预算撑 ~500 天（前 30 天还在按原始大小涨，再减一点）
@@ -261,5 +268,54 @@ describe("天数 / 时长", () => {
     expect(roughDuration(729)).toEqual({ n: 24, unit: "month" });
     expect(roughDuration(800)).toEqual({ n: 2, unit: "year" });
     expect(roughDuration(-3)).toEqual({ n: 0, unit: "day" });
+  });
+});
+
+describe("全页统一的格式", () => {
+  it("fmtSize / sizeParts 按显示出来的数字进位：不写四位数的 MB、KB", () => {
+    expect(fmtSize(999.9 * MB)).toBe("999.9 MB");
+    expect(fmtSize(1000 * MB)).toBe("0.98 GB");
+    expect(fmtSize(1023.9 * MB)).toBe("1.00 GB");
+    expect(fmtSize(999 * 1024)).toBe("999 KB");
+    expect(fmtSize(1016 * 1024)).toBe("1.0 MB");
+    expect(sizeParts(1020 * MB)).toEqual(["1.00", "GB"]);
+    expect(sizeParts(99.97 * MB)).toEqual(["100", "MB"]);
+  });
+
+  it("计数、占比、短日期、什么时候", () => {
+    expect(fmtCount(1234567.4)).toBe("1,234,567");
+    expect(fmtShare(0, 100)).toBe("0%");
+    expect(fmtShare(0.04, 100)).toBe("<0.1%");
+    expect(fmtShare(8.26, 100)).toBe("8.3%");
+    expect(fmtShare(31, 100)).toBe("31.0%");
+    const now = new Date(2026, 10, 19, 14, 26).getTime();
+    expect(fmtShortDate("2026-04-20", now)).toBe("4/20");
+    expect(fmtShortDate(new Date(2025, 11, 31).getTime(), now)).toBe("2025/12/31");
+    expect(whenParts(new Date(2026, 10, 19, 3, 5).getTime(), now)).toEqual({ kind: "today", text: "03:05" });
+    expect(whenParts(new Date(2026, 10, 18, 23, 59).getTime(), now)).toEqual({ kind: "yesterday", text: "23:59" });
+    expect(whenParts(new Date(2026, 10, 16, 9, 0).getTime(), now)).toEqual({ kind: "date", text: "11/16" });
+    expect(lastRunTime({ lastRunAt: 5, lastRun: { finishedAt: 9 } })).toBe(9);
+    expect(lastRunTime({ lastRunAt: 5, lastRun: null })).toBe(5);
+    expect(lastRunTime(null)).toBeNull();
+  });
+
+  it("压缩后单帧大小跟着单张目标体积变（有实测时按当时的目标缩放）", () => {
+    const frames = { ...framesOf([]), compressedCount: 10, compressedBytes: 10 * 200 * 1024 };
+    expect(compressedBytesPerFrame(frames, { compressTargetKb: 240 })).toBe(200 * 1024);
+    expect(compressedBytesPerFrame(frames, { compressTargetKb: 120 })).toBe(100 * 1024);
+    expect(compressedBytesPerFrame(frames, { compressTargetKb: 480 }, 480)).toBe(200 * 1024);
+    expect(compressedBytesPerFrame(framesOf([]), { compressTargetKb: 100 })).toBeCloseTo(100 * 1024 * 0.88);
+  });
+});
+
+describe("推算：过期线不晚于压缩线时不会重复算", () => {
+  it("压缩 30 天 + 保留 30 天 ≡ 不压缩 + 保留 30 天", () => {
+    const days = history(60, 1000, MB);
+    const a = projectRunway({ days, frames: framesOf(days), today: TODAY, free: 5 * GB, policy: policy({ compressAfterDays: 30, expireAfterDays: 30 }) });
+    const b = projectRunway({ days, frames: framesOf(days), today: TODAY, free: 5 * GB, policy: policy({ expireAfterDays: 30 }) });
+    expect(a).toEqual(b);
+    const c = projectRunway({ days, frames: framesOf(days), today: TODAY, free: 5 * GB, policy: policy({ compressAfterDays: 180, expireAfterDays: 90 }) });
+    const d = projectRunway({ days, frames: framesOf(days), today: TODAY, free: 5 * GB, policy: policy({ expireAfterDays: 90 }) });
+    expect(c).toEqual(d);
   });
 });

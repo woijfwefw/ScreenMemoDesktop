@@ -38,7 +38,8 @@ const SETTINGS: MaintenanceSettings = {
 function state(patch: Partial<MaintenanceState> = {}): MaintenanceState {
   return {
     settings: SETTINGS,
-    preview: { compressCount: 1897, compressBytes: 556 * 1024 * 1024, expireCount: 36783, expireBytes: 4.58 * 1024 ** 3, expireBrowserCount: 120 },
+    preview: { compressCount: 1897, compressBytes: 556 * 1024 * 1024, expireCount: 36783, expireBytes: 4.58 * 1024 ** 3, expireBrowserCount: 120, expireStarredKept: 0 },
+    previewError: "",
     previous: null,
     update: () => {},
     revert: () => {},
@@ -124,7 +125,7 @@ describe("维护区", () => {
     const off = { ...SETTINGS, compressAfterDays: 0, expireAfterDays: 0 };
     const html = renderToStaticMarkup(
       h(RulerMaintenance, {
-        maintenance: state({ settings: off, nothingEnabled: true, preview: { compressCount: 0, compressBytes: 0, expireCount: 0, expireBytes: 0, expireBrowserCount: 0 } }),
+        maintenance: state({ settings: off, nothingEnabled: true, preview: { compressCount: 0, compressBytes: 0, expireCount: 0, expireBytes: 0, expireBrowserCount: 0, expireStarredKept: 0 } }),
         today: TODAY,
         firstDay: "2026-04-20",
         starredKept: 0,

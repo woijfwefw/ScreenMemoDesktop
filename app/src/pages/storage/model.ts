@@ -20,6 +20,8 @@ export const RATE_WINDOW_DAYS = 30;
 export const RUNWAY_CAP_DAYS = 5 * 365;
 /** 压缩后的单帧大小：没有实测（还没压过）时按目标大小的这个比例估（JPEG 二分找质量，一般落在目标的 80–95%） */
 export const COMPRESSED_FILL = 0.88;
+/** 单张目标体积的默认值（KB）：老版本没记下压缩时用的目标，按它算 */
+export const DEFAULT_TARGET_KB = 240;
 
 export type StorageDay = {
   day: string;
@@ -130,8 +132,20 @@ export function rawBytesPerFrame(days: readonly StorageDay[], today: string): nu
 }
 
 /** 压缩后的单帧平均大小：有实测用实测，没有按目标大小估 */
-export function compressedBytesPerFrame(frames: StorageFrames, policy: Pick<MaintenancePolicy, "compressTargetKb">): number {
-  if (frames.compressedCount > 0) return frames.compressedBytes / frames.compressedCount;
+/**
+ * 压缩后的单帧平均大小。没压过：按目标大小估（目标 × COMPRESSED_FILL）。
+ * 压过：用实测平均，再按「现在的目标 / 当时的目标」缩放——改了单张目标体积，估算要跟着变（以前实测一有就不看目标了）。
+ * 当时的目标存在上次维护的结果里（lastRun.compressTargetKb）；老数据没有，按默认 240 KB。
+ */
+export function compressedBytesPerFrame(
+  frames: StorageFrames,
+  policy: Pick<MaintenancePolicy, "compressTargetKb">,
+  measuredTargetKb = DEFAULT_TARGET_KB,
+): number {
+  if (frames.compressedCount > 0) {
+    const measured = frames.compressedBytes / frames.compressedCount;
+    return measured * (policy.compressTargetKb / Math.max(1, measuredTargetKb));
+  }
   return policy.compressTargetKb * 1024 * COMPRESSED_FILL;
 }
 
@@ -207,6 +221,8 @@ export function projectRunway(input: {
   free: number;
   policy: MaintenancePolicy;
   rate?: Rate | null;
+  /** 已压缩的那些帧当时用的单张目标体积（KB），见 compressedBytesPerFrame */
+  measuredTargetKb?: number;
 }): Runway {
   const { days, frames, today, free, policy } = input;
   const recorded = days.length ? daysBetween(days[0].day, today) + 1 : 0;
@@ -215,7 +231,7 @@ export function projectRunway(input: {
   if (!rate || rate.framesPerDay <= 0) return { kind: "idle" };
 
   const raw = rawBytesPerFrame(days, today) ?? rate.bytesPerDay / Math.max(1e-9, rate.framesPerDay);
-  const small = Math.min(raw, compressedBytesPerFrame(frames, policy));
+  const small = Math.min(raw, compressedBytesPerFrame(frames, policy, input.measuredTargetKb));
   const perDay = rate.framesPerDay;
   const C = policy.compressAfterDays > 0 ? policy.compressAfterDays : Infinity;
   const E = policy.expireAfterDays > 0 ? policy.expireAfterDays : Infinity;
@@ -235,14 +251,16 @@ export function projectRunway(input: {
     const pendingBytes = pending ? (d.bytes - d.compressedBytes) * (pending / Math.max(1, d.count - d.compressedCount)) : 0;
     const save = Math.max(0, pendingBytes - pending * small);
     const afterCompress = d.bytes - save;
+    // 压缩只在压缩线早于过期线时才会发生（C ≥ E：还没到压缩的岁数就先被删了）
+    const compresses = C < E;
     if (age >= E) {
       reclaim += d.bytes - starredKept;
     } else if (age >= C) {
       reclaim += save;
       at(E - age, afterCompress - starredKept);
     } else {
-      at(C - age, save);
-      at(E - age, (E > C ? afterCompress : d.bytes) - starredKept);
+      if (compresses) at(C - age, save);
+      at(E - age, (compresses ? afterCompress : d.bytes) - starredKept);
     }
   }
   const budget = free + reclaim;
@@ -251,7 +269,7 @@ export function projectRunway(input: {
   let used = 0;
   for (let n = 1; n <= CAP; n++) {
     used += perDay * raw - freed[n];
-    if (n > C) used -= perDay * (raw - small);
+    if (C < E && n > C) used -= perDay * (raw - small);
     if (n > E) used -= perDay * (C < E ? small : raw);
     if (used >= budget) return { kind: "fills", days: n, capped: false, ceiling: null };
   }
@@ -307,9 +325,15 @@ export type DayFate = {
   frames: number;
 };
 
-export function dayFates(days: readonly StorageDay[], frames: StorageFrames, today: string, policy: MaintenancePolicy): DayFate[] {
+export function dayFates(
+  days: readonly StorageDay[],
+  frames: StorageFrames,
+  today: string,
+  policy: MaintenancePolicy,
+  measuredTargetKb?: number,
+): DayFate[] {
   const raw = rawBytesPerFrame(days, today) ?? 0;
-  const small = Math.min(raw, compressedBytesPerFrame(frames, policy));
+  const small = Math.min(raw, compressedBytesPerFrame(frames, policy, measuredTargetKb));
   const C = policy.compressAfterDays > 0 ? policy.compressAfterDays : Infinity;
   const E = policy.expireAfterDays > 0 ? policy.expireAfterDays : Infinity;
   return days.map((d) => {
@@ -399,8 +423,9 @@ export function fillDays(days: readonly StorageDay[], today: string): StorageDay
 /** 与 app/src/format.ts 的 fmtSize 一致（1024 进制，标 GB / MB / KB：和 Windows 资源管理器一致） */
 export const fmtSize = (bytes: number) => {
   if (bytes <= 0) return "0 KB";
-  if (bytes >= 1 << 30) return `${(bytes / (1 << 30)).toFixed(2)} GB`;
-  if (bytes >= 1 << 20) return `${(bytes / (1 << 20)).toFixed(1)} MB`;
+  // 进位按「显示出来的数字」算：1020 MB 写成 1.00 GB，不写四位数的 MB / KB
+  if (bytes >= 999.95 * (1 << 20)) return `${(bytes / (1 << 30)).toFixed(2)} GB`;
+  if (bytes >= 999.5 * 1024) return `${(bytes / (1 << 20)).toFixed(1)} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 };
 
@@ -409,15 +434,62 @@ export function sizeParts(bytes: number): [string, string] {
   if (bytes <= 0) return ["0", "KB"];
   const GB = 1 << 30;
   const MB = 1 << 20;
-  if (bytes >= GB) {
+  if (bytes >= 999.5 * MB) {
     const v = bytes / GB;
     return [v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2), "GB"];
   }
-  if (bytes >= MB) {
+  if (bytes >= 999.5 * 1024) {
     const v = bytes / MB;
-    return [v >= 100 ? v.toFixed(0) : v.toFixed(1), "MB"];
+    return [v >= 99.95 ? v.toFixed(0) : v.toFixed(1), "MB"];
   }
   return [String(Math.max(1, Math.round(bytes / 1024))), "KB"];
+}
+
+/* ---------------- 全页统一的格式（各部分都用这几个，别各写一份） ---------------- */
+
+/** 计数：千分位固定用逗号（和 AppDetail 一致，不跟着系统区域变成 1.234） */
+export const fmtCount = (n: number) => Math.round(n).toLocaleString("en-US");
+
+/** 占比：一位小数；大于 0 但不到 0.1% 写「<0.1%」 */
+export function fmtShare(part: number, total: number): string {
+  if (!(total > 0) || part <= 0) return "0%";
+  const p = (part / total) * 100;
+  if (p < 0.05) return "<0.1%";
+  return `${p.toFixed(1)}%`;
+}
+
+/** 短日期：今年写 M/D，别的年份写 YYYY/M/D（ms 或 YYYY-MM-DD） */
+export function fmtShortDate(at: number | string, now: number): string {
+  const d = typeof at === "string" ? new Date(dayStart(at)) : new Date(at);
+  const md = `${d.getMonth() + 1}/${d.getDate()}`;
+  return d.getFullYear() === new Date(now).getFullYear() ? md : `${d.getFullYear()}/${md}`;
+}
+
+/**
+ * 「什么时候」：今天 HH:mm / 昨天 HH:mm / M/D（今年）/ YYYY/M/D。kind 给翻译用（today / yesterday 要包 t()），
+ * text 是不需要翻译的那部分（时间或日期）。头条的状态行和刻度卡的「上次维护」都用它：同一个时刻两处写法一样。
+ */
+export function whenParts(ms: number, now: number): { kind: "today" | "yesterday" | "date"; text: string } {
+  const d = new Date(ms);
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const today = dayKey(now);
+  const key = dayKey(ms);
+  if (key === today) return { kind: "today", text: hm };
+  if (key === addDays(today, -1)) return { kind: "yesterday", text: hm };
+  return { kind: "date", text: fmtShortDate(ms, now) };
+}
+
+/** 上次维护的时间：优先用存下来的真实结果，没有再用 lastRunAt */
+export function lastRunTime(settings: { lastRunAt: number | null; lastRun?: { finishedAt: number } | null } | null): number | null {
+  return settings?.lastRun?.finishedAt ?? settings?.lastRunAt ?? null;
+}
+
+/**
+ * 「按原始大小算」的每天新增：最近窗口里已经压过的那几天按原始单帧大小折回去（推算用的是写进来时的大小）。
+ * 头条依据行写这个数，和推算的假设一致（直接写 rate.bytesPerDay 会把压过的天算小）。
+ */
+export function rawBytesPerDay(rate: Rate, rawPerFrame: number | null): number {
+  return rawPerFrame == null ? rate.bytesPerDay : rate.framesPerDay * rawPerFrame;
 }
 
 /** 每天多少：≥1 GB 写 GB，否则 MB */

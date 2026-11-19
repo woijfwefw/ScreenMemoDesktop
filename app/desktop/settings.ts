@@ -32,6 +32,8 @@ export interface HistoryRunResult {
   failedCount: number;
   finishedAt: number;
   browserEventsDeleted: number;
+  /** 这次压缩用的单张目标体积（KB）：存储页按「现在的目标 / 当时的目标」估算以后的压缩大小 */
+  compressTargetKb?: number;
 }
 
 function historyRunResult(value: any): HistoryRunResult | null {
@@ -46,6 +48,7 @@ function historyRunResult(value: any): HistoryRunResult | null {
     failedCount: n(value.failedCount),
     finishedAt,
     browserEventsDeleted: n(value.browserEventsDeleted),
+    ...(typeof value.compressTargetKb === "number" && value.compressTargetKb > 0 ? { compressTargetKb: value.compressTargetKb } : {}),
   };
 }
 

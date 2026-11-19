@@ -240,6 +240,8 @@ function historyMaintenancePreview(settings: HistorySettings) {
     let compress = { count: 0, bytes: 0 };
     let expire = { count: 0, bytes: 0 };
     let expireBrowserCount = 0;
+    /** 过期线以外、因为「始终保留收藏」留下来的帧（和执行时同一条毫秒级的截止线） */
+    let expireStarredKept = 0;
     if (settings.compressAfterDays > 0) {
       const expirationFilter = settings.expireAfterDays > 0 ? " AND captured_at >= ?" : "";
       const parameters = [historyCutoff(settings.compressAfterDays, now)];
@@ -256,6 +258,10 @@ function historyMaintenancePreview(settings: HistorySettings) {
       ).get(historyCutoff(settings.expireAfterDays, now)) as typeof expire;
       expireBrowserCount = Number(database.prepare("SELECT count(*) AS count FROM browser_events WHERE ts < ?")
         .get(historyCutoff(settings.expireAfterDays, now))!.count);
+      if (settings.keepStarred) {
+        expireStarredKept = Number(database.prepare("SELECT count(*) AS count FROM screenshots WHERE captured_at < ? AND starred = 1")
+          .get(historyCutoff(settings.expireAfterDays, now))!.count);
+      }
     }
     return {
       compressCount: compress.count,
@@ -263,6 +269,7 @@ function historyMaintenancePreview(settings: HistorySettings) {
       expireCount: expire.count,
       expireBytes: expire.bytes,
       expireBrowserCount,
+      expireStarredKept,
     };
   } finally {
     database.close();
@@ -563,7 +570,7 @@ async function runHistoryMaintenance(settings: HistorySettings): Promise<History
 
     result.finishedAt = Date.now();
     persistHistorySettings({ ...settings, lastRunAt: result.finishedAt });
-    persistHistoryLastRun(result);
+    persistHistoryLastRun({ ...result, compressTargetKb: settings.compressTargetKb });
     return result;
   } finally {
     thumbs.close();

@@ -2,8 +2,10 @@
  * 存储页图表共用的悬停提示：外观就是时间线活动条的 .sc-tip（timeline.css，全局加载）——
  * 6px 圆角细线框 + 投影，字放在直角的不透明内块 .sc-tip-in 上（ClearType），内容用 .sc-tip-head / .sc-tip-rows 那一套。
  *
- * 位置：挂在图表容器（position: relative）里，默认放在锚点**上方**（placement="above"），
- * 所以永远不会盖住图表下面的设置行（评审的硬性要求）；上方放不下（锚点离容器顶部太近）才翻到下方。
+ * 位置：挂在图表容器（position: relative）里，默认放在锚点**上方**（placement="above"），永远不会盖住图表下面的设置行。
+ * 上方够不够放，看的是**可见的滚动区**（最近的 .page-canvas 或别的会滚的祖先），不是容器自己：
+ * 图表画在容器顶端时，提示框可以伸到容器上面（盖住卡片标题），只有真的顶到可见区域上沿才翻到下方。
+ * 所以容器（以及它的祖先卡片）不能 overflow: hidden，否则伸出去的部分被裁掉。
  * 横向以锚点为中心，夹在容器左右边之内；left / top 取整到设备像素，不用 transform（字不发虚）。
  * role="tooltip" + id：图表本身用 aria-describedby 指过来，键盘移到哪一格提示跟到哪一格。
  */
@@ -22,20 +24,34 @@ export type ChartTipProps = {
   children: ReactNode;
 };
 
+/** 最近的会滚动的祖先（找不到就是视口） */
+function scrollTop(el: HTMLElement): number {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const oy = getComputedStyle(p).overflowY;
+    if (oy === "auto" || oy === "scroll") return p.getBoundingClientRect().top;
+  }
+  return 0;
+}
+
 export function ChartTip({ id, x, y, width, placement = "above", gap = 8, children }: ChartTipProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    const box = el?.offsetParent as HTMLElement | null;
+    if (!el || !box) return;
     const w = el.offsetWidth;
     const h = el.offsetHeight;
     const dpr = window.devicePixelRatio || 1;
     const snap = (v: number) => Math.round(v * dpr) / dpr;
     const left = Math.max(0, Math.min(Math.max(0, width - w), x - w / 2));
     let top = placement === "above" ? y - gap - h : y + gap;
-    if (placement === "above" && top < -h / 2) top = y + gap; // 上面放不下才翻到下面
+    if (placement === "above") {
+      // 容器顶边在屏幕上的位置 + top = 提示框顶边；高出可见滚动区上沿 4px 以上才翻到下面
+      const boxTop = box.getBoundingClientRect().top;
+      if (boxTop + top < scrollTop(box) + 4) top = y + gap;
+    }
     setPos({ left: snap(left), top: snap(top) });
   }, [x, y, width, placement, gap, children]);
 

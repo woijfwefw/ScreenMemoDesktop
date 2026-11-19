@@ -22,6 +22,12 @@ export type HeroProps = {
   /** 按当前（已保存的）维护设置推算；null = 还没有数据 */
   runway: Runway | null;
   maintenance: MaintenanceState;
+  /** 页面的「现在」（= overview.generatedAt）：今天 / 昨天都按它算，和其他部分同一个时钟 */
+  now: number;
+  /** 最近未压缩的单帧平均字节（依据行写「按原始大小」的每天新增用） */
+  rawPerFrame: number | null;
+  /** 已压缩的帧当时用的单张目标体积（KB），传给 compressedBytesPerFrame / projectGrowth */
+  measuredTargetKb: number;
 };
 
 /** 招牌：全历史刻度尺 + 同卡的维护设置 / 预览 / 确认 / 上次维护 */
@@ -35,6 +41,10 @@ export type RulerCardProps = {
   /** 压缩后的单帧平均字节（实测或按目标估） */
   compressedPerFrame: number;
   savings: Savings | null;
+  /** 已压缩的帧当时用的单张目标体积（KB），传给 dayFates，让「单张目标体积」影响预览估算 */
+  measuredTargetKb: number;
+  /** 页面的「现在」（= overview.generatedAt） */
+  now: number;
   palette: AppPalette;
   icons: Record<string, string>;
   appName: (id: string | null) => string;

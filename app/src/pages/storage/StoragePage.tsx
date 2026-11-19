@@ -21,6 +21,7 @@ import {
   compressedBytesPerFrame,
   compressionSavings,
   dayKey,
+  DEFAULT_TARGET_KB,
   footprintParts,
   footprintTotal,
   projectRunway,
@@ -88,14 +89,16 @@ export default function StoragePage({
     const recorded = countRecordedDays(days, today);
     const rate = overview ? recentRate(days, today) : null;
     const rawPerFrame = overview ? rawBytesPerFrame(days, today) : null;
-    const compressedPerFrame = overview && settings ? compressedBytesPerFrame(overview.frames, settings) : 0;
+    // 已压缩的帧当时用的单张目标体积：改了目标后，压缩后大小的估算按「现在 / 当时」缩放
+    const measuredTargetKb = settings?.lastRun?.compressTargetKb ?? DEFAULT_TARGET_KB;
+    const compressedPerFrame = overview && settings ? compressedBytesPerFrame(overview.frames, settings, measuredTargetKb) : 0;
     const savings = overview ? compressionSavings(days, overview.frames, today) : null;
     const runway =
       overview && footprint?.disk && settings
-        ? projectRunway({ days, frames: overview.frames, today, free: footprint.disk.free, policy: settings, rate })
+        ? projectRunway({ days, frames: overview.frames, today, free: footprint.disk.free, policy: settings, rate, measuredTargetKb })
         : null;
     const total = footprintTotal(footprintParts(overview?.frames.bytes ?? 0, footprint?.footprint ?? null));
-    return { recorded, rate, rawPerFrame, compressedPerFrame, savings, runway, total };
+    return { recorded, rate, rawPerFrame, compressedPerFrame, savings, runway, total, measuredTargetKb };
   }, [overview, footprint, maintenance.settings, today]);
 
   // 按全部历史的帧数排名给应用上色：颜色跟着应用走（同时间线活动条的登记表），这里只决定槽不够时谁并进「其他」
@@ -136,6 +139,9 @@ export default function StoragePage({
         rate={derived.rate}
         runway={derived.runway}
         maintenance={maintenance}
+        now={now}
+        rawPerFrame={derived.rawPerFrame}
+        measuredTargetKb={derived.measuredTargetKb}
       />
       <RulerCard
         overview={overview}
@@ -145,6 +151,8 @@ export default function StoragePage({
         rawPerFrame={derived.rawPerFrame}
         compressedPerFrame={derived.compressedPerFrame}
         savings={derived.savings}
+        measuredTargetKb={derived.measuredTargetKb}
+        now={now}
         palette={palette}
         icons={icons}
         appName={appName}
