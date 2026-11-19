@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createFootprintService, directoryBytes, scanFootprint } from "./storage-footprint.js";
+import { createFootprintService, deleteBackups, directoryBytes, listBackups, scanFootprint } from "./storage-footprint.js";
 
 let root = "";
 const put = (rel: string, bytes: number) => {
@@ -76,5 +76,41 @@ describe("storage_footprint", () => {
     const expired = await service.footprint();
     expect(expired.footprint.thumbnails).toBe(2000);
     expect(expired.scannedAt).toBe(clock);
+    // 删了东西：invalidate 之后不等过期就重扫
+    clock += 1_000;
+    service.invalidate();
+    expect((await service.footprint()).scannedAt).toBe(clock);
+  });
+
+  it("invalidate 时正在扫的那一遍结果不进缓存", async () => {
+    let clock = 0;
+    const service = createFootprintService(() => root, () => clock);
+    const pending = service.footprint();
+    service.invalidate();
+    await pending;
+    clock = 5;
+    expect((await service.footprint()).scannedAt).toBe(5);
+  });
+});
+
+describe("数据库备份", () => {
+  it("列出旧 → 新；带在 footprint 结果里", async () => {
+    const names = (await listBackups(root)).map((b) => b.name);
+    expect(names.sort()).toEqual(["screenmemo.db.before-schema17.bak", "screenmemo.db.before-schema18.bak"]);
+    const service = createFootprintService(() => root);
+    expect((await service.footprint()).backupFiles.map((b) => b.bytes).sort()).toEqual([2000, 3000]);
+  });
+
+  it("只删列出来的备份：传进来的名字只当筛选，删不到库本身、也拼不出别的路径", async () => {
+    const one = await deleteBackups(root, ["screenmemo.db.before-schema17.bak", "screenmemo.db", "../engine.log", "engine.log"]);
+    expect(one).toEqual({ deleted: 1, bytesFreed: 2000, failed: [] });
+    expect((await listBackups(root)).map((b) => b.name)).toEqual(["screenmemo.db.before-schema18.bak"]);
+    const rest = await deleteBackups(root);
+    expect(rest).toEqual({ deleted: 1, bytesFreed: 3000, failed: [] });
+    expect(await listBackups(root)).toEqual([]);
+    const fp = await scanFootprint(root);
+    expect(fp.database).toBe(4096);
+    expect(fp.other).toBe(39);
+    expect(await deleteBackups(join(root, "nope"))).toEqual({ deleted: 0, bytesFreed: 0, failed: [] });
   });
 });

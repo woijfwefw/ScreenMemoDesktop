@@ -11,8 +11,7 @@
  *   screenmemo.db.*.bak → backups（升级前的数据库备份）；thumb-cache/ → thumbnails；models/ → models；
  *   desktop-profile/ 和老版本留在顶层的 GPU / 着色器缓存 → appCache；其他文件和目录（日志、状态文件、配置、技能……）→ other。
  */
-import { readdir, stat } from "node:fs/promises";
-import { statfs } from "node:fs/promises";
+import { readdir, rm, stat, statfs } from "node:fs/promises";
 import { join } from "node:path";
 import type { Dirent } from "node:fs";
 
@@ -122,14 +121,62 @@ export async function diskOf(root: string): Promise<{ total: number; free: numbe
   }
 }
 
+export type BackupFile = { name: string; bytes: number; modifiedAt: number };
+
+/** 数据目录顶层的数据库备份（升级前留的 screenmemo.db.*.bak），旧 → 新 */
+export async function listBackups(root: string): Promise<BackupFile[]> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: BackupFile[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !isBackup(entry.name)) continue;
+    try {
+      const s = await stat(join(root, entry.name));
+      out.push({ name: entry.name, bytes: s.size, modifiedAt: Math.round(s.mtimeMs) });
+    } catch {
+      // 刚被删掉
+    }
+  }
+  return out.sort((a, b) => a.modifiedAt - b.modifiedAt || (a.name < b.name ? -1 : 1));
+}
+
+/**
+ * 删数据库备份。names 给了只删这几个（必须是 listBackups 列出来的名字：渲染进程传来的名字只当筛选条件，
+ * 真正删的路径都来自目录列表，拼不出数据目录以外的路径，也删不到正在用的 screenmemo.db）。
+ */
+export async function deleteBackups(root: string, names?: readonly string[]): Promise<{ deleted: number; bytesFreed: number; failed: string[] }> {
+  const wanted = names ? new Set(names) : null;
+  let deleted = 0;
+  let bytesFreed = 0;
+  const failed: string[] = [];
+  for (const backup of await listBackups(root)) {
+    if (wanted && !wanted.has(backup.name)) continue;
+    try {
+      await rm(join(root, backup.name));
+      deleted += 1;
+      bytesFreed += backup.bytes;
+    } catch {
+      failed.push(backup.name);
+    }
+  }
+  return { deleted, bytesFreed, failed };
+}
+
 /** 缓存 + 同一时刻只扫一遍。now 只给测试用 */
 export function createFootprintService(getRoot: () => string, now: () => number = Date.now) {
   let cache: { root: string; result: Omit<StorageFootprintResult, "disk"> } | null = null;
   let inflight: { root: string; promise: Promise<Omit<StorageFootprintResult, "disk">> } | null = null;
+  /** invalidate() 之后，之前开始的扫描结果不再写进缓存（扫的时候东西刚被删，结果是旧的） */
+  let generation = 0;
 
-  async function footprint(args: { refresh?: boolean } = {}): Promise<StorageFootprintResult> {
+  async function footprint(args: { refresh?: boolean } = {}): Promise<StorageFootprintResult & { backupFiles: BackupFile[] }> {
     const root = getRoot();
     const disk = diskOf(root); // 磁盘剩余每次都现量（很便宜，变化也快）
+    const backupFiles = listBackups(root); // 几个文件，现列
     let scanned: Omit<StorageFootprintResult, "disk">;
     if (!args.refresh && cache && cache.root === root && now() - cache.result.scannedAt < TTL_MS) {
       scanned = cache.result;
@@ -137,16 +184,24 @@ export function createFootprintService(getRoot: () => string, now: () => number 
       scanned = await inflight.promise;
     } else {
       const promise = scanFootprint(root).then((fp) => ({ dataDir: root, footprint: fp, scannedAt: now() }));
+      const started = generation;
       inflight = { root, promise };
       try {
         scanned = await promise;
-        cache = { root, result: scanned };
+        if (started === generation) cache = { root, result: scanned };
       } finally {
         if (inflight?.promise === promise) inflight = null;
       }
     }
-    return { ...scanned, disk: await disk };
+    return { ...scanned, disk: await disk, backupFiles: await backupFiles };
   }
 
-  return { footprint };
+  /** 删了东西之后：下一次 footprint 重扫 */
+  function invalidate(): void {
+    generation += 1;
+    cache = null;
+    inflight = null;
+  }
+
+  return { footprint, invalidate };
 }
