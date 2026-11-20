@@ -9,8 +9,8 @@ import { dataDir } from "../shared/paths.js";
  *
  * 原来每条命令都 openDatabase()：开库 + 在 BEGIN IMMEDIATE 里跑一遍迁移，每次约 10.8 ms，而且要拿一次写锁，
  * 和引擎写帧抢锁（只读的 home_stats / day_frames 也一样）。数据 worker 起来时调 enableSharedConnection()，
- * 之后经 withDatabase 的命令（目前是 queries.ts 的）都复用这一条连接，只在第一次开库时迁移一次。
- * segments / media / aiFrames / storage 的命令还是各自 openDatabase()，还没接过来（见 data-worker.ts）。
+ * 之后经 withDatabase 的命令（queries / segments / aiFrames / storage 的全部，media 里同步、短小的几条）都复用这一条连接，
+ * 只在第一次开库时迁移一次。会 await / yieldTurn 的长任务和分批删的命令仍各自 openDatabase()（见 data-worker.ts）。
  *
  * 没打开常驻（测试直接调命令、主进程里调）时跟原来一样：每次开库、用完就关，测试结束删临时目录不会被占着的库文件挡住。
  *
@@ -78,12 +78,21 @@ function sharedDatabase(): DatabaseSync {
   return db;
 }
 
-/** SQLite 结果码里说明连接本身不能再用的那些：I/O 错误、库损坏、打不开、不是数据库、库文件被挪走 */
+/**
+ * SQLite 结果码里说明连接本身不能再用的那些：I/O 错误、库损坏、打不开、不是数据库、库文件被挪走。
+ * 命令把原始错误换成给用户看的说法（「时间段不存在」）时把原始错误放在 cause 里，这里顺着 cause 找（最多几层）。
+ */
 function connectionBroken(error: unknown): boolean {
-  const code = (error as { errcode?: unknown } | null)?.errcode;
-  if (typeof code !== "number") return false;
-  const primary = code & 0xff;
-  return primary === 10 || primary === 11 || primary === 14 || primary === 26 || code === 1032;
+  let current: unknown = error;
+  for (let hop = 0; hop < 4 && current !== null && typeof current === "object"; hop += 1) {
+    const code = (current as { errcode?: unknown }).errcode;
+    if (typeof code === "number") {
+      const primary = code & 0xff;
+      return primary === 10 || primary === 11 || primary === 14 || primary === 26 || code === 1032;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 /** 拿一条连接跑 action：开了常驻就用常驻连接，否则开一个用完就关 */

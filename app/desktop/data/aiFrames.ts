@@ -16,10 +16,10 @@
  * 当作无法确认，摘要不发。
  * 和 AI 一侧的约定（字段名照旧，免得老的渲染端读不懂）：deletedNonBrowser / nonBrowser 现在是「删的时候确认干净的帧」，
  * 不只是非浏览器的帧；还在的帧不列。
- * 只读；每条命令开一次库，用完关掉。
+ * 只读；经 withDatabase：数据 worker 里复用常驻连接（见 connection.ts），别处每条命令开一次库，用完关掉。
  */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import { openDatabase } from '../shared/db.js';
+import { withDatabase } from './connection.js';
 
 /** 一次最多查多少帧 / 多少段（search_segments 一页最多 50 段，合并事件约 200 张样本） */
 const MAX_FRAMES = 50_000;
@@ -173,15 +173,6 @@ function segmentFrameRefs(db: DatabaseSync, segmentIds: readonly number[]): Segm
   const frames = frameTimes(db, [...wanted]);
   const present = new Set(frames.map((f) => f.id));
   return { segments, frames, deletedNonBrowser: deletedNonBrowser(db, [...wanted].filter((id) => !present.has(id))) };
-}
-
-function withDatabase<T>(action: (db: DatabaseSync) => T): T {
-  const db = openDatabase();
-  try {
-    return action(db);
-  } finally {
-    db.close();
-  }
 }
 
 export const aiFrameCommands: Record<string, (args: any) => any> = {

@@ -6,6 +6,7 @@ import { dataDir } from "../shared/paths.js";
 import { nativeModule } from "../shared/runtime.js";
 import { getHistorySettings, persistHistoryLastRun, persistHistorySettings } from "../settings.js";
 import { browserEventScope } from "./queries.js";
+import { withDatabase } from "./connection.js";
 import {
   browserFrameExclusionCount, clearBrowserFrameExclusions, deleteBrowserEventsKeepingExclusions, deleteInBatchesAsync,
   framesPossiblyExcluded, possiblyExcludedRulesKey, type FrameScope,
@@ -142,16 +143,14 @@ async function ensureFrameThumbnail(id: number, requestedMaxDim?: number): Promi
     .map((size) => path.join(directory, `${id}_${size}.jpg`))
     .find(isFile);
   if (!source) {
-    const database = openDatabase();
-    try {
+    // 只有查路径这一小段碰库（同步，查完才 await 编码）：数据 worker 里走常驻连接，查看器 / 时间线拉缩略图不再每张开一次库
+    source = withDatabase((database) => {
       const row = database.prepare("SELECT file_path FROM screenshots WHERE id = ?").get(id) as
         | { file_path: string }
         | undefined;
       if (!row) throw new Error("截图不存在");
-      source = path.join(dataDir(), row.file_path);
-    } finally {
-      database.close();
-    }
+      return path.join(dataDir(), row.file_path);
+    });
   }
 
   const bytes = await sharp(source)
@@ -233,8 +232,7 @@ function historyStarFilter(keepStarred: boolean): string {
 }
 
 function historyMaintenancePreview(settings: HistorySettings) {
-  const database = openDatabase();
-  try {
+  return withDatabase((database) => {
     const now = Date.now();
     const starFilter = historyStarFilter(settings.keepStarred);
     let compress = { count: 0, bytes: 0 };
@@ -271,9 +269,7 @@ function historyMaintenancePreview(settings: HistorySettings) {
       expireBrowserCount,
       expireStarredKept,
     };
-  } finally {
-    database.close();
-  }
+  });
 }
 
 async function encodeHistoryJpeg(source: string, requestedTargetBytes: number): Promise<Buffer> {
@@ -443,6 +439,8 @@ function deleteBrowserEvents(args: any): { deleted: number } {
   const scope = browserEventScope(args);
   if (!scope) throw new Error("没有指定要删除的浏览器记录范围");
   const byDomain = args?.all !== true && args?.domain !== undefined && args?.domain !== null;
+  // 不走常驻连接：分批删、批与批之间停下来让锁，中间自己开 BEGIN IMMEDIATE 的短事务，一跑可能好几秒；低频（用户确认后才调），
+  // 省一次开库没意义。只删行、不动库文件，删完常驻连接下一次读就看得到（WAL），不用关
   const database = openDatabase();
   try {
     return { deleted: deleteBrowserEventsKeepingExclusions(database, scope, { recordCleared: !byDomain }) };
@@ -459,15 +457,11 @@ function deleteBrowserEvents(args: any): { deleted: number } {
  *                                                 只在用户明确确认后调；记号只能全清，不能按网站清（记号不带网站）。
  */
 function browserFrameExclusionsStats(): { count: number } {
-  const database = openDatabase();
-  try {
-    return { count: browserFrameExclusionCount(database) };
-  } finally {
-    database.close();
-  }
+  return withDatabase((database) => ({ count: browserFrameExclusionCount(database) }));
 }
 
 function browserFrameExclusionsClear(): { cleared: number } {
+  // 不走常驻连接：分批删（deleteInBatches，批间停顿让锁），用户确认后才调，同 deleteBrowserEvents
   const database = openDatabase();
   try {
     return { cleared: clearBrowserFrameExclusions(database) };
@@ -478,6 +472,8 @@ function browserFrameExclusionsClear(): { cleared: number } {
 
 async function runHistoryMaintenance(settings: HistorySettings): Promise<HistoryResult> {
   const directory = dataDir();
+  // 自己的独立连接，不走常驻连接：一跑几分钟、中间 await（压缩）/ yieldTurn（让排着的命令先跑，它们用常驻连接），
+  // 常驻连接要求命令同步（见 connection.ts）。只删行、改行、删截图文件，不动库文件本身，不用关常驻连接
   const database = openDatabase();
   const now = Date.now();
   const result: HistoryResult = {
@@ -602,6 +598,7 @@ function browserNamesFor(appId: string): string[] {
  */
 async function deleteAppFrames(appId: string): Promise<number> {
   const directory = dataDir();
+  // 自己的独立连接（同 runHistoryMaintenance）：分批删、批间 yieldTurn，不能占着常驻连接
   const database = openDatabase();
   const thumbs = new ThumbIndex();
   try {

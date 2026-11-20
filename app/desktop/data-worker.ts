@@ -7,11 +7,11 @@ import { mediaCommands, mediaJobCommands } from "./data/media.js";
 import { aiFrameCommands } from "./data/aiFrames.js";
 import { storageCommands } from "./data/storage.js";
 
-// queries.ts 的命令（经 withDatabase）复用 worker 里常驻的一条连接：这些命令省掉每次约 10.8 ms 的开库 + 迁移，
+// 同步、短小的命令（经 withDatabase：queries / segments / aiFrames / storage 的全部，media 的缩略图查路径、
+// 历史维护预览、排除记号计数）复用 worker 里常驻的一条连接：省掉每次约 10.8 ms 的开库 + 迁移，
 // 只读查询也不再为迁移拿写锁、和引擎写帧抢锁。换库 / 删库时怎么处理见 data/connection.ts。
-// segments / media / aiFrames / storage 的命令目前仍各自 openDatabase()（每次开库、在 BEGIN IMMEDIATE 里跑迁移），
-// 其中时间线热路径上的 day_segments（60 s 轮询）、frame_page（查看器每翻一帧）还没改，留给后续任务换成 withDatabase；
-// 会 yieldTurn 的长任务继续用自己的独立连接（常驻连接要求命令是同步的）
+// 还用自己独立连接的：会 await / yieldTurn 的长任务（删应用的帧、历史维护：常驻连接要求命令是同步的），
+// 和分批删、批间停顿让锁的删浏览器记录 / 清排除记号（见 data/media.ts）
 enableSharedConnection();
 
 const commands = { ...queryCommands, ...segmentCommands, ...mediaCommands, ...aiFrameCommands, ...storageCommands };
