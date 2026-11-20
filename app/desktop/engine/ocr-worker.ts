@@ -32,7 +32,10 @@ const PICK_COLUMNS = 'id, file_path, captured_at';
 const PICK_INDEX = 'idx_screenshots_ocr_pick';
 
 export interface OcrFailure {
-  /** 系统内存吃紧（onnxruntime 的 std::bad_alloc）：不是这帧的问题，过一会儿再试，不算进失败上限 */
+  /**
+   * 系统内存吃紧（onnxruntime 的 std::bad_alloc）：不是这帧的问题，过一会儿再试，这次失败本身不会让帧被标失败
+   * （次数照记，之后再遇到别的错误时一起算进 MAX_OCR_FAILURES）
+   */
   transient: boolean;
   /** 这帧累计失败了几次（含这次） */
   failures: number;
