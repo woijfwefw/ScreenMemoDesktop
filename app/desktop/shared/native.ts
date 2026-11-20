@@ -25,9 +25,9 @@ export interface IndicatorNotice {
 /**
  * 录制图标的文案；openLabel 为 null 时菜单里不出现「打开」。
  * promote / notice 是一次性的要求（只有 Windows 助手认，macOS 助手忽略），同一个助手进程各最多做一次：
- * - promote：图标显示后把它提到通知区域的可见部分（Windows 11 默认收进「^」），结果用事件
- *   {"event":"indicator","action":"promoted"} / "promote-unavailable" 告知；
- * - notice：图标可见后弹一次系统通知，点通知等同菜单里的「打开」。
+ * - promote：图标显示后把它提到通知区域的可见部分（Windows 11 默认收进「^」）。只在系统设置条目还没有 IsPromoted 时写，
+ *   用户已经选过的不动；找到自己的条目就用事件 {"event":"indicator","action":"promoted"} 告知，找不到是 "promote-unavailable"；
+ * - notice：图标进了通知区域后弹一次系统通知，点通知等同菜单里的「打开」；系统收下是 "notice-shown"，等满了还不行是 "notice-unavailable"。
  */
 export interface IndicatorArgs {
   tooltip: string;

@@ -1,7 +1,7 @@
 // Windows 原生助手（native/windows/ScreenMemoNative.cs）：用 build-native.mjs 真编译一份到临时目录（不碰 native/bin 里
 // 可能正被后台录制使用的助手），核对版本资源里的产品名（通知区域设置和系统通知显示的就是它），再编一个引用这个 exe 的小程序，
-// 调用 NotifyIconSettings 的纯函数：ExecutablePath 里 {KNOWNFOLDERID} 的展开、认出属于自己 exe 的条目。
-// 不运行助手本身、不碰注册表。只在 Windows 上跑（要 .NET Framework 自带的 csc）。
+// 调用 NotifyIconSettings / TrayNotice 的纯函数：ExecutablePath 里 {KNOWNFOLDERID} 的展开、认出属于自己 exe 的条目、
+// 什么时候写 IsPromoted、开机通知的重试节奏。不运行助手本身、不碰注册表。只在 Windows 上跑（要 .NET Framework 自带的 csc）。
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,6 +36,21 @@ internal static class Harness
     private static string Text(string value) { return value ?? "<null>"; }
     private static string Flag(bool value) { return value ? "true" : "false"; }
 
+    // 注册表值：<null> 是没有这个值，s:xxx 是字符串，其余是 DWORD
+    private static object Value(string text)
+    {
+        if (text == "<null>") return null;
+        if (text.StartsWith("s:")) return text.Substring(2);
+        return Int32.Parse(text);
+    }
+
+    private static List<string> From(string[] parts, int start)
+    {
+        var list = new List<string>();
+        for (var index = start; index < parts.Length; index++) list.Add(parts[index]);
+        return list;
+    }
+
     private static void Main()
     {
         Console.InputEncoding = new UTF8Encoding(false);
@@ -44,17 +59,21 @@ internal static class Harness
         while ((line = Console.ReadLine()) != null)
         {
             var parts = line.Split('\t');
-            var owns = new List<string>();
-            for (var index = 2; index < parts.Length; index++) owns.Add(parts[index]);
             string result;
             switch (parts[0])
             {
                 case "folder": Folders[new Guid(parts[1])] = parts[2]; result = "ok"; break;
                 case "expand": result = Text(NotifyIconSettings.ExpandExecutablePath(parts[1], Fake)); break;
                 case "same": result = Flag(NotifyIconSettings.SamePath(parts[1], parts[2])); break;
-                case "own": result = Flag(NotifyIconSettings.IsOwnEntry(parts[1], owns, Fake)); break;
+                case "own": result = Flag(NotifyIconSettings.IsOwnEntry(parts[1], From(parts, 2), Fake)); break;
                 case "known": result = Text(NotifyIconSettings.KnownFolderPath(new Guid(parts[1]))); break;
-                case "own-real": result = Flag(NotifyIconSettings.IsOwnEntry(parts[1], owns, NotifyIconSettings.KnownFolderPath)); break;
+                case "own-real": result = Flag(NotifyIconSettings.IsOwnEntry(parts[1], From(parts, 2), NotifyIconSettings.KnownFolderPath)); break;
+                case "write": result = Flag(NotifyIconSettings.ShouldWritePromoted(Value(parts[1]))); break;
+                case "decide": result = NotifyIconSettings.Decide(parts[1], Value(parts[2]), From(parts, 3), Fake).ToString(); break;
+                case "notice":
+                    result = TrayNotice.AfterAttempt(parts[1] == "shown", parts[2] == "ready", Int32.Parse(parts[3]), Int32.Parse(parts[4])).ToString();
+                    break;
+                case "constants": result = TrayNotice.GiveUpSeconds + "|" + TrayNotice.ReaddAfterFailures; break;
                 case "version":
                     var info = FileVersionInfo.GetVersionInfo(parts[1]);
                     result = info.FileDescription + "|" + info.ProductName + "|" + info.OriginalFilename;
@@ -156,6 +175,58 @@ describe.skipIf(process.platform !== "win32")("Windows 原生助手（编译产�
       `own\t${PROGRAM_FILES}\\ScreenMemo\\screenmemo-native.exe`,
     ]);
     expect(results).toEqual(["ok", "true", "true", "false", "true", "false", "false", "false"]);
+  });
+
+  it("IsPromoted 只在没有这个值时写：0（用户选了隐藏）、1（已显示）、别的类型都算有人决定过，不写", () => {
+    expect(run(["write\t<null>", "write\t0", "write\t1", "write\t2", "write\ts:", "write\ts:1"])).toEqual([
+      "true",
+      "false",
+      "false",
+      "false",
+      "false",
+      "false",
+    ]);
+  });
+
+  it("条目怎么处理：不是自己的一概不动；自己的没有 IsPromoted 才写，有值的保留但算处理过", () => {
+    const own = "C:\\Program Files\\ScreenMemo\\screenmemo-native.exe";
+    const entry = `${PROGRAM_FILES}\\ScreenMemo\\screenmemo-native.exe`;
+    const results = run([
+      `folder\t${PROGRAM_FILES}\tC:\\Program Files`,
+      `decide\t${entry}\t<null>\t${own}`,
+      `decide\t${entry}\t0\t${own}`,
+      `decide\t${entry}\t1\t${own}`,
+      // 别人的条目：不管有没有值都不动
+      `decide\t${PROGRAM_FILES}\\Other\\other.exe\t<null>\t${own}`,
+      `decide\t${PROGRAM_FILES}\\Other\\other.exe\t0\t${own}`,
+      `decide\t\t<null>\t${own}`,
+    ]);
+    expect(results).toEqual(["ok", "Promote", "KeepExisting", "KeepExisting", "NotOwn", "NotOwn", "NotOwn"]);
+  });
+
+  it("开机通知的重试节奏：收下就结束；任务栏在却连续失败 3 次就重新添加图标；等满 120 s 放弃", () => {
+    expect(run(["constants"])).toEqual(["120|3"]);
+    expect(
+      run([
+        "notice\tshown\tready\t0\t0",
+        "notice\tshown\tready\t5\t119",
+        // 任务栏还没建好：等
+        "notice\tno\tno\t0\t0",
+        "notice\tno\tno\t0\t60",
+        // 任务栏在了、图标还没进通知区域（等 TaskbarCreated 让 NotifyIcon 自己补上）
+        "notice\tno\tready\t1\t10",
+        "notice\tno\tready\t2\t11",
+        // 连续 3 次还不在：自己重新添加；之后每 3 次再来一遍
+        "notice\tno\tready\t3\t12",
+        "notice\tno\tready\t4\t13",
+        "notice\tno\tready\t6\t15",
+        // 任务栏不在时不重新添加（加了也会失败）
+        "notice\tno\tno\t3\t12",
+        // 等满了：放弃（哪怕正好该重新添加）
+        "notice\tno\tno\t0\t120",
+        "notice\tno\tready\t3\t120",
+      ]),
+    ).toEqual(["Done", "Done", "Wait", "Wait", "Wait", "Wait", "Readd", "Wait", "Readd", "Wait", "GiveUp", "GiveUp"]);
   });
 
   it("真实的 SHGetKnownFolderPath：UserProgramFiles 是 %LOCALAPPDATA%\\Programs，按用户安装的条目能认出来", () => {

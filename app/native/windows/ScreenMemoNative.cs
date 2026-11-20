@@ -41,9 +41,34 @@ internal static class ScreenMemoNative
     private static extern bool AllowSetForegroundWindow(int processId);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string className, string windowName);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Shell_NotifyIcon(int message, ref NotifyIconData data);
 
     /// <summary>AllowSetForegroundWindow 的 ASFW_ANY：任何进程都可以把自己的窗口设成前台。</summary>
     private const int ASFW_ANY = -1;
+    private const int NIM_MODIFY = 0x1;
+    private const int NIF_INFO = 0x10;
+    private const int NIIF_NONE = 0x0;
+
+    /// <summary>NOTIFYICONDATAW 到 dwInfoFlags 为止（V2 布局，和 WinForms 的 NotifyIcon 用的一样）。</summary>
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NotifyIconData
+    {
+        public int cbSize;
+        public IntPtr hWnd;
+        public int uID;
+        public int uFlags;
+        public int uCallbackMessage;
+        public IntPtr hIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szTip;
+        public int dwState;
+        public int dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szInfo;
+        public int uTimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string szInfoTitle;
+        public int dwInfoFlags;
+    }
 
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer
     {
@@ -132,7 +157,8 @@ internal static class ScreenMemoNative
     /// 录制图标：通知区域里一个带红点的 ScreenMemo 图标，菜单里「打开」「停止」两项，点了就往 stdout 写一行事件。
     /// 图标跑在自己的 STA 线程上（Application.Run 消息循环），主线程照常阻塞读 stdin 处理请求。
     /// 另有两件一次性的事（每个助手进程最多各做一次，文案更新时再 show 不会重复）：
-    /// - notice：图标可见后弹一次系统通知（Windows 10/11 把气泡提示显示成通知），点通知等同「打开 ScreenMemo」；
+    /// - notice：图标真的进了通知区域后弹一次系统通知（Windows 10/11 把气泡提示显示成通知），点通知等同「打开 ScreenMemo」；
+    ///   结果用事件 notice-shown / notice-unavailable 告诉引擎（只记日志）。
     /// - promote：Windows 11 默认把新图标收进「^」溢出区，在通知区域设置里把自己的条目标成显示（见 NotifyIconSettings），
     ///   结果用事件 promoted / promote-unavailable 告诉引擎。
     /// </summary>
@@ -141,10 +167,13 @@ internal static class ScreenMemoNative
         private static readonly object Gate = new object();
         private static readonly MethodInfo ShowContextMenuMethod =
             typeof(NotifyIcon).GetMethod("ShowContextMenu", BindingFlags.Instance | BindingFlags.NonPublic);
+        // NotifyIcon 不公开图标在系统里的标识（窗口句柄 + uID），弹通知要用它们拿到 Shell_NotifyIcon 的返回值；取不到就退回 ShowBalloonTip
+        private static readonly FieldInfo NotifyIconWindowField =
+            typeof(NotifyIcon).GetField("window", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo NotifyIconIdField =
+            typeof(NotifyIcon).GetField("id", BindingFlags.Instance | BindingFlags.NonPublic);
         /// <summary>Explorer 在后台给新图标建设置条目，最多等这么久（从任务栏就绪算起）。</summary>
         private static readonly TimeSpan PromoteTimeout = TimeSpan.FromSeconds(15);
-        /// <summary>开机时任务栏可能还没建好，通知最多等它这么多秒；图标本身由 NotifyIcon 在任务栏建好时自动补上。</summary>
-        private const int NoticeTrayWaitSeconds = 120;
         /// <summary>任务栏的窗口类名：它在，通知区域才能接收图标和通知。</summary>
         private const string TrayWindowClass = "Shell_TrayWnd";
         private static Control dispatcher;
@@ -157,6 +186,8 @@ internal static class ScreenMemoNative
         private static bool noticeShown;
         private static bool promotionStarted;
         private static System.Windows.Forms.Timer noticeTimer;
+        private static int noticeWaitedSeconds;
+        private static int noticeFailuresWhileTrayReady;
 
         public static void Show(string tooltip, string openLabel, string stopLabel, bool promote, string noticeTitle, string noticeText)
         {
@@ -292,39 +323,102 @@ internal static class ScreenMemoNative
         }
 
         /// <summary>
-        /// 图标可见后弹一次系统通知。开机时任务栏可能还没建好：那时候弹的通知会丢（图标会由 NotifyIcon 在任务栏建好时补上），
-        /// 所以等任务栏在了再弹，最多等 NoticeTrayWaitSeconds 秒。
+        /// 图标真的进了通知区域后弹一次系统通知。开机时任务栏可能还没建好，或者 Shell_TrayWnd 已经有了、还没广播 TaskbarCreated：
+        /// 这时 NotifyIcon 的 NIM_ADD 失败了（它照样当成已添加，等 TaskbarCreated 再补），ShowBalloonTip 发的 NIM_MODIFY 会被静默丢掉。
+        /// 所以每秒试一次、以 Shell_NotifyIcon 的返回值为准，节奏见 TrayNotice.AfterAttempt。
         /// </summary>
         private static void ShowNoticeWhenTrayReady(string title, string text)
         {
             StopNoticeTimer();
-            if (TrayReady())
-            {
-                ShowNotice(title, text);
-                return;
-            }
-            var waited = 0;
+            noticeWaitedSeconds = 0;
+            noticeFailuresWhileTrayReady = 0;
+            if (AttemptNotice(title, text)) return;
             var timer = new System.Windows.Forms.Timer { Interval = 1000 };
             timer.Tick += (sender, e) =>
             {
-                waited += 1;
-                var ready = TrayReady();
-                if (!ready && waited < NoticeTrayWaitSeconds) return;
-                StopNoticeTimer();
-                if (ready) ShowNotice(title, text);
+                noticeWaitedSeconds += 1;
+                if (AttemptNotice(title, text)) StopNoticeTimer();
             };
             noticeTimer = timer;
             timer.Start();
         }
 
-        private static void ShowNotice(string title, string text)
+        /// <summary>试弹一次；弹成了或者等满了（放弃）返回 true。</summary>
+        private static bool AttemptNotice(string title, string text)
         {
-            if (icon == null) return;
+            var ready = TrayReady();
+            var shown = ready && TryShowNotice(title, text);
+            if (!ready) noticeFailuresWhileTrayReady = 0;
+            else if (!shown) noticeFailuresWhileTrayReady += 1;
+            switch (TrayNotice.AfterAttempt(shown, ready, noticeFailuresWhileTrayReady, noticeWaitedSeconds))
+            {
+                case TrayNotice.Step.Done:
+                    TryEmit("notice-shown");
+                    return true;
+                case TrayNotice.Step.GiveUp:
+                    TryEmit("notice-unavailable");
+                    return true;
+                case TrayNotice.Step.Readd:
+                    // 任务栏早就在了、图标却一直不在（没等到 TaskbarCreated，例如广播被挡掉）：隐藏再显示，让 NotifyIcon 重新 NIM_ADD
+                    if (icon != null)
+                    {
+                        icon.Visible = false;
+                        icon.Visible = true;
+                    }
+                    return false;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// 弹通知，返回系统收没收下。拿得到图标的标识就自己发 NIM_MODIFY + NIF_INFO：图标还不在通知区域时返回 FALSE，不会白白丢掉；
+        /// 点通知照样由 NotifyIcon 的窗口收到（BalloonTipClicked）。拿不到标识就退回 ShowBalloonTip，任务栏在就当成功。
+        /// </summary>
+        private static bool TryShowNotice(string title, string text)
+        {
+            if (icon == null) return false;
             // NOTIFYICONDATA 的标题最多 63 个字符、正文最多 255 个；超出的部分系统也显示不了
             if (title.Length > 63) title = title.Substring(0, 63);
             if (text.Length > 255) text = text.Substring(0, 255);
-            try { icon.ShowBalloonTip(10000, title, text, ToolTipIcon.None); }
-            catch (ArgumentException) { } // 正文为空等：不弹，图标照常
+            IntPtr window;
+            int id;
+            if (!TrayIdentity(out window, out id))
+            {
+                try { icon.ShowBalloonTip(10000, title, text, ToolTipIcon.None); }
+                catch (ArgumentException) { } // 正文为空等：不弹，图标照常
+                return true;
+            }
+            var data = new NotifyIconData
+            {
+                cbSize = Marshal.SizeOf(typeof(NotifyIconData)),
+                hWnd = window,
+                uID = id,
+                uFlags = NIF_INFO,
+                szInfo = text,
+                szInfoTitle = title,
+                uTimeoutOrVersion = 10000,
+                dwInfoFlags = NIIF_NONE,
+            };
+            return Shell_NotifyIcon(NIM_MODIFY, ref data);
+        }
+
+        /// <summary>NotifyIcon 在系统里的标识（它的隐藏窗口 + uID）；字段取不到（框架实现变了）或窗口还没建就返回 false。</summary>
+        private static bool TrayIdentity(out IntPtr window, out int id)
+        {
+            window = IntPtr.Zero;
+            id = 0;
+            if (icon == null || NotifyIconWindowField == null || NotifyIconIdField == null) return false;
+            try
+            {
+                var native = NotifyIconWindowField.GetValue(icon) as NativeWindow;
+                var value = NotifyIconIdField.GetValue(icon);
+                if (native == null || native.Handle == IntPtr.Zero || !(value is int)) return false;
+                window = native.Handle;
+                id = (int)value;
+                return true;
+            }
+            catch (Exception) { return false; } // FieldAccessException 等：退回 ShowBalloonTip
         }
 
         private static void StopNoticeTimer()
@@ -337,7 +431,8 @@ internal static class ScreenMemoNative
 
         /// <summary>
         /// 在后台线程里把自己的条目提到通知区域的可见部分，不阻塞请求处理。Explorer 是异步建条目的，所以等任务栏就绪后
-        /// 最多再轮询 PromoteTimeout；找到就写 IsPromoted=1，输出 promoted；找不到（Windows 10 没有这个设置、超时）输出 promote-unavailable。
+        /// 最多再轮询 PromoteTimeout；找到自己的条目就输出 promoted（还没有 IsPromoted 的写成 1，用户已经选过的不动）；
+        /// 找不到（Windows 10 没有这个设置、超时）输出 promote-unavailable。
         /// </summary>
         private static void StartPromotion()
         {
@@ -348,12 +443,11 @@ internal static class ScreenMemoNative
                 try
                 {
                     var trayWait = Stopwatch.StartNew();
-                    while (!TrayReady() && trayWait.Elapsed < TimeSpan.FromSeconds(NoticeTrayWaitSeconds)) Thread.Sleep(500);
+                    while (!TrayReady() && trayWait.Elapsed < TimeSpan.FromSeconds(TrayNotice.GiveUpSeconds)) Thread.Sleep(500);
                     promoted = NotifyIconSettings.PromoteWithin(own, PromoteTimeout);
                 }
                 catch (Exception) { } // 后台线程的未处理异常会让整个助手退出，录制图标也就没了：宁可报 promote-unavailable
-                try { Emit(promoted ? "promoted" : "promote-unavailable"); }
-                catch (Exception) { } // stdout 已经关了（引擎没了），助手自己也马上要退出
+                TryEmit(promoted ? "promoted" : "promote-unavailable");
             });
             worker.IsBackground = true;
             worker.Name = "ScreenMemo tray promotion";
@@ -368,6 +462,13 @@ internal static class ScreenMemoNative
         private static void Emit(string action)
         {
             WriteLine(new Dictionary<string, object> { { "event", "indicator" }, { "action", action } });
+        }
+
+        /// <summary>只是告知的事件：stdout 已经关了（引擎没了，助手自己也马上要退出）就算了，不能让异常冒到消息循环或后台线程里。</summary>
+        private static void TryEmit(string action)
+        {
+            try { Emit(action); }
+            catch (Exception) { }
         }
 
         private static void DisposeIcon()
@@ -655,7 +756,8 @@ internal static class ScreenMemoNative
 
 /// <summary>
 /// Windows 11 的通知区域设置：HKCU\Control Panel\NotifyIconSettings 下每个托盘图标一个子键（Explorer 第一次见到图标时异步建好），
-/// ExecutablePath 是图标所属的 exe，IsPromoted=1 表示显示在任务栏上、不收进「^」。Windows 10 没有这个键。
+/// ExecutablePath 是图标所属的 exe，IsPromoted=1 表示显示在任务栏上、不收进「^」，0 表示收进「^」；Explorer 新建条目时不写 IsPromoted
+/// （默认收进「^」），用户在系统设置里切过开关才有值。Windows 10 没有这个键。
 /// ExecutablePath 可能以 {KNOWNFOLDERID} 开头（例如 {6D809377-6AF0-444B-8957-A3773F02200E}\ScreenMemo\x.exe 是 Program Files、
 /// {5CD7AEE2-2219-4A67-B85D-6C9CE15660CB} 是 %LOCALAPPDATA%\Programs），要展开成完整路径再和自己的 exe 比。
 /// 展开和比较是纯函数（已知文件夹的解析由调用方传入），public 是为了让测试程序引用这个 exe 直接调用。
@@ -746,12 +848,39 @@ public static class NotifyIconSettings
     }
 
     /// <summary>
-    /// 扫一遍设置条目，ExecutablePath 是自己 exe 的都写 IsPromoted=1（同一个 exe 可能有几个条目，例如图标 UID 不同），返回写了几个。
-    /// 别的子键只读 ExecutablePath，一概不改。
+    /// 条目里该不该写 IsPromoted=1：只有还没有这个值才写。Explorer 新建条目时不写它；有值就是有人做过决定——
+    /// 0 是用户在系统设置里选了隐藏（或把图标拖回了「^」），1 是已经显示。不管引擎记的状态丢没丢，都不能覆盖用户的选择。
+    /// </summary>
+    public static bool ShouldWritePromoted(object existing)
+    {
+        return existing == null;
+    }
+
+    public enum EntryDecision
+    {
+        /// <summary>不是自己 exe 的条目：一概不动</summary>
+        NotOwn,
+        /// <summary>自己的条目、还没有 IsPromoted：写 1</summary>
+        Promote,
+        /// <summary>自己的条目、已经有 IsPromoted：不写，但算处理过</summary>
+        KeepExisting,
+    }
+
+    /// <summary>一个设置条目怎么处理（纯函数）：ExecutablePath 展开后是不是自己 exe，再看现有的 IsPromoted。</summary>
+    public static EntryDecision Decide(string executablePath, object isPromoted, IEnumerable<string> ownPaths, Func<Guid, string> knownFolder)
+    {
+        if (!IsOwnEntry(executablePath, ownPaths, knownFolder)) return EntryDecision.NotOwn;
+        return ShouldWritePromoted(isPromoted) ? EntryDecision.Promote : EntryDecision.KeepExisting;
+    }
+
+    /// <summary>
+    /// 扫一遍设置条目，返回属于自己 exe 的条目有几个（同一个 exe 可能有几个条目，例如图标 UID 不同），见 Decide：
+    /// 还没有 IsPromoted 的写成 1；已经有值的不写，但也算处理过——助手照常报 promoted，引擎记下后不再请求。
+    /// 别的子键只读，一概不改。
     /// </summary>
     public static int PromoteOwnEntries(IList<string> ownPaths)
     {
-        var promoted = 0;
+        var handled = 0;
         using (var root = Registry.CurrentUser.OpenSubKey(KeyPath, false))
         {
             if (root == null) return 0;
@@ -760,18 +889,26 @@ public static class NotifyIconSettings
                 try
                 {
                     string executable;
+                    object existing;
                     using (var entry = root.OpenSubKey(name, false))
                     {
                         if (entry == null) continue;
                         executable = entry.GetValue("ExecutablePath") as string;
+                        existing = entry.GetValue("IsPromoted");
                     }
-                    if (!IsOwnEntry(executable, ownPaths, KnownFolderPath)) continue;
-                    using (var entry = root.OpenSubKey(name, true))
+                    var decision = Decide(executable, existing, ownPaths, KnownFolderPath);
+                    if (decision == EntryDecision.NotOwn) continue;
+                    if (decision == EntryDecision.Promote)
                     {
-                        if (entry == null) continue;
-                        entry.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
-                        promoted += 1;
+                        using (var entry = root.OpenSubKey(name, true))
+                        {
+                            if (entry == null) continue;
+                            // 两次打开之间用户可能刚在系统设置里选过：写之前再看一眼
+                            if (ShouldWritePromoted(entry.GetValue("IsPromoted")))
+                                entry.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
+                        }
                     }
+                    handled += 1;
                 }
                 // 条目正被 Explorer 删掉、没有权限：跳过这一个
                 catch (IOException) { }
@@ -779,10 +916,10 @@ public static class NotifyIconSettings
                 catch (System.Security.SecurityException) { }
             }
         }
-        return promoted;
+        return handled;
     }
 
-    /// <summary>每 500 ms 扫一次，直到写成（true）或超时（false）。</summary>
+    /// <summary>每 500 ms 扫一次，直到找到自己的条目（true）或超时（false）。</summary>
     public static bool PromoteWithin(IList<string> ownPaths, TimeSpan timeout)
     {
         var clock = Stopwatch.StartNew();
@@ -792,5 +929,41 @@ public static class NotifyIconSettings
             if (clock.Elapsed >= timeout) return false;
             Thread.Sleep(500);
         }
+    }
+}
+
+/// <summary>
+/// 开机通知的重试节奏（纯函数，public 是为了让测试程序引用这个 exe 直接调用）。图标线程先试一次，没成就每秒再试，
+/// 每次试完问 AfterAttempt 下一步怎么办。
+/// </summary>
+public static class TrayNotice
+{
+    /// <summary>最多等这么多秒（任务栏还没建好、图标还没进通知区域）；提到可见区的线程等任务栏也用它。</summary>
+    public const int GiveUpSeconds = 120;
+    /// <summary>任务栏在、通知却连续这么多次没被收下（图标不在通知区域）：重新添加一次图标。</summary>
+    public const int ReaddAfterFailures = 3;
+
+    public enum Step
+    {
+        /// <summary>系统收下了：结束</summary>
+        Done,
+        /// <summary>下一秒再试</summary>
+        Wait,
+        /// <summary>重新添加图标（隐藏再显示），下一秒再试</summary>
+        Readd,
+        /// <summary>等满了：不弹了</summary>
+        GiveUp,
+    }
+
+    /// <param name="shown">这次系统收下了通知</param>
+    /// <param name="trayReady">任务栏（Shell_TrayWnd）在</param>
+    /// <param name="failuresWhileReady">任务栏在的情况下连续失败了几次（任务栏不在时清零）</param>
+    /// <param name="waitedSeconds">从第一次尝试算起等了几秒</param>
+    public static Step AfterAttempt(bool shown, bool trayReady, int failuresWhileReady, int waitedSeconds)
+    {
+        if (shown) return Step.Done;
+        if (waitedSeconds >= GiveUpSeconds) return Step.GiveUp;
+        if (trayReady && failuresWhileReady > 0 && failuresWhileReady % ReaddAfterFailures == 0) return Step.Readd;
+        return Step.Wait;
     }
 }
