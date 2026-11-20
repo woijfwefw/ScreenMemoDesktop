@@ -19,7 +19,7 @@ import type { CommandMap } from "./shared/commands.js";
 import { migrateLegacyPreferences } from "./legacy-preferences.js";
 import { clearDirectory, createFootprintService, deleteBackups, directoryBytes } from "./storage-footprint.js";
 import { bundledNodePath, engineRuntimePaths } from "./engine-runtime.js";
-import { createLoginItem, electronLoginItemPort, loggingLoginItemPort } from "./login-item.js";
+import { clearAppRunning, createLoginItem, electronLoginItemPort, loggingLoginItemPort, markAppRunning } from "./login-item.js";
 import { readConfig, updateConfig } from "./shared/config.js";
 
 /*
@@ -36,7 +36,16 @@ app.setPath("userData", join(dataDir(), "desktop-profile"));
 // 否则关掉其中一个，就会按「关闭 ScreenMemo 时停止录制」停掉两边共用的采集引擎。
 // 用 exit 而不是 quit：quit 会走 before-quit，去停那个共用的引擎。
 const primaryInstance = app.requestSingleInstanceLock();
-if (!primaryInstance) app.exit(0);
+if (!primaryInstance) {
+  app.exit(0);
+} else {
+  // 完整应用开着：写 <数据目录>/app.pid，正常退出（app.quit）时删掉。macOS 上用户在系统设置里批准登录项时
+  // launchd 会立刻拉起一次启动器，启动器靠它认出完整应用开着、不替用户开始录制（见 login-item.ts 开头）。
+  // app.exit 不触发 process 的 exit 事件，崩溃更不会：留下的旧文件由启动器核对进程身份后忽略
+  const appDataDir = dataDir();
+  markAppRunning(appDataDir);
+  process.on("exit", () => clearAppRunning(appDataDir));
+}
 // 引擎的 node / 入口 / resources 和登录启动器用同一份算法（engine-runtime.ts）：两边拉起的引擎命令行一致，
 // 完整应用才认得出启动器拉起的那个引擎，不会再起第二个
 const engineRuntime = engineRuntimePaths({

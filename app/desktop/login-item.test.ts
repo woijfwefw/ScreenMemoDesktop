@@ -8,8 +8,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createLoginItem, LOGIN_ITEM_NAME, LOGIN_ITEM_REASON, LOGIN_ITEM_REGISTERING_FILE, LOGIN_ITEM_REGISTERING_MS,
-  loggingLoginItemPort, loginItemRegisteringRecently, MAC_LOGIN_PLIST, MAC_LOGIN_SERVICE, markLoginItemRegistering, plainArgs,
+  APP_PID_FILE, clearAppRunning, commandLineProgram, createLoginItem, LOGIN_ITEM_NAME, LOGIN_ITEM_REASON,
+  LOGIN_ITEM_REGISTERING_FILE, LOGIN_ITEM_REGISTERING_MS, loggingLoginItemPort, loginItemRegisteringRecently, MAC_LOGIN_PLIST,
+  MAC_LOGIN_SERVICE, markAppRunning, markLoginItemRegistering, plainArgs,
   type LoginItemPort, type LoginItemQuery, type LoginItemWrite,
 } from "./login-item.js";
 
@@ -25,10 +26,25 @@ const ARGS = ["--background"];
 const chromiumGetArgs = (args: string[]): string[] => args.filter((arg) => !/^(--|-|\/)./.test(arg));
 
 /**
+ * base::CommandLine::FromString(path).GetProgram()：去掉首尾空白，再按 CommandLineToArgvW 取第一个参数——
+ * 引号开头的取到下一个引号，否则取到第一个空白（不带引号的 C:\Users\John Smith\… 只剩 C:\Users\John）。
+ * 在这里单独照规则写一份，不复用被测模块的 commandLineProgram。
+ */
+function electronQueryProgram(path: string): string {
+  const text = path.trim();
+  if (text.startsWith("\"")) {
+    const close = text.indexOf("\"", 1);
+    return close < 0 ? text.slice(1) : text.slice(1, close);
+  }
+  return text.split(/[ \t]/)[0];
+}
+
+/**
  * 假的 Windows 登录项，语义照 Electron v44 的 browser_win.cc：
- * - Run 键按值名存「程序 + 参数」（原始命令行），StartupApproved 按值名存「是否被用户在系统里关掉」；
- * - get 只返回程序路径（不分大小写）和查询的 path 相同的条目，args 是 registry_launch_cmd.GetArgs()——不含开关，
- *   所以写进去的 --background 读回来是 []；
+ * - Run 键按值名存「程序 + 参数」（原始命令行；Electron 写入时给程序路径加了引号，读回来解析出的是完整路径），
+ *   StartupApproved 按值名存「是否被用户在系统里关掉」；
+ * - get 先按 FromString 从查询的 path 里取程序路径（不带引号的在空格处截断），只返回程序路径（不分大小写）和它相同的条目，
+ *   args 是 registry_launch_cmd.GetArgs()——不含开关，所以写进去的 --background 读回来是 []；
  * - set 开：写 Run 值，enabled=true 删掉 StartupApproved 里的值（= 允许），false 写成关掉；set 关：两个值都删。
  */
 class FakeWindowsPort implements LoginItemPort {
@@ -39,8 +55,9 @@ class FakeWindowsPort implements LoginItemPort {
 
   get(query: LoginItemQuery) {
     this.gets.push(query);
+    const program = electronQueryProgram(query.path ?? "").toLowerCase();
     const launchItems = [...this.run]
-      .filter(([, value]) => value.path.toLowerCase() === (query.path ?? "").toLowerCase())
+      .filter(([, value]) => value.path.toLowerCase() === program)
       .map(([name, value]) => ({ name, path: value.path, args: chromiumGetArgs(value.args), scope: "user", enabled: !this.disabled.has(name) }));
     return { openAtLogin: false, launchItems };
   }
@@ -129,7 +146,7 @@ describe("Windows：对齐登录项（想要 × 是否已注册 × 路径对不�
   it("端口给的是原始参数（带 --background）也能对上", () => {
     const port = new FakeWindowsPort();
     port.run.set(LOGIN_ITEM_NAME, { path: EXE, args: ARGS });
-    port.get = (query) => ({ openAtLogin: false, launchItems: query.path === EXE ? [{ name: LOGIN_ITEM_NAME, path: EXE, args: ARGS, scope: "user", enabled: true }] : [] });
+    port.get = (query) => ({ openAtLogin: false, launchItems: electronQueryProgram(query.path ?? "") === EXE ? [{ name: LOGIN_ITEM_NAME, path: EXE, args: ARGS, scope: "user", enabled: true }] : [] });
     const { item } = windowsItem(port, EXE);
     expect(item.sync(true).status).toBe("ok");
     expect(port.sets).toEqual([]);
@@ -243,6 +260,94 @@ describe("Windows：对齐登录项（想要 × 是否已注册 × 路径对不�
   });
 });
 
+describe("Windows：程序路径里有空格（用户目录名带空格，C:\\Users\\John Smith\\…）", () => {
+  const SPACE_EXE = "C:\\Users\\John Smith\\AppData\\Local\\Programs\\ScreenMemoDesktop\\ScreenMemoDesktop.exe";
+  const OLD_SPACE_EXE = "D:\\My Apps\\ScreenMemoDesktop\\ScreenMemoDesktop.exe";
+  const spaceItem = (port: LoginItemPort, previous: string | null = null) => {
+    const { box, memory } = memoryOf(previous);
+    return { box, item: createLoginItem({ platform: "win32", isPackaged: true, execPath: SPACE_EXE, port, memory }) };
+  };
+  const registeredAt = (path: string, allowed: boolean) => {
+    const port = new FakeWindowsPort();
+    port.run.set(LOGIN_ITEM_NAME, { path, args: ARGS });
+    if (!allowed) port.disabled.add(LOGIN_ITEM_NAME);
+    return port;
+  };
+
+  it("假端口照 Electron 的行为：不带引号的查询在第一个空格处截断、查不到；带引号才查得到", () => {
+    const port = registeredAt(SPACE_EXE, true);
+    expect(port.get({ path: SPACE_EXE }).launchItems).toEqual([]);
+    expect(port.get({ path: `"${SPACE_EXE}"` }).launchItems).toHaveLength(1);
+  });
+
+  it("想要开、没注册：注册后认得出，报 ok（不误报「写入了但系统里找不到」）；之后每次启动对齐都不再写", () => {
+    const port = new FakeWindowsPort();
+    const { item, box } = spaceItem(port);
+    expect(item.sync(true)).toEqual({ supported: true, registered: true, approvedBySystem: true, status: "ok" });
+    expect(port.sets).toEqual([{ openAtLogin: true, path: SPACE_EXE, args: ARGS, name: LOGIN_ITEM_NAME, enabled: true }]);
+    for (let launch = 0; launch < 3; launch += 1) {
+      expect(item.sync(true).status).toBe("ok");
+      expect(item.state().status).toBe("ok");
+    }
+    expect(port.sets).toHaveLength(1);
+    expect(box.value).toBe(SPACE_EXE);
+  });
+
+  it("已注册、用户在任务管理器里关掉了：每次启动对齐都不写，绝不重新打开", () => {
+    const port = registeredAt(SPACE_EXE, false);
+    const { item } = spaceItem(port, SPACE_EXE);
+    for (let launch = 0; launch < 3; launch += 1) {
+      expect(item.sync(true)).toEqual({ supported: true, registered: true, approvedBySystem: false, status: "disabled-by-system" });
+    }
+    expect(port.sets).toEqual([]);
+    expect(port.disabled.has(LOGIN_ITEM_NAME)).toBe(true);
+  });
+
+  it("想要关：认得出自己的条目，注销", () => {
+    const port = registeredAt(SPACE_EXE, true);
+    const { item, box } = spaceItem(port, SPACE_EXE);
+    expect(item.sync(false)).toEqual({ supported: true, registered: false, approvedBySystem: null, status: "off" });
+    expect(port.sets).toEqual([{ openAtLogin: false, path: SPACE_EXE, args: ARGS, name: LOGIN_ITEM_NAME }]);
+    expect(port.run.size).toBe(0);
+    expect(box.value).toBeNull();
+  });
+
+  it("换了安装位置、旧路径也带空格且被关掉：按记下的旧路径找到它，改写时沿用关掉", () => {
+    const port = registeredAt(OLD_SPACE_EXE, false);
+    const { item } = spaceItem(port, OLD_SPACE_EXE);
+    expect(item.sync(true)).toEqual({ supported: true, registered: true, approvedBySystem: false, status: "disabled-by-system" });
+    expect(port.sets).toEqual([{ openAtLogin: true, path: SPACE_EXE, args: ARGS, name: LOGIN_ITEM_NAME, enabled: false }]);
+    expect(port.disabled.has(LOGIN_ITEM_NAME)).toBe(true);
+  });
+
+  it("查询的 path 一律带引号（当前路径和记下的旧路径都是），写入的不带（Electron 写 Run 值时自己加）", () => {
+    const port = new FakeWindowsPort();
+    const { item } = spaceItem(port, OLD_SPACE_EXE);
+    item.sync(true);
+    const paths = port.gets.map((query) => query.path);
+    expect(paths).toContain(`"${SPACE_EXE}"`);
+    expect(paths).toContain(`"${OLD_SPACE_EXE}"`);
+    expect(paths.every((path) => path?.startsWith("\"") && path.endsWith("\""))).toBe(true);
+    expect(port.sets.map((write) => write.path)).toEqual([SPACE_EXE]);
+  });
+
+  it("dev 的只记日志假实现（SCREENMEMO_LOGIN_ITEM_DEV=1）也按带引号的查询找得到", () => {
+    const port = loggingLoginItemPort("win32", () => {});
+    const item = createLoginItem({ platform: "win32", isPackaged: false, execPath: SPACE_EXE, port, fake: true });
+    expect(item.sync(true).status).toBe("ok");
+    expect(item.state().status).toBe("ok");
+    expect(item.sync(false).status).toBe("off");
+  });
+
+  it("commandLineProgram 照 FromString：引号开头取到下一个引号，否则取到第一个空白", () => {
+    expect(commandLineProgram(`"${SPACE_EXE}"`)).toBe(SPACE_EXE);
+    expect(commandLineProgram(`"${SPACE_EXE}" --background`)).toBe(SPACE_EXE);
+    expect(commandLineProgram(SPACE_EXE)).toBe("C:\\Users\\John");
+    expect(commandLineProgram(`  ${EXE}\t`)).toBe(EXE);
+    expect(commandLineProgram(`"${EXE}`)).toBe(EXE);
+  });
+});
+
 describe("dev 版", () => {
   it("从不调用 setLoginItemSettings（也不读），状态恒为 dev", () => {
     for (const platform of ["win32", "darwin"] as const) {
@@ -326,6 +431,50 @@ describe("macOS：SMAppService agent", () => {
     expect(item.state()).toEqual(expected);
     expect(item.sync(false)).toEqual({ supported: true, registered: false, approvedBySystem: null, status: "off" });
     expect(port.sets).toHaveLength(1);
+  });
+
+  it("注册之后还停在 not-registered（Electron 吞掉了 register 的错误：签名不对、被 App Translocation 从隔离路径运行）：报 error 带原因代码，之后读状态也一样；想要关后恢复成 off", () => {
+    const port = new FakeMacPort("not-registered", false);
+    const item = macItem(port);
+    const expected = { supported: true, registered: false, approvedBySystem: null, status: "error", reason: LOGIN_ITEM_REASON.registerFailed };
+    expect(item.sync(true)).toEqual(expected);
+    expect(port.sets).toEqual([{ openAtLogin: true, type: "agentService", serviceName: MAC_LOGIN_PLIST }]);
+    // 设置页刷新（engine_settings 只读状态）：失败不会悄悄变成「关」
+    expect(item.state()).toEqual(expected);
+    // 下次启动再对齐：再试一次注册，还是失败就还报 error
+    expect(item.sync(true)).toEqual(expected);
+    expect(port.sets).toHaveLength(2);
+    expect(item.sync(false)).toEqual({ supported: true, registered: false, approvedBySystem: null, status: "off" });
+    expect(item.state()).toEqual({ supported: true, registered: false, approvedBySystem: null, status: "off" });
+    expect(port.sets).toHaveLength(2);
+  });
+
+  it("用户关掉后再打开、这次注册失败（注销后是 not-registered）：报 error，不是静默的 off", () => {
+    const port = new FakeMacPort("enabled");
+    const item = macItem(port);
+    expect(item.sync(false).status).toBe("off");
+    expect(port.status).toBe("not-registered");
+    const set = port.set.bind(port);
+    port.set = (settings) => { port.sets.push(settings); };
+    expect(item.sync(true)).toMatchObject({ status: "error", reason: LOGIN_ITEM_REASON.registerFailed });
+    // 用户修好之后（这次注册成功）恢复成 ok
+    port.set = set;
+    expect(item.sync(true)).toEqual({ supported: true, registered: true, approvedBySystem: true, status: "ok" });
+  });
+
+  it("注册之后读不到状态：也当注册失败", () => {
+    const sets: LoginItemWrite[] = [];
+    const port: LoginItemPort = { get: () => ({ openAtLogin: false }), set: (settings) => { sets.push(settings); } };
+    expect(macItem(port).sync(true)).toMatchObject({ status: "error", reason: LOGIN_ITEM_REASON.registerFailed });
+    expect(sets).toHaveLength(1);
+  });
+
+  it("注册之后要求批准：不算失败，照常报 requires-approval", () => {
+    const port = new FakeMacPort("not-registered");
+    port.set = (settings) => { port.sets.push(settings); port.status = "requires-approval"; };
+    const item = macItem(port);
+    expect(item.sync(true)).toEqual({ supported: true, registered: true, approvedBySystem: false, status: "requires-approval" });
+    expect(item.state().status).toBe("requires-approval");
   });
 
   it.each(["enabled", "requires-approval"])("想要开、状态 %s：不重复注册（要求批准的尊重用户）", (status) => {
@@ -438,6 +587,29 @@ describe("「正在注册」标记的读取（启动器用）", () => {
     utimesSync(markerPath(), old, old);
     expect(loginItemRegisteringRecently(tmp.dir)).toBe(false);
     expect(existsSync(markerPath())).toBe(false);
+  });
+});
+
+describe("app.pid（完整应用在跑；启动器靠它认出完整应用开着）", () => {
+  const appPidPath = () => join(tmp.dir, APP_PID_FILE);
+  beforeEach(() => rmSync(appPidPath(), { force: true }));
+
+  it("markAppRunning 写下 pid（缺省本进程）；clearAppRunning 只删写着自己 pid 的", () => {
+    markAppRunning(tmp.dir);
+    expect(readFileSync(appPidPath(), "utf8")).toBe(String(process.pid));
+    markAppRunning(tmp.dir, 1234);
+    expect(readFileSync(appPidPath(), "utf8")).toBe("1234");
+    // 之后又起来的完整应用写的：不删
+    clearAppRunning(tmp.dir, 999);
+    expect(existsSync(appPidPath())).toBe(true);
+    clearAppRunning(tmp.dir, 1234);
+    expect(existsSync(appPidPath())).toBe(false);
+    // 没有文件：不抛错
+    expect(() => clearAppRunning(tmp.dir, 1234)).not.toThrow();
+  });
+
+  it("写不了也不抛错", () => {
+    expect(() => markAppRunning(join(tmp.dir, "不存在", "更深"), 1234)).not.toThrow();
   });
 });
 

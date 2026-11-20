@@ -27,6 +27,8 @@ describe("登录项失败原因代码的翻译", () => {
       "Sign-in launch was written but the system doesn't show it (it may have been blocked by security software or policy)"],
     [LOGIN_ITEM_REASON.notFoundAfterRegister, "系统找不到 ScreenMemo 的登录项（安装包可能不完整），请重新安装 ScreenMemo。",
       "macOS couldn't find ScreenMemo's login item (the app bundle may be incomplete). Reinstall ScreenMemo."],
+    [LOGIN_ITEM_REASON.registerFailed, "系统没有接受 ScreenMemo 的登录项。如果 ScreenMemo 不是从「应用程序」文件夹打开的，请把它移到那里，重新打开后再试。",
+      "macOS didn't accept ScreenMemo's login item. If ScreenMemo isn't running from the Applications folder, move it there, reopen it, and try again."],
     [LOGIN_ITEM_REASON.noSystemSettings, "这个系统没有登录项设置", "This system has no login item settings"],
   ])("%s → 中英文说明", (code, zh, en) => {
     setLangPref("zh");
