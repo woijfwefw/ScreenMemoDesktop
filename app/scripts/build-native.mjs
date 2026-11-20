@@ -27,9 +27,12 @@ export async function buildNative({ force = false } = {}) {
   const source = windows
     ? join(appDir, "native", "windows", "ScreenMemoNative.cs")
     : join(appDir, "native", "macos", "ScreenMemoNative.swift");
+  // Windows：应用图标既作 exe 图标，也作内嵌资源，录制图标运行时在它上面叠红点
+  const icon = join(appDir, "build", "icon.ico");
+  const inputs = windows ? [source, scriptPath, icon] : [source, scriptPath];
 
   await removeLeftovers(outputDir, staged);
-  if (!force && (await isUpToDate(output, [source, scriptPath]))) {
+  if (!force && (await isUpToDate(output, inputs))) {
     console.log(`[native] ${name} is up to date, skipping compilation`);
     return;
   }
@@ -59,6 +62,8 @@ export async function buildNative({ force = false } = {}) {
       "/r:System.Drawing.dll",
       "/r:System.Windows.Forms.dll",
       "/r:System.Web.Extensions.dll",
+      `/win32icon:${icon}`,
+      `/resource:${icon},ScreenMemo.AppIcon.ico`,
       source,
     ];
   } else {

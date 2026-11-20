@@ -1,0 +1,480 @@
+/**
+ * 原生助手会话：用假子进程（PassThrough 当 stdin/stdout）和手动推进的时钟，不起真实助手。
+ * 覆盖：不带 id 的事件行分发、带 id 的响应、空闲 60 s 释放（A14）、录制图标显示期间不释放、助手崩了重新显示图标。
+ */
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
+import { describe, expect, it, vi } from "vitest";
+import { CaptureRules } from "../engine/config.js";
+import {
+  createNativeClient,
+  INDICATOR_RESTART_DELAYS_MS,
+  NATIVE_EXIT_GRACE_MS,
+  NATIVE_IDLE_RELEASE_MS,
+  normalizeFrontmost,
+  screenMemoAppId,
+  type NativeEvent,
+} from "./native.js";
+
+interface Request {
+  id: number;
+  operation: string;
+  args: Record<string, unknown>;
+}
+
+class FakeHelper extends EventEmitter {
+  readonly stdin = new PassThrough();
+  readonly stdout: PassThrough;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  readonly requests: Request[] = [];
+  stdinEnded = false;
+  killed = false;
+  /** false 时不自动回复，由测试调 respond */
+  autoRespond = true;
+  /** true 时 stdin 关了也不退出（模拟卡住的助手） */
+  ignoreEof = false;
+  /**
+   * 像真助手那样串行：主线程写响应时管道满了就卡在那儿，写完之前读不到下一行、也读不到 stdin 的 EOF。
+   * respondBlocking 的写入和 EOF 都排在这个队列里。
+   */
+  private work: Promise<void> = Promise.resolve();
+
+  /** stdoutHighWaterMark：管道缓冲大小，用来模拟背压（真实管道约 64 KB） */
+  constructor(options: { stdoutHighWaterMark?: number } = {}) {
+    super();
+    this.stdout = new PassThrough(options.stdoutHighWaterMark === undefined ? {} : { highWaterMark: options.stdoutHighWaterMark });
+    createInterface({ input: this.stdin }).on("line", (line) => {
+      const request = JSON.parse(line) as Request;
+      this.requests.push(request);
+      if (this.autoRespond) this.respond(request.id, request.operation === "frontmost" ? { appId: "a.exe", windowTitle: null } : true);
+    });
+    this.stdin.on("finish", () => {
+      this.stdinEnded = true;
+      if (!this.ignoreEof) this.work = this.work.then(() => this.exit(0, null));
+    });
+  }
+
+  respond(id: number, result: unknown): void {
+    this.stdout.write(`${JSON.stringify({ id, result })}\n`);
+  }
+
+  /**
+   * 分块写一个（大）响应：块与块之间让出事件循环（真实助手写管道需要时间），某块写满管道就等对面读走（drain）。
+   * 第一块同步写出，返回写完的 Promise。
+   */
+  respondBlocking(id: number, result: unknown, chunkSize = 4096): Promise<void> {
+    const text = `${JSON.stringify({ id, result })}\n`;
+    const write = async () => {
+      for (let offset = 0; offset < text.length; offset += chunkSize) {
+        if (offset > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        if (this.exitCode !== null || this.signalCode !== null) return;
+        if (!this.stdout.write(text.slice(offset, offset + chunkSize))) await once(this.stdout, "drain");
+      }
+    };
+    const done = write();
+    this.work = this.work.then(() => done);
+    return done;
+  }
+
+  fail(id: number, error: string): void {
+    this.stdout.write(`${JSON.stringify({ id, error })}\n`);
+  }
+
+  emitEvent(action: string): void {
+    this.stdout.write(`${JSON.stringify({ event: "indicator", action })}\n`);
+  }
+
+  kill(): boolean {
+    this.killed = true;
+    this.exit(null, "SIGTERM");
+    return true;
+  }
+
+  crash(): void {
+    this.exit(3, null);
+  }
+
+  exit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.exitCode !== null || this.signalCode !== null) return;
+    this.exitCode = code;
+    this.signalCode = signal;
+    this.stdout.end();
+    this.emit("exit", code, signal);
+  }
+
+  operations(): string[] {
+    return this.requests.map((request) => request.operation);
+  }
+}
+
+/** 手动推进的时钟：setTimeout 只记下来，advance 时按时间顺序触发。 */
+class FakeClock {
+  time = 0;
+  private nextId = 0;
+  private timers = new Map<number, { at: number; callback: () => void }>();
+
+  setTimeout = (callback: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = ++this.nextId;
+    this.timers.set(id, { at: this.time + ms, callback });
+    return { id, unref() {} } as unknown as ReturnType<typeof setTimeout>;
+  };
+
+  clearTimeout = (timer: ReturnType<typeof setTimeout>): void => {
+    this.timers.delete((timer as unknown as { id: number }).id);
+  };
+
+  now = (): number => this.time;
+
+  async advance(ms: number): Promise<void> {
+    const target = this.time + ms;
+    for (;;) {
+      const due = [...this.timers.entries()]
+        .filter(([, timer]) => timer.at <= target)
+        .sort((left, right) => left[1].at - right[1].at)[0];
+      if (!due) break;
+      this.timers.delete(due[0]);
+      this.time = due[1].at;
+      due[1].callback();
+      await settle();
+    }
+    this.time = target;
+    await settle();
+  }
+
+  pending(): number {
+    return this.timers.size;
+  }
+}
+
+async function settle(): Promise<void> {
+  for (let index = 0; index < 5; index += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function setup(helperOptions: { stdoutHighWaterMark?: number } = {}) {
+  const clock = new FakeClock();
+  const helpers: FakeHelper[] = [];
+  const warnings: string[] = [];
+  const client = createNativeClient({
+    spawnHelper: () => {
+      const helper = new FakeHelper(helperOptions);
+      helpers.push(helper);
+      return helper as unknown as ChildProcess;
+    },
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    now: clock.now,
+    warn: (message) => warnings.push(message),
+  });
+  return { clock, helpers, warnings, client, last: () => helpers[helpers.length - 1] };
+}
+
+const ARGS = { tooltip: "ScreenMemo 正在录制", openLabel: "打开 ScreenMemo", stopLabel: "停止录制" };
+
+describe("原生助手会话", () => {
+  it("带 id 的响应照常交给对应请求；不带 id 的事件行分发给所有监听者，取消订阅后不再收到", async () => {
+    const { client, last } = setup();
+    const events: NativeEvent[] = [];
+    const other: NativeEvent[] = [];
+    const unsubscribe = client.onEvent((event) => events.push(event));
+    client.onEvent((event) => other.push(event));
+
+    await expect(client.call("frontmost")).resolves.toEqual({ appId: "a.exe", windowTitle: null });
+    last().emitEvent("stop");
+    await settle();
+    expect(events).toEqual([{ event: "indicator", action: "stop" }]);
+    expect(other).toEqual([{ event: "indicator", action: "stop" }]);
+
+    // 事件行和响应交替到达也不串
+    last().autoRespond = false;
+    const pending = client.call<boolean>("screenPermissionGranted");
+    await settle();
+    last().emitEvent("open");
+    last().respond(last().requests[1].id, false);
+    await expect(pending).resolves.toBe(false);
+    expect(events.map((event) => event.action)).toEqual(["stop", "open"]);
+
+    unsubscribe();
+    last().emitEvent("stop");
+    await settle();
+    expect(events).toHaveLength(2);
+    expect(other).toHaveLength(3);
+  });
+
+  it("监听者抛错不影响其他监听者和后续响应", async () => {
+    const { client, last, warnings } = setup();
+    const seen: string[] = [];
+    client.onEvent(() => {
+      throw new Error("boom");
+    });
+    client.onEvent((event) => seen.push(event.action ?? ""));
+    await client.call("frontmost");
+    last().emitEvent("open");
+    await settle();
+    expect(seen).toEqual(["open"]);
+    expect(warnings).toContain("原生助手事件处理失败");
+    await expect(client.call("frontmost")).resolves.toBeTruthy();
+  });
+
+  it("错误响应 reject 对应请求；坏行让挂起的请求全部失败并结束助手", async () => {
+    const { client, last } = setup();
+    await client.call("frontmost");
+    last().autoRespond = false;
+    const failing = client.call("appIcon", { id: "x", path: "y" });
+    await settle();
+    last().fail(last().requests[1].id, "no icon");
+    await expect(failing).rejects.toThrow("no icon");
+
+    const broken = client.call("frontmost");
+    await settle();
+    last().stdout.write("not json\n");
+    await expect(broken).rejects.toThrow("invalid response");
+    expect(last().killed).toBe(true);
+    expect(client.running()).toBe(false);
+  });
+
+  it("空闲 60 s（没有挂起请求）就结束助手：先关 stdin 让它自己退出；下次请求重新拉起", async () => {
+    const { client, clock, helpers } = setup();
+    await client.call("frontmost");
+    expect(client.running()).toBe(true);
+
+    await clock.advance(NATIVE_IDLE_RELEASE_MS - 1);
+    expect(helpers[0].stdinEnded).toBe(false);
+    expect(client.running()).toBe(true);
+
+    await clock.advance(1);
+    expect(helpers[0].stdinEnded).toBe(true);
+    expect(helpers[0].killed).toBe(false);
+    expect(client.running()).toBe(false);
+
+    await client.call("frontmost");
+    expect(helpers).toHaveLength(2);
+    expect(client.running()).toBe(true);
+  });
+
+  it("每来一个请求空闲计时就从头算", async () => {
+    const { client, clock, helpers } = setup();
+    await client.call("frontmost");
+    await clock.advance(NATIVE_IDLE_RELEASE_MS - 1_000);
+    await client.call("frontmost");
+    await clock.advance(NATIVE_IDLE_RELEASE_MS - 1_000);
+    expect(helpers[0].stdinEnded).toBe(false);
+    await clock.advance(1_000);
+    expect(helpers[0].stdinEnded).toBe(true);
+  });
+
+  it("有挂起的请求时不释放；请求完成后才开始计时", async () => {
+    const { client, clock, helpers } = setup();
+    await client.call("listInstalledApps");
+    // 换成手动回复，模拟一个很慢的请求
+    helpers[0].autoRespond = false;
+    const slow = client.call("listInstalledApps");
+    await settle();
+    await clock.advance(NATIVE_IDLE_RELEASE_MS * 3);
+    expect(helpers[0].stdinEnded).toBe(false);
+    expect(client.running()).toBe(true);
+
+    helpers[0].respond(helpers[0].requests[1].id, []);
+    await expect(slow).resolves.toEqual([]);
+    await clock.advance(NATIVE_IDLE_RELEASE_MS - 1);
+    expect(helpers[0].stdinEnded).toBe(false);
+    await clock.advance(1);
+    expect(helpers[0].stdinEnded).toBe(true);
+  });
+
+  it("显示录制图标期间绝不释放；隐藏后照常空闲释放", async () => {
+    const { client, clock, helpers } = setup();
+    await expect(client.showIndicator(ARGS)).resolves.toBe(true);
+    expect(helpers[0].requests[0]).toMatchObject({ operation: "showIndicator", args: ARGS });
+
+    await clock.advance(NATIVE_IDLE_RELEASE_MS * 30);
+    // 期间还有其他请求来来去去，也不能因此开始空闲计时
+    await client.call("frontmost");
+    await clock.advance(NATIVE_IDLE_RELEASE_MS * 30);
+    expect(helpers[0].stdinEnded).toBe(false);
+    expect(client.running()).toBe(true);
+
+    await expect(client.hideIndicator()).resolves.toBe(true);
+    expect(helpers[0].operations()).toEqual(["showIndicator", "frontmost", "hideIndicator"]);
+    await clock.advance(NATIVE_IDLE_RELEASE_MS);
+    expect(helpers[0].stdinEnded).toBe(true);
+    expect(client.running()).toBe(false);
+  });
+
+  it("没有助手进程时隐藏图标不会为此拉起一个", async () => {
+    const { client, helpers } = setup();
+    await expect(client.hideIndicator()).resolves.toBe(true);
+    expect(helpers).toHaveLength(0);
+  });
+
+  it("显示图标期间助手崩了：退避后重新拉起并重新显示同样的图标", async () => {
+    const { client, clock, helpers, warnings } = setup();
+    await client.showIndicator(ARGS);
+    helpers[0].crash();
+    await settle();
+    expect(client.running()).toBe(false);
+    expect(warnings.some((message) => message.includes("意外退出"))).toBe(true);
+
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[0] - 1);
+    expect(helpers).toHaveLength(1);
+    await clock.advance(1);
+    expect(helpers).toHaveLength(2);
+    expect(helpers[1].requests).toEqual([expect.objectContaining({ operation: "showIndicator", args: ARGS })]);
+
+    // 马上又崩：下一次等更久
+    helpers[1].crash();
+    await settle();
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[1] - 1);
+    expect(helpers).toHaveLength(2);
+    await clock.advance(1);
+    expect(helpers).toHaveLength(3);
+    expect(helpers[2].operations()).toEqual(["showIndicator"]);
+
+    // 重新显示后照样不做空闲释放
+    await clock.advance(NATIVE_IDLE_RELEASE_MS * 5);
+    expect(helpers[2].stdinEnded).toBe(false);
+  });
+
+  it("崩溃时正挂着的请求照常失败；如果重启前已有别的请求拉起了新助手，就在它上面重新显示", async () => {
+    const { client, clock, helpers } = setup();
+    await client.showIndicator(ARGS);
+    helpers[0].autoRespond = false;
+    const capture = client.call("capture");
+    await settle();
+    helpers[0].crash();
+    await expect(capture).rejects.toThrow("exited");
+
+    await client.call("frontmost");
+    expect(helpers).toHaveLength(2);
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[0]);
+    expect(helpers).toHaveLength(2);
+    expect(helpers[1].operations()).toEqual(["frontmost", "showIndicator"]);
+  });
+
+  it("隐藏或 dispose 之后助手退出，不再重新显示", async () => {
+    const { client, clock, helpers } = setup();
+    await client.showIndicator(ARGS);
+    await client.hideIndicator();
+    helpers[0].crash();
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[INDICATOR_RESTART_DELAYS_MS.length - 1] * 2);
+    expect(helpers).toHaveLength(1);
+
+    await client.showIndicator(ARGS);
+    expect(helpers).toHaveLength(2);
+    client.dispose();
+    await settle();
+    expect(helpers[1].stdinEnded).toBe(true);
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[INDICATOR_RESTART_DELAYS_MS.length - 1] * 2);
+    expect(helpers).toHaveLength(2);
+  });
+
+  it("dispose：挂起的请求立即失败；助手关了 stdin 还不退出，宽限期后强杀", async () => {
+    const { client, clock, helpers } = setup();
+    await client.call("frontmost");
+    helpers[0].autoRespond = false;
+    helpers[0].ignoreEof = true;
+    const pending = client.call("capture");
+    await settle();
+    client.dispose();
+    await expect(pending).rejects.toThrow("disposed");
+    await settle();
+    expect(helpers[0].stdinEnded).toBe(true);
+    expect(helpers[0].killed).toBe(false);
+    await clock.advance(NATIVE_EXIT_GRACE_MS);
+    expect(helpers[0].killed).toBe(true);
+  });
+
+  it("dispose 时还有大响应在途（停止正赶上 capture）：继续读走丢掉，助手写完、读到 EOF 自己退出，不被强杀", async () => {
+    // 管道缓冲 1 KB、响应 256 KB：不读走的话助手第一块就卡住
+    const { client, clock, helpers } = setup({ stdoutHighWaterMark: 1024 });
+    await client.call("frontmost");
+    const helper = helpers[0];
+    helper.autoRespond = false;
+    const pending = client.call("capture");
+    await settle();
+    // 助手刚开始写这个响应（只写出第一块），引擎就停了
+    const written = helper.respondBlocking(helper.requests[1].id, { bytes: "x".repeat(256 * 1024), width: 1, height: 1 });
+    client.dispose();
+    await expect(pending).rejects.toThrow("disposed");
+
+    for (let round = 0; round < 500 && helper.exitCode === null; round += 1) await settle();
+    expect(helper.stdinEnded).toBe(true);
+    expect(helper.exitCode).toBe(0);
+    expect(helper.killed).toBe(false);
+    await written;
+    // 正常退出后强杀计时器也撤了
+    expect(clock.pending()).toBe(0);
+    await clock.advance(NATIVE_EXIT_GRACE_MS);
+    expect(helper.killed).toBe(false);
+  });
+
+  it("助手正常退出后不留强杀计时器", async () => {
+    const { client, clock } = setup();
+    await client.call("frontmost");
+    client.dispose();
+    await settle();
+    expect(clock.pending()).toBe(0);
+  });
+
+  it("显示失败（例如助手拉不起来）时退避重试", async () => {
+    const clock = new FakeClock();
+    let attempts = 0;
+    const helpers: FakeHelper[] = [];
+    const client = createNativeClient({
+      spawnHelper: () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("Native helper is missing.");
+        const helper = new FakeHelper();
+        helpers.push(helper);
+        return helper as unknown as ChildProcess;
+      },
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      now: clock.now,
+      warn: () => {},
+    });
+    await expect(client.showIndicator(ARGS)).rejects.toThrow("missing");
+    await settle();
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[0]);
+    expect(helpers).toHaveLength(1);
+    expect(helpers[0].operations()).toEqual(["showIndicator"]);
+  });
+});
+
+describe("frontmost：前台是原生助手自己（录制图标的菜单）时记成 ScreenMemo", () => {
+  it("助手的 appId 换成 ScreenMemo 自己的，标题和 pid 不变；其他应用原样", () => {
+    expect(normalizeFrontmost({ appId: "screenmemo-native.exe", windowTitle: null, pid: 7 }, "win32")).toEqual({
+      appId: "screenmemodesktop.exe",
+      windowTitle: null,
+      pid: 7,
+    });
+    expect(normalizeFrontmost({ appId: "ScreenMemo-Native.EXE", windowTitle: "x" }, "win32").appId).toBe("screenmemodesktop.exe");
+    expect(normalizeFrontmost({ appId: "screenmemo-native", windowTitle: null }, "darwin").appId).toBe("com.fqyw.screenmemo.desktop");
+    const other = { appId: "notepad.exe", windowTitle: "a.txt", pid: 9 };
+    expect(normalizeFrontmost(other, "win32")).toBe(other);
+    const none = { appId: null, windowTitle: null };
+    expect(normalizeFrontmost(none, "win32")).toBe(none);
+  });
+
+  it("换成的 appId 在引擎的内置排除名单里：菜单不会被截成帧", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sm-native-rules-"));
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const rules = new CaptureRules(dir);
+      for (const platform of ["win32", "darwin"] as const) {
+        expect(rules.isExcluded(screenMemoAppId(platform))).toBe(true);
+        expect(rules.isExcluded(normalizeFrontmost({ appId: "screenmemo-native.exe", windowTitle: null }, platform).appId)).toBe(true);
+      }
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
