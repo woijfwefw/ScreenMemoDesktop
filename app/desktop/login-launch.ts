@@ -1,0 +1,150 @@
+import { app, systemPreferences } from "electron";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+import { readConfig } from "./shared/config.js";
+import { dataDir } from "./shared/paths.js";
+import { spawnEngineDetached, type EngineSpawnOptions } from "./engine-spawn.js";
+import { engineRuntimePaths, openAtLoginAcknowledged, openAtLoginWanted, type EngineRuntimePaths } from "./engine-runtime.js";
+
+/*
+ * 登录时的一次性启动器（登录项以 `ScreenMemoDesktop --background` 拉起，main.ts 分流到这里）。
+ * 只做一件事：按设置拉起录制引擎，然后马上退出——不拿单实例锁、不建窗口、不等 ready（所以也不起 GPU 进程）。
+ * 之后常驻的只有引擎和它的原生助手。
+ *
+ * 只 import electron、node:*、shared/paths、shared/config、engine-spawn、engine-runtime：
+ * 碰 cli / mcp / browser-integration / data-client 会把完整应用的初始化带进来。
+ * 退出一律用 app.exit：app.quit 会走 before-quit，在完整应用里那会按 stop_on_quit 停掉引擎。
+ * 整个流程不起 PowerShell、不核对引擎身份（每次要 0.7 s）：两个引擎同时起来时由引擎自己的实例锁去重。
+ */
+
+/** spawnEngineDetached 返回的子进程里，启动器只用到 once */
+export interface SpawnedEngine {
+  readonly pid?: number;
+  once(event: "spawn", listener: () => void): unknown;
+  once(event: "error", listener: (error: Error) => void): unknown;
+}
+
+export interface LoginLaunchDeps {
+  platform: NodeJS.Platform;
+  readConfig: () => Record<string, any>;
+  /** macOS 屏幕录制授权状态（systemPreferences.getMediaAccessStatus("screen")）；只在 macOS 上调用 */
+  screenAccess: () => string;
+  dataDir: () => string;
+  runtime: () => EngineRuntimePaths;
+  spawnEngine: (options: EngineSpawnOptions) => SpawnedEngine;
+  exit: (code: number) => void;
+  /** 记一行到 engine.log（失败不影响流程） */
+  log: (message: string) => void;
+  /** 等 spawn / error 事件的上限，缺省 15 s */
+  timeoutMs?: number;
+}
+
+/**
+ * 跑一遍启动器流程，返回退出码（已经调过 deps.exit）。
+ * - 设置关了（open_at_login 生效值为 false），或用户还没看到过这个选择（未 ack）：什么都不做，退出码 0。
+ *   这是兜底：正常情况下这时登录项根本没注册；注销失败、或被别的工具留下时才会走到这里。
+ * - macOS 没授权屏幕录制：什么都不做（不弹授权框），退出码 0。
+ * - 拉起引擎：等到子进程的 spawn 事件才退出（0）；error 事件或同步抛错退出码 1。
+ */
+export async function runLoginLaunch(deps: LoginLaunchDeps): Promise<number> {
+  const finish = (code: number): number => {
+    deps.exit(code);
+    return code;
+  };
+  const log = (message: string): void => {
+    try { deps.log(message); } catch { /* 日志写不了也照常退出 */ }
+  };
+
+  let config: Record<string, any>;
+  try {
+    config = deps.readConfig();
+  } catch {
+    config = {};
+  }
+  if (!openAtLoginWanted(config) || !openAtLoginAcknowledged(config)) {
+    log("登录启动器：「登录时后台录制」没有开启，不拉起录制引擎");
+    return finish(0);
+  }
+  if (deps.platform === "darwin") {
+    let access = "unknown";
+    try { access = deps.screenAccess(); } catch { /* 查不到按未授权处理 */ }
+    if (access !== "granted") {
+      log(`登录启动器：尚未授权屏幕录制（${access}），登录时不开始录制`);
+      return finish(0);
+    }
+  }
+
+  let child: SpawnedEngine;
+  try {
+    const runtime = deps.runtime();
+    child = deps.spawnEngine({
+      nodePath: runtime.nodePath,
+      entryPath: runtime.entryPath,
+      dataDir: deps.dataDir(),
+      launch: "login",
+      appLaunch: runtime.appLaunch,
+      env: { SCREENMEMO_RESOURCES: runtime.resources },
+    });
+  } catch (error) {
+    log(`登录启动器：拉起录制引擎失败：${describe(error)}`);
+    return finish(1);
+  }
+
+  const code = await new Promise<number>((settle) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      log("登录启动器：等待录制引擎启动超时");
+      settle(1);
+    }, deps.timeoutMs ?? 15_000);
+    child.once("spawn", () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      log(`登录启动器：由登录启动，已拉起录制引擎（pid ${child.pid ?? "?"}）`);
+      settle(0);
+    });
+    child.once("error", (error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      log(`登录启动器：拉起录制引擎失败：${describe(error)}`);
+      settle(1);
+    });
+  });
+  return finish(code);
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function appendEngineLog(message: string): void {
+  appendFileSync(join(dataDir(), "engine.log"), `[${new Date().toISOString()}] ${message}\n`);
+}
+
+/** main.ts 带 --background 时调用：用真实的 Electron / 文件系统跑启动器。在 ready 之前开始，也在 ready 之前退出。 */
+export async function launchAtLogin(): Promise<void> {
+  // 和完整应用一致：同一个应用名、同一个 Chromium 配置目录（万一走到 ready，也不会在数据目录里建一份默认配置）
+  app.setName("ScreenMemoDesktop");
+  app.setPath("userData", join(dataDir(), "desktop-profile"));
+  if (process.platform === "darwin") app.dock?.hide();
+  await runLoginLaunch({
+    platform: process.platform,
+    readConfig,
+    screenAccess: () => systemPreferences.getMediaAccessStatus("screen"),
+    dataDir,
+    runtime: () => engineRuntimePaths({
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      execPath: process.execPath,
+      appPath: app.getAppPath(),
+      platform: process.platform,
+      env: process.env,
+    }),
+    spawnEngine: spawnEngineDetached,
+    exit: (code) => app.exit(code),
+    log: appendEngineLog,
+  });
+}
