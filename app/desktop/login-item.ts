@@ -20,12 +20,12 @@ import { dataDir as defaultDataDir } from "./shared/paths.js";
    SMAppService register() 之后，launchd 会按 plist 的 RunAtLoad 立刻拉起一次 `ScreenMemoDesktop --background`。
    那不是「登录」，不该开始录制（用户可能正停着录制）。注册前在数据目录写下标记（内容是毫秒时间戳），
    启动器（login-launch.ts）看到 15 秒内的标记就直接退出，看到过期的就删掉。
-   剩下的差异：用户之后在「系统设置 › 通用 › 登录项」里批准时，launchd 也会立刻拉起一次，那时离注册早已超过 15 秒——
-   - 完整应用开着、引擎在跑：启动器发现引擎已在运行（engine.pid 活着 + 心跳新鲜且还在往前走，通常要等一个采集间隔），
-     直接退出；
-   - 完整应用开着、但用户停了录制：启动器会拉起引擎、开始录制。启动器不拿单实例锁，认不出完整应用开着
-     （拿锁会让完整应用收到 second-instance、弹出窗口）。录制图标会出现在菜单栏，用户可以从那里停止；
-   - 完整应用没开：和登录时一样，按设置在后台开始录制。 */
+   用户之后在「系统设置 › 通用 › 登录项」里批准时，launchd 也会立刻拉起一次，那时离注册早已超过 15 秒——
+   - 完整应用开着（不论引擎在不在跑、用户是不是刚停了录制）：启动器认出完整应用开着（见下面的 app.pid），直接退出。
+     完整应用开着时录不录由用户在应用里决定，批准登录项不该替用户开始录制；
+   - 完整应用没开：和登录时一样，按设置在后台开始录制。
+   代价：macOS 在登录时「重新打开」上次没关的完整应用、而它又抢在启动器之前写好了 app.pid 时，这次登录由完整应用
+   按 auto_start 决定录不录（缺省开，照样会录；用户关了 auto_start 时不录，窗口开着、看得见没在录）。 */
 
 /** <数据目录>/login-item.registering */
 export const LOGIN_ITEM_REGISTERING_FILE = "login-item.registering";
@@ -55,6 +55,27 @@ export function loginItemRegisteringRecently(directory: string, now = Date.now()
   return false;
 }
 
+/* ---------------- 完整应用在跑：<数据目录>/app.pid ----------------
+   完整应用（拿到单实例锁的那一个）启动时写下自己的 pid，正常退出时删掉。启动器不拿单实例锁（拿锁会让完整应用收到
+   second-instance、弹出窗口），靠它认出「完整应用开着」。崩溃或被强制结束时会留下旧文件、pid 也可能被别的进程复用，
+   所以读的一方（login-launch.ts 的 fullAppRunning）必须核对进程身份，不能只看 pid 活着。 */
+
+/** <数据目录>/app.pid */
+export const APP_PID_FILE = "app.pid";
+
+/** 完整应用启动时调用。写不了不影响应用（最坏是 macOS 批准登录项时那一次启动器认不出应用开着） */
+export function markAppRunning(directory: string, pid = process.pid): void {
+  try { writeFileSync(join(directory, APP_PID_FILE), String(pid)); } catch { /* 见上 */ }
+}
+
+/** 完整应用退出时调用：还是自己的 pid 才删（别删掉之后又起来的那个完整应用写的） */
+export function clearAppRunning(directory: string, pid = process.pid): void {
+  const path = join(directory, APP_PID_FILE);
+  try {
+    if (readFileSync(path, "utf8").trim() === String(pid)) rmSync(path, { force: true });
+  } catch { /* 没有文件 / 删不掉：留下的旧文件由读的一方核对身份 */ }
+}
+
 /** Windows Run 键的值名。固定写死（不用 AppUserModelId），卸载宏（build/installer.nsh）按这个名字删 */
 export const LOGIN_ITEM_NAME = "ScreenMemoDesktop";
 export const LOGIN_ITEM_ARGS: readonly string[] = ["--background"];
@@ -76,6 +97,12 @@ export const LOGIN_ITEM_REASON = {
   notVisibleAfterRegister: "not-visible-after-register",
   /** macOS：注册之后 SMAppService 仍报 notFound（包里没有对应的 LaunchAgents plist，或签名不对） */
   notFoundAfterRegister: "not-found-after-register",
+  /**
+   * macOS：注册之后 SMAppService 既不是 enabled 也不是 requires-approval（多半停在 notRegistered）。
+   * Electron 把 register 的错误只记一行日志、不抛出，只能从注册之后的状态看出来；常见于应用被 App Translocation
+   * 从隔离路径运行（没放进「应用程序」文件夹）、签名不对。
+   */
+  registerFailed: "register-failed",
   /** 这个系统没有可打开的登录项设置页 */
   noSystemSettings: "no-system-settings",
 } as const;
@@ -213,6 +240,31 @@ export function plainArgs(args: readonly string[]): string[] {
 
 const EXPECTED_PLAIN_ARGS = plainArgs(LOGIN_ITEM_ARGS);
 
+/**
+ * Windows：base::CommandLine::FromString 取程序路径的规则（CommandLineToArgvW 对第一个参数的解析）——
+ * 去掉首尾空白后，以引号开头的取到下一个引号为止，否则取到第一个空白为止。
+ */
+export function commandLineProgram(commandLine: string): string {
+  const text = commandLine.trim();
+  if (text.startsWith("\"")) {
+    const end = text.indexOf("\"", 1);
+    return end < 0 ? text.slice(1) : text.slice(1, end);
+  }
+  const space = text.search(/[ \t]/);
+  return space < 0 ? text : text.slice(0, space);
+}
+
+/**
+ * Windows：传给 getLoginItemSettings 的 path 一律加引号。
+ * Electron 用 base::CommandLine::FromString(path) 解析查询的 path（见 commandLineProgram），不带引号的路径在第一个空格处
+ * 就断了：C:\Users\John Smith\…\ScreenMemoDesktop.exe 会被当成 C:\Users\John，永远找不到我们写进去的条目，
+ * 结果把「已注册、被用户在任务管理器里关掉」当成「没注册」重新写入（enabled: true 会把它重新打开）。
+ * 写入（setLoginItemSettings）不加：Electron 写 Run 值时自己给程序路径加引号。读回来的 launchItems[].path 不带引号。
+ */
+function windowsQueryPath(path: string): string {
+  return path.startsWith("\"") ? path : `"${path}"`;
+}
+
 export function createLoginItem(options: LoginItemOptions): LoginItemController {
   const { platform, port } = options;
   const supported = platform === "win32" || platform === "darwin";
@@ -237,19 +289,22 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
   const ours = (entry: LoginItemLaunchEntry): boolean =>
     entry.name.toLowerCase() === LOGIN_ITEM_NAME.toLowerCase() && entry.scope !== "machine";
 
+  /** Run 键里程序路径是 path 的条目中值名是我们的那些；查询的 path 加引号，见 windowsQueryPath */
+  const windowsEntries = (path: string): LoginItemLaunchEntry[] =>
+    (port.get({ path: windowsQueryPath(path), args: [...LOGIN_ITEM_ARGS] }).launchItems ?? []).filter(ours);
+
   /**
    * exact：程序路径和（非开关的）参数都对；stale：值名是我们的，但路径或参数是旧的。
    * 参数只能比非开关部分，见 plainArgs：Electron 读回来的 args 不含 --background。
    */
   function inspectWindows(): { exact: LoginItemLaunchEntry | null; stale: LoginItemLaunchEntry | null } {
-    const current = (port.get({ path: options.execPath, args: [...LOGIN_ITEM_ARGS] }).launchItems ?? []).filter(ours);
+    const current = windowsEntries(options.execPath);
     const exact = current.find((entry) => sameArgs(plainArgs(entry.args), EXPECTED_PLAIN_ARGS)) ?? null;
     if (exact) return { exact, stale: null };
     if (current.length) return { exact: null, stale: current[0] };
     const previous = options.memory?.read() ?? null;
     if (previous && !samePath(platform, previous, options.execPath)) {
-      const old = (port.get({ path: previous, args: [...LOGIN_ITEM_ARGS] }).launchItems ?? []).find(ours) ?? null;
-      return { exact: null, stale: old };
+      return { exact: null, stale: windowsEntries(previous)[0] ?? null };
     }
     return { exact: null, stale: null };
   }
@@ -304,8 +359,10 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
   const macQuery = (): LoginItemQuery => ({ type: "agentService", serviceName: MAC_LOGIN_PLIST });
 
   /**
-   * 这个进程里注册过、注册之后 SMAppService 仍报 notFound。
-   * 从没注册过的 agent 的 status 本来就是 notFound（系统还不知道它，不是出错），只有注册之后还是 notFound 才算失败。
+   * 这个进程里注册过、注册之后 SMAppService 仍然既不是 enabled 也不是 requires-approval（notFound / notRegistered / 读不到）。
+   * 从没注册过的 agent 的 status 本来就是 notFound 或 notRegistered（系统还不知道它 / 没注册，不是出错），
+   * 只有注册之后还是这样才算失败。Electron 把 register 的错误只记日志、不抛出，失败只能这样看出来。
+   * 之后只读状态（engine_settings）也照样报失败，直到下一次对齐：否则设置页刷新一下，失败就悄悄变成「关」。
    */
   let macRegisterFailed = false;
 
@@ -315,7 +372,8 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
       case "requires-approval": return { supported, registered: true, approvedBySystem: false, status: "requires-approval" };
       case "not-found":
         return macRegisterFailed ? fixed("not-found", LOGIN_ITEM_REASON.notFoundAfterRegister) : fixed("off");
-      default: return fixed("off");
+      default:
+        return macRegisterFailed ? fixed("error", LOGIN_ITEM_REASON.registerFailed) : fixed("off");
     }
   }
 
@@ -327,12 +385,13 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
         macRegisterFailed = false;
         return macState(status);
       }
-      // not-registered / not-found（从没注册过）：注册，再按注册之后的状态报告。
+      // not-registered / not-found（没注册 / 从没注册过）：注册，再按注册之后的状态报告。
       // register() 会让 launchd 立刻拉起一次启动器：先写标记，那一次不开始录制（见文件开头）
       markLoginItemRegistering((options.dataDir ?? defaultDataDir)());
       port.set({ openAtLogin: true, ...macQuery() });
       const after = port.get(macQuery()).status;
-      macRegisterFailed = after === "not-found";
+      // 注册失败不会抛错（见 macRegisterFailed）：之后既没生效、也不是等用户批准，就是没注册上
+      macRegisterFailed = after !== "enabled" && after !== "requires-approval";
       return macState(after);
     }
     macRegisterFailed = false;
@@ -378,7 +437,8 @@ export function loggingLoginItemPort(platform: NodeJS.Platform, log: (line: stri
     get(query) {
       // 从没注册过的 SMAppService agent 报 not-found，和真实系统一样
       if (platform === "darwin") return { openAtLogin: !!entry, status: entry ? "enabled" : "not-found", launchItems: [] };
-      const matches = entry && query.path && samePath(platform, entry.path, query.path);
+      // 和 Electron 一样按 FromString 的规则从查询的 path 里取程序路径（我们查询时会加引号）
+      const matches = entry && query.path && samePath(platform, entry.path, commandLineProgram(query.path));
       // 和 Electron 一样只读回非开关参数（GetArgs()），--background 读不回来
       const launchItems = matches && entry
         ? [{ name: LOGIN_ITEM_NAME, path: entry.path, args: plainArgs(entry.args), scope: "user", enabled: entry.enabled }]

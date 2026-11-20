@@ -43,6 +43,7 @@ const LOGIN_NOT_FOUND_REASON = "找不到 ScreenMemo 的登录项，请重新安
 const LOGIN_REASON_TEXT: Record<string, string> = {
   "not-visible-after-register": "写入了开机启动，但系统里找不到它（可能被安全软件或策略拦截）",
   "not-found-after-register": "系统找不到 ScreenMemo 的登录项（安装包可能不完整），请重新安装 ScreenMemo。",
+  "register-failed": "系统没有接受 ScreenMemo 的登录项。如果 ScreenMemo 不是从「应用程序」文件夹打开的，请把它移到那里，重新打开后再试。",
   "no-system-settings": "这个系统没有登录项设置",
 };
 

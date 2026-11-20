@@ -14,21 +14,35 @@ vi.mock("node:child_process", () => {
     execFile: record("execFile"), execFileSync: record("execFileSync"), fork: record("fork"),
   };
 });
-// 不加载真正的 Electron（测试里也没有）
-vi.mock("electron", () => ({ app: {}, systemPreferences: {} }));
-const tmp = vi.hoisted(() => ({ dir: "" }));
-vi.mock("./shared/paths.js", () => ({ dataDir: () => tmp.dir }));
+// 不加载真正的 Electron（测试里也没有）：launchAtLogin 用到的几个方法换成记录调用的假实现
+const electron = vi.hoisted(() => ({
+  app: { setName: vi.fn(), setPath: vi.fn(), exit: vi.fn(), isPackaged: false, getAppPath: () => "" },
+  systemPreferences: { getMediaAccessStatus: vi.fn(() => "granted") },
+}));
+vi.mock("electron", () => electron);
+// dataDirError：模拟登录那一刻数据目录不可用（dataDir() 的 mkdir 抛错）
+const tmp = vi.hoisted(() => ({ dir: "", dataDirError: null as Error | null }));
+vi.mock("./shared/paths.js", () => ({
+  dataDir: () => {
+    if (tmp.dataDirError) throw tmp.dataDirError;
+    return tmp.dir;
+  },
+}));
 
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnEngineDetached } from "./engine-spawn.js";
 import { heartbeatStaleAfterMs } from "./shared/browser-policy.js";
+import type { ProcessState } from "./engine/instance.js";
 import {
-  createLoginItem, LOGIN_ITEM_REGISTERING_FILE, LOGIN_ITEM_REGISTERING_MS, MAC_LOGIN_PLIST, markLoginItemRegistering,
-  type LoginItemPort, type LoginItemWrite,
+  APP_PID_FILE, createLoginItem, LOGIN_ITEM_REGISTERING_FILE, LOGIN_ITEM_REGISTERING_MS, MAC_LOGIN_PLIST, markAppRunning,
+  markLoginItemRegistering, type LoginItemPort, type LoginItemWrite,
 } from "./login-item.js";
-import { heartbeatAdvances, runLoginLaunch, runningEngine, type LoginLaunchDeps, type SpawnedEngine } from "./login-launch.js";
+import {
+  fullAppRunning, heartbeatAdvances, isFullAppCommand, launchAtLogin, psCommand, runLoginLaunch, runningEngine,
+  type LoginLaunchDeps, type SpawnedEngine,
+} from "./login-launch.js";
 
 /** 缺省采集间隔（5 s）下宿主判断「是否在录」的心跳过期时间：30 s */
 const STALE_MS = heartbeatStaleAfterMs(5_000);
@@ -73,6 +87,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 describe("登录启动器", () => {
   beforeEach(() => {
     tmp.dir = mkdtempSync(join(tmpdir(), "sm-login-"));
+    tmp.dataDirError = null;
     proc.calls = [];
     proc.child = null;
   });
@@ -376,6 +391,163 @@ describe("登录启动器", () => {
       expect(spawnEngine).not.toHaveBeenCalled();
       expect(exits).toEqual([0]);
       expect(Number(readFileSync(marker(), "utf8"))).toBeGreaterThan(0);
+    });
+  });
+
+  describe("macOS 完整应用开着（app.pid）：用户在「登录项」里批准时 launchd 立刻拉起的那一次", () => {
+    const EXEC = "/Applications/ScreenMemoDesktop.app/Contents/MacOS/ScreenMemoDesktop";
+    const APP_PID = 2468;
+    const SELF_PID = 1357;
+    /** 完整应用开着、用户停了录制（没有 engine.pid / 心跳）；commandOf 缺省认出是完整应用，processState 缺省活着 */
+    const mac = (overrides: Partial<LoginLaunchDeps> = {}) => {
+      const commandOf = vi.fn(overrides.commandOf ?? ((_pid: number): string | null => EXEC));
+      const processState = vi.fn(overrides.processState ?? ((_pid: number): ProcessState => "alive"));
+      return { commandOf, processState, ...setup({ platform: "darwin", execPath: EXEC, selfPid: SELF_PID, ...overrides, commandOf, processState }) };
+    };
+
+    it("完整应用开着、用户停了录制：不拉起引擎，退出码 0，记一行", async () => {
+      // 完整应用启动时写的 <数据目录>/app.pid（markAppRunning；文件名是两边的约定，这里写死）
+      writeFileSync(join(tmp.dir, "app.pid"), String(APP_PID));
+      const { deps, exits, spawnEngine, logs, commandOf } = mac();
+      await expect(runLoginLaunch(deps)).resolves.toBe(0);
+      expect(spawnEngine).not.toHaveBeenCalled();
+      expect(exits).toEqual([0]);
+      expect(commandOf).toHaveBeenCalledWith(APP_PID);
+      expect(logs.join("\n")).toContain(`ScreenMemo 已经开着（pid ${APP_PID}）`);
+    });
+
+    it("完整应用的命令行带别的参数、程序路径里有空格：照样认得出", async () => {
+      const exec = "/Users/John Smith/Applications/ScreenMemoDesktop.app/Contents/MacOS/ScreenMemoDesktop";
+      markAppRunning(tmp.dir, APP_PID);
+      const { deps, spawnEngine } = mac({ execPath: exec, commandOf: () => `${exec} -psn_0_12345\n` });
+      await expect(runLoginLaunch(deps)).resolves.toBe(0);
+      expect(spawnEngine).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["完整应用崩溃留下的 app.pid，pid 被别的程序复用", "/usr/libexec/trustd"],
+      ["pid 被另一个启动器复用（带 --background）", `${EXEC} --background`],
+      ["pid 被 Electron 的辅助进程复用", "/Applications/ScreenMemoDesktop.app/Contents/Frameworks/ScreenMemoDesktop Helper.app/Contents/MacOS/ScreenMemoDesktop Helper --type=gpu-process"],
+      ["程序名只是前缀相同", `${EXEC}2`],
+      ["ps 查不到（没有这个进程、失败、超时）", null],
+    ] as const)("%s：不当完整应用开着，照常拉起", async (_label, command) => {
+      markAppRunning(tmp.dir, APP_PID);
+      const { deps, child, spawnEngine, commandOf } = mac({ commandOf: vi.fn(() => command) });
+      const run = runLoginLaunch(deps);
+      child.emit("spawn");
+      await expect(run).resolves.toBe(0);
+      expect(spawnEngine).toHaveBeenCalledOnce();
+      expect(commandOf).toHaveBeenCalledWith(APP_PID);
+    });
+
+    it("查命令行抛错：当没开，照常拉起", async () => {
+      markAppRunning(tmp.dir, APP_PID);
+      const { deps, child, spawnEngine } = mac({ commandOf: () => { throw new Error("ps 不在"); } });
+      const run = runLoginLaunch(deps);
+      child.emit("spawn");
+      await expect(run).resolves.toBe(0);
+      expect(spawnEngine).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ["app.pid 的进程已经没了（崩溃留下的）", "gone", APP_PID],
+      ["没有权限碰它（EPERM）", "denied", APP_PID],
+      ["app.pid 里正好是本进程", "alive", SELF_PID],
+    ] as const)("%s：不查命令行，照常拉起", async (_label, state, pid) => {
+      markAppRunning(tmp.dir, pid);
+      const { deps, child, spawnEngine, commandOf } = mac({ processState: vi.fn(() => state) });
+      const run = runLoginLaunch(deps);
+      child.emit("spawn");
+      await expect(run).resolves.toBe(0);
+      expect(spawnEngine).toHaveBeenCalledOnce();
+      expect(commandOf).not.toHaveBeenCalled();
+    });
+
+    it("没有 app.pid（完整应用没开，或正常退出时删掉了）：不查进程，照常拉起", async () => {
+      const { deps, child, spawnEngine, commandOf, processState } = mac();
+      const run = runLoginLaunch(deps);
+      child.emit("spawn");
+      await expect(run).resolves.toBe(0);
+      expect(spawnEngine).toHaveBeenCalledOnce();
+      expect(commandOf).not.toHaveBeenCalled();
+      expect(processState).not.toHaveBeenCalled();
+    });
+
+    it("Windows 不查 app.pid（Run 键只在登录时运行；核对身份要起 PowerShell）", async () => {
+      markAppRunning(tmp.dir, APP_PID);
+      const { deps, child, spawnEngine, commandOf } = mac({ platform: "win32" });
+      const run = runLoginLaunch(deps);
+      child.emit("spawn");
+      await expect(run).resolves.toBe(0);
+      expect(spawnEngine).toHaveBeenCalledOnce();
+      expect(commandOf).not.toHaveBeenCalled();
+    });
+
+    it("「正在注册」标记仍然先看：15 秒内的标记直接退出，不查完整应用", async () => {
+      markAppRunning(tmp.dir, APP_PID);
+      const now = Date.now();
+      markLoginItemRegistering(tmp.dir, now - 1_000);
+      const { deps, spawnEngine, commandOf } = mac({ now: () => now });
+      await expect(runLoginLaunch(deps)).resolves.toBe(0);
+      expect(spawnEngine).not.toHaveBeenCalled();
+      expect(commandOf).not.toHaveBeenCalled();
+    });
+
+    it("isFullAppCommand：程序是本程序、不带 --background", () => {
+      expect(isFullAppCommand(EXEC, EXEC)).toBe(true);
+      expect(isFullAppCommand(`  ${EXEC}\n`, EXEC)).toBe(true);
+      expect(isFullAppCommand(`${EXEC} --enable-logging`, EXEC)).toBe(true);
+      expect(isFullAppCommand(`${EXEC} --background`, EXEC)).toBe(false);
+      expect(isFullAppCommand(`${EXEC} --foo --background`, EXEC)).toBe(false);
+      expect(isFullAppCommand(`${EXEC}Helper`, EXEC)).toBe(false);
+      expect(isFullAppCommand("", EXEC)).toBe(false);
+      expect(isFullAppCommand(EXEC, "")).toBe(false);
+    });
+
+    it("fullAppRunning 读的是 <数据目录>/app.pid", () => {
+      writeFileSync(join(tmp.dir, APP_PID_FILE), `${APP_PID}\n`);
+      expect(fullAppRunning(tmp.dir, { execPath: EXEC, selfPid: SELF_PID, commandOf: () => EXEC, processState: () => "alive" })).toBe(APP_PID);
+      writeFileSync(join(tmp.dir, APP_PID_FILE), "坏了");
+      expect(fullAppRunning(tmp.dir, { execPath: EXEC, selfPid: SELF_PID, commandOf: () => EXEC, processState: () => "alive" })).toBeNull();
+    });
+
+    it("psCommand：ps -ww -p <pid> -o command=（不按终端宽度截断）；失败返回 null", () => {
+      expect(psCommand(APP_PID)).toBeNull();
+      expect(proc.calls).toHaveLength(1);
+      expect(proc.calls[0].fn).toBe("execFileSync");
+      expect(proc.calls[0].args.slice(0, 2)).toEqual(["ps", ["-ww", "-p", String(APP_PID), "-o", "command="]]);
+      // 这里是故意调的，不算启动器流程里的子进程
+      proc.calls = [];
+    });
+  });
+
+  describe("launchAtLogin（真实入口；Electron 换成假的）", () => {
+    beforeEach(() => {
+      electron.app.setName.mockClear();
+      electron.app.setPath.mockClear();
+      electron.app.exit.mockClear();
+    });
+
+    it("登录那一刻拿不到数据目录（漫游配置的网络共享还没连上，mkdir 抛 ENOENT）：不抛错，以退出码 1 退出，不拉起引擎", async () => {
+      tmp.dataDirError = Object.assign(new Error("ENOENT: no such file or directory, mkdir '\\\\server\\profiles\\ScreenMemoDesktop'"), { code: "ENOENT" });
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await expect(launchAtLogin()).resolves.toBeUndefined();
+      } finally {
+        error.mockRestore();
+      }
+      expect(electron.app.exit).toHaveBeenCalledOnce();
+      expect(electron.app.exit).toHaveBeenCalledWith(1);
+      expect(electron.app.setPath).not.toHaveBeenCalled();
+      expect(proc.calls).toEqual([]);
+    });
+
+    it("正常路径照旧：userData 设到数据目录下，设置没开时以退出码 0 退出", async () => {
+      await expect(launchAtLogin()).resolves.toBeUndefined();
+      expect(electron.app.setName).toHaveBeenCalledWith("ScreenMemoDesktop");
+      expect(electron.app.setPath).toHaveBeenCalledWith("userData", join(tmp.dir, "desktop-profile"));
+      expect(electron.app.exit).toHaveBeenCalledOnce();
+      expect(electron.app.exit).toHaveBeenCalledWith(0);
     });
   });
 });
