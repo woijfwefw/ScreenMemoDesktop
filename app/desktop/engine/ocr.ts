@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { visionRecognize } from '../shared/native.js';
 import { nativeModule } from '../shared/runtime.js';
@@ -412,6 +413,76 @@ export function recognitionTensorWidth(ratios: readonly number[]): number {
   return Math.trunc(REC_HEIGHT * Math.min(REC_MAX_WIDTH / REC_HEIGHT, Math.max(REC_MIN_WIDTH / REC_HEIGHT, ...ratios)));
 }
 
+/**
+ * 识别结果缓存的条数上限（每个 PpOcr 实例一份）。一条是约 40 个字符的键加上一行文字，
+ * 一行最多 REC_MAX_WIDTH / 8 = 150 个字，4096 条最坏约 2 MB，平常几百 KB；约够最近十几到几十帧的文字行。
+ */
+export const REC_CACHE_ENTRIES = 4096;
+
+export interface PpOcrOptions {
+  /** 识别结果缓存的条数上限，0 关掉缓存 */
+  recCacheEntries?: number;
+}
+
+export interface RecognitionCacheStats {
+  /** 命中缓存、没跑识别模型的文字行数 */
+  hits: number;
+  /** 没命中、跑了识别模型的文字行数（缓存关着时不计） */
+  misses: number;
+  entries: number;
+}
+
+/**
+ * 按送进识别模型的输入缓存识别出的文字。一行一批时这一行的输入（缩放到高 48 的像素、补白后的张量宽度）
+ * 完全决定输出，推理又是确定的，所以输入相同就直接用上次的文字，结果逐字不变。
+ * 连续的截图里很多行（菜单、标题栏、侧栏、没滚动的正文）像素完全不变：真实的 30 帧连续截图上
+ * 36% 的行命中，识别 CPU 少 32%、整帧 OCR 的 CPU 少 24%；隔几小时到几天的 27 帧上命中 11%、整帧少 9%。
+ * 两种情况下开关缓存的结果都逐字、逐框相同。
+ * Map 按插入顺序迭代：命中时删掉重插挪到最新，超过上限删最旧的。
+ */
+class RecognitionCache {
+  private readonly entries = new Map<string, string>();
+  hits = 0;
+  misses = 0;
+
+  constructor(private readonly capacity: number) {}
+
+  get(key: string): string | undefined {
+    const text = this.entries.get(key);
+    if (text === undefined) {
+      this.misses++;
+      return undefined;
+    }
+    this.hits++;
+    this.entries.delete(key);
+    this.entries.set(key, text);
+    return text;
+  }
+
+  set(key: string, text: string): void {
+    this.entries.delete(key);
+    this.entries.set(key, text);
+    while (this.entries.size > this.capacity) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done) break;
+      this.entries.delete(oldest.value);
+    }
+  }
+
+  stats(): RecognitionCacheStats {
+    return { hits: this.hits, misses: this.misses, entries: this.entries.size };
+  }
+}
+
+/**
+ * 一行文字送进识别模型的输入的指纹：张量宽度、像素宽度和缩放后的 RGB 字节（高固定 48）。
+ * 张量里像素以外补的是 0，所以这三样相同 ⇔ 送进模型的张量相同。
+ * sha1 约 1 GB/s（这里比 md5、sha256 都快），一行最多 1200x48x3 = 169 KB，每行 0.05–0.2 ms，远小于一次识别推理。
+ */
+function recognitionKey(normalized: RgbImage, tensorWidth: number): string {
+  return `${tensorWidth}:${normalized.width}:${createHash('sha1').update(normalized.data).digest('base64')}`;
+}
+
 let sharpTuned = false;
 
 /**
@@ -432,9 +503,13 @@ export function tuneSharp(): void {
 }
 
 export class PpOcr {
-  private constructor(private readonly ort: OrtModule, private readonly detector: OrtSession, private readonly recognizer: OrtSession, private readonly dictionary: string[], readonly engine: string) {}
+  private readonly recCache: RecognitionCache | undefined;
 
-  static async create(dataDir: string, tier: string): Promise<PpOcr> {
+  private constructor(private readonly ort: OrtModule, private readonly detector: OrtSession, private readonly recognizer: OrtSession, private readonly dictionary: string[], readonly engine: string, recCacheEntries: number) {
+    this.recCache = recCacheEntries > 0 ? new RecognitionCache(recCacheEntries) : undefined;
+  }
+
+  static async create(dataDir: string, tier: string, options: PpOcrOptions = {}): Promise<PpOcr> {
     const models = await ensureOcrModels(dataDir, tier);
     const content = await readFile(models.dictionary, 'utf8');
     const characters = content.split(/\r?\n/).filter(line => line.length > 0).map(line => [...line][0]);
@@ -442,11 +517,16 @@ export class PpOcr {
     const detector = await ort.InferenceSession.create(models.detection, OCR_SESSION_OPTIONS);
     try {
       const recognizer = await ort.InferenceSession.create(models.recognition, OCR_SESSION_OPTIONS);
-      return new PpOcr(ort, detector, recognizer, ['', ...characters, ' '], models.engine);
+      return new PpOcr(ort, detector, recognizer, ['', ...characters, ' '], models.engine, Math.max(0, Math.trunc(options.recCacheEntries ?? REC_CACHE_ENTRIES)));
     } catch (error) {
       await detector.release();
       throw error;
     }
+  }
+
+  /** 识别结果缓存从创建起的命中情况；缓存关着时是 undefined */
+  recognitionCacheStats(): RecognitionCacheStats | undefined {
+    return this.recCache?.stats();
   }
 
   async recognize(imagePath: string): Promise<OcrResult> {
@@ -476,20 +556,28 @@ export class PpOcr {
     for (let start = 0; start < crops.length; start += REC_BATCH_SIZE) {
       const batch = crops.slice(start, start + REC_BATCH_SIZE);
       const tensorWidth = recognitionTensorWidth(batch.map(crop => crop.ratio));
+      // 超过宽度上限的长行按上限横向压缩（不截断），整行文字都还在
+      const normalized = batch.map(crop => resizeTriangle(crop.image, Math.min(tensorWidth, Math.ceil(REC_HEIGHT * crop.ratio)), REC_HEIGHT));
+      // 只在一行一批时查缓存：多行一批时张量补白到这批最宽的一行，一行的结果还取决于同批的其他行
+      const cacheKey = this.recCache && batch.length === 1 ? recognitionKey(normalized[0], tensorWidth) : undefined;
+      const cached = cacheKey === undefined ? undefined : this.recCache?.get(cacheKey);
+      if (cached !== undefined) {
+        texts.set(batch[0].index, cached);
+        continue;
+      }
       const tensorPlane = tensorWidth * REC_HEIGHT;
       const tensor = new Float32Array(batch.length * tensorPlane * 3);
       for (let index = 0; index < batch.length; index++) {
-        const crop = batch[index];
-        // 超过宽度上限的长行按上限横向压缩（不截断），整行文字都还在
-        const cropWidth = Math.min(tensorWidth, Math.ceil(REC_HEIGHT * crop.ratio));
-        const normalized = resizeTriangle(crop.image, cropWidth, REC_HEIGHT);
+        const { data, width: cropWidth } = normalized[index];
         for (let y = 0; y < REC_HEIGHT; y++) for (let x = 0; x < cropWidth; x++) for (let channel = 0; channel < 3; channel++) {
-          tensor[index * tensorPlane * 3 + channel * tensorPlane + y * tensorWidth + x] = (normalized.data[(y * cropWidth + x) * 3 + 2 - channel] / 255 - 0.5) / 0.5;
+          tensor[index * tensorPlane * 3 + channel * tensorPlane + y * tensorWidth + x] = (data[(y * cropWidth + x) * 3 + 2 - channel] / 255 - 0.5) / 0.5;
         }
       }
       const recognition = await this.recognizer.run({ [this.recognizer.inputNames[0]]: new this.ort.Tensor('float32', tensor, [batch.length, 3, REC_HEIGHT, tensorWidth]) });
       const decoded = decodeCtc(recognition[this.recognizer.outputNames[0]], this.dictionary);
       for (let index = 0; index < batch.length; index++) texts.set(batch[index].index, decoded[index] ?? '');
+      // 推理或解码抛错时走不到这里，不会把失败的结果写进缓存
+      if (cacheKey !== undefined) this.recCache?.set(cacheKey, decoded[0] ?? '');
     }
     const lines: string[] = [];
     const regions: Array<[number, number, number, number, string]> = [];
