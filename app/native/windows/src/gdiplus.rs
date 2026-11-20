@@ -1,6 +1,11 @@
-//! GDI+ flat API 的最小封装：appIcon 照 System.Drawing 的调用顺序逐个调同样的 GDI+ 函数，像素才会逐位一致
-//! （HighQualityBicubic 的预滤波、FromHICON 的掩码处理都在 GDI+ 里，自己重写对不上）。
-//! 状态码 → 异常消息照 System.Drawing 的 SafeNativeMethods.Gdip.StatusException（.NET 英文原文）。
+//! GDI+ flat API 的最小封装（公共）：appIcon（apps/associated_icon.rs）和录制图标（icon.rs）都照 System.Drawing 的调用顺序
+//! 逐个调同样的 GDI+ 函数，像素才会逐位一致（HighQualityBicubic 的预滤波、FromHICON 的掩码处理都在 GDI+ 里，自己重写对不上）。
+//! 状态码 → 异常消息照 System.Drawing 的 SafeNativeMethods.Gdip.StatusException（.NET 英文原文），两处共用 [`status_message`]。
+//!
+//! 两种启动方式：
+//! - [`startup`]：整个进程一次、不关（System.Drawing 的静态初始化；appIcon 用，只在 Electron 主进程拉起的助手里出现）。
+//! - icon.rs 的 Session：画录制图标时 GdiplusStartup、画完 GdiplusShutdown（GDI+ 按引用计数，和上面同时用也没关系），
+//!   让引擎底下常驻的助手不留 GDI+ 的后台线程和缓存。
 use std::sync::OnceLock;
 use windows::Win32::Graphics::GdiPlus::{
     BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromHBITMAP, GdipCreateBitmapFromHICON,
@@ -26,10 +31,9 @@ impl From<GdipError> for String {
     }
 }
 
-/// StatusException：状态码 → (是不是 ArgumentException, 消息)。
-pub fn check(status: Status) -> Result<(), GdipError> {
-    let (argument, message) = match status.0 {
-        0 => return Ok(()),
+/// StatusException：非 0 状态码 → (是不是 ArgumentException, .NET 异常消息)。
+pub fn status_exception(status: i32) -> (bool, &'static str) {
+    match status {
         1 | 7 => (false, "A generic error occurred in GDI+."),
         2 => (true, "Parameter is not valid."),
         3 => (false, "Out of memory."),
@@ -50,7 +54,20 @@ pub fn check(status: Status) -> Result<(), GdipError> {
         19 => (true, "Property cannot be found."),
         20 => (true, "Property is not supported."),
         _ => (false, "Unknown GDI+ error occurred."),
-    };
+    }
+}
+
+/// 状态码对应的 .NET 异常消息。
+pub fn status_message(status: i32) -> &'static str {
+    status_exception(status).1
+}
+
+/// 状态码 0 是成功，其余照 StatusException 变成 [`GdipError`]。
+pub fn check(status: Status) -> Result<(), GdipError> {
+    if status.0 == 0 {
+        return Ok(());
+    }
+    let (argument, message) = status_exception(status.0);
     Err(GdipError { argument, message: message.to_string() })
 }
 

@@ -18,10 +18,11 @@
 //! |---|---|---|
 //! | main.rs / protocol.rs / out.rs | S0 | `out::write_line`、`out::emit_event`、`protocol::{Args, Reply, string_arg, bool_arg, object_arg, write_string, write_json}`、`fatal`、`spawn_critical` |
 //! | capture.rs | M-capture | `screen_permission_granted() -> bool`、`capture() -> Result<Reply, String>` |
-//! | frontmost.rs | M-capture | `frontmost() -> serde_json::Value`（永不报错） |
-//! | appid.rs | M-capture | `process_path(pid)`、`process_name(pid)`、`process_app_id(pid)`、`app_id_from_path(path)` |
+//! | frontmost.rs | M-capture | `frontmost() -> Result<serde_json::Value, String>`（只在进程恰好退出的竞态里报错，同 C#） |
+//! | appid.rs | M-capture | `main_module(pid)`、`process_name(pid)`、`process_app_id(pid)`、`app_id_from_path(path)`、`try_app_id_from_path(path)`、`fallback_app_id(name)` |
 //! | text.rs | M-capture | `to_lower_invariant`、`compare_current_culture_ignore_case`、`equals_ordinal_ignore_case`、`file_name`、`extension`、`file_name_without_extension`、`to_wide`、`from_wide` |
-//! | apps.rs（及 shell_link 等子模块） | M-apps | `list_installed_apps() -> Result<Value, String>`、`app_icon(id, path) -> Result<Value, String>`；只读调用 appid / text |
+//! | gdiplus.rs | 公共 | GDI+ flat API 的封装；状态码 → System.Drawing 异常消息的对照表（appIcon 和录制图标共用） |
+//! | apps.rs（及 start_menu 等子模块） | M-apps | `list_installed_apps() -> Result<Value, String>`、`app_icon(id, path) -> Result<Value, String>`；只读调用 appid / text |
 //! | tray.rs / icon.rs / notice.rs | M-tray | `tray::{ShowRequest, show, hide, shutdown}`；`notice::{tray_ready, GIVE_UP_SECONDS}` 供 promote 用 |
 //! | promote.rs | M-promote | `promote::start()`（tray 线程在 show 里、promote 为 true 且本进程第一次时调用；结果用 `out::emit_event` 发 promoted / promote-unavailable） |
 //!
@@ -32,14 +33,12 @@ mod appid;
 mod apps;
 mod capture;
 mod frontmost;
+mod gdiplus;
 mod icon;
-// 脚手架阶段还有没接上的接口（M-tray / M-promote / M-apps 接上后去掉这两个 allow）
-#[allow(dead_code)]
 mod notice;
 mod out;
 mod promote;
 mod protocol;
-#[allow(dead_code)]
 mod text;
 mod tray;
 
@@ -73,7 +72,7 @@ fn main() {
 /// C# 的 Handle：操作名区分大小写；不认识的（包括 null）报 "Unknown native operation: 名字"。
 fn dispatch(operation: Option<&str>, args: &Args) -> Result<Reply, String> {
     match operation {
-        Some("frontmost") => Ok(Reply::Value(frontmost::frontmost())),
+        Some("frontmost") => frontmost::frontmost().map(Reply::Value),
         Some("capture") => capture::capture(),
         Some("screenPermissionGranted") | Some("requestPermission") => Ok(Reply::Value(Value::Bool(capture::screen_permission_granted()))),
         Some("listInstalledApps") => apps::list_installed_apps().map(Reply::Value),

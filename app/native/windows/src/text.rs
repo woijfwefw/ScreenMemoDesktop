@@ -61,12 +61,16 @@ fn current_culture_name() -> &'static [u16] {
     })
 }
 
-/// StringComparer.CurrentCultureIgnoreCase.Compare。
+/// StringComparer.CurrentCultureIgnoreCase.Compare（listInstalledApps 的排序）。
 pub fn compare_current_culture_ignore_case(left: &str, right: &str) -> Ordering {
+    compare_ignore_case_with_locale(PCWSTR(current_culture_name().as_ptr()), left, right)
+}
+
+/// 同上，区域显式给定（测试用，结果不随运行测试的机器变化）。
+pub fn compare_ignore_case_with_locale(locale: PCWSTR, left: &str, right: &str) -> Ordering {
     let a: Vec<u16> = left.encode_utf16().collect();
     let b: Vec<u16> = right.encode_utf16().collect();
-    let locale = current_culture_name();
-    let result = unsafe { CompareStringEx(PCWSTR(locale.as_ptr()), NORM_LINGUISTIC_CASING | NORM_IGNORECASE, &a, &b, None, None, None) };
+    let result = unsafe { CompareStringEx(locale, NORM_LINGUISTIC_CASING | NORM_IGNORECASE, &a, &b, None, None, None) };
     match result {
         CSTR_LESS_THAN => Ordering::Less,
         CSTR_EQUAL => Ordering::Equal,

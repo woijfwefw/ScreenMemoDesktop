@@ -26,7 +26,6 @@
 //! 不反初始化（和 C# 一样活到进程结束）。
 mod associated_icon;
 mod dotnet;
-mod gdiplus;
 mod processes;
 mod start_menu;
 mod version_info;
@@ -122,11 +121,16 @@ fn installed_apps() -> Result<Vec<AppInfo>, String> {
         if !windowed.contains(&process.pid) {
             continue;
         }
-        // ProcessAppId：MainModule 路径的文件名；取不到用 ProcessName + ".exe"。ToLowerInvariant
-        let path = appid::process_path(process.pid);
-        let id = match &path {
-            Some(path) => appid::app_id_from_path(path),
-            None => text::to_lower_invariant(&format!("{}.exe", process.name)),
+        // ProcessAppId：MainModule 路径的文件名；取不到用 ProcessName（同一次快照里的名字）+ ".exe"。ToLowerInvariant。
+        // 路径里有非法字符：Path.GetFileName 抛 ArgumentException，被 catch 接住、跳过这个进程；
+        // MainModule 是 null（模块读到一半进程退出）：.FileName 抛 NullReferenceException，C# 没接住，整个操作报错
+        let (id, path) = match appid::main_module(process.pid) {
+            appid::MainModule::Path(path) => match appid::try_app_id_from_path(&path) {
+                Some(id) => (id, Some(path)),
+                None => continue,
+            },
+            appid::MainModule::Unavailable => (appid::fallback_app_id(&process.name), None),
+            appid::MainModule::Missing => return Err(crate::protocol::NULL_REFERENCE.to_string()),
         };
         if contains(&apps, &id) {
             continue;
@@ -144,7 +148,7 @@ fn installed_apps() -> Result<Vec<AppInfo>, String> {
         apps.push(AppInfo { id, name, path });
     }
 
-    dotnet::sort_like_dotnet(&mut apps, |a, b| dotnet::compare_current_culture_ignore_case(&a.name, &b.name));
+    dotnet::sort_like_dotnet(&mut apps, |a, b| text::compare_current_culture_ignore_case(&a.name, &b.name));
     Ok(apps)
 }
 
@@ -165,7 +169,7 @@ mod tests {
         }
         // 排好序（按 .NET 的比较器不降序）
         for pair in apps.windows(2) {
-            let order = dotnet::compare_current_culture_ignore_case(pair[0]["name"].as_str().unwrap(), pair[1]["name"].as_str().unwrap());
+            let order = text::compare_current_culture_ignore_case(pair[0]["name"].as_str().unwrap(), pair[1]["name"].as_str().unwrap());
             assert_ne!(order, std::cmp::Ordering::Greater);
         }
     }

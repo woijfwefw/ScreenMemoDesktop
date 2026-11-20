@@ -22,7 +22,7 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, GetIconInfo, DI_NORMAL, HICON, ICONINFO};
 
 use super::dotnet;
-use super::gdiplus::{self, check, Bitmap, GdipError, Graphics, ImageAttributes, LOCK_READ, LOCK_WRITE, PIXEL_FORMAT_32BPP_ARGB};
+use crate::gdiplus::{self, check, Bitmap, GdipError, Graphics, ImageAttributes, LOCK_READ, LOCK_WRITE, PIXEL_FORMAT_32BPP_ARGB};
 use crate::text;
 
 windows::core::link!("shell32.dll" "system" fn ExtractAssociatedIconW(hinst: HINSTANCE, psziconpath: windows::core::PWSTR, piicon: *mut u16) -> HICON);

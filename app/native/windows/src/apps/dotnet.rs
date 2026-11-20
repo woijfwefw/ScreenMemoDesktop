@@ -7,9 +7,6 @@
 use std::cmp::Ordering;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Globalization::{
-    CompareStringEx, COMPARE_STRING_FLAGS, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, NORM_IGNORECASE, NORM_LINGUISTIC_CASING,
-};
 use windows::Win32::Storage::FileSystem::{
     FindClose, FindFirstFileW, FindNextFileW, GetFileAttributesExW, GetFileExInfoStandard, GetFullPathNameW, FILE_ATTRIBUTE_DIRECTORY,
     WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
@@ -286,26 +283,8 @@ pub fn get_files(root: &str, pattern: &str) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-/// StringComparer.CurrentCultureIgnoreCase.Compare：.NET Framework 的 CompareInfo 把 IgnoreCase 映射成
-/// NORM_IGNORECASE，并且总带 NORM_LINGUISTIC_CASING，区域是当前用户区域（LOCALE_NAME_USER_DEFAULT）。
-/// 本机探针（zh-CN，65 个刁钻字符串的 4225 个有序对）：这组旗标和 .NET 0 处不同；
-/// text.rs 现在用的 LINGUISTIC_IGNORECASE 有 8 处不同（全角字母 Ａ/ａ 与 a/A 被当成相等）。
-pub fn compare_current_culture_ignore_case(left: &str, right: &str) -> Ordering {
-    compare_with_locale(PCWSTR::null(), left, right)
-}
-
-/// 同上，区域显式给定（测试用，结果不随运行测试的机器变化）。
-pub fn compare_with_locale(locale: PCWSTR, left: &str, right: &str) -> Ordering {
-    let a: Vec<u16> = left.encode_utf16().collect();
-    let b: Vec<u16> = right.encode_utf16().collect();
-    let flags = COMPARE_STRING_FLAGS(NORM_IGNORECASE.0 | NORM_LINGUISTIC_CASING.0);
-    match unsafe { CompareStringEx(locale, flags, &a, &b, None, None, None) } {
-        CSTR_LESS_THAN => Ordering::Less,
-        CSTR_EQUAL => Ordering::Equal,
-        CSTR_GREATER_THAN => Ordering::Greater,
-        _ => left.cmp(right),
-    }
-}
+// StringComparer.CurrentCultureIgnoreCase 的比较器在 text.rs（compare_current_culture_ignore_case）：
+// NORM_IGNORECASE | NORM_LINGUISTIC_CASING，本机探针（zh-CN，65 个刁钻字符串的 4225 个有序对）和 .NET 0 处不同。
 
 /// .NET 的 IntrospectiveSortUtilities.QuickSortDepthThreshold。
 const QUICK_SORT_DEPTH_THRESHOLD: i32 = 32;
@@ -451,7 +430,7 @@ mod tests {
     fn sort_matches_dotnet_list_sort_permutation() {
         for &(n, expected) in EXPECTED {
             let mut items: Vec<(usize, &str)> = (0..n).map(|i| (i, KEYS[((i as u64 * 7919 + 3) % KEYS.len() as u64) as usize])).collect();
-            sort_like_dotnet(&mut items, |a, b| compare_with_locale(w!("zh-CN"), a.1, b.1));
+            sort_like_dotnet(&mut items, |a, b| crate::text::compare_ignore_case_with_locale(w!("zh-CN"), a.1, b.1));
             let actual: Vec<String> = items.iter().map(|item| item.0.to_string()).collect();
             assert_eq!(actual.join(","), expected.trim(), "n = {n}");
         }
@@ -468,9 +447,12 @@ mod tests {
 
     #[test]
     fn comparer_uses_norm_ignorecase_not_linguistic_ignorecase() {
-        assert_eq!(compare_with_locale(w!("zh-CN"), "a", "Ａ"), Ordering::Less);
-        assert_eq!(compare_with_locale(w!("zh-CN"), "ab", "AB"), Ordering::Equal);
-        assert_eq!(compare_with_locale(w!("en-US"), "a-b", "ab"), compare_with_locale(w!("en-US"), "a-b", "ab"));
+        assert_eq!(crate::text::compare_ignore_case_with_locale(w!("zh-CN"), "a", "Ａ"), Ordering::Less);
+        assert_eq!(crate::text::compare_ignore_case_with_locale(w!("zh-CN"), "ab", "AB"), Ordering::Equal);
+        assert_eq!(
+            crate::text::compare_ignore_case_with_locale(w!("en-US"), "a-b", "ab"),
+            crate::text::compare_ignore_case_with_locale(w!("en-US"), "a-b", "ab")
+        );
     }
 
     #[test]

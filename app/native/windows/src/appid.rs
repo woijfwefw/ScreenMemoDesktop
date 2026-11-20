@@ -15,7 +15,9 @@
 //! - `Process.GetProcessById`：pid 不在 EnumProcesses 的列表里就抛 ArgumentException（frontmost 当作没有 appId）。
 //!
 //! .NET 里两个极少见的竞态会让 C# 的 frontmost 报错（NullReferenceException：主模块读到一半进程退出；
-//! InvalidOperationException：取进程名时进程已退出），这里都按「没有 appId」处理（见 [`MainModule::Missing`]）。
+//! InvalidOperationException：取进程名时进程已退出），这里照样报错（[`process_app_id`] 返回 Err，文案是 .NET 的英文原文）；
+//! listInstalledApps 遇到 [`MainModule::Missing`] 也照 C# 整个失败（见 apps.rs）。
+use crate::protocol::NULL_REFERENCE;
 use crate::text;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_HANDLE, ERROR_PARTIAL_COPY, HANDLE, HMODULE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -40,33 +42,32 @@ pub enum MainModule {
     Missing,
 }
 
-/// C# ProcessPath：进程 exe 的完整路径；取不到返回 None（[`MainModule::Missing`] 也算取不到）。
-#[allow(dead_code)] // M-apps 用
-pub fn process_path(pid: u32) -> Option<String> {
-    match main_module(pid) {
-        MainModule::Path(path) => Some(path),
-        MainModule::Unavailable | MainModule::Missing => None,
-    }
-}
+/// .NET 的 SR.NoProcessInfo：GetProcessById 得到的 Process 取 ProcessName 时进程已经不在快照里（InvalidOperationException）。
+pub const PROCESS_EXITED: &str = "Process has exited, so the requested information is not available.";
 
 /// C# Process.ProcessName：快照里的映像名按 GetProcessShortName 处理；进程不在快照里返回 None
-/// （C# 抛 InvalidOperationException「Process has exited」）。
+/// （C# 抛 InvalidOperationException，消息 [`PROCESS_EXITED`]）。
 pub fn process_name(pid: u32) -> Option<String> {
     snapshot_image_name(pid).map(|image| short_process_name(pid, image.as_deref()))
 }
 
-/// C# ProcessAppId(Process.GetProcessById(pid))，frontmost 的取法：
-/// - pid 不在 EnumProcesses 里（GetProcessById 抛 ArgumentException）→ None；
-/// - 有主模块路径 → 文件名小写；路径里有非法字符（Path.GetFileName 抛 ArgumentException）→ None；
-/// - 拿不到路径 → 进程名 + ".exe" 小写；进程已经退出 → None。
-pub fn process_app_id(pid: u32) -> Option<String> {
+/// C# Frontmost 里 `ProcessAppId(Process.GetProcessById(pid))` 连同它外面的 catch（只接 ArgumentException / Win32Exception）：
+/// - pid 不在 EnumProcesses 里（GetProcessById 抛 ArgumentException）→ Ok(None)；
+/// - 有主模块路径 → 文件名小写；路径里有非法字符（Path.GetFileName 抛 ArgumentException）→ Ok(None)；
+/// - 拿不到路径 → 进程名 + ".exe" 小写；
+/// - 竞态：MainModule 是 null（NullReferenceException）、取进程名时进程已退出（InvalidOperationException）→ Err（C# 没接住，
+///   frontmost 整个报错）。
+pub fn process_app_id(pid: u32) -> Result<Option<String>, String> {
     if !process_exists(pid) {
-        return None;
+        return Ok(None);
     }
     match main_module(pid) {
-        MainModule::Path(path) => try_app_id_from_path(&path),
-        MainModule::Missing => None,
-        MainModule::Unavailable => process_name(pid).map(|name| fallback_app_id(&name)),
+        MainModule::Path(path) => Ok(try_app_id_from_path(&path)),
+        MainModule::Missing => Err(NULL_REFERENCE.to_string()),
+        MainModule::Unavailable => match process_name(pid) {
+            Some(name) => Ok(Some(fallback_app_id(&name))),
+            None => Err(PROCESS_EXITED.to_string()),
+        },
     }
 }
 
@@ -86,7 +87,6 @@ pub fn try_app_id_from_path(path: &str) -> Option<String> {
 }
 
 /// 拿不到路径时的 appId：`(process.ProcessName + ".exe").ToLowerInvariant()`。apps 已经有快照里的进程名时直接用这个。
-#[allow(dead_code)] // M-apps 用
 pub fn fallback_app_id(process_name: &str) -> String {
     text::to_lower_invariant(&format!("{process_name}.exe"))
 }
@@ -294,6 +294,14 @@ fn snapshot_image_name(pid: u32) -> Option<Option<String>> {
 mod tests {
     use super::*;
 
+    /// C# ProcessPath（只在测试里用：产品代码直接看 [`main_module`] 的三种结局）。
+    fn process_path(pid: u32) -> Option<String> {
+        match main_module(pid) {
+            MainModule::Path(path) => Some(path),
+            MainModule::Unavailable | MainModule::Missing => None,
+        }
+    }
+
     #[test]
     fn short_name_follows_get_process_short_name() {
         assert_eq!(process_short_name("notepad.exe"), "notepad");
@@ -332,7 +340,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert!(text::equals_ordinal_ignore_case(text::file_name(&path), exe.file_name().unwrap().to_str().unwrap()), "{path}");
         assert!(process_exists(pid));
-        assert_eq!(process_app_id(pid), Some(app_id_from_path(&path)));
+        assert_eq!(process_app_id(pid), Ok(Some(app_id_from_path(&path))));
         assert!(process_name(pid).is_some());
     }
 
@@ -343,9 +351,9 @@ mod tests {
         assert_eq!(process_name(4).as_deref(), Some("System"));
         assert_eq!(process_name(0).as_deref(), Some("Idle"));
         // C# 基线：GetProcessById(0) 存在、读不了模块 → "Idle" + ".exe"
-        assert_eq!(process_app_id(0).as_deref(), Some("idle.exe"));
+        assert_eq!(process_app_id(0), Ok(Some("idle.exe".to_string())));
         assert!(!process_exists(u32::MAX - 2));
-        assert_eq!(process_app_id(u32::MAX - 2), None);
+        assert_eq!(process_app_id(u32::MAX - 2), Ok(None));
     }
 
     /// 全量对照：对本机所有进程比 C# 的 ProcessAppId / ProcessPath（appid-parity.cs 生成，路径放 SCREENMEMO_APPID_PARITY）。
@@ -369,7 +377,7 @@ mod tests {
             if !process_exists(pid) {
                 continue;
             }
-            let id = process_app_id(pid);
+            let id = process_app_id(pid).ok().flatten();
             let main = process_path(pid);
             out.push_str(&format!("{pid}\t{}\t{}\n", id.as_deref().unwrap_or("!"), main.as_deref().unwrap_or("!")));
             checked += 1;

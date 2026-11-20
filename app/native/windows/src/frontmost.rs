@@ -9,23 +9,24 @@
 //! - 托盘菜单弹着时前台是助手自己的窗口，报 screenmemo-native.exe（native.ts 的 normalizeFrontmost、config.ts 的
 //!   BUILTIN_EXCLUDED 依赖这个名字）。
 //!
-//! 这个操作永远不报错（C# 只在进程恰好退出的竞态里会报错，见 appid.rs）。
+//! 只在进程恰好退出的竞态里报错，和 C# 一样（NullReferenceException / InvalidOperationException 的原文，见 appid.rs）；
+//! 平时永远不报错。
 use crate::{appid, text};
 use serde_json::{json, Value};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId};
 
-pub fn frontmost() -> Value {
+pub fn frontmost() -> Result<Value, String> {
     unsafe {
         let window = GetForegroundWindow();
         let mut pid = 0u32;
         GetWindowThreadProcessId(window, Some(&mut pid));
-        let app_id = if pid == 0 { None } else { appid::process_app_id(pid) };
+        let app_id = if pid == 0 { None } else { appid::process_app_id(pid)? };
         let title = window_title(window);
-        json!({
+        Ok(json!({
             "appId": app_id,
             "windowTitle": if title.is_empty() { None } else { Some(title) },
             "pid": pid,
-        })
+        }))
     }
 }
 

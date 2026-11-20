@@ -155,34 +155,12 @@ pub(crate) enum Error {
 }
 
 impl Error {
-    /// System.Drawing 的 SafeNativeMethods.Gdip.StatusException 给出的 .NET 英文原文。
+    /// System.Drawing 的 SafeNativeMethods.Gdip.StatusException 给出的 .NET 英文原文（对照表在 gdiplus.rs，和 appIcon 共用）。
     pub(crate) fn message(&self) -> String {
-        let text = match *self {
-            Error::Managed(text) => text,
-            Error::Gdiplus(status) => match status {
-                1 | 7 => "A generic error occurred in GDI+.",
-                2 => "Parameter is not valid.",
-                3 => "Out of memory.",
-                4 => "Object is currently in use elsewhere.",
-                5 => "Buffer is too small (internal GDI+ error).",
-                6 => "Not implemented.",
-                8 => "Bitmap region is already locked.",
-                9 => "Function was ended.",
-                10 => "File not found.",
-                11 => "Overflow error.",
-                12 => "File access is denied.",
-                13 => "Image format is unknown.",
-                14 => "Font '?' cannot be found.",
-                15 => "Font '?' does not support style '?'.",
-                16 => "Only TrueType fonts are supported. This is not a TrueType font.",
-                17 => "Current version of GDI+ does not support this feature.",
-                18 => "GDI+ is not properly initialized (internal GDI+ error).",
-                19 => "Property cannot be found.",
-                20 => "Property is not supported.",
-                _ => "Unknown GDI+ error occurred.",
-            },
-        };
-        text.to_string()
+        match *self {
+            Error::Managed(text) => text.to_string(),
+            Error::Gdiplus(status) => crate::gdiplus::status_message(status).to_string(),
+        }
     }
 
     /// DrawAppIcon 的 catch：ArgumentException、IOException（含 FileNotFoundException）、ExternalException。
