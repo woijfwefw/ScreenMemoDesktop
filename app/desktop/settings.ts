@@ -6,6 +6,8 @@ import { normalizeDomainRule } from "./shared/browser-url.js";
 import { readConfig, updateConfig, writeConfig } from "./shared/config.js";
 import { openDatabase } from "./shared/db.js";
 import { dataDir } from "./shared/paths.js";
+import { openAtLoginAcknowledged, openAtLoginWanted } from "./engine-runtime.js";
+import type { LoginItemState } from "./login-item.js";
 
 const unsigned = (value: any): number | null => typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 const integer = (value: any): number | null => typeof value === "number" && Number.isInteger(value) ? value : null;
@@ -276,6 +278,55 @@ export function engineStopsOnQuit(map: Record<string, any> = readConfig()): bool
   return bool(map.stop_on_quit) ?? true;
 }
 
+/* ---------------- 登录时后台录制（open_at_login） ----------------
+   读写系统登录项要用 Electron，这里不 import electron：主进程启动时用 configureLoginItem 注入（desktop/login-item.ts），
+   没注入时（单元测试、其他进程）按「不支持」报告。 */
+
+export interface LoginItemProvider {
+  state(): LoginItemState;
+  sync(desired: boolean): LoginItemState;
+  openSystemSettings(): Promise<void> | void;
+}
+
+let loginItemProvider: LoginItemProvider | null = null;
+
+export function configureLoginItem(provider: LoginItemProvider | null): void {
+  loginItemProvider = provider;
+}
+
+const UNSUPPORTED_LOGIN_ITEM: LoginItemState = { supported: false, registered: false, approvedBySystem: null, status: "unsupported" };
+
+function loginItemError(error: unknown): LoginItemState {
+  return {
+    supported: true, registered: false, approvedBySystem: null, status: "error",
+    reason: error instanceof Error ? error.message : String(error),
+  };
+}
+
+function loginItemState(): LoginItemState {
+  if (!loginItemProvider) return { ...UNSUPPORTED_LOGIN_ITEM };
+  try { return loginItemProvider.state(); } catch (error) { return loginItemError(error); }
+}
+
+function syncLoginItem(desired: boolean): LoginItemState {
+  if (!loginItemProvider) return { ...UNSUPPORTED_LOGIN_ITEM };
+  try { return loginItemProvider.sync(desired); } catch (error) { return loginItemError(error); }
+}
+
+/** engine_settings 的返回值；loginItem 不给时现读系统状态（刚对齐过的直接用对齐的结果，含失败原因） */
+function engineSettings(loginItem?: LoginItemState): Record<string, any> {
+  const map = readConfig();
+  return {
+    captureIntervalMs: unsigned(map.capture_interval_ms) ?? 5000,
+    phashThreshold: unsigned(map.phash_threshold) ?? 12,
+    autoStart: bool(map.auto_start) ?? true,
+    stopOnQuit: engineStopsOnQuit(map),
+    openAtLogin: openAtLoginWanted(map),
+    openAtLoginAck: openAtLoginAcknowledged(map),
+    loginItem: loginItem ?? loginItemState(),
+  };
+}
+
 /* ---------------- 浏览器扩展（config.json 里的 browser_* / excluded_domains） ----------------
    宿主（desktop/browser/host.ts）、采集引擎（engine/browser-guard.ts）和数据进程都直接读 config.json，
    这里只负责界面读写。保存时只动这几个键，其余设置原样保留（updateConfig：读出整份 → 改键 → 临时文件 + 改名）。 */
@@ -426,14 +477,35 @@ export const settingsCommands: Record<string, (args: any) => any> = {
     return Array.isArray(excluded) ? excluded.filter((value) => typeof value === "string") : [];
   },
   save_capture_rules: ({ excluded }) => updateConfig({ excluded_apps: excluded }),
-  engine_settings: () => {
+  engine_settings: () => engineSettings(),
+  /**
+   * 「登录时后台录制」开关（设置页、引导「权限」那一步的复选框、升级后的一次性提示）。
+   * 记下用户的选择并标记已看到过（ack）；打开时一起把「关闭时停止录制」设成关——否则第一次关窗口录制就停了，
+   * 要等下次登录才恢复（用户之后还能手动改回来）。然后马上对齐系统里的注册（dev 版不注册）。
+   */
+  set_open_at_login: ({ enabled }) => {
+    if (typeof enabled !== "boolean") throw new Error("set_open_at_login 的 enabled 需要是布尔值");
+    updateConfig({ open_at_login: enabled, open_at_login_ack: true, ...(enabled ? { stop_on_quit: false } : {}) });
+    return engineSettings(syncLoginItem(enabled));
+  },
+  /**
+   * 渲染进程在「已完成引导」后每次启动调一次：用户已经看到过这个选择时，把系统里的注册对齐到 open_at_login
+   * （换了安装位置就改写路径；用户在系统里关掉的不会被重新打开）。还没看到过时不动系统，只报告状态。
+   */
+  sync_login_item: () => {
     const map = readConfig();
-    return {
-      captureIntervalMs: unsigned(map.capture_interval_ms) ?? 5000,
-      phashThreshold: unsigned(map.phash_threshold) ?? 12,
-      autoStart: bool(map.auto_start) ?? true,
-      stopOnQuit: engineStopsOnQuit(map),
-    };
+    if (!openAtLoginAcknowledged(map)) return engineSettings();
+    return engineSettings(syncLoginItem(openAtLoginWanted(map)));
+  },
+  open_login_item_settings: async () => {
+    if (!loginItemProvider) throw new Error("这个系统没有登录项设置");
+    await loginItemProvider.openSystemSettings();
+  },
+  /** 界面语言：录制图标（由引擎的原生助手显示）读 config.ui_lang 决定菜单文案 */
+  save_ui_lang: ({ lang }) => {
+    if (lang !== "zh" && lang !== "en") throw new Error("界面语言只能是 zh 或 en");
+    // 界面每次启动都可能报一次：没变就不重写 config.json
+    if (readConfig().ui_lang !== lang) updateConfig({ ui_lang: lang });
   },
   save_engine_settings: ({ settings }) => updateConfig({
     capture_interval_ms: Math.max(settings.captureIntervalMs, 500),
