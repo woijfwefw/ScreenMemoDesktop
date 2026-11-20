@@ -49,18 +49,12 @@ const engineRuntime = engineRuntimePaths({
 });
 process.env.SCREENMEMO_RESOURCES ??= engineRuntime.resources;
 const resources = process.env.SCREENMEMO_RESOURCES;
-/** configureEngine 的参数：appLaunch 是录制图标「打开 ScreenMemo」要执行的程序（engine-control 转给 spawnEngineDetached） */
-interface EngineLaunchConfig {
-  nodePath: string;
-  entryPath: string;
-  appLaunch?: { exe: string; args: string[] };
-}
-const engineLaunch: EngineLaunchConfig = {
+// appLaunch 是录制图标「打开 ScreenMemo」要执行的程序（engine-control 转给 spawnEngineDetached）
+configureEngine({
   nodePath: engineRuntime.nodePath,
   entryPath: engineRuntime.entryPath,
   appLaunch: engineRuntime.appLaunch,
-};
-configureEngine(engineLaunch);
+});
 
 // 登录项（登录时后台录制）：dev 版从不注册；SCREENMEMO_LOGIN_ITEM_DEV=1 时换成只记日志的假实现，整条路径照样能跑
 const fakeLoginItem = process.env.SCREENMEMO_LOGIN_ITEM_DEV === "1";

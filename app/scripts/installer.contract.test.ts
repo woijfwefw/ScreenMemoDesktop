@@ -8,15 +8,14 @@ import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { dataDir } from "../desktop/shared/paths.ts";
+import { LOGIN_ITEM_NAME, MAC_LOGIN_PLIST, MAC_LOGIN_SERVICE } from "../desktop/login-item.ts";
 
 // 约定 C4：Windows 登录项（Run / StartupApproved\Run）的值名；macOS LaunchAgent 的 Label 和 plist 文件名。
 // MAC_LOGIN_PLIST 就是传给 app.setLoginItemSettings / getLoginItemSettings 的 serviceName：Electron 把它原样交给
 // [SMAppService agentServiceWithPlistName:]，那里要的是 Contents/Library/LaunchAgents/ 里的完整文件名（带 .plist），
 // 不会自己补扩展名；传成 Label 的话系统找不到这个 agent，status 永远是 not-found。
-// T1 的 desktop/login-item.ts 合并进来以后改成从那里导入，两边就只剩一份。
-const LOGIN_ITEM_NAME = "ScreenMemoDesktop";
-const MAC_LOGIN_LABEL = "com.fqyw.screenmemo.desktop.login";
-const MAC_LOGIN_PLIST = "com.fqyw.screenmemo.desktop.login.plist";
+// 值从 desktop/login-item.ts 导入，主进程注册和安装器清理用的是同一份名字；字面量再断言一次，免得两边一起被改错。
+const MAC_LOGIN_LABEL = MAC_LOGIN_SERVICE;
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(import.meta.url);
@@ -71,6 +70,14 @@ function parsePlist(source: string): Record<string, string | boolean | string[]>
   }
   return entries;
 }
+
+describe("登录项名字（主进程注册和安装器共用）", () => {
+  it("值名、Label、plist 文件名都是约定的字面量", () => {
+    expect(LOGIN_ITEM_NAME).toBe("ScreenMemoDesktop");
+    expect(MAC_LOGIN_LABEL).toBe("com.fqyw.screenmemo.desktop.login");
+    expect(MAC_LOGIN_PLIST).toBe("com.fqyw.screenmemo.desktop.login.plist");
+  });
+});
 
 describe("electron-builder.json", () => {
   it("通过 electron-builder 自己的配置校验", async () => {

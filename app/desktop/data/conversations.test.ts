@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { openDatabase } from "../shared/db.js";
+import { openDatabase, SCHEMA_VERSION } from "../shared/db.js";
 import { conversationMarkdown, exportFileName, exportMessageText, queryCommands } from "./queries.js";
 
 const q = queryCommands;
@@ -63,7 +63,7 @@ describe("升到 17：ai_conversations 加 pinned / source / deleted_at", () => 
     for (let i = 0; i < 2; i++) {
       const db = openDatabase(path);
       try {
-        expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(18);
+        expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(SCHEMA_VERSION);
         expect(db.prepare("SELECT pinned, source, deleted_at FROM ai_conversations").get()).toEqual({ pinned: 0, source: null, deleted_at: null });
         const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ai_conversations' ORDER BY name").all().map((r) => r.name);
         expect(indexes).toEqual(expect.arrayContaining(["idx_ai_conv_deleted", "idx_ai_conv_list"]));
@@ -73,7 +73,7 @@ describe("升到 17：ai_conversations 加 pinned / source / deleted_at", () => 
     }
   });
 
-  it("老进程把版本写回 16 后再开库：照样空转、版本回到最新（18）", () => {
+  it("老进程把版本写回 16 后再开库：照样空转、版本回到最新", () => {
     const path = join(tmp.dir, "pingpong.db");
     openDatabase(path).close();
     const raw = new DatabaseSync(path);
@@ -81,7 +81,7 @@ describe("升到 17：ai_conversations 加 pinned / source / deleted_at", () => 
     raw.close();
     const db = openDatabase(path);
     try {
-      expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(18);
+      expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(SCHEMA_VERSION);
     } finally {
       db.close();
     }

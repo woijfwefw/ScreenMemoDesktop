@@ -14,6 +14,7 @@ import { acquireInstance, filePid } from "./instance.js";
 import { BrowserGuard, type GuardReason } from "./browser-guard.js";
 import { clearHeartbeat, writeHeartbeat } from "./heartbeat.js";
 import { keepCapturedFrame } from "./recheck.js";
+import { startRecordingIndicator, type RecordingIndicator } from "./indicator.js";
 
 function envInteger(key: string, fallback: number): number {
   const value = process.env[key];
@@ -53,10 +54,13 @@ async function main(): Promise<void> {
   let worker: Worker | undefined;
   let ocrStart: OcrStartSchedule | undefined;
   let ppReady = false;
+  /** 录制图标（通知区域 / 菜单栏）：后台录屏必须看得见，引擎在录就一直显示 */
+  let indicator: RecordingIndicator | undefined;
   const stopPath = join(directory, "engine.stop");
   const stop = () => {
     if (stopping) return;
     stopping = true;
+    indicator?.dispose();
     disposeNative();
     wake?.();
   };
@@ -107,6 +111,8 @@ async function main(): Promise<void> {
     };
     // 由登录拉起时 OCR（连同模型加载）推迟一会儿再起，开机最忙的那段时间只截图；推迟期间存的帧之后照样补上
     ocrStart = scheduleOcrStart(startOcr);
+    // 显示失败不抛错（只记日志）；停止时先收图标再关原生助手
+    if (!stopping) indicator = await startRecordingIndicator({ dataDir: directory, enginePid: process.pid });
 
     const fallbackInterval = envInteger("SM_CAPTURE_INTERVAL_MS", 5000);
     const fallbackThreshold = envInteger("SM_PHASH_THRESHOLD", 12);
@@ -196,6 +202,7 @@ async function main(): Promise<void> {
     watcher.close();
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
+    indicator?.dispose();
     disposeNative();
     ocrStart?.cancel();
     try { if (worker) await worker.terminate(); }
