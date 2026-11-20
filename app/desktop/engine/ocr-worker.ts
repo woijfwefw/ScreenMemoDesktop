@@ -3,7 +3,7 @@ import type { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ENGINE_ENV } from '../engine-spawn.js';
+import { ENGINE_ENV, ENGINE_NODE_FLAGS } from '../engine-spawn.js';
 import type { OcrResult } from './ocr.js';
 
 /** 识别失败、不再重试的帧在 ocr_engine 里的标记（数据层也按它认「识别失败」） */
@@ -369,7 +369,8 @@ export function scheduleOcrStart(start: () => void, options: { env?: NodeJS.Proc
 }
 
 /**
- * fork OCR 子进程的选项（不含 env）。子进程用引擎同一个 node（打包后是 resources/engine/node.exe），不带调试参数。
+ * fork OCR 子进程的选项（不含 env）。子进程用引擎同一个 node（打包后是 resources/engine/node.exe），不带调试参数；
+ * node 参数和引擎一样（ENGINE_NODE_FLAGS：不打印 node:sqlite 的 ExperimentalWarning）。
  *
  * Windows 上 detached（libuv 用 DETACHED_PROCESS 拉起）：引擎自己是以 DETACHED_PROCESS 拉起的、没有控制台，
  * node.exe 又是控制台程序，不 detached 的话 Windows 给每个 OCR 子进程新建一个隐藏的控制台和 conhost.exe（约 11 MB 工作集；
@@ -382,7 +383,7 @@ export function scheduleOcrStart(start: () => void, options: { env?: NodeJS.Proc
  */
 export function ocrForkOptions(platform: NodeJS.Platform, stdio?: StdioOptions): ForkOptions {
   const options: ForkOptions = {
-    execArgv: [],
+    execArgv: [...ENGINE_NODE_FLAGS],
     stdio: stdio ?? ['ignore', 'inherit', 'inherit', 'ipc'],
     windowsHide: true,
   };

@@ -6,6 +6,7 @@ import { EventEmitter } from "node:events";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../shared/db.js";
+import { ENGINE_NODE_FLAGS } from "../engine-spawn.js";
 import type { OcrResult } from "./ocr.js";
 import {
   BETWEEN_FRAMES_MS, ERROR_RETRY_MS, IDLE_POLL_MS, LOGIN_OCR_DELAY_MS, MAX_OCR_FAILURES, OCR_BACKLOG_POLL_MS, OCR_CHILD_FLAG,
@@ -552,10 +553,10 @@ describe("OCR 子进程的管理（假子进程、假时钟）", () => {
     }
     expect(seen.map(({ platform, options }) => [platform, options.detached])).toEqual([["win32", true], ["darwin", undefined], ["linux", undefined]]);
     for (const { options } of seen) {
-      expect(options).toMatchObject({ execArgv: [], stdio: ["ignore", "inherit", "inherit", "ipc"], windowsHide: true });
+      expect(options).toMatchObject({ execArgv: [...ENGINE_NODE_FLAGS], stdio: ["ignore", "inherit", "inherit", "ipc"], windowsHide: true });
     }
     expect(ocrForkOptions("win32", ["ignore", "ignore", "ignore", "ipc"])).toEqual({
-      execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, detached: true,
+      execArgv: [...ENGINE_NODE_FLAGS], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, detached: true,
     });
   });
 
