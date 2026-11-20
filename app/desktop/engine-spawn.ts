@@ -33,6 +33,22 @@ export const ENGINE_ENV = {
 } as const;
 
 /**
+ * 引擎的 node 参数（放在入口脚本之前）：不打印 ExperimentalWarning。引擎和 OCR 子进程用 node:sqlite，
+ * 不加的话每次启动都往 engine.log 写两行「SQLite is an experimental feature」。
+ * --disable-warning 从 Node 21.3 / 20.11 起就有，node:sqlite 要 22.5 以上，能跑引擎的 node 都认得它
+ * （打包版随包的是 Node 24，见 scripts/stage-runtime.mjs）。只按类型关掉这一类警告，别的警告照常进日志。
+ */
+export const ENGINE_NODE_FLAGS: readonly string[] = ["--disable-warning=ExperimentalWarning"];
+
+/**
+ * 拉起引擎的完整参数：node 参数在前，入口脚本在后。命令行里照样带着 node 和入口脚本的路径，
+ * engine-control 按「命令行包含入口脚本和 node 的名字」认引擎、引擎实例锁按入口脚本认，都不受影响。
+ */
+export function engineArgs(entryPath: string): string[] {
+  return [...ENGINE_NODE_FLAGS, entryPath];
+}
+
+/**
  * 以脱离父进程的方式拉起录制引擎，返回子进程。不等它就绪、不核对身份——那是调用方的事。
  * - spawn 之前先删掉 engine.stop：之前留下的停止请求都已过期（新引擎只认写着自己 pid 的停止请求）。
  * - stdout / stderr 追加写进 engine.log；windowsHide，不弹控制台窗口。
@@ -57,7 +73,7 @@ export function spawnEngineDetached(options: EngineSpawnOptions): ChildProcess {
   }
   const log = openSync(join(directory, "engine.log"), "a");
   try {
-    const child = spawn(options.nodePath, [options.entryPath], {
+    const child = spawn(options.nodePath, engineArgs(options.entryPath), {
       cwd: directory,
       detached: true,
       windowsHide: true,

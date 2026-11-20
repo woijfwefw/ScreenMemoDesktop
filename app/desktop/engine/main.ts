@@ -15,6 +15,7 @@ import { BrowserGuard, type GuardReason } from "./browser-guard.js";
 import { clearHeartbeat, writeHeartbeat } from "./heartbeat.js";
 import { keepCapturedFrame } from "./recheck.js";
 import { startRecordingIndicator, type RecordingIndicator } from "./indicator.js";
+import { buildInfoPath, clearEngineBuild, readBuildInfo, UNKNOWN_BUILD, writeEngineBuild } from "./build-stamp.js";
 
 function envInteger(key: string, fallback: number): number {
   const value = process.env[key];
@@ -52,6 +53,12 @@ function previousOcrReady(directory: string, tier: OcrTier): boolean {
   } catch { return false; }
 }
 
+/**
+ * 本引擎的构建标识：入口 engine/main.js 上一层的 build-info.json（scripts/build-desktop.mjs 写）。模块一加载就读：
+ * 越早读，越不会撞上「代码已经加载了，build-info.json 又被重新编译改写」。读不到用 "unknown"（应用会当成旧版换掉）
+ */
+const engineBuild = readBuildInfo(buildInfoPath(fileURLToPath(new URL("..", import.meta.url)))) ?? UNKNOWN_BUILD;
+
 async function main(): Promise<void> {
   const directory = dataDir();
   const release = acquireInstance(directory);
@@ -59,6 +66,13 @@ async function main(): Promise<void> {
     console.info("已有引擎实例在运行，本进程退出");
     return;
   }
+  // 拿到实例锁就写 engine.build：应用据此认出在跑的引擎是不是这一版的代码，不是就换掉（见 engine-control.ts）
+  let stamped = false;
+  try {
+    writeEngineBuild(directory, engineBuild);
+    stamped = true;
+  } catch (error) { console.warn("写入 engine.build 失败", error); }
+  console.info("引擎构建标识", { build: engineBuild });
   let stopping = false;
   let wake: (() => void) | undefined;
   let store: Store | undefined;
@@ -219,8 +233,12 @@ async function main(): Promise<void> {
     finally {
       try { store?.close(); }
       finally {
-        if (filePid(stopPath) === process.pid) unlinkSync(stopPath);
-        release();
+        try { if (filePid(stopPath) === process.pid) unlinkSync(stopPath); }
+        finally {
+          // 放锁之前删：放锁之后新引擎才可能写它自己的那份；只删写着自己 pid 的
+          if (stamped) clearEngineBuild(directory);
+          release();
+        }
       }
     }
   }

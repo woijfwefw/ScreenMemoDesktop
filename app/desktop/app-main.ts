@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { configureLoginItem, engineStopsOnQuit, getBrowserSettings, settingsCommands } from "./settings.js";
 import { bundledLauncherName, createBrowserIntegration, findOnPath, nodeFs, regExeRegistry } from "./browser-integration.js";
-import { engineCommands, configureEngine, stopEngineForQuit } from "./engine-control.js";
+import { engineCommands, configureEngine, ensureCurrentEngine, settleEngineUpgrade, stopEngineForQuit } from "./engine-control.js";
 import { cliCommands, disposeCli } from "./cli.js";
 import { configureCliBridge } from "./cli-bridge/host.js";
 import { mcpCommands } from "./mcp.js";
@@ -479,6 +479,13 @@ void app.whenReady().then(async () => {
     void invokeData("purge_deleted_conversations", { deletedBefore: launchedAt })
       .catch((error) => console.error("清理已删除的对话失败", error));
   }, 3_000);
+  // 应用更新后（macOS 拖进「应用程序」覆盖没有停引擎的钩子，开发版每次都重新编译），在跑的可能还是旧代码的引擎：
+  // 比对构建标识，旧的就停掉、换成这一版的。原来没在录就什么都不做。等窗口出来、界面的第一轮状态查询认过引擎之后再做
+  setTimeout(() => {
+    void ensureCurrentEngine().then((outcome) => {
+      if (outcome !== "not-running" && outcome !== "current") console.info(`录制引擎版本检查：${outcome}`);
+    });
+  }, 4_000);
   // 已经注册过浏览器扩展、但应用换了位置或更新后路径变了：静默重写清单和启动器（不新增注册）。
   // 等窗口出来再做，读注册表要起几个 reg.exe
   setTimeout(() => {
@@ -529,6 +536,7 @@ app.on("before-quit", (event) => {
   void Promise.allSettled([
     disposeCli(),
     stopDataWorker(),
-    ...(stopEngine ? [stopEngineForQuit()] : []),
+    // 不停引擎时，正在换新版引擎的话等它换完（最多 10 秒）：旧的已经收到停止请求，不等就没人拉起新的了
+    stopEngine ? stopEngineForQuit() : settleEngineUpgrade(),
   ]).then(() => app.quit());
 });
