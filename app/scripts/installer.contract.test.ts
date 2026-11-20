@@ -4,15 +4,19 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { dataDir } from "../desktop/shared/paths.ts";
 
-// 约定 C4：Windows 登录项（Run / StartupApproved\Run）的值名、macOS SMAppService 的服务名。
-// T1 的 desktop/login-item.ts 建好以后改成从那里导入，两边就只剩一份。
+// 约定 C4：Windows 登录项（Run / StartupApproved\Run）的值名；macOS LaunchAgent 的 Label 和 plist 文件名。
+// MAC_LOGIN_PLIST 就是传给 app.setLoginItemSettings / getLoginItemSettings 的 serviceName：Electron 把它原样交给
+// [SMAppService agentServiceWithPlistName:]，那里要的是 Contents/Library/LaunchAgents/ 里的完整文件名（带 .plist），
+// 不会自己补扩展名；传成 Label 的话系统找不到这个 agent，status 永远是 not-found。
+// T1 的 desktop/login-item.ts 合并进来以后改成从那里导入，两边就只剩一份。
 const LOGIN_ITEM_NAME = "ScreenMemoDesktop";
-const MAC_SERVICE_NAME = "com.fqyw.screenmemo.desktop.login";
+const MAC_LOGIN_LABEL = "com.fqyw.screenmemo.desktop.login";
+const MAC_LOGIN_PLIST = "com.fqyw.screenmemo.desktop.login.plist";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(import.meta.url);
@@ -27,8 +31,7 @@ type BuilderConfig = {
 
 const builderConfig = JSON.parse(readFileSync(join(appDir, "electron-builder.json"), "utf8")) as BuilderConfig;
 const installerPath = join(appDir, builderConfig.nsis.include);
-const plistName = `${MAC_SERVICE_NAME}.plist`;
-const plistPath = join(appDir, "build", "mac", "LaunchAgents", plistName);
+const plistPath = join(appDir, "build", "mac", "LaunchAgents", MAC_LOGIN_PLIST);
 const nsisTemplates = join(dirname(require.resolve("app-builder-lib/package.json")), "templates", "nsis");
 
 /** 去掉整行注释（; 或 # 开头），保留行号无关的代码行 */
@@ -92,20 +95,25 @@ describe("electron-builder.json", () => {
     expect(builderConfig.nsis).toMatchObject({ oneClick: true, perMachine: false, include: "build/installer.nsh" });
   });
 
-  it("macOS 把 LaunchAgent plist 放进 Contents/Library/LaunchAgents/", () => {
-    // mac 上 extraFiles 的根目录是 .app/Contents，SMAppService.agent(plistName:) 在 Contents/Library/LaunchAgents/ 里找
-    expect(builderConfig.mac.extraFiles).toContainEqual({
-      from: `build/mac/LaunchAgents/${plistName}`,
-      to: `Library/LaunchAgents/${plistName}`,
-    });
+  it("macOS 把 LaunchAgent plist 放进 Contents/Library/LaunchAgents/，文件名就是 serviceName", () => {
+    // mac 上 extraFiles 的根目录是 .app/Contents
+    const agents = (builderConfig.mac.extraFiles ?? []).filter((entry) => posix.dirname(entry.to) === "Library/LaunchAgents");
+    expect(agents).toHaveLength(1);
+    const [agent] = agents;
+    // 打进包里的文件名必须和传给 setLoginItemSettings 的 serviceName 一字不差（含 .plist）
+    expect(posix.basename(agent.to)).toBe(MAC_LOGIN_PLIST);
+    expect(agent.from).toBe(`build/mac/LaunchAgents/${MAC_LOGIN_PLIST}`);
   });
 });
 
 describe("macOS LaunchAgent plist", () => {
   const plist = parsePlist(readFileSync(plistPath, "utf8"));
 
-  it("Label 和服务名一致，文件名是 <Label>.plist", () => {
-    expect(plist.Label).toBe(MAC_SERVICE_NAME);
+  it("Label 是 serviceName 去掉 .plist", () => {
+    expect(MAC_LOGIN_PLIST.endsWith(".plist")).toBe(true);
+    expect(basename(plistPath)).toBe(MAC_LOGIN_PLIST);
+    expect(plist.Label).toBe(MAC_LOGIN_PLIST.slice(0, -".plist".length));
+    expect(plist.Label).toBe(MAC_LOGIN_LABEL);
   });
 
   it("拉起 app 主程序并带 --background，启动器退出不连带引擎，也不保活", () => {
@@ -137,22 +145,43 @@ describe("build/installer.nsh", () => {
     expect(lines.filter((line) => /^DeleteReg/i.test(line))).toHaveLength(deletions.length);
   });
 
-  it("覆盖 customCheckAppRunning：先优雅停引擎，再照常走默认流程", () => {
-    const body = macroBody(lines, "customCheckAppRunning");
-    expect(body).toEqual([
-      "!insertmacro screenMemoStopEngine",
+  const template = nsisCode(readFileSync(join(nsisTemplates, "include", "allowOnlyOneInstallerInstance.nsh"), "utf8"));
+  const stopEngine = "!insertmacro screenMemoStopEngine";
+
+  it("覆盖 customCheckAppRunning：和默认一样先探测 PowerShell，再走默认流程的复制件", () => {
+    expect(macroBody(lines, "customCheckAppRunning")).toEqual([
       "!insertmacro IS_POWERSHELL_AVAILABLE",
-      "!insertmacro _CHECK_APP_RUNNING",
+      "!insertmacro screenMemoCheckAppRunning",
     ]);
-    // 覆盖以后模板不再引入 getProcessInfo.nsh、不再声明 $pid（_CHECK_APP_RUNNING 要用），所以要自己补上
-    const template = nsisCode(readFileSync(join(nsisTemplates, "include", "allowOnlyOneInstallerInstance.nsh"), "utf8"));
+    expect(macroBody(template, "CHECK_APP_RUNNING")).toContain("!insertmacro customCheckAppRunning");
+    // 覆盖以后模板不再引入 getProcessInfo.nsh、不再声明 $pid（复制件要用），所以要自己补上
     const guard = template.indexOf("!ifmacrondef customCheckAppRunning");
     expect(guard).toBeGreaterThanOrEqual(0);
     expect(template.slice(guard + 1, guard + 4)).toEqual(['!include "getProcessInfo.nsh"', "Var pid", "!endif"]);
-    expect(template).toContain("!macro _CHECK_APP_RUNNING");
     expect(template).toContain("!macro IS_POWERSHELL_AVAILABLE");
     expect(lines).toContain('!include "getProcessInfo.nsh"');
     expect(lines).toContain("Var pid");
+  });
+
+  it("复制件和 app-builder-lib 的 _CHECK_APP_RUNNING 逐行一致，只多一行停引擎", () => {
+    // electron-builder 升级后模板一变这里就失败：照新模板重新复制，再把停引擎那一行插回原位
+    const copy = macroBody(lines, "screenMemoCheckAppRunning");
+    expect(copy.filter((line) => line !== stopEngine)).toEqual(macroBody(template, "_CHECK_APP_RUNNING"));
+  });
+
+  it("用户确认要关（或静默 / 更新）之后才停引擎：在 doStopProcess: 之后、第一次 KILL_PROCESS 之前", () => {
+    const copy = macroBody(lines, "screenMemoCheckAppRunning");
+    const at = copy.indexOf(stopEngine);
+    expect(copy.filter((line) => line === stopEngine)).toHaveLength(1);
+    expect(copy.slice(at - 2, at)).toEqual(["doStopProcess:", 'DetailPrint "$(appClosing)"']);
+    expect(copy[at + 1]).toMatch(/^!insertmacro KILL_PROCESS /);
+    // 「正在运行」提示和取消即退出的 Quit 都在它前面，取消安装时录制不受影响
+    const prompt = copy.findIndex((line) => line.startsWith("MessageBox MB_OKCANCEL"));
+    expect(prompt).toBeGreaterThanOrEqual(0);
+    expect(prompt).toBeLessThan(at);
+    expect(copy.slice(prompt + 1, prompt + 2)).toEqual(["Quit"]);
+    // 别处不许再停引擎
+    expect(lines.filter((line) => line === stopEngine)).toHaveLength(1);
   });
 
   it("按 engine.pid → engine.stop 的协议停引擎，最多等 8 s", () => {
