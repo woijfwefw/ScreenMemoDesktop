@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireInstance, engineFromQuery, engineProcess, LOCK_FRESH_MS } from "./instance.js";
+import { acquireInstance, bootTimeMs, engineFromQuery, engineProcess, LOCK_FRESH_MS, type ProcessState } from "./instance.js";
 
 // 不会是活进程的 pid（Windows / Linux 的 pid 都远小于它）
 const DEAD = 2 ** 30 + 7;
@@ -126,6 +126,75 @@ describe("acquireInstance：引擎被强制结束后留下的锁", () => {
     const release = acquireInstance(dir, ME, { isEngine: () => false });
     expect(release).toBeTypeOf("function");
     release!();
+  });
+});
+
+describe("acquireInstance：按开机时间判断锁过期（A16）", () => {
+  let dir = "";
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "sm-instance-")); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  const ME = DEAD - 1;
+  const age = (path: string, ms: number) => {
+    const at = new Date(Date.now() - ms);
+    utimesSync(path, at, at);
+  };
+  /** 上一个引擎一分钟前还在写心跳（还在 LOCK_FRESH_MS 之内），随后被结束，pid / 锁 / 心跳都留着 */
+  const leftoverMinuteAgo = (owner: number) => {
+    writeFileSync(join(dir, "engine.pid"), String(owner));
+    mkdirSync(join(dir, "engine.lock"));
+    writeFileSync(join(dir, "engine.lock", "pid"), String(owner));
+    writeFileSync(join(dir, "engine.heartbeat"), String(Date.now() - 60_000));
+    for (const file of ["engine.pid", join("engine.lock", "pid"), "engine.lock", "engine.heartbeat"]) age(join(dir, file), 60_000);
+  };
+  // 提升权限的系统进程复用了旧 pid：没权限碰它，命令行也读不到
+  const denied = (isEngine: (pid: number) => boolean | null) => ({ isEngine, processState: (): ProcessState => "denied" });
+
+  it("开机时刻按 uptime 推算", () => {
+    expect(bootTimeMs(1_000_000, 100)).toBe(900_000);
+    expect(bootTimeMs(1_000_000, 0.5)).toBe(999_500);
+    // 缺省用真实的 os.uptime()：开机一定在现在之前
+    expect(bootTimeMs()).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("快速重启：心跳早于开机，即使旧 pid 被提升权限的进程复用（denied）也拿得到锁，而且不用查进程身份", () => {
+    leftoverMinuteAgo(process.pid);
+    const isEngine = vi.fn((): boolean | null => null);
+    // 开机已经十分钟：这些文件是这次开机写的、心跳还新鲜，宁可等心跳过期也不抢锁（复审 guard-engine#3 照旧）
+    expect(acquireInstance(dir, ME, { ...denied(isEngine), bootTime: () => Date.now() - 10 * 60_000 })).toBeUndefined();
+    expect(isEngine).toHaveBeenCalled();
+    // 30 秒前刚开机：一分钟前写的 pid、锁、心跳都属于上一次开机，写它们的进程不可能还活着
+    isEngine.mockClear();
+    const release = acquireInstance(dir, ME, { ...denied(isEngine), bootTime: () => Date.now() - 30_000 });
+    expect(release).toBeTypeOf("function");
+    expect(isEngine).not.toHaveBeenCalled();
+    expect(readFileSync(join(dir, "engine.pid"), "utf8")).toBe(String(ME));
+    expect(readFileSync(join(dir, "engine.lock", "pid"), "utf8")).toBe(String(ME));
+    release!();
+  });
+
+  it("只有心跳是上一次开机的、engine.pid 是这次开机写的（引擎刚起来还没写心跳）：认不出身份时照旧让着", () => {
+    leftoverMinuteAgo(process.pid);
+    // 这次开机的引擎刚写下 pid 和锁
+    writeFileSync(join(dir, "engine.pid"), String(process.pid));
+    writeFileSync(join(dir, "engine.lock", "pid"), String(process.pid));
+    expect(acquireInstance(dir, ME, { ...denied(() => null), bootTime: () => Date.now() - 30_000 })).toBeUndefined();
+    expect(readFileSync(join(dir, "engine.lock", "pid"), "utf8")).toBe(String(process.pid));
+  });
+
+  it("锁目录里没有 pid 文件、是上一次开机建的：当作崩溃留下的，不必等两分钟", () => {
+    mkdirSync(join(dir, "engine.lock"));
+    age(join(dir, "engine.lock"), 60_000);
+    expect(acquireInstance(dir, ME, { isEngine: () => false, bootTime: () => Date.now() - 10 * 60_000 })).toBeUndefined();
+    const release = acquireInstance(dir, ME, { isEngine: () => false, bootTime: () => Date.now() - 30_000 });
+    expect(release).toBeTypeOf("function");
+    release!();
+  });
+
+  it("开机时刻只差几秒（uptime 的误差）不算上一次开机", () => {
+    leftoverMinuteAgo(process.pid);
+    // 文件是 60 秒前写的，推算出的开机时刻是 58 秒前：在误差之内，还当作这次开机写的
+    expect(acquireInstance(dir, ME, { ...denied(() => null), bootTime: () => Date.now() - 58_000 })).toBeUndefined();
   });
 });
 

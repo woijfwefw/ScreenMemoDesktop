@@ -3,10 +3,22 @@
  */
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { uptime } from "node:os";
 import { join } from "node:path";
 
 /** 认不出进程是谁时，锁 / 心跳在这么久之内动过，就当引擎还在（引擎每轮都写心跳） */
 export const LOCK_FRESH_MS = 2 * 60_000;
+
+/**
+ * 开机时刻的估算误差：os.uptime() 只精确到秒左右，开机后的对时也会让墙钟小跳一下。
+ * 关机 + 开机 + 登录总要几十秒，留 5 秒余量不会把上一次开机写的文件误当成这次的。
+ */
+const BOOT_SLACK_MS = 5_000;
+
+/** 这次开机的时刻（墙钟毫秒）：上一次开机写下的 pid / 锁 / 心跳，对应的进程不可能还活着 */
+export function bootTimeMs(now = Date.now(), uptimeSeconds = uptime()): number {
+  return now - uptimeSeconds * 1000;
+}
 
 /**
  * 进程在不在：gone = 确定没有；alive = 在、而且本进程有权限碰它；denied = 在，但没有权限（EPERM：提升权限运行的、
@@ -73,9 +85,22 @@ export function engineProcess(pid: number, entry = process.argv[1] ?? ""): boole
   return engineFromQuery(text, entry);
 }
 
-function touchedWithin(path: string, ms: number): boolean {
-  try { return Date.now() - statSync(path).mtimeMs <= ms; }
-  catch { return false; }
+/** 文件的修改时间；读不到返回 undefined */
+function modifiedAt(path: string): number | undefined {
+  try { return statSync(path).mtimeMs; }
+  catch { return undefined; }
+}
+
+/** 写于这次开机之前（读不到的不算） */
+function beforeBoot(path: string, bootedAt: number): boolean {
+  const mtime = modifiedAt(path);
+  return mtime !== undefined && mtime < bootedAt - BOOT_SLACK_MS;
+}
+
+/** 这次开机之后、ms 之内动过：早于开机的一律算过期——快速重启后，上一次开机留下的心跳哪怕只隔了一分钟也不算数 */
+function touchedWithin(path: string, ms: number, bootedAt: number): boolean {
+  const mtime = modifiedAt(path);
+  return mtime !== undefined && Date.now() - mtime <= ms && mtime >= bootedAt - BOOT_SLACK_MS;
 }
 
 export type InstanceOptions = {
@@ -83,23 +108,29 @@ export type InstanceOptions = {
   isEngine?: (pid: number) => boolean | null;
   /** 进程在不在、有没有权限；测试注入 */
   processState?: (pid: number) => ProcessState;
+  /** 这次开机的时刻（墙钟毫秒）；测试注入，缺省按 os.uptime() 推算 */
+  bootTime?: () => number;
 };
 
-type Probes = { isEngine: (pid: number) => boolean | null; state: (pid: number) => ProcessState };
+type Probes = { isEngine: (pid: number) => boolean | null; state: (pid: number) => ProcessState; bootedAt: number };
 
 /**
- * 写在 pid 文件里的那个进程是不是还在跑的引擎。认得出就按认的；认不出（查不了、读不到命令行），或者没有权限碰它
- * （denied：提升权限运行的引擎，命令行读到的也未必全）而又没认出是引擎时，看心跳 / pid 文件：引擎每轮都写心跳，
- * 在跑的引擎不会被抢走锁，两个引擎不会同时截图（复审 guard-engine#3）；心跳停了很久的才当锁过期。
+ * source（engine.pid 或锁目录里的 pid 文件）里写的那个进程是不是还在跑的引擎。
+ * - source 写于这次开机之前：写它的进程早就没了，pid 即使活着也是被别的进程复用的（开机时 pid 分配很有规律，
+ *   常常正好落到提升权限的系统进程上，查出来是 denied）——直接当过期，连身份都不用查。
+ * - 认得出就按认的；认不出（查不了、读不到命令行），或者没有权限碰它（denied：提升权限运行的引擎，命令行读到的
+ *   也未必全）而又没认出是引擎时，看心跳 / pid 文件：引擎每轮都写心跳，在跑的引擎不会被抢走锁，两个引擎不会同时
+ *   截图（复审 guard-engine#3）；心跳停了很久、或者是上一次开机写的，才当锁过期。
  */
-function ownerRunning(directory: string, pid: number, probes: Probes): boolean {
+function ownerRunning(directory: string, pid: number, source: string, probes: Probes): boolean {
+  if (beforeBoot(source, probes.bootedAt)) return false;
   const state = probes.state(pid);
   if (state === "gone") return false;
   const identity = probes.isEngine(pid);
   if (identity === true) return true;
   if (identity === false && state === "alive") return false;
-  return touchedWithin(join(directory, "engine.heartbeat"), LOCK_FRESH_MS)
-    || touchedWithin(join(directory, "engine.pid"), LOCK_FRESH_MS);
+  return touchedWithin(join(directory, "engine.heartbeat"), LOCK_FRESH_MS, probes.bootedAt)
+    || touchedWithin(join(directory, "engine.pid"), LOCK_FRESH_MS, probes.bootedAt);
 }
 
 export function filePid(path: string): number | undefined {
@@ -114,10 +145,11 @@ export function acquireInstance(directory: string, pid = process.pid, options: I
   const probes: Probes = {
     isEngine: options.isEngine ?? ((other: number) => engineProcess(other)),
     state: options.processState ?? processState,
+    bootedAt: options.bootTime?.() ?? bootTimeMs(),
   };
   const pidPath = join(directory, "engine.pid");
   const previous = filePid(pidPath);
-  if (previous !== undefined && previous !== pid && ownerRunning(directory, previous, probes)) return undefined;
+  if (previous !== undefined && previous !== pid && ownerRunning(directory, previous, pidPath, probes)) return undefined;
   const lockPath = join(directory, "engine.lock");
   const ownerPath = join(lockPath, "pid");
   try {
@@ -125,9 +157,9 @@ export function acquireInstance(directory: string, pid = process.pid, options: I
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const owner = filePid(ownerPath);
-    // 没有 pid 文件：别的引擎刚建好锁目录、还没写 pid；放了很久的空目录是崩溃留下的
-    if (owner === undefined && touchedWithin(lockPath, LOCK_FRESH_MS)) return undefined;
-    if (owner !== undefined && owner !== pid && ownerRunning(directory, owner, probes)) return undefined;
+    // 没有 pid 文件：别的引擎刚建好锁目录、还没写 pid；放了很久的、或者上一次开机留下的空目录是崩溃留下的
+    if (owner === undefined && touchedWithin(lockPath, LOCK_FRESH_MS, probes.bootedAt)) return undefined;
+    if (owner !== undefined && owner !== pid && ownerRunning(directory, owner, ownerPath, probes)) return undefined;
     try {
       rmSync(ownerPath, { force: true });
       rmdirSync(lockPath);
