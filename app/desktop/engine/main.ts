@@ -8,7 +8,7 @@ import { CaptureRules } from "./config.js";
 import { FrameDeduper } from "./dedupe.js";
 import { recognizeVision, tuneSharp } from "./ocr.js";
 import type { OcrTier } from "./ocr-models.js";
-import { scheduleOcrStart, type OcrStartSchedule, type OcrWakeMessage, type OcrWorkerData } from "./ocr-worker.js";
+import { scheduleOcrStart, wakeOcrWorker, type OcrStartSchedule, type OcrWorkerData } from "./ocr-worker.js";
 import { Store } from "./store.js";
 import { acquireInstance, filePid } from "./instance.js";
 import { BrowserGuard, type GuardReason } from "./browser-guard.js";
@@ -73,7 +73,8 @@ async function main(): Promise<void> {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch (error) { console.warn("设置采集优先级失败", error); }
     // 第一次用 sharp（Store 编码、去重算 pHash）之前：不要 libvips 的操作缓存、只用一个线程
     tuneSharp();
-    store = new Store(directory);
+    // 存完一帧（行已经写进库）叫醒 OCR 工作线程：它空闲时只是 30 秒兜底查一次库
+    store = new Store(directory, { onFrameSaved: () => wakeOcrWorker(worker) });
     const rules = new CaptureRules(directory);
     const tier = modelTier(rules.ocrModel);
     writeOcrStatus(directory, tier, false);
@@ -87,7 +88,8 @@ async function main(): Promise<void> {
           ppReady = true;
           writeOcrStatus(directory, tier, true);
         } else if (message.type === "error") {
-          console.warn("PP-OCR 初始化失败", message.message);
+          // 模型加载失败或识别循环出错：工作线程随后自己退出（exit 回调把状态改回未就绪）
+          console.warn("PP-OCR 工作线程出错", message.message);
         }
       });
       ocrWorker.on("error", (error) => {
@@ -105,11 +107,6 @@ async function main(): Promise<void> {
     };
     // 由登录拉起时 OCR（连同模型加载）推迟一会儿再起，开机最忙的那段时间只截图；推迟期间存的帧之后照样补上
     ocrStart = scheduleOcrStart(startOcr);
-    // 存完一帧叫醒 OCR 工作线程（它空闲时只是 30 秒兜底查一次库）
-    const wakeOcr = () => {
-      const message: OcrWakeMessage = { type: "wake" };
-      try { worker?.postMessage(message); } catch (error) { console.warn("通知 OCR 工作线程失败", error); }
-    };
 
     const fallbackInterval = envInteger("SM_CAPTURE_INTERVAL_MS", 5000);
     const fallbackThreshold = envInteger("SM_PHASH_THRESHOLD", 12);
@@ -166,7 +163,6 @@ async function main(): Promise<void> {
                 if (id !== null) {
                   saved += 1;
                   if (app.appId !== null) lastPerApp.set(app.appId, capturedAt);
-                  wakeOcr();
                   // 登录后推迟 OCR 的这段时间也不用 Vision 顶上：PP-OCR 起来后反正要重识别一遍
                   if (process.platform === "darwin" && !ppReady && !stopping && !ocrStart.deferred()) {
                     const relative = store.filePathOf(id);

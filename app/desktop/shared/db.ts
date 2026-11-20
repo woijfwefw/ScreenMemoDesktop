@@ -9,8 +9,10 @@ import { dataDir } from "./paths.js";
  * 18：ai_context_texts（「模型上下文」的大段原文：给 AI 的说明、工具目录，同一对话按 hash 去重，跟着对话一起删）。
  * 只建一张新表；升上来时清掉老版本删对话时留下的孤儿行（只读这张小表），不改写已有行。
  * 19：screenshots 加 ocr_failures（OCR 识别失败的次数）和两个索引，见 migrateOcrQueue。
+ *
+ * 导出给测试用：断言「开库后是最新版本」时写 toBe(SCHEMA_VERSION)，以后升版本不用再改这些测试。
  */
-const SCHEMA_VERSION = 19;
+export const SCHEMA_VERSION = 19;
 
 /** 平时等别的连接（引擎、宿主、数据 worker）放开写锁的上限 */
 const BUSY_TIMEOUT_MS = 5000;

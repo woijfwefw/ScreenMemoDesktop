@@ -2,12 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { MessageChannel, type Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../shared/db.js";
 import type { OcrResult } from "./ocr.js";
 import {
   BETWEEN_FRAMES_MS, ERROR_RETRY_MS, IDLE_POLL_MS, LOGIN_OCR_DELAY_MS, MAX_OCR_FAILURES, OCR_FAILED, OUT_OF_MEMORY_BACKOFF_MS,
-  OcrQueue, Waker, isOutOfMemory, ocrStartDelayMs, runOcrLoop, scheduleOcrStart,
+  OcrQueue, Waker, attachWake, isOutOfMemory, ocrStartDelayMs, runOcrLoop, scheduleOcrStart, wakeOcrWorker,
 } from "./ocr-worker.js";
 
 // ocr.js 只取类型和 tuneSharp；不加载 onnxruntime / sharp
@@ -45,17 +46,48 @@ function plan(sql: string, ...params: string[]): string[] {
 const text = (value: string): OcrResult => ({ text: value, regions: value ? "[[0,0,1,1,\"x\"]]" : "", engine: ENGINE });
 
 describe("取下一帧", () => {
-  it("两条查询都只走 idx_screenshots_ocr_pick，没识别过的那条连排序都不用", () => {
+  /** 每条取帧语句都只在 idx_screenshots_ocr_pick 上 SEARCH：不扫表、不用临时 B 树排序 */
+  function expectIndexedPlans(): void {
+    const steps = {
+      fresh: plan(OcrQueue.PICK_NEW_SQL),
+      first: plan(OcrQueue.FIRST_ENGINE_SQL),
+      next: plan(OcrQueue.NEXT_ENGINE_SQL, ENGINE),
+      pick: plan(OcrQueue.PICK_ENGINE_SQL, "ppocr-v6-medium"),
+    };
+    expect(steps.fresh).toEqual([expect.stringMatching(/^SEARCH screenshots USING (COVERING )?INDEX idx_screenshots_ocr_pick \(ocr_engine=\?\)$/)]);
+    expect(steps.pick).toEqual([expect.stringMatching(/^SEARCH screenshots USING (COVERING )?INDEX idx_screenshots_ocr_pick \(ocr_engine=\?\)$/)]);
+    // 跳到下一个引擎名只读索引（覆盖索引），不回表
+    expect(steps.first).toEqual([expect.stringMatching(/^SEARCH screenshots USING COVERING INDEX idx_screenshots_ocr_pick \(ocr_engine>\?\)$/)]);
+    expect(steps.next).toEqual([expect.stringMatching(/^SEARCH screenshots USING COVERING INDEX idx_screenshots_ocr_pick \(ocr_engine>\?\)$/)]);
+    for (const detail of Object.values(steps).flat()) {
+      expect(detail).not.toMatch(/SCAN|TEMP B-TREE/);
+    }
+  }
+
+  it("每条查询都只走 idx_screenshots_ocr_pick，连排序都不用", () => {
     for (let id = 1; id <= 50; id++) frame(id, id * 1000, id % 5 === 0 ? null : ENGINE);
+    expectIndexedPlans();
+  });
+
+  it("换了模型档位、几千帧全是旧模型识别的：查询计划不变，每次取帧不随帧数变慢", () => {
+    const insert = db.prepare(`INSERT INTO screenshots (id, device_id, captured_at, file_path, content_hash, ocr_engine)
+      VALUES (?, 'd1', ?, ?, ?, ?)`);
+    const old = ["ppocr-v6-medium", "ppocr-v5-small", "vision"];
+    db.exec("BEGIN");
+    for (let id = 1; id <= 6000; id++) insert.run(id, id * 1000, `screenshots/${id}.webp`, `h${id}`, id % 97 === 0 ? OCR_FAILED : old[id % old.length]);
+    db.exec("COMMIT");
+    db.exec("ANALYZE");
+    expectIndexedPlans();
     const queue = new OcrQueue(db, ENGINE);
-    const fresh = plan(OcrQueue.PICK_NEW_SQL);
-    expect(fresh).toEqual([expect.stringMatching(/^SEARCH screenshots USING (COVERING )?INDEX idx_screenshots_ocr_pick \(ocr_engine=\?\)$/)]);
-    const [low, high] = queue.bounds;
-    const other = plan(OcrQueue.PICK_OTHER_SQL, low, low, high, high);
-    const scans = other.filter((detail) => /screenshots/.test(detail));
-    expect(scans).toHaveLength(3);
-    for (const detail of scans) expect(detail).toMatch(/^SEARCH screenshots USING (COVERING )?INDEX idx_screenshots_ocr_pick \(ocr_engine[<>]/);
-    expect(other.join("\n")).not.toMatch(/SCAN screenshots/);
+    expect(queue.otherEngines()).toEqual(["ppocr-v5-small", "ppocr-v6-medium", "vision"]);
+    expect(queue.next()?.id).toBe(6000);
+    // 逐个引擎探只是 O(k log N)：几千帧时一次取帧远不到 1 ms（UNION 三段再排序的写法要把这几千帧全部回表、排序）
+    const started = performance.now();
+    for (let round = 0; round < 200; round++) queue.next();
+    expect((performance.now() - started) / 200).toBeLessThan(2);
+    // 识别完一帧后取到的是下一新的
+    queue.complete(6000, text("x"));
+    expect(queue.next()?.id).toBe(5999);
   });
 
   it("和原来那一条 OR 查询取到的一样：最新的、没识别过或别的模型识别过的，跳过当前模型和 failed", () => {
@@ -89,14 +121,55 @@ describe("取下一帧", () => {
     db.exec("UPDATE screenshots SET ocr_engine = 'aaa-engine' WHERE id = 1");
     expect(early.next()).toBeUndefined();
   });
+
+  it("随机数据上和原来那一条 OR 查询逐次一致", () => {
+    const original = db.prepare("SELECT id FROM screenshots WHERE ocr_engine IS NULL OR (ocr_engine != ? AND ocr_engine != 'failed') ORDER BY captured_at DESC, id DESC LIMIT 1");
+    const engines = [null, ENGINE, OCR_FAILED, "vision", "ppocr-v6-medium", "a", "zzz", ""];
+    let seed = 7;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+    // captured_at 各不相同（同一时刻两帧时两种写法取哪一帧都行）
+    for (let id = 1; id <= 300; id++) frame(id, Math.floor(random() * 1e9) * 1000 + id, engines[Math.floor(random() * engines.length)]);
+    const queue = new OcrQueue(db, ENGINE);
+    for (let round = 0; round < 400; round++) {
+      const expected = (original.get(ENGINE) as { id: number } | undefined)?.id;
+      const picked = queue.next();
+      expect(picked?.id).toBe(expected);
+      if (!picked) break;
+      queue.complete(picked.id, text(round % 3 === 0 ? "" : "t"));
+    }
+    expect(queue.next()).toBeUndefined();
+  });
 });
 
 describe("识别失败", () => {
-  it("bad_alloc 认成系统内存不足", () => {
+  it("内存吃紧时各处分配失败的消息都认成系统内存不足", () => {
+    // onnxruntime
     expect(isOutOfMemory(new Error("Non-zero status code returned while running Softmax node. Name:'Softmax.2' Status Message: bad allocation"))).toBe(true);
     expect(isOutOfMemory(new Error("std::bad_alloc"))).toBe(true);
     expect(isOutOfMemory("bad_alloc")).toBe(true);
+    expect(isOutOfMemory(new Error("[ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : Failed to allocate memory for requested buffer of size 26214400"))).toBe(true);
+    // V8 分配检测输入的 Float32Array
+    expect(isOutOfMemory(new RangeError("Array buffer allocation failed"))).toBe(true);
+    // sharp / libvips 解码
+    expect(isOutOfMemory(new Error("vips_tracked_malloc: out of memory --- size == 24MB"))).toBe(true);
+    expect(isOutOfMemory(new Error("pngload_buffer: out of memory"))).toBe(true);
+    // 系统错误
+    expect(isOutOfMemory(new Error("Not enough memory resources are available to process this command."))).toBe(true);
+    expect(isOutOfMemory(Object.assign(new Error("spawn failed"), { code: "ENOMEM" }))).toBe(true);
+    // 别的错误
     expect(isOutOfMemory(new Error("Input file is missing"))).toBe(false);
+    expect(isOutOfMemory(new Error("Input file contains unsupported image format"))).toBe(false);
+    expect(isOutOfMemory(Object.assign(new Error("resource busy or locked"), { code: "EBUSY" }))).toBe(false);
+  });
+
+  it("V8 / sharp 报的内存不足也不标失败", () => {
+    frame(1, 1000, null);
+    const queue = new OcrQueue(db, ENGINE);
+    for (const error of [new RangeError("Array buffer allocation failed"), new Error("VipsImage: out of memory"), new Error("bad allocation"), new Error("Failed to allocate memory")]) {
+      expect(queue.fail(1, error)).toMatchObject({ transient: true, gaveUp: false });
+    }
+    expect(row(1)).toMatchObject({ ocr_engine: null, ocr_failures: 4 });
+    expect(queue.next()?.id).toBe(1);
   });
 
   it("bad_alloc 不标失败：ocr_engine 保持 NULL，只记次数，多少次都一样", () => {
@@ -162,6 +235,33 @@ describe("识别循环", () => {
     waker.wake();
     await vi.advanceTimersByTimeAsync(0);
     await loop;
+  });
+
+  it("主线程 wakeOcrWorker 发的消息经 port 叫醒工作线程这边 attachWake 挂的 waker；解除后 port 不再挂监听", async () => {
+    const { port1, port2 } = new MessageChannel();
+    try {
+      const waker = new Waker();
+      waker.arm();
+      const detach = attachWake(port2, waker);
+      expect(port2.listenerCount("message")).toBe(1);
+      let woke = false;
+      const waiting = waker.wait(IDLE_POLL_MS).then(() => { woke = true; });
+      // 不认识的消息不叫醒
+      port1.postMessage({ type: "something-else" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(woke).toBe(false);
+      wakeOcrWorker(port1 as unknown as Worker);
+      await waiting;
+      expect(woke).toBe(true);
+      detach();
+      // 不挂监听了 port 才会 unref，工作线程才能在识别循环出错后自己退出
+      expect(port2.listenerCount("message")).toBe(0);
+      // 工作线程还没起（登录后推迟中）时什么都不做
+      expect(() => wakeOcrWorker(undefined)).not.toThrow();
+    } finally {
+      port1.close();
+      port2.close();
+    }
   });
 
   it("取帧之后、开始等待之前到的叫醒不会丢", async () => {
