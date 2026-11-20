@@ -10,7 +10,7 @@ import {
   BETWEEN_FRAMES_MS, ERROR_RETRY_MS, IDLE_POLL_MS, LOGIN_OCR_DELAY_MS, MAX_OCR_FAILURES, OCR_BACKLOG_POLL_MS, OCR_CHILD_FLAG,
   OCR_FAILED, OCR_IDLE_EXIT_MS, OCR_RESTART_BACKOFF_MS, OCR_STOP_TIMEOUT_MS, OUT_OF_MEMORY_BACKOFF_MS,
   OcrQueue, OcrSupervisor, Waker, attachWake, isOutOfMemory, ocrStartDelayMs, runOcrLoop, scheduleOcrStart,
-  type OcrChildHandle, type OcrChildMessage, type OcrParentMessage, type OcrSupervisorOptions,
+  type OcrChildHandle, type OcrChildMessage, type OcrLoopEnd, type OcrParentMessage, type OcrSupervisorOptions,
 } from "./ocr-worker.js";
 
 // ocr.js 只取类型和 tuneSharp；不加载 onnxruntime / sharp
@@ -264,7 +264,7 @@ describe("识别循环", () => {
     const queue = new OcrQueue(db, ENGINE);
     const waker = new Waker();
     const events: string[] = [];
-    let ended: string | undefined;
+    let ended: OcrLoopEnd | undefined;
     const idleExitMs = 5_000;
     void runOcrLoop({
       queue, waker, dataDir: directory, idleExitMs,
@@ -286,7 +286,7 @@ describe("识别循环", () => {
     await vi.advanceTimersByTimeAsync(idleExitMs - 10);
     expect(ended).toBeUndefined();
     await vi.advanceTimersByTimeAsync(10);
-    expect(ended).toBe("idle");
+    expect(ended).toEqual({ reason: "idle" });
     // 默认的空闲退出是 2 分钟，长于兜底轮询（空闲时还会再查几次库）
     expect(OCR_IDLE_EXIT_MS).toBe(120_000);
     expect(OCR_IDLE_EXIT_MS).toBeGreaterThan(IDLE_POLL_MS);
@@ -306,7 +306,7 @@ describe("识别循环", () => {
         onFrameEnd: (id) => events.push(`end ${id} failures=${row(id).ocr_failures}`),
         stopped: () => events.length >= 2,
       });
-      expect(end).toBe("stopped");
+      expect(end).toEqual({ reason: "stopped" });
     } finally { warn.mockRestore(); }
     expect(events).toEqual(["start 1 failures=0", "end 1 failures=1"]);
   });
@@ -326,41 +326,53 @@ describe("识别循环", () => {
     expect(done).toBe(true);
   });
 
-  it("内存不足退避 1–2 分钟后重试同一帧；别的错误 5 秒后重试、第 3 次标 failed 后接着做下一帧；没文字的帧只记引擎", async () => {
+  it("内存不足：不原地等，返回 1–2 分钟的退避（帧仍待识别）；别的错误 5 秒后重试、第 3 次标 failed 后接着做下一帧；没文字的帧只记引擎", async () => {
     frame(1, 1000, null);
     frame(2, 2000, null);
     frame(3, 3000, null);
     const queue = new OcrQueue(db, ENGINE);
     const sleeps: number[] = [];
     const calls: number[] = [];
+    const ends: string[] = [];
     const outcomes = new Map<number, Array<Error | OcrResult>>([
       [3, [new Error("bad allocation"), text("three")]],
       [2, [new Error("broken"), new Error("broken"), new Error("broken")]],
       [1, [text("")]],
     ]);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const options = {
+      queue, waker: new Waker(), dataDir: directory,
+      recognize: async (path: string) => {
+        const id = Number(/(\d+)\.webp$/.exec(path)![1]);
+        calls.push(id);
+        const next = outcomes.get(id)!.shift()!;
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      sleep: async (ms: number) => { sleeps.push(ms); },
+      random: () => 0.5,
+      onFrameEnd: (id: number) => ends.push(`end ${id}`),
+      stopped: () => calls.length >= 6 && queue.next() === undefined,
+    };
+    let first: OcrLoopEnd;
     try {
-      await runOcrLoop({
-        queue, waker: new Waker(), dataDir: directory,
-        recognize: async (path) => {
-          const id = Number(/(\d+)\.webp$/.exec(path)![1]);
-          calls.push(id);
-          const next = outcomes.get(id)!.shift()!;
-          if (next instanceof Error) throw next;
-          return next;
-        },
-        sleep: async (ms) => { sleeps.push(ms); },
-        random: () => 0.5,
-        stopped: () => calls.length >= 6 && queue.next() === undefined,
-      });
+      first = await runOcrLoop(options);
+      // 内存不足：这帧还是待识别，只记了一次（不会因此标失败）；结果先写库、报 onFrameEnd，再返回
+      expect(calls).toEqual([3]);
+      expect(sleeps).toEqual([]);
+      expect(ends).toEqual(["end 3"]);
+      expect(row(3)).toMatchObject({ ocr_engine: null, ocr_failures: 1 });
+      // （OCR 子进程这时退出；主进程到点再拉起一个新的，接着做）
+      await runOcrLoop(options);
     } finally {
       warn.mockRestore();
     }
-    expect(calls).toEqual([3, 3, 2, 2, 2, 1]);
     const backoff = OUT_OF_MEMORY_BACKOFF_MS.min + (OUT_OF_MEMORY_BACKOFF_MS.max - OUT_OF_MEMORY_BACKOFF_MS.min) / 2;
-    expect(sleeps).toEqual([backoff, BETWEEN_FRAMES_MS, ERROR_RETRY_MS, ERROR_RETRY_MS, BETWEEN_FRAMES_MS, BETWEEN_FRAMES_MS]);
+    expect(first).toEqual({ reason: "out-of-memory", backoffMs: backoff });
     expect(backoff).toBeGreaterThanOrEqual(60_000);
     expect(backoff).toBeLessThanOrEqual(120_000);
+    expect(calls).toEqual([3, 3, 2, 2, 2, 1]);
+    expect(sleeps).toEqual([BETWEEN_FRAMES_MS, ERROR_RETRY_MS, ERROR_RETRY_MS, BETWEEN_FRAMES_MS, BETWEEN_FRAMES_MS]);
     expect(row(3)).toMatchObject({ ocr_engine: ENGINE, ocr_text: "three", ocr_failures: 1 });
     expect(row(2)).toMatchObject({ ocr_engine: OCR_FAILED, ocr_failures: 3 });
     expect(row(1)).toMatchObject({ ocr_engine: ENGINE, ocr_text: null, ocr_failures: 0 });
@@ -583,6 +595,43 @@ describe("OCR 子进程的管理（假子进程、假时钟）", () => {
     second.say({ type: "frame", id: null });
     second.exit(3);
     expect(h.crashed).toEqual([7]);
+  });
+
+  it("内存不足：子进程报了退避后干净退出——到点才再拉起，期间存帧、兜底轮询都不拉；不算崩溃退避、不改就绪状态", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.supervisor.start();
+    const first = h.children[0];
+    first.say({ type: "ready", engine: "ppocr-v6-small" });
+    first.say({ type: "frame", id: 7 });
+    first.say({ type: "frame", id: null });
+    first.say({ type: "backoff", ms: 90_000 });
+    first.exit(0);
+    expect(h.supervisor.running()).toBe(false);
+    for (let second = 0; second < 89; second += 1) {
+      vi.advanceTimersByTime(1_000);
+      h.supervisor.frameSaved();
+    }
+    expect(h.children).toHaveLength(1);
+    vi.advanceTimersByTime(1_000);
+    expect(h.children).toHaveLength(2);
+    expect(h.ready).toEqual([[true, "ppocr-v6-small"]]);
+    expect(h.crashed).toEqual([]);
+    // 之后的崩溃退避仍从 5 秒起（内存不足那次没算进去）；退避只管那一次，下一个子进程干净退出就照常
+    h.children[1].exit(1);
+    vi.advanceTimersByTime(OCR_RESTART_BACKOFF_MS.min - 1);
+    expect(h.children).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(h.children).toHaveLength(3);
+    h.children[2].exit(0);
+    expect(h.children).toHaveLength(4);
+    // 报的时长不合理（超过 OUT_OF_MEMORY_BACKOFF_MS.max）就按上限算
+    h.children[3].say({ type: "backoff", ms: 10 * 3_600_000 });
+    h.children[3].exit(0);
+    vi.advanceTimersByTime(OUT_OF_MEMORY_BACKOFF_MS.max - 1);
+    expect(h.children).toHaveLength(4);
+    vi.advanceTimersByTime(1);
+    expect(h.children).toHaveLength(5);
   });
 
   it("引擎停止：发 stop、等子进程自己退出；超时就 kill；之后不再拉起", async () => {

@@ -1,8 +1,9 @@
 /**
  * 真的 fork OCR 子进程：esbuild 把 ocr-child.ts 打成一个包，模型（./ocr.js）换成假的，库是临时目录里的真库。
  * 验证只有真进程才看得出来的事：有待办才拉起、空闲后自己退出、退出后新帧再拉起、任何时刻最多一个子进程、
- * 同一帧不识别两次、引擎停止时子进程退出（不按时就被结束）、引擎被强杀（IPC 断开）时子进程自己退出、
- * 崩溃和模型加载失败时按退避重启。
+ * 同一帧不识别两次、引擎停止时子进程退出（不按时就被结束）、引擎被强杀（IPC 断开）时子进程自己退出
+ * （正在识别的帧放下不写，留给下一个子进程）、wake 真的经 IPC 叫醒空闲的子进程、崩溃 / 模型加载失败 /
+ * 就绪后读库出错时按退避重启、内存不足时报退避后退出由主进程到点再拉起。
  */
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,16 +15,16 @@ import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../shared/db.js";
 import {
-  MAX_OCR_FAILURES, OCR_CHILD_FLAG, OCR_FAILED, OcrQueue, OcrSupervisor,
+  IDLE_POLL_MS, MAX_OCR_FAILURES, OCR_CHILD_FLAG, OCR_FAILED, OcrQueue, OcrSupervisor,
   type OcrChildConfig, type OcrChildHandle, type OcrSupervisorOptions,
 } from "./ocr-worker.js";
 
 /**
  * 假的 ./ocr.js：识别结果是文件名。每一步都往 FAKE_OCR_LOG 里追加一行（带 pid），测试据此看哪个进程识别了哪帧；
- * FAKE_OCR_MODE 控制失败方式，FAKE_OCR_RECOGNIZE_MS 让识别慢一点。
+ * FAKE_OCR_MODE 控制失败方式（oom-once 用 FAKE_OCR_MARK 文件记「已经失败过一次」），FAKE_OCR_RECOGNIZE_MS 让识别慢一点。
  */
 const FAKE_OCR = `
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 const mode = process.env.FAKE_OCR_MODE ?? "";
 const log = (line) => { if (process.env.FAKE_OCR_LOG) appendFileSync(process.env.FAKE_OCR_LOG, line + " " + process.pid + "\\n"); };
@@ -41,6 +42,11 @@ export class PpOcr {
     log("recognize " + name);
     // 模拟原生代码崩溃：不走 JS 的错误处理、不发 error 消息
     if (mode === "crash") process.reallyExit(7);
+    // 第一次识别时系统内存不足（onnxruntime 的 std::bad_alloc），之后正常
+    if (mode === "oom-once" && !existsSync(process.env.FAKE_OCR_MARK)) {
+      writeFileSync(process.env.FAKE_OCR_MARK, "");
+      throw new Error("bad allocation");
+    }
     if (recognizeMs) await new Promise((resolve) => setTimeout(resolve, recognizeMs));
     return { text: "text of " + name, regions: "", engine: "fake-engine" };
   }
@@ -111,7 +117,12 @@ interface Watched {
   ready: boolean[];
 }
 
-function supervise(options: { idleExitMs?: number; env?: Record<string, string>; extra?: Partial<OcrSupervisorOptions> } = {}): Watched {
+function supervise(options: {
+  idleExitMs?: number;
+  env?: Record<string, string>;
+  config?: Partial<OcrChildConfig>;
+  extra?: Partial<OcrSupervisorOptions>;
+} = {}): Watched {
   const queue = new OcrQueue(db, ENGINE);
   const forks: Watched["forks"] = [];
   const ready: boolean[] = [];
@@ -119,7 +130,7 @@ function supervise(options: { idleExitMs?: number; env?: Record<string, string>;
   let maxAlive = 0;
   const supervisor = new OcrSupervisor({
     childPath: bundle,
-    config: { dataDir: directory, tier: "best", idleExitMs: options.idleExitMs ?? 60_000 },
+    config: { dataDir: directory, tier: "best", idleExitMs: options.idleExitMs ?? 60_000, ...options.config },
     hasPending: () => queue.next() !== undefined,
     frameCrashed: (id) => { queue.fail(id, new Error("OCR 子进程识别这帧时崩溃")); },
     onReady: (value) => ready.push(value),
@@ -334,6 +345,112 @@ describe("真的 OCR 子进程", () => {
     expect(watched.ready.every((value) => value === false)).toBe(true);
     expect(ocrRow(1)).toEqual({ ocr_engine: null, ocr_failures: 0 });
     for (const { child } of watched.forks.slice(0, -1)) expect(child.exitCode).toBe(1);
+  });
+
+  it("活着的空闲子进程收到 wake 立刻去取新帧：不等 30 秒的兜底轮询，也不重新拉起", { timeout: 30_000 }, async () => {
+    frame(1, 1_000);
+    // 空闲 60 秒才退出：wake 要是没送到，第二帧要等 IDLE_POLL_MS（30 秒）
+    const watched = supervise({ idleExitMs: 60_000 });
+    watched.supervisor.start();
+    expect(await until(() => ocrText(1) !== null, 5_000)).toBe(true);
+    // 识别完一帧歇 BETWEEN_FRAMES_MS，再取不到帧就进入空闲等待
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    frame(2, 2_000);
+    const savedAt = Date.now();
+    watched.supervisor.frameSaved();
+    expect(await until(() => ocrText(2) !== null, 2_000)).toBe(true);
+    expect(Date.now() - savedAt).toBeLessThan(2_000);
+    expect(IDLE_POLL_MS).toBeGreaterThanOrEqual(30_000);
+    expect(watched.forks).toHaveLength(1);
+    expect(watched.supervisor.running()).toBe(true);
+    expect(logLines().filter((line) => line.startsWith("create"))).toHaveLength(1);
+  });
+
+  it("就绪后识别循环读库出错：关掉模型会话和库、报错、以 1 退出；主进程记未就绪、按退避重启", { timeout: 30_000 }, async () => {
+    frame(1, 1_000);
+    const watched = supervise({ extra: { backoffMs: { min: 500, max: 500 } } });
+    watched.supervisor.start();
+    expect(await until(() => ocrText(1) !== null, 5_000)).toBe(true);
+    expect(await until(() => watched.ready.length === 1, 2_000)).toBe(true);
+    const first = watched.forks[0].child;
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    // 表改了名：子进程被叫醒去取帧时读库出错（主进程这边查积压也出错，不拉起、不抛）
+    db.exec("ALTER TABLE screenshots RENAME TO screenshots_moved");
+    watched.supervisor.frameSaved();
+    expect(await exitCode(first)).toBe(1);
+    const failedAt = Date.now();
+    expect(logLines()).toContain(`close ${first.pid}`);
+    expect(await until(() => !watched.supervisor.running(), 2_000)).toBe(true);
+    expect(watched.ready).toEqual([true, false]);
+    // 表恢复、来了新帧：退避（0.5 秒）到点后重新拉起
+    db.exec("ALTER TABLE screenshots_moved RENAME TO screenshots");
+    frame(2, 2_000);
+    watched.supervisor.frameSaved();
+    expect(await until(() => ocrText(2) !== null, 5_000)).toBe(true);
+    expect(watched.forks).toHaveLength(2);
+    expect(watched.forks[1].at - failedAt).toBeGreaterThanOrEqual(400);
+    expect(await until(() => watched.ready.length === 3, 2_000)).toBe(true);
+    expect(watched.ready).toEqual([true, false, true]);
+    expect(watched.maxAlive()).toBe(1);
+  });
+
+  it("内存不足：报退避、关掉模型会话和库、干净退出；主进程到点再拉起，不算崩溃退避，就绪状态不变", { timeout: 30_000 }, async () => {
+    frame(1, 1_000);
+    const watched = supervise({
+      env: { FAKE_OCR_MODE: "oom-once", FAKE_OCR_MARK: join(directory, "oom.mark") },
+      config: { oomBackoffMs: { min: 1_000, max: 1_000 } },
+      // 要是算成崩溃，60 秒后才会再拉起
+      extra: { backoffMs: { min: 60_000, max: 60_000 } },
+    });
+    watched.supervisor.start();
+    expect(watched.forks).toHaveLength(1);
+    const first = watched.forks[0].child;
+    expect(await exitCode(first)).toBe(0);
+    const exitedAt = Date.now();
+    // 不占着模型会话和库等 1–2 分钟：已经关了、进程已经退了
+    expect(logLines()).toContain(`close ${first.pid}`);
+    expect(isAlive(first.pid!)).toBe(false);
+    expect(ocrRow(1)).toEqual({ ocr_engine: null, ocr_failures: 1 });
+    // 退避期间存帧也不拉起
+    frame(2, 2_000);
+    while (Date.now() - exitedAt < 500) {
+      watched.supervisor.frameSaved();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(watched.forks).toHaveLength(1);
+    // 到点再拉起，两帧都识别了
+    expect(await until(() => ocrText(1) !== null && ocrText(2) !== null, 5_000)).toBe(true);
+    expect(watched.forks).toHaveLength(2);
+    expect(watched.forks[1].at - watched.forks[0].at).toBeGreaterThanOrEqual(1_000);
+    expect(watched.ready).toEqual([true, true]);
+    expect(ocrRow(1)).toEqual({ ocr_engine: ENGINE, ocr_failures: 1 });
+    expect(watched.maxAlive()).toBe(1);
+  });
+
+  it("IPC 断开时正在识别：不做完这帧、不写结果，马上退出；这帧留给下一个子进程，不会两个进程同时识别它", { timeout: 30_000 }, async () => {
+    frame(1, 1_000);
+    const config: OcrChildConfig = { dataDir: directory, tier: "best", idleExitMs: 60_000 };
+    const child = fork(bundle, [OCR_CHILD_FLAG, JSON.stringify(config)], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      execArgv: [],
+      // 这一帧要识别 5 秒
+      env: { ...process.env, FAKE_OCR_LOG: logFile, FAKE_OCR_RECOGNIZE_MS: "5000" },
+    });
+    spawned.push(child);
+    expect(await until(() => logLines().includes(`recognize 1.webp ${child.pid}`), 10_000)).toBe(true);
+    const started = Date.now();
+    child.disconnect();
+    expect(await exitCode(child)).toBe(0);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(isAlive(child.pid!)).toBe(false);
+    // 没写结果，仍是待识别、也没记失败
+    expect(ocrRow(1)).toEqual({ ocr_engine: null, ocr_failures: 0 });
+    // 重启后的引擎拉起的子进程把它识别了；旧进程早已退出，不会和它同时挑中这帧
+    const watched = supervise();
+    watched.supervisor.start();
+    expect(await until(() => ocrText(1) !== null, 10_000)).toBe(true);
+    const newPid = watched.forks[0].child.pid;
+    expect(logLines().filter((line) => line.startsWith("recognize 1.webp"))).toEqual([`recognize 1.webp ${child.pid}`, `recognize 1.webp ${newPid}`]);
   });
 
   it("开库失败：报错退出，不加载模型", { timeout: 20_000 }, async () => {
