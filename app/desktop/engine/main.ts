@@ -1,14 +1,14 @@
-import { unlinkSync, watch, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { constants as osConstants, setPriority } from "node:os";
 import { join } from "node:path";
-import { Worker } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
 import { dataDir } from "../shared/paths.js";
 import { capture, disposeNative, frontmost, type FrontmostApp } from "../shared/native.js";
 import { CaptureRules } from "./config.js";
 import { FrameDeduper } from "./dedupe.js";
 import { recognizeVision, tuneSharp } from "./ocr.js";
 import type { OcrTier } from "./ocr-models.js";
-import { scheduleOcrStart, wakeOcrWorker, type OcrStartSchedule, type OcrWorkerData } from "./ocr-worker.js";
+import { OCR_IDLE_EXIT_MS, OcrQueue, OcrSupervisor, scheduleOcrStart, type OcrStartSchedule } from "./ocr-worker.js";
 import { Store } from "./store.js";
 import { acquireInstance, filePid } from "./instance.js";
 import { BrowserGuard, type GuardReason } from "./browser-guard.js";
@@ -41,6 +41,17 @@ function writeOcrStatus(directory: string, tier: OcrTier, ready: boolean): void 
   } catch (error) { console.warn("写入 OCR 状态失败", error); }
 }
 
+/**
+ * 上次记下的 OCR 状态是不是同一个模型、已就绪。ready 的意思是「最近一次加载模型成功，之后没有加载失败或崩溃」：
+ * OCR 子进程空闲退出、引擎重启后还没拉起子进程时，都沿用上次的结果，设置页不会因为子进程不在就显示「未就绪」。
+ */
+function previousOcrReady(directory: string, tier: OcrTier): boolean {
+  try {
+    const status = JSON.parse(readFileSync(join(directory, "ocr.status"), "utf8")) as { ready?: unknown; target?: unknown };
+    return status.ready === true && status.target === engineName(tier);
+  } catch { return false; }
+}
+
 async function main(): Promise<void> {
   const directory = dataDir();
   const release = acquireInstance(directory);
@@ -51,8 +62,10 @@ async function main(): Promise<void> {
   let stopping = false;
   let wake: (() => void) | undefined;
   let store: Store | undefined;
-  let worker: Worker | undefined;
+  /** OCR 子进程的管理者：有待识别的帧才拉起子进程，空闲 2 分钟子进程自己退出 */
+  let ocr: OcrSupervisor | undefined;
   let ocrStart: OcrStartSchedule | undefined;
+  /** PP-OCR 可用（最近一次加载模型成功、之后没出错）；macOS 上不可用时用 Vision 顶上 */
   let ppReady = false;
   /** 录制图标（通知区域 / 菜单栏）：后台录屏必须看得见，引擎在录就一直显示 */
   let indicator: RecordingIndicator | undefined;
@@ -77,40 +90,31 @@ async function main(): Promise<void> {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch (error) { console.warn("设置采集优先级失败", error); }
     // 第一次用 sharp（Store 编码、去重算 pHash）之前：不要 libvips 的操作缓存、只用一个线程
     tuneSharp();
-    // 存完一帧（行已经写进库）叫醒 OCR 工作线程：它空闲时只是 30 秒兜底查一次库
-    store = new Store(directory, { onFrameSaved: () => wakeOcrWorker(worker) });
+    // 存完一帧（行已经写进库）：OCR 子进程活着就叫醒它，不在就查一次有没有待识别的帧、有就拉起
+    const savedStore = new Store(directory, { onFrameSaved: () => ocr?.frameSaved() });
+    store = savedStore;
     const rules = new CaptureRules(directory);
     const tier = modelTier(rules.ocrModel);
-    writeOcrStatus(directory, tier, false);
-    const startOcr = () => {
-      if (stopping) return;
-      const workerData: OcrWorkerData = { role: "ocr", dataDir: directory, tier };
-      const ocrWorker = new Worker(new URL("./ocr-worker.js", import.meta.url), { workerData });
-      worker = ocrWorker;
-      ocrWorker.on("message", (message: {type?: string; message?: string}) => {
-        if (message.type === "ready") {
-          ppReady = true;
-          writeOcrStatus(directory, tier, true);
-        } else if (message.type === "error") {
-          // 模型加载失败或识别循环出错：工作线程随后自己退出（exit 回调把状态改回未就绪）
-          console.warn("PP-OCR 工作线程出错", message.message);
-        }
-      });
-      ocrWorker.on("error", (error) => {
-        ppReady = false;
-        writeOcrStatus(directory, tier, false);
-        console.warn("OCR 工作线程失败", error);
-      });
-      ocrWorker.on("exit", (code) => {
-        ppReady = false;
-        if (!stopping) {
-          writeOcrStatus(directory, tier, false);
-          console.warn("OCR 工作线程已退出", { code });
-        }
-      });
-    };
+    ppReady = previousOcrReady(directory, tier);
+    writeOcrStatus(directory, tier, ppReady);
+    // 主进程这边只用它查「有没有待识别的帧」（走 idx_screenshots_ocr_pick，亚毫秒级）和给崩溃时正在识别的帧记失败；
+    // 引擎名以子进程加载模型后报的为准
+    let queue = new OcrQueue(savedStore.db, engineName(tier));
+    ocr = new OcrSupervisor({
+      childPath: fileURLToPath(new URL("./ocr-child.js", import.meta.url)),
+      config: { dataDir: directory, tier, idleExitMs: envInteger("SM_OCR_IDLE_EXIT_MS", OCR_IDLE_EXIT_MS) },
+      hasPending: () => queue.next() !== undefined,
+      frameCrashed: (id) => { queue.fail(id, new Error("OCR 子进程识别这帧时崩溃")); },
+      onReady: (ready, engine) => {
+        if (ready && engine && engine !== queue.engine) queue = new OcrQueue(savedStore.db, engine);
+        if (ready === ppReady) return;
+        ppReady = ready;
+        if (!stopping) writeOcrStatus(directory, tier, ready);
+      },
+    });
+    const supervisor = ocr;
     // 由登录拉起时 OCR（连同模型加载）推迟一会儿再起，开机最忙的那段时间只截图；推迟期间存的帧之后照样补上
-    ocrStart = scheduleOcrStart(startOcr);
+    ocrStart = scheduleOcrStart(() => { if (!stopping) supervisor.start(); });
     // 显示失败不抛错（只记日志）；停止时先收图标再关原生助手
     if (!stopping) indicator = await startRecordingIndicator({ dataDir: directory, enginePid: process.pid });
 
@@ -205,7 +209,8 @@ async function main(): Promise<void> {
     indicator?.dispose();
     disposeNative();
     ocrStart?.cancel();
-    try { if (worker) await worker.terminate(); }
+    // 通知 OCR 子进程做完手上这帧就退出，等它退出（超时就结束它），不留孤儿进程；之后才关库
+    try { await ocr?.stop(); }
     finally {
       try { store?.close(); }
       finally {
