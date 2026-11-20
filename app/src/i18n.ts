@@ -236,6 +236,7 @@ const CORE_EN: Record<string, string> = {
   "尚未授权屏幕录制，登录时不会开始录制。": "Screen Recording isn't allowed yet, so nothing is recorded at sign-in.",
   "没能设置开机启动：{reason}": "Couldn't set up sign-in launch: {reason}",
   "未知错误": "unknown error",
+  "找不到 ScreenMemo 的登录项，请重新安装 ScreenMemo。": "ScreenMemo's login item is missing. Reinstall ScreenMemo.",
   "开发版不会注册开机启动。": "Development builds don't register a sign-in item.",
   "这个系统不支持登录时启动。": "This system doesn't support starting at sign-in.",
   "登录电脑时在后台开始录制（不打开窗口，可随时在设置里关闭）":

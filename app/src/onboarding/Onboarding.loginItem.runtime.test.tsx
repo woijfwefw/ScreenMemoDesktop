@@ -2,7 +2,8 @@
  * 引导「权限」那一步的「登录电脑时在后台开始录制」复选框（react-dom/client + testing/miniDom）：
  * - 缺省勾选；点到最后一步「进入 ScreenMemo」时带着勾选值调 set_open_at_login，然后才进入主界面；
  * - 主进程那次调用失败也照样进入；
- * - 重新走引导时沿用用户确认过的值（ack 为 true 时）。
+ * - 重新走引导时沿用用户确认过的值（ack 为 true 时）；值没改就不再调 set_open_at_login（它会顺带把 stop_on_quit 写成关），
+ *   改了才写。
  */
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { installMiniDom, type MiniElement } from "../testing/miniDom";
@@ -138,13 +139,39 @@ describe("引导 › 登录时后台录制", () => {
     expect(onDone).toHaveBeenCalledTimes(1);
   });
 
-  it("重新走引导：沿用之前确认过的「关」", async () => {
+  it("重新走引导：沿用之前确认过的「关」；没改就不再写", async () => {
     backend.settings = { openAtLogin: false, openAtLoginAck: true };
     const onDone = vi.fn();
     const container = await mount(onDone);
     await toPermissionStep(container);
     expect((loginCheckbox(container) as any).checked).toBe(false);
     await finish(container);
-    expect(cmds("set_open_at_login")).toEqual([{ cmd: "set_open_at_login", args: { enabled: false } }]);
+    expect(cmds("set_open_at_login")).toHaveLength(0);
+    expect(onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("重新走引导、之前确认过「开」且没改：不调 set_open_at_login（不把手动打开的「关闭时停止录制」改回关）", async () => {
+    backend.settings = { openAtLogin: true, openAtLoginAck: true, stopOnQuit: true };
+    const onDone = vi.fn();
+    const container = await mount(onDone);
+    await toPermissionStep(container);
+    expect((loginCheckbox(container) as any).checked).toBe(true);
+    await finish(container);
+    expect(cmds("set_open_at_login")).toHaveLength(0);
+    expect(onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("重新走引导时改了选择：照常写新值", async () => {
+    backend.settings = { openAtLogin: false, openAtLoginAck: true };
+    const onDone = vi.fn();
+    const container = await mount(onDone);
+    await toPermissionStep(container);
+    const box = loginCheckbox(container)!;
+    flushSync(() => {
+      (box as any).checked = true;
+      box.click();
+    });
+    await finish(container);
+    expect(cmds("set_open_at_login")).toEqual([{ cmd: "set_open_at_login", args: { enabled: true } }]);
   });
 });

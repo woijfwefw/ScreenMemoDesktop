@@ -2,9 +2,11 @@
  * LoginItemSync（主界面挂载后对齐登录项 + 告诉主进程界面语言；react-dom/client + testing/miniDom）：
  * - 老用户升级（ack 为 false、openAtLogin 缺省为 true）：调 set_open_at_login({ enabled: true })，右下角提示一次；
  *   「知道了」后本次运行重挂不再出现；下次启动（ack 已是 true）走 sync_login_item，不提示；
+ * - 升级时登录项没生效（注册失败 / 被系统拦下）：不说「已开启」，换成对应说明；dev / 不支持：不提示；
  * - 已 ack：只调 sync_login_item，不改设置、不提示；
  * - 〔设置〕跳到设置 › 录制的那一行；
- * - 引导里的选择没写进去（调用失败）：挂载后按那个值再写一次，不提示；
+ * - 引导里的选择没写进去（调用失败）：记在 localStorage，挂载后按那个值再写一次，不提示；补写也失败就留到下次启动，
+ *   不会被当成老用户升级；
  * - save_ui_lang：启动时一次，语言偏好变化时再写一次；
  * - 旧主进程 / 命令失败：不提示、不报错。
  */
@@ -20,6 +22,8 @@ vi.stubGlobal("localStorage", {
 
 const backend = vi.hoisted(() => ({
   settings: null as any,
+  /** set_open_at_login 之后登录项在系统里的状态（主进程注册失败等也是正常返回，只是 status 不同） */
+  loginItem: { supported: true, registered: true, approvedBySystem: true, status: "ok" } as any,
   fail: new Set<string>(),
   calls: [] as { cmd: string; args: any }[],
 }));
@@ -31,7 +35,12 @@ vi.mock("../platform", () => ({
       case "engine_settings":
         return backend.settings;
       case "set_open_at_login":
-        backend.settings = { ...backend.settings, openAtLogin: !!args?.enabled, openAtLoginAck: true };
+        backend.settings = {
+          ...backend.settings,
+          openAtLogin: !!args?.enabled,
+          openAtLoginAck: true,
+          loginItem: args?.enabled ? backend.loginItem : { ...backend.loginItem, registered: false, status: "off" },
+        };
         return backend.settings;
       case "sync_login_item":
         return backend.settings;
@@ -60,6 +69,12 @@ const { setLangPref } = await import("../i18n");
 
 const settle = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 const cmds = (name: string) => backend.calls.filter((c) => c.cmd === name);
+/** 模拟下次启动：模块级状态清空，localStorage 里待补写的选择留着 */
+function resetModuleOnly() {
+  const kept = store.get("sm_login_choice_pending");
+  resetLoginItemSyncForTests();
+  if (kept !== undefined) store.set("sm_login_choice_pending", kept);
+}
 
 const mounts: (() => void)[] = [];
 async function mount(onOpenSettings = () => {}) {
@@ -88,6 +103,7 @@ afterEach(() => {
   resetLoginItemSyncForTests();
   backend.calls.length = 0;
   backend.fail.clear();
+  backend.loginItem = { supported: true, registered: true, approvedBySystem: true, status: "ok" };
   nav.opened.length = 0;
   setLangPref("zh");
 });
@@ -148,17 +164,76 @@ describe("LoginItemSync", () => {
     expect(card(container)).toBeNull();
   });
 
+  it("升级时登录项没生效（注册失败）：不说「已开启」，换成失败说明并保留〔设置〕", async () => {
+    backend.settings = upgraded();
+    backend.loginItem = { supported: true, registered: false, approvedBySystem: null, status: "error", reason: "拒绝访问" };
+    const { container } = await mount();
+    expect(cmds("set_open_at_login")).toEqual([{ cmd: "set_open_at_login", args: { enabled: true } }]);
+    const c = card(container)!;
+    expect(c, "失败也要提示一次（ack 已写，以后不会再出现）").not.toBeNull();
+    expect(c.textContent).not.toContain("已开启");
+    expect(c.textContent).toContain("没能设置开机启动：拒绝访问");
+    expect(buttonWith(c, "设置")).not.toBeNull();
+  });
+
+  it("升级时被系统拦下（Windows 启动应用里关着）：显示对应说明", async () => {
+    backend.settings = upgraded();
+    backend.loginItem = { supported: true, registered: true, approvedBySystem: false, status: "disabled-by-system" };
+    const { container } = await mount();
+    const c = card(container)!;
+    expect(c.textContent).not.toContain("已开启");
+    expect(c.textContent).toContain("已在 Windows「启动应用」中关闭，要恢复请在那里重新打开。");
+  });
+
+  it("升级时是开发版 / 系统不支持：不提示", async () => {
+    for (const status of ["dev", "unsupported"]) {
+      resetLoginItemSyncForTests();
+      backend.calls.length = 0;
+      backend.settings = upgraded();
+      backend.loginItem = { supported: status !== "unsupported", registered: false, approvedBySystem: null, status };
+      const { container, unmount } = await mount();
+      expect(cmds("set_open_at_login"), status).toHaveLength(1);
+      expect(card(container), status).toBeNull();
+      unmount();
+      mounts.pop();
+    }
+  });
+
   it("引导里的选择没写进去：挂载后按那个值再写一次，不提示", async () => {
     backend.settings = upgraded();
     backend.fail.add("set_open_at_login");
     await saveOnboardingLoginChoice(false);
     expect(cmds("set_open_at_login")).toEqual([{ cmd: "set_open_at_login", args: { enabled: false } }]);
+    expect(store.get("sm_login_choice_pending"), "没写进去的选择记在 localStorage").toBe("0");
     backend.fail.clear();
     backend.calls.length = 0;
     const { container } = await mount();
     expect(cmds("set_open_at_login")).toEqual([{ cmd: "set_open_at_login", args: { enabled: false } }]);
     expect(backend.settings.openAtLogin).toBe(false);
     expect(card(container)).toBeNull();
+    expect(store.has("sm_login_choice_pending"), "补写成功后删掉").toBe(false);
+  });
+
+  it("补写也失败：选择留到下次启动（渲染进程重载也不丢），不会被当成老用户升级", async () => {
+    backend.settings = upgraded();
+    backend.fail.add("set_open_at_login");
+    await saveOnboardingLoginChoice(false);
+    const first = await mount();
+    expect(card(first.container)).toBeNull();
+    expect(store.get("sm_login_choice_pending")).toBe("0");
+
+    // 下次启动（模块状态清空，只剩 localStorage）：主进程好了
+    first.unmount();
+    mounts.pop();
+    resetModuleOnly();
+    backend.fail.clear();
+    backend.calls.length = 0;
+    const next = await mount();
+    expect(cmds("set_open_at_login")).toEqual([{ cmd: "set_open_at_login", args: { enabled: false } }]);
+    expect(cmds("engine_settings"), "有待补写的选择时不走升级分支").toHaveLength(0);
+    expect(backend.settings.openAtLogin).toBe(false);
+    expect(card(next.container)).toBeNull();
+    expect(store.has("sm_login_choice_pending")).toBe(false);
   });
 
   it("引导里的选择写进去了：挂载后照常对齐，不再补写", async () => {

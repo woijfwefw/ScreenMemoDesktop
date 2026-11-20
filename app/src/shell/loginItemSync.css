@@ -15,6 +15,10 @@
   line-height: 1.55;
   animation: lis-in 0.16s ease-out;
 }
+.lis-title {
+  margin: 0 0 2px;
+  font-weight: 600;
+}
 .lis-text {
   margin: 0;
   padding-right: var(--sp-1);

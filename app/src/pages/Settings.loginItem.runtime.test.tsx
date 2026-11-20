@@ -3,7 +3,8 @@
  * - 是这一组的第一行；开关调 set_open_at_login，并用返回的 engine_settings 刷新（打开时 stop_on_quit 一起变成关，那一行的说明跟着变）；
  * - dev 版：开关禁用，说明「开发版不会注册开机启动。」；
  * - 在 Windows「启动应用」里被关掉：说明 + 〔打开启动应用设置〕按钮，点了调 open_login_item_settings；
- * - 注册失败：显示「没能设置开机启动：{原因}」；
+ * - 注册失败 / 找不到登录项（not-found）：显示「没能设置开机启动：{原因}」；调用失败时原因去掉 Electron IPC 的外壳；
+ * - 窗口重新获得焦点 / 变为可见时重读登录项状态（去系统设置里改完回来），只合并登录项字段；
  * - 两项都开时「关闭 ScreenMemo 时停止录制」那一行显示提示；说明里不再有「没有托盘图标」；
  * - 搜「开机」只找到新的这一行，「打开应用时自动开始录制」不再命中。
  */
@@ -196,14 +197,53 @@ describe("设置 › 录制引擎 › 登录系统时在后台开始录制", () 
     const container = await mount();
     expect(rowOf(container, "openAtLogin")!.textContent).toContain("没能设置开机启动：拒绝访问");
 
+    // Electron IPC 抛出来的错误带一层外壳：只显示主进程给的原因
     backend.onSetOpenAtLogin = () => {
-      throw new Error("boom");
+      throw new Error("Error invoking remote method 'screenmemo:invoke': Error: boom");
     };
     flushSync(() => switchIn(rowOf(container, "openAtLogin")!).click());
     await settle();
     expect(switchIn(rowOf(container, "openAtLogin")!).getAttribute("aria-checked")).toBe("true");
     const alert = container.querySelectorAll("div").find((d) => d.getAttribute("role") === "alert");
-    expect(alert?.textContent).toContain("没能设置开机启动：Error: boom");
+    expect(alert?.textContent).toBe("没能设置开机启动：boom");
+  });
+
+  it("找不到登录项（not-found）：显示失败说明，不当成已生效", async () => {
+    backend.settings = baseSettings({ status: "not-found", registered: false, approvedBySystem: null });
+    const container = await mount();
+    const row = rowOf(container, "openAtLogin")!;
+    expect(row.textContent).toContain("没能设置开机启动：找不到 ScreenMemo 的登录项，请重新安装 ScreenMemo。");
+
+    // 主进程给了原因就用主进程的
+    mounted!.unmount();
+    mounted = null;
+    backend.settings = baseSettings({ status: "not-found", registered: false, reason: "plist missing" });
+    const again = await mount();
+    expect(rowOf(again, "openAtLogin")!.textContent).toContain("没能设置开机启动：plist missing");
+  });
+
+  it("去系统里重新允许后回到窗口：重读登录项状态，说明和跳转按钮跟着消失", async () => {
+    backend.settings = baseSettings({ status: "disabled-by-system", approvedBySystem: false }, { stopOnQuit: false });
+    const container = await mount();
+    expect(buttonWith(rowOf(container, "openAtLogin")!, "打开启动应用设置")).not.toBeNull();
+
+    // 用户在 Windows「启动应用」里重新打开；同时设置页别的字段已经在本地改过，不能被这次重读覆盖
+    backend.settings = baseSettings({ status: "ok" }, { stopOnQuit: true, captureIntervalMs: 9999 });
+    const reads = backend.calls.filter((c) => c.cmd === "engine_settings").length;
+    window.dispatchEvent(miniEvent("focus", { bubbles: false }));
+    await settle();
+    expect(backend.calls.filter((c) => c.cmd === "engine_settings").length).toBe(reads + 1);
+    const row = rowOf(container, "openAtLogin")!;
+    expect(row.textContent).not.toContain("已在 Windows「启动应用」中关闭");
+    expect(buttonWith(row, "打开启动应用设置")).toBeNull();
+    // 只合并了登录项字段：stopOnQuit 仍是本地的值
+    expect(switchIn(rowOf(container, "stopOnQuit")!).getAttribute("aria-checked")).toBe("false");
+
+    // visibilitychange 也会重读
+    backend.settings = baseSettings({ status: "disabled-by-system", approvedBySystem: false });
+    document.dispatchEvent(miniEvent("visibilitychange", { bubbles: false }));
+    await settle();
+    expect(buttonWith(rowOf(container, "openAtLogin")!, "打开启动应用设置")).not.toBeNull();
   });
 
   it("两项都开时「关闭 ScreenMemo 时停止录制」显示提示；不再说没有托盘图标", async () => {

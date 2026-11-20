@@ -465,13 +465,15 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
   // 「权限」那一步的「登录时后台录制」：缺省勾选；重新走引导时沿用用户之前确认过的值（还没确认过的仍按缺省）
   const [openAtLogin, setOpenAtLogin] = useState(true);
   const loginTouched = useRef(false);
+  /** 读到的已确认值（重新走引导时）：没改就不再写，免得 set_open_at_login 顺带把用户手动打开的「关闭时停止录制」改回关 */
+  const loadedAckValue = useRef<boolean | null>(null);
   useEffect(() => {
     let alive = true;
     invoke<EngineSettings>("engine_settings")
       .then((s) => {
-        if (alive && !loginTouched.current && s?.openAtLoginAck === true && typeof s.openAtLogin === "boolean") {
-          setOpenAtLogin(s.openAtLogin);
-        }
+        if (!alive || s?.openAtLoginAck !== true || typeof s.openAtLogin !== "boolean") return;
+        loadedAckValue.current = s.openAtLogin;
+        if (!loginTouched.current) setOpenAtLogin(s.openAtLogin);
       })
       .catch(() => {});
     return () => {
@@ -479,12 +481,13 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
     };
   }, []);
 
-  // 最后一步（记录范围）点继续 = 直接进入主页：先把登录时后台录制的选择交给主进程（失败不挡住进入）
+  // 最后一步（记录范围）点继续 = 直接进入主页：先把登录时后台录制的选择交给主进程（失败不挡住进入）。
+  // 之前确认过且这次没改：不调（主界面挂载后 LoginItemSync 走 sync_login_item 对齐注册）
   const finishing = useRef(false);
   const finish = useCallback(async () => {
     if (finishing.current) return;
     finishing.current = true;
-    await saveOnboardingLoginChoice(openAtLogin);
+    if (loadedAckValue.current !== openAtLogin) await saveOnboardingLoginChoice(openAtLogin);
     onDone();
   }, [openAtLogin, onDone]);
   const next = useCallback(

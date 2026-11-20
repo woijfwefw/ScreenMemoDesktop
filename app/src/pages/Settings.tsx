@@ -29,6 +29,8 @@ import { BrowserSection, refreshBrowserAlert, useBrowserAlert } from "../setting
 import { BROWSER_SEARCH_ENTRIES } from "../settings/browserSearchEntries";
 import { Group, Row, Status, ThemePicker } from "../settings/parts";
 import { AiAssistantIcon } from "../shell/AiIcon";
+import { loginItemActionLabel, loginItemProblemText } from "../shell/LoginItemSync";
+import { errorText } from "../settings/browserModel";
 import {
   CATEGORIES,
   SECTION_EVENT,
@@ -86,7 +88,6 @@ const OPEN_AT_LOGIN_DESC_WIN =
   "登录电脑后只启动录制，不打开窗口，占用内存最少；通知区域会显示录制图标。需要时再点开 ScreenMemo。";
 const OPEN_AT_LOGIN_DESC_MAC =
   "登录电脑后只启动录制，不打开窗口，占用内存最少；菜单栏会显示录制图标。需要时再点开 ScreenMemo。";
-const LOGIN_NEEDS_APPROVAL_MAC = "需要在「系统设置 › 通用 › 登录项」中允许 ScreenMemo。";
 const AUTOSTART_DESC = "点开 ScreenMemo 时如果没在录制，就自动开始（需已授权屏幕录制）。";
 const STOP_ON_QUIT_ON = "关掉窗口时一起停止录制。";
 const STOP_ON_QUIT_OFF_WIN = "关掉窗口后继续在后台录制，可从通知区域的录制图标停止。";
@@ -228,6 +229,32 @@ export default function Settings({
       .catch(() => {});
   }, []);
 
+  // 登录项的系统状态：用户点〔打开启动应用设置〕/〔打开系统设置〕去系统里改完回来，窗口重新获得焦点 / 变为可见时重读一次。
+  // 只合并登录项那两个字段，不覆盖正在保存的其他设置；正在切换开关时不读（以 set_open_at_login 的返回为准）
+  const loginBusyRef = useRef(false);
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "hidden" || loginBusyRef.current) return;
+      invoke<EngineSettings>("engine_settings")
+        .then((s) => {
+          if (!s || loginBusyRef.current) return;
+          setSettings((prev) =>
+            prev &&
+            (prev.openAtLogin !== s.openAtLogin || JSON.stringify(prev.loginItem) !== JSON.stringify(s.loginItem))
+              ? { ...prev, openAtLogin: s.openAtLogin, loginItem: s.loginItem }
+              : prev,
+          );
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+
   // 权限实时探测（打开设置页期间轮询）
   useEffect(() => {
     const check = () => invoke<boolean>("screen_permission_granted").then(setPerm).catch(() => {});
@@ -247,6 +274,7 @@ export default function Settings({
   const setOpenAtLogin = async (enabled: boolean) => {
     if (loginBusy || !settings) return;
     const before = settings;
+    loginBusyRef.current = true;
     setLoginBusy(true);
     setLoginError(null);
     setSettings({ ...before, openAtLogin: enabled });
@@ -254,8 +282,10 @@ export default function Settings({
       setSettings(await invoke<EngineSettings>("set_open_at_login", { enabled }));
     } catch (e) {
       setSettings(before);
-      setLoginError(String(e));
+      // 去掉 Electron IPC 的外壳（Error invoking remote method …: Error:），只留主进程给的原因
+      setLoginError(errorText(e) || t("未知错误"));
     } finally {
+      loginBusyRef.current = false;
       setLoginBusy(false);
     }
   };
@@ -447,22 +477,13 @@ export default function Settings({
         ? t("开发版不会注册开机启动。")
         : loginLocked
           ? t("这个系统不支持登录时启动。")
-          : loginStatus === "disabled-by-system"
-            ? t(IS_MAC ? LOGIN_NEEDS_APPROVAL_MAC : "已在 Windows「启动应用」中关闭，要恢复请在那里重新打开。")
-            : loginStatus === "requires-approval"
-              ? t(LOGIN_NEEDS_APPROVAL_MAC)
-              : loginStatus === "error"
-                ? tf("没能设置开机启动：{reason}", { reason: loginItem?.reason || t("未知错误") })
-                : IS_MAC && settings?.openAtLogin && perm === false
-                  ? t("尚未授权屏幕录制，登录时不会开始录制。")
-                  : null;
-  /** 被系统拦下时给的跳转按钮文字（open_login_item_settings 打开对应的系统设置页） */
-  const loginAction =
-    !loginLocked && (loginStatus === "disabled-by-system" || loginStatus === "requires-approval")
-      ? IS_MAC
-        ? "打开系统设置"
-        : "打开启动应用设置"
-      : null;
+          : // 被系统关掉 / 需要批准 / 注册失败 / 找不到登录项（文案和升级提示共用）
+            (loginItemProblemText(loginItem, IS_MAC) ??
+            (IS_MAC && settings?.openAtLogin && perm === false
+              ? t("尚未授权屏幕录制，登录时不会开始录制。")
+              : null));
+  /** 被系统拦下时给的跳转按钮文字（已翻译；open_login_item_settings 打开对应的系统设置页） */
+  const loginAction = loginLocked ? null : loginItemActionLabel(loginItem, IS_MAC);
   const openAtLoginDesc = (
     <>
       {t(IS_MAC ? OPEN_AT_LOGIN_DESC_MAC : OPEN_AT_LOGIN_DESC_WIN)}
@@ -555,7 +576,7 @@ export default function Settings({
         <Fragment>
           <Row id="openAtLogin" title={t("登录系统时在后台开始录制")} desc={openAtLoginDesc}>
             {loginAction && (
-              <Button onClick={() => invoke("open_login_item_settings").catch(() => {})}>{t(loginAction)}</Button>
+              <Button onClick={() => invoke("open_login_item_settings").catch(() => {})}>{loginAction}</Button>
             )}
             <Switch
               key={settings ? "ready" : "loading"}
