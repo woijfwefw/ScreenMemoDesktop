@@ -12,9 +12,10 @@
  * 全部放进同一个读事务（同一份快照）。按天 / 按应用 / 星期 × 小时都走覆盖索引 idx_screenshots_app_time
  * (app_id, captured_at, file_size)，不回表；「已压缩」按天要读 history_compressed（整表扫一遍，30 万帧约 150 ms），
  * 收藏走部分索引 idx_screenshots_starred。真实库 2 万帧 / 6 GB：热缓存约 140 ms。
+ * 经 withDatabase：数据 worker 里用常驻连接；读事务在 frameStats 里开、在 frameStats 里提交，不留在连接上。
  */
 import type { DatabaseSync } from "node:sqlite";
-import { openDatabase } from "../shared/db.js";
+import { withDatabase } from "./connection.js";
 
 export type StorageDay = {
   day: string;
@@ -170,12 +171,7 @@ export function storageOverview(args: { now?: number; appDaysSince?: number } = 
   const since = Number.isFinite(Number(args.appDaysSince)) && args.appDaysSince != null
     ? Number(args.appDaysSince)
     : startOfDay(now, APP_DAYS_DEFAULT - 1);
-  const db = openDatabase();
-  try {
-    return { generatedAt: now, ...frameStats(db, now, since) };
-  } finally {
-    db.close();
-  }
+  return withDatabase((db) => ({ generatedAt: now, ...frameStats(db, now, since) }));
 }
 
 export const storageCommands: Record<string, (args: any) => unknown> = {

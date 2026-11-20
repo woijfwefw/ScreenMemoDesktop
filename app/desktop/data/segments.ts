@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import { everHadBrowserEvents, openDatabase } from '../shared/db.js';
+import { everHadBrowserEvents } from '../shared/db.js';
 import { readConfig } from '../shared/config.js';
+import { withDatabase } from './connection.js';
 import { excludedAppSet, frameRow, invalidateBrowserSourcesCache, latestHelloIds } from './queries.js';
 import {
   alignFrames, alignFramesGuarded, BROWSER_EVENT_COLS, browserEventFromRow, browserFamilyOf, LOOKAHEAD_MS, LOOKBACK_MS, normalizeTitle,
@@ -241,7 +242,10 @@ function planSegments({ day }: any): number {
   const [dayStart, dayEnd] = localDayRange(day);
   const nowMs = Date.now();
   const [durationMs, sampleIntervalMs] = segmentParams();
-  const db = openDatabase();
+  return withDatabase((db) => planSegmentsIn(db, dayStart, dayEnd, nowMs, durationMs, sampleIntervalMs));
+}
+
+function planSegmentsIn(db: DatabaseSync, dayStart: number, dayEnd: number, nowMs: number, durationMs: number, sampleIntervalMs: number): number {
   const frameEnd = Math.min(dayEnd + durationMs, Math.max(nowMs, dayEnd));
   const frames = all(db, `SELECT id, captured_at, device_id FROM screenshots
     WHERE captured_at >= ?1 AND captured_at < ?2 ORDER BY captured_at ASC`, [dayStart, frameEnd]);
@@ -301,16 +305,18 @@ function planSegments({ day }: any): number {
 
 function daySegments({ day, activity }: any): SegmentRow[] {
   const [dayStart, dayEnd] = localDayRange(day);
-  const db = openDatabase();
-  const rows = all(db, `SELECT ${SEGMENT_COLS}
-    FROM segments s LEFT JOIN segment_results r ON r.segment_id = s.id
-    WHERE s.start_time >= ?3 AND s.start_time < ?2 AND s.end_time > ?1
-      AND ${ROOT_SEGMENT_WHERE}
-    ORDER BY s.start_time DESC`, [dayStart, dayEnd, dayStart - 7 * DAY_MS]).map(segmentRow);
-  fillSegmentSamples(db, rows, UI_SAMPLE_LIMIT);
-  // 只有动态页要（{ activity: true }）：自动归纳、批量补全与时间线右栏每次刷新都不该替它付这次扫描
-  if (activity === true) fillSegmentActivity(db, rows);
-  return rows;
+  // 时间线右栏每 60 s 轮询一次：数据 worker 里走常驻连接，不再每次开库 + 迁移（见 connection.ts）
+  return withDatabase((db) => {
+    const rows = all(db, `SELECT ${SEGMENT_COLS}
+      FROM segments s LEFT JOIN segment_results r ON r.segment_id = s.id
+      WHERE s.start_time >= ?3 AND s.start_time < ?2 AND s.end_time > ?1
+        AND ${ROOT_SEGMENT_WHERE}
+      ORDER BY s.start_time DESC`, [dayStart, dayEnd, dayStart - 7 * DAY_MS]).map(segmentRow);
+    fillSegmentSamples(db, rows, UI_SAMPLE_LIMIT);
+    // 只有动态页要（{ activity: true }）：自动归纳、批量补全与时间线右栏每次刷新都不该替它付这次扫描
+    if (activity === true) fillSegmentActivity(db, rows);
+    return rows;
+  });
 }
 
 /* ---------------- 浏览器扩展记录：读取时套用当前策略 ---------------- */
@@ -1135,16 +1141,14 @@ function framePage({ frameId }: any): { url: string; domain: string; title: stri
   if (!policy.enabled) return null;
   const id = Number(frameId);
   if (!Number.isSafeInteger(id)) return null;
-  const db = openDatabase();
-  try {
+  // 查看器每翻一帧调一次：数据 worker 里走常驻连接（见 connection.ts）
+  return withDatabase((db) => {
     const row = get(db, 'SELECT id, captured_at, app_id, window_title, device_id FROM screenshots WHERE id = ?1', [id]);
     if (!row) return null;
     const frame = alignableFrame(row);
     const page = visiblePage(alignWithPolicy(db, [frame], policy)[0], policy);
     return page ? { url: page.url, domain: displayDomain(page.domain) ?? page.domain, title: page.title, how: page.how } : null;
-  } finally {
-    db.close();
-  }
+  });
 }
 
 /** segment_browser_context 每块的条数与单条长度上限 */
@@ -1275,8 +1279,7 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
   if (!policy.enabled && ids.length === 0) return result;
   const wantSearches = policy.enabled && args.includeSearches === true && policy.recordSearch;
   const wantDownloads = policy.enabled && args.includeDownloads === true && policy.recordDownloads;
-  const db = openDatabase();
-  try {
+  return withDatabase((db) => {
     const byId = new Map(framesByIds(db, ids).map((frame) => [frame.id, frame]));
     // 已经删掉的帧：删的时候确认干净的照旧算干净，其余看不出是不是排除的网站（排除规则里有没有东西都一样，
     // 删的时候按当时的规则判断过）
@@ -1370,9 +1373,7 @@ function segmentBrowserContext(args: any = {}): BrowserContext {
       result.downloads = [...byDownload.values()].slice(0, CONTEXT_DOWNLOADS);
     }
     return result;
-  } finally {
-    db.close();
-  }
+  });
 }
 
 function jsonStringList(value: any, key: string): string[] {
@@ -1472,70 +1473,73 @@ function sampleAppsOf(db: DatabaseSync, segmentIds: readonly number[]): Map<numb
  * 每段带 sampleApps（样本帧的 app_id，见 sampleAppsOf）
  */
 function aiSearchSegments(args: any = {}) {
-  const db = openDatabase();
-  const query = (args.query ?? '').trim().toLowerCase();
-  const app = (args.app ?? '').trim().toLowerCase();
-  const limit = Math.min(50, Math.max(1, args.limit ?? 20));
-  const offset = Math.min(args.offset ?? 0, 1_000_000);
-  const whereSql = `${ROOT_SEGMENT_WHERE}
-    AND (?1 IS NULL OR s.end_time > ?1)
-    AND (?2 IS NULL OR s.start_time < ?2)
-    AND (?3 = '' OR instr(lower(coalesce(r.output_text,'') || ' ' || coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?3) > 0)
-    AND (?4 = '' OR instr(lower(coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?4) > 0)
-    AND (?5 = 0 OR (s.status = 'completed' AND ${HAS_USABLE_RESULT}))`;
-  const params: SQLInputValue[] = [args.startMs ?? null, args.endMs ?? null, query, app, args.summarizedOnly ? 1 : 0];
-  const totalCount = required(get(db, `SELECT count(*) AS total_count
-    FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id WHERE ${whereSql}`, params)).total_count;
-  const rows = all(db, `SELECT s.id, s.start_time, s.end_time, s.status, s.merged_flag,
-    r.output_text, r.structured_json,
-    (SELECT count(*) FROM segment_samples sm WHERE sm.segment_id=s.id) AS sample_count
-    FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id
-    WHERE ${whereSql}
-    ORDER BY s.start_time DESC, s.id DESC LIMIT ?6 OFFSET ?7`, [...params, limit, offset]);
-  const sampleApps = sampleAppsOf(db, rows.map((row) => Number(row.id)));
-  const items = rows.map((row) => ({
-    id: row.id,
-    startTime: row.start_time,
-    endTime: row.end_time,
-    status: row.status,
-    merged: (row.merged_flag ?? 0) !== 0,
-    ...segmentSummaryForTool(row.output_text ?? null, row.structured_json ?? null),
-    sampleCount: row.sample_count,
-    sampleApps: sampleApps.get(Number(row.id)) ?? [],
-  }));
-  return { totalCount, hasMore: offset + items.length < totalCount, items };
-}
-
-function aiSegmentResult({ segmentId }: any) {
-  const db = openDatabase();
-  try {
-    const row = required(get(db, `SELECT s.id, s.start_time, s.end_time, s.status, s.merged_flag,
-      r.ai_provider, r.ai_model, r.output_text, r.structured_json, r.categories,
+  return withDatabase((db) => {
+    const query = (args.query ?? '').trim().toLowerCase();
+    const app = (args.app ?? '').trim().toLowerCase();
+    const limit = Math.min(50, Math.max(1, args.limit ?? 20));
+    const offset = Math.min(args.offset ?? 0, 1_000_000);
+    const whereSql = `${ROOT_SEGMENT_WHERE}
+      AND (?1 IS NULL OR s.end_time > ?1)
+      AND (?2 IS NULL OR s.start_time < ?2)
+      AND (?3 = '' OR instr(lower(coalesce(r.output_text,'') || ' ' || coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?3) > 0)
+      AND (?4 = '' OR instr(lower(coalesce(r.structured_json,'') || ' ' || coalesce(r.categories,'')), ?4) > 0)
+      AND (?5 = 0 OR (s.status = 'completed' AND ${HAS_USABLE_RESULT}))`;
+    const params: SQLInputValue[] = [args.startMs ?? null, args.endMs ?? null, query, app, args.summarizedOnly ? 1 : 0];
+    const totalCount = required(get(db, `SELECT count(*) AS total_count
+      FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id WHERE ${whereSql}`, params)).total_count;
+    const rows = all(db, `SELECT s.id, s.start_time, s.end_time, s.status, s.merged_flag,
+      r.output_text, r.structured_json,
       (SELECT count(*) FROM segment_samples sm WHERE sm.segment_id=s.id) AS sample_count
-      FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id WHERE s.id=?1`, [segmentId]));
-    return {
+      FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id
+      WHERE ${whereSql}
+      ORDER BY s.start_time DESC, s.id DESC LIMIT ?6 OFFSET ?7`, [...params, limit, offset]);
+    const sampleApps = sampleAppsOf(db, rows.map((row) => Number(row.id)));
+    const items = rows.map((row) => ({
       id: row.id,
       startTime: row.start_time,
       endTime: row.end_time,
       status: row.status,
       merged: (row.merged_flag ?? 0) !== 0,
-      aiProvider: row.ai_provider ?? null,
-      aiModel: row.ai_model ?? null,
-      outputText: row.output_text ?? null,
-      structuredJson: row.structured_json ?? null,
-      categories: row.categories ?? null,
+      ...segmentSummaryForTool(row.output_text ?? null, row.structured_json ?? null),
       sampleCount: row.sample_count,
-    };
-  } catch {
-    throw new Error(`动态事件 #${segmentId} 不存在`);
-  }
+      sampleApps: sampleApps.get(Number(row.id)) ?? [],
+    }));
+    return { totalCount, hasMore: offset + items.length < totalCount, items };
+  });
+}
+
+function aiSegmentResult({ segmentId }: any) {
+  return withDatabase((db) => {
+    try {
+      const row = required(get(db, `SELECT s.id, s.start_time, s.end_time, s.status, s.merged_flag,
+        r.ai_provider, r.ai_model, r.output_text, r.structured_json, r.categories,
+        (SELECT count(*) FROM segment_samples sm WHERE sm.segment_id=s.id) AS sample_count
+        FROM segments s LEFT JOIN segment_results r ON r.segment_id=s.id WHERE s.id=?1`, [segmentId]));
+      return {
+        id: row.id,
+        startTime: row.start_time,
+        endTime: row.end_time,
+        status: row.status,
+        merged: (row.merged_flag ?? 0) !== 0,
+        aiProvider: row.ai_provider ?? null,
+        aiModel: row.ai_model ?? null,
+        outputText: row.output_text ?? null,
+        structuredJson: row.structured_json ?? null,
+        categories: row.categories ?? null,
+        sampleCount: row.sample_count,
+      };
+    } catch (error) {
+      throw new Error(`动态事件 #${segmentId} 不存在`, { cause: error });
+    }
+  });
 }
 
 function aiSegmentSamples({ segmentId, limit = 20 }: any): FrameRow[] {
-  const db = openDatabase();
-  return all(db, `SELECT s.${FRAME_COLS.replaceAll(', ', ', s.')} FROM screenshots s
-    JOIN segment_samples sm ON sm.screenshot_id=s.id
-    WHERE sm.segment_id=?1 ORDER BY sm.position_index ASC LIMIT ?2`, [segmentId, Math.min(60, Math.max(1, limit ?? 20))]).map(frameRow);
+  return withDatabase((db) => {
+    return all(db, `SELECT s.${FRAME_COLS.replaceAll(', ', ', s.')} FROM screenshots s
+      JOIN segment_samples sm ON sm.screenshot_id=s.id
+      WHERE sm.segment_id=?1 ORDER BY sm.position_index ASC LIMIT ?2`, [segmentId, Math.min(60, Math.max(1, limit ?? 20))]).map(frameRow);
+  });
 }
 
 /**
@@ -1543,10 +1547,11 @@ function aiSegmentSamples({ segmentId, limit = 20 }: any): FrameRow[] {
  * 合并事件常有上百张）。只读。
  */
 function segmentSamplesAll({ segmentId }: any): FrameRow[] {
-  const db = openDatabase();
-  return all(db, `SELECT s.${FRAME_COLS.replaceAll(', ', ', s.')} FROM screenshots s
-    JOIN segment_samples sm ON sm.screenshot_id=s.id
-    WHERE sm.segment_id=?1 ORDER BY sm.position_index ASC`, [segmentId]).map(frameRow);
+  return withDatabase((db) => {
+    return all(db, `SELECT s.${FRAME_COLS.replaceAll(', ', ', s.')} FROM screenshots s
+      JOIN segment_samples sm ON sm.screenshot_id=s.id
+      WHERE sm.segment_id=?1 ORDER BY sm.position_index ASC`, [segmentId]).map(frameRow);
+  });
 }
 
 /** ai_segment_rows 一次最多取几段（正文引用的动态一般几段；多的截掉） */
@@ -1590,7 +1595,8 @@ function fullSegmentRow(db: DatabaseSync, id: number): SegmentRow | null {
  *   （segmentRow：状态、归纳结果；没有样本、窗口标题、各应用帧数）——只在 rootId === id 时给（被合并进别的段的，
  *   根段的标题概括的是合并后的整段，不拿）；不数应用帧数、不找代表帧。标题只要 status / result（toEventVM）。
  * 每段一条 GROUP BY：`device_id IN (SELECT id FROM devices)` 让它走 idx_screenshots_time（同 fillSegmentActivity），
- * app_id 要回表——最多 50 段、每段几百到几千帧，可以接受。用完关掉连接（不等 GC：Windows 上开着的句柄会挡住改名 / 删库）。
+ * app_id 要回表——最多 50 段、每段几百到几千帧，可以接受。经 withDatabase：数据 worker 里用常驻连接，
+ * 别处（测试、主进程）用完就关（不等 GC：Windows 上开着的句柄会挡住改名 / 删库）。
  */
 function aiSegmentRows(args: any = {}) {
   const ids = segmentRowIds(args?.ids);
@@ -1603,12 +1609,7 @@ function aiSegmentRows(args: any = {}) {
   } catch {
     excluded = new Set();
   }
-  const db = openDatabase();
-  try {
-    return { rows: titlesOnly ? segmentTitleRows(db, ids) : segmentRowsOf(db, ids, excluded, full) };
-  } finally {
-    db.close();
-  }
+  return withDatabase((db) => ({ rows: titlesOnly ? segmentTitleRows(db, ids) : segmentRowsOf(db, ids, excluded, full) }));
 }
 
 /** ids → 库里有的那些段的 { id, start_time, end_time, merged_into_id }，和沿着 merged_into_id 找还在的根段 */
@@ -1721,12 +1722,7 @@ function rawFrameRef(value: unknown): string | number | null {
  *                    也不含已经删掉的帧。
  */
 function aiSearchImageMeta(args: any = {}) {
-  const db = openDatabase();
-  try {
-    return searchImageMeta(db, args);
-  } finally {
-    db.close();
-  }
+  return withDatabase((db) => searchImageMeta(db, args));
 }
 
 function searchImageMeta(db: DatabaseSync, args: any) {
@@ -1808,18 +1804,19 @@ function recordAiUsage({ event }: any): null {
   const nonNegative = (value: number | null | undefined) => value == null ? null : Math.max(0, value);
   const cost = typeof event.costUsd === 'number' && Number.isFinite(event.costUsd) && event.costUsd >= 0 ? event.costUsd : null;
   const costKind = event.costKind === 'reported' || event.costKind === 'estimated' ? event.costKind : null;
-  const db = openDatabase();
-  run(db, `INSERT OR IGNORE INTO ai_usage_events (
-    request_id, segment_id, operation, provider_id, provider_name, model,
-    input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,
-    cache_write_tokens, total_tokens, cost_usd, cost_kind, created_at
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`, [
-      event.requestId, event.segmentId ?? null, event.operation, event.providerId, event.providerName, event.model,
-      nonNegative(event.inputTokens), nonNegative(event.outputTokens), nonNegative(event.reasoningTokens),
-      nonNegative(event.cacheReadTokens), nonNegative(event.cacheWriteTokens), nonNegative(event.totalTokens),
-      cost, costKind, Date.now(),
-    ]);
-  return null;
+  return withDatabase((db) => {
+    run(db, `INSERT OR IGNORE INTO ai_usage_events (
+      request_id, segment_id, operation, provider_id, provider_name, model,
+      input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,
+      cache_write_tokens, total_tokens, cost_usd, cost_kind, created_at
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`, [
+        event.requestId, event.segmentId ?? null, event.operation, event.providerId, event.providerName, event.model,
+        nonNegative(event.inputTokens), nonNegative(event.outputTokens), nonNegative(event.reasoningTokens),
+        nonNegative(event.cacheReadTokens), nonNegative(event.cacheWriteTokens), nonNegative(event.totalTokens),
+        cost, costKind, Date.now(),
+      ]);
+    return null;
+  });
 }
 
 function writeSegmentResult(db: DatabaseSync, args: any, nowMs: number) {
@@ -1829,72 +1826,78 @@ function writeSegmentResult(db: DatabaseSync, args: any, nowMs: number) {
 
 function saveSegmentResult(args: any): null {
   const nowMs = Date.now();
-  const db = openDatabase();
-  writeSegmentResult(db, args, nowMs);
-  run(db, `UPDATE segments SET status = 'completed', error = NULL, updated_at = ?2 WHERE id = ?1`, [args.segmentId, nowMs]);
-  return null;
+  return withDatabase((db) => {
+    writeSegmentResult(db, args, nowMs);
+    run(db, `UPDATE segments SET status = 'completed', error = NULL, updated_at = ?2 WHERE id = ?1`, [args.segmentId, nowMs]);
+    return null;
+  });
 }
 
 function resetDaySegments({ day }: any): number {
   const [dayStart, dayEnd] = localDayRange(day);
-  const db = openDatabase();
-  const ids = all(db, 'SELECT id FROM segments WHERE start_time < ?2 AND end_time > ?1', [dayStart, dayEnd]);
-  for (const { id } of ids) {
-    run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [id]);
-    run(db, 'DELETE FROM segment_results WHERE segment_id = ?1', [id]);
-    run(db, 'DELETE FROM segments WHERE id = ?1', [id]);
-  }
-  return ids.length;
+  return withDatabase((db) => {
+    const ids = all(db, 'SELECT id FROM segments WHERE start_time < ?2 AND end_time > ?1', [dayStart, dayEnd]);
+    for (const { id } of ids) {
+      run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [id]);
+      run(db, 'DELETE FROM segment_results WHERE segment_id = ?1', [id]);
+      run(db, 'DELETE FROM segments WHERE id = ?1', [id]);
+    }
+    return ids.length;
+  });
 }
 
 function deleteSegment({ segmentId }: any): null {
-  const db = openDatabase();
-  run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [segmentId]);
-  run(db, 'DELETE FROM segment_results WHERE segment_id = ?1', [segmentId]);
-  const result = run(db, 'DELETE FROM segments WHERE id = ?1', [segmentId]);
-  if (Number(result.changes) !== 1) throw new Error('时间段不存在');
-  return null;
+  return withDatabase((db) => {
+    run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [segmentId]);
+    run(db, 'DELETE FROM segment_results WHERE segment_id = ?1', [segmentId]);
+    const result = run(db, 'DELETE FROM segments WHERE id = ?1', [segmentId]);
+    if (Number(result.changes) !== 1) throw new Error('时间段不存在');
+    return null;
+  });
 }
 
 function mergePrevCandidate({ segmentId }: any) {
-  const db = openDatabase();
-  let window: DbRow;
-  try {
-    window = required(get(db, 'SELECT start_time, end_time FROM segments WHERE id = ?1', [segmentId]));
-  } catch {
-    throw new Error('时间段不存在');
-  }
-  const overlapSql = `SELECT ${SEGMENT_COLS}
-    FROM segments s JOIN segment_results r ON r.segment_id = s.id
-    WHERE ${ROOT_SEGMENT_WHERE} AND s.id <> ?1 AND s.status = 'completed'
-      AND s.start_time < ?3 AND s.end_time > ?2 AND ${HAS_USABLE_RESULT}
-    ORDER BY s.start_time ASC, s.end_time ASC, s.id ASC LIMIT 1`;
-  const prevSql = `SELECT ${SEGMENT_COLS}
-    FROM segments s JOIN segment_results r ON r.segment_id = s.id
-    WHERE ${ROOT_SEGMENT_WHERE} AND s.id <> ?1 AND s.status = 'completed'
-      AND s.end_time <= ?2 AND ${HAS_USABLE_RESULT}
-    ORDER BY s.end_time DESC LIMIT 1`;
-  const previous = get(db, overlapSql, [segmentId, window.start_time, window.end_time])
-    ?? get(db, prevSql, [segmentId, window.start_time]);
-  if (!previous) return null;
-  const current = required(get(db, `SELECT ${SEGMENT_COLS} FROM segments s
-    LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id = ?1`, [segmentId]));
-  const rows = [segmentRow(previous), segmentRow(current)];
-  fillSegmentSamples(db, rows, null);
-  return { prev: rows[0], cur: rows[1] };
+  return withDatabase((db) => {
+    let window: DbRow;
+    try {
+      window = required(get(db, 'SELECT start_time, end_time FROM segments WHERE id = ?1', [segmentId]));
+    } catch (error) {
+      // cause 留着原始错误：连接坏了（I/O、库损坏）时 withDatabase 据此丢掉常驻连接
+      throw new Error('时间段不存在', { cause: error });
+    }
+    const overlapSql = `SELECT ${SEGMENT_COLS}
+      FROM segments s JOIN segment_results r ON r.segment_id = s.id
+      WHERE ${ROOT_SEGMENT_WHERE} AND s.id <> ?1 AND s.status = 'completed'
+        AND s.start_time < ?3 AND s.end_time > ?2 AND ${HAS_USABLE_RESULT}
+      ORDER BY s.start_time ASC, s.end_time ASC, s.id ASC LIMIT 1`;
+    const prevSql = `SELECT ${SEGMENT_COLS}
+      FROM segments s JOIN segment_results r ON r.segment_id = s.id
+      WHERE ${ROOT_SEGMENT_WHERE} AND s.id <> ?1 AND s.status = 'completed'
+        AND s.end_time <= ?2 AND ${HAS_USABLE_RESULT}
+      ORDER BY s.end_time DESC LIMIT 1`;
+    const previous = get(db, overlapSql, [segmentId, window.start_time, window.end_time])
+      ?? get(db, prevSql, [segmentId, window.start_time]);
+    if (!previous) return null;
+    const current = required(get(db, `SELECT ${SEGMENT_COLS} FROM segments s
+      LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id = ?1`, [segmentId]));
+    const rows = [segmentRow(previous), segmentRow(current)];
+    fillSegmentSamples(db, rows, null);
+    return { prev: rows[0], cur: rows[1] };
+  });
 }
 
 function updateMergeDecision({ segmentId, prevSegmentId, decisionJson, reason, forced }: any): null {
-  const db = openDatabase();
-  run(db, `UPDATE segments SET merge_prev_id = ?2,
-    merge_decision_json = COALESCE(?3, merge_decision_json),
-    merge_decision_reason = ?4, merge_forced = ?5, merge_decision_at = ?6
-    WHERE id = ?1`, [segmentId, prevSegmentId ?? null, decisionJson ?? null, reason ?? null, Number(forced), Date.now()]);
-  return null;
+  return withDatabase((db) => {
+    run(db, `UPDATE segments SET merge_prev_id = ?2,
+      merge_decision_json = COALESCE(?3, merge_decision_json),
+      merge_decision_reason = ?4, merge_forced = ?5, merge_decision_at = ?6
+      WHERE id = ?1`, [segmentId, prevSegmentId ?? null, decisionJson ?? null, reason ?? null, Number(forced), Date.now()]);
+    return null;
+  });
 }
 
 function setMergeAttempted({ segmentId, attempted }: any): null {
-  run(openDatabase(), 'UPDATE segments SET merge_attempted = ?2 WHERE id = ?1', [segmentId, Number(attempted)]);
+  withDatabase((db) => run(db, 'UPDATE segments SET merge_attempted = ?2 WHERE id = ?1', [segmentId, Number(attempted)]));
   return null;
 }
 
@@ -1902,79 +1905,81 @@ function applyMerge(args: any): SegmentRow {
   const { segmentId, prevSegmentId, forced } = args;
   if (segmentId === prevSegmentId) throw new Error('不能与自身合并');
   const [durationMs, sampleIntervalMs] = segmentParams();
-  const db = openDatabase();
-  const nowMs = Date.now();
-  try {
-    db.exec('BEGIN IMMEDIATE');
-  } catch (error) {
-    throw new Error(`开始合并事务失败：${error instanceof Error ? error.message : String(error)}`);
-  }
-  try {
-    const window = (id: number): DbRow => {
-      try {
-        return required(get(db, 'SELECT start_time, end_time FROM segments WHERE id = ?1', [id]));
-      } catch {
-        throw new Error(`时间段 #${id} 不存在`);
-      }
-    };
-    const current = window(segmentId);
-    const previous = window(prevSegmentId);
-    const deviceId = required(get(db, 'SELECT device_id FROM segments WHERE id = ?1', [segmentId])).device_id;
-    const mergedStart = Math.min(current.start_time, previous.start_time);
-    const mergedEnd = Math.max(current.end_time, previous.end_time);
-    const ids = all(db, `SELECT DISTINCT sh.id, sh.captured_at FROM screenshots sh
-      JOIN segment_samples m ON m.screenshot_id = sh.id
-      WHERE m.segment_id IN (?1, ?2)`, [segmentId, prevSegmentId]);
-    const inWindow = all(db, `SELECT id, captured_at FROM screenshots
-      WHERE captured_at >= ?1 AND captured_at < ?2 AND device_id = ?3
-      ORDER BY captured_at ASC`, [mergedStart, mergedEnd, deviceId]);
-    if (inWindow.length > 0) {
-      const span = Math.max(mergedEnd - mergedStart, durationMs);
-      const slots = Math.max(1, Math.trunc(span / sampleIntervalMs));
-      const known = new Set<number>(ids.map((frame) => frame.id));
-      const added = new Set<number>();
-      for (let index = 0; index < slots; index += 1) {
-        const nearest = nearestFrame(inWindow, mergedStart + index * sampleIntervalMs);
-        if (nearest && !known.has(nearest.id) && !added.has(nearest.id)) {
-          added.add(nearest.id);
-          ids.push({ id: nearest.id, captured_at: nearest.captured_at });
+  // 事务在这条命令里开、在这条命令里提交或回滚，不会留在常驻连接上（见 connection.ts）
+  return withDatabase((db) => {
+    const nowMs = Date.now();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+    } catch (error) {
+      throw new Error(`开始合并事务失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    try {
+      const window = (id: number): DbRow => {
+        try {
+          return required(get(db, 'SELECT start_time, end_time FROM segments WHERE id = ?1', [id]));
+        } catch (error) {
+          throw new Error(`时间段 #${id} 不存在`, { cause: error });
+        }
+      };
+      const current = window(segmentId);
+      const previous = window(prevSegmentId);
+      const deviceId = required(get(db, 'SELECT device_id FROM segments WHERE id = ?1', [segmentId])).device_id;
+      const mergedStart = Math.min(current.start_time, previous.start_time);
+      const mergedEnd = Math.max(current.end_time, previous.end_time);
+      const ids = all(db, `SELECT DISTINCT sh.id, sh.captured_at FROM screenshots sh
+        JOIN segment_samples m ON m.screenshot_id = sh.id
+        WHERE m.segment_id IN (?1, ?2)`, [segmentId, prevSegmentId]);
+      const inWindow = all(db, `SELECT id, captured_at FROM screenshots
+        WHERE captured_at >= ?1 AND captured_at < ?2 AND device_id = ?3
+        ORDER BY captured_at ASC`, [mergedStart, mergedEnd, deviceId]);
+      if (inWindow.length > 0) {
+        const span = Math.max(mergedEnd - mergedStart, durationMs);
+        const slots = Math.max(1, Math.trunc(span / sampleIntervalMs));
+        const known = new Set<number>(ids.map((frame) => frame.id));
+        const added = new Set<number>();
+        for (let index = 0; index < slots; index += 1) {
+          const nearest = nearestFrame(inWindow, mergedStart + index * sampleIntervalMs);
+          if (nearest && !known.has(nearest.id) && !added.has(nearest.id)) {
+            added.add(nearest.id);
+            ids.push({ id: nearest.id, captured_at: nearest.captured_at });
+          }
         }
       }
+      ids.sort((left, right) => left.captured_at - right.captured_at || left.id - right.id);
+      run(db, 'UPDATE ai_usage_events SET segment_id = ?1 WHERE segment_id = ?2', [segmentId, prevSegmentId]);
+      // 删掉的截图确认干净的记录（deleted_clean_frames）按截图 id 存、和段无关，合并不用管
+      run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [prevSegmentId]);
+      run(db, 'DELETE FROM segment_results WHERE segment_id = ?1', [prevSegmentId]);
+      run(db, 'DELETE FROM segments WHERE id = ?1', [prevSegmentId]);
+      run(db, `UPDATE segments SET start_time = ?2, end_time = ?3, merged_flag = 1,
+        merge_attempted = 1, merge_prev_id = ?4, merge_forced = ?5,
+        status = 'completed', error = NULL, updated_at = ?6
+        WHERE id = ?1`, [segmentId, mergedStart, mergedEnd, prevSegmentId, Number(forced), nowMs]);
+      run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [segmentId]);
+      for (let index = 0; index < ids.length; index += 1) {
+        run(db, `INSERT OR IGNORE INTO segment_samples (segment_id, screenshot_id, position_index)
+          VALUES (?1, ?2, ?3)`, [segmentId, ids[index].id, index]);
+      }
+      writeSegmentResult(db, args, nowMs);
+      db.exec('COMMIT');
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // 保留触发事务回滚的原始错误。
+      }
+      throw error;
     }
-    ids.sort((left, right) => left.captured_at - right.captured_at || left.id - right.id);
-    run(db, 'UPDATE ai_usage_events SET segment_id = ?1 WHERE segment_id = ?2', [segmentId, prevSegmentId]);
-    // 删掉的截图确认干净的记录（deleted_clean_frames）按截图 id 存、和段无关，合并不用管
-    run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [prevSegmentId]);
-    run(db, 'DELETE FROM segment_results WHERE segment_id = ?1', [prevSegmentId]);
-    run(db, 'DELETE FROM segments WHERE id = ?1', [prevSegmentId]);
-    run(db, `UPDATE segments SET start_time = ?2, end_time = ?3, merged_flag = 1,
-      merge_attempted = 1, merge_prev_id = ?4, merge_forced = ?5,
-      status = 'completed', error = NULL, updated_at = ?6
-      WHERE id = ?1`, [segmentId, mergedStart, mergedEnd, prevSegmentId, Number(forced), nowMs]);
-    run(db, 'DELETE FROM segment_samples WHERE segment_id = ?1', [segmentId]);
-    for (let index = 0; index < ids.length; index += 1) {
-      run(db, `INSERT OR IGNORE INTO segment_samples (segment_id, screenshot_id, position_index)
-        VALUES (?1, ?2, ?3)`, [segmentId, ids[index].id, index]);
-    }
-    writeSegmentResult(db, args, nowMs);
-    db.exec('COMMIT');
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // 保留触发事务回滚的原始错误。
-    }
-    throw error;
-  }
-  const row = segmentRow(required(get(db, `SELECT ${SEGMENT_COLS} FROM segments s
-    LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id = ?1`, [segmentId])));
-  fillSegmentSamples(db, [row], null);
-  return row;
+    const row = segmentRow(required(get(db, `SELECT ${SEGMENT_COLS} FROM segments s
+      LEFT JOIN segment_results r ON r.segment_id = s.id WHERE s.id = ?1`, [segmentId])));
+    fillSegmentSamples(db, [row], null);
+    return row;
+  });
 }
 
 function markSegmentFailed({ segmentId, error }: any): null {
-  run(openDatabase(), `UPDATE segments SET status = 'failed', error = ?2, updated_at = ?3
-    WHERE id = ?1`, [segmentId, error, Date.now()]);
+  withDatabase((db) => run(db, `UPDATE segments SET status = 'failed', error = ?2, updated_at = ?3
+    WHERE id = ?1`, [segmentId, error, Date.now()]));
   return null;
 }
 
