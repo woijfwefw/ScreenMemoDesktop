@@ -34,6 +34,7 @@ afterEach(() => {
 const APP_EXE = "C:\\Program Files\\ScreenMemoDesktop\\ScreenMemoDesktop.exe";
 const HOME = "C:\\Users\\someone";
 const APPDATA = "C:\\Users\\someone\\AppData\\Roaming";
+const HELPER = "C:\\Users\\someone\\AppData\\Local\\Programs\\ScreenMemoDesktop\\resources\\native\\screenmemo-native.exe";
 
 function fakes(env: NodeJS.ProcessEnv = {}, locale = "en-US") {
   const shown: IndicatorArgs[] = [];
@@ -56,6 +57,7 @@ function fakes(env: NodeJS.ProcessEnv = {}, locale = "en-US") {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    helperPath: () => HELPER,
     spawn: (command, args, options) => {
       const child = Object.assign(new EventEmitter(), {
         unrefed: false,
@@ -339,20 +341,43 @@ describe("开机自启动：提到通知区域可见部分、开机通知（Wind
     expect(existsSync(statePath())).toBe(false);
   });
 
-  it("收到 promoted 就记下（保留通知次数），之后启动不再请求 promote", async () => {
+  it("收到 promoted 就记下（连同助手路径，保留通知次数），之后启动不再请求 promote", async () => {
     const first = fakes(LOGIN);
     await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, first.deps);
     expect(first.shown[0].promote).toBe(true);
     first.emit("promoted");
-    expect(stateFile()).toEqual({ promoted: true, loginNotices: 1 });
+    expect(stateFile()).toEqual({ promoted: true, loginNotices: 1, promotedHelper: HELPER });
     expect(tmpLeft()).toEqual([]);
 
     const second = fakes(LOGIN);
+    // 同一个 exe，大小写不同也算（Windows 路径不分大小写）
+    second.deps.helperPath = () => HELPER.toUpperCase();
     await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, second.deps);
     expect(second.shown[0]).not.toHaveProperty("promote");
     // 开机通知照常按次数算
     expect(second.shown[0].notice).toEqual(EN_NOTICE);
-    expect(stateFile()).toEqual({ promoted: true, loginNotices: 2 });
+    expect(stateFile()).toEqual({ promoted: true, loginNotices: 2, promotedHelper: HELPER });
+  });
+
+  it("提过的是别的助手（安装位置变了、开发版和安装版共用数据目录）：系统里是另一个条目，照样提一次", async () => {
+    const DEV = "D:\\dev\\ScreenMemoDesktop\\app\\native\\bin\\screenmemo-native.exe";
+    writeFileSync(statePath(), JSON.stringify({ promoted: true, loginNotices: 0, promotedHelper: DEV }));
+    const f = fakes({ SCREENMEMO_APP_EXE: APP_EXE });
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, f.deps);
+    expect(f.shown[0].promote).toBe(true);
+    f.emit("promoted");
+    expect(stateFile()).toEqual({ promoted: true, loginNotices: 0, promotedHelper: HELPER });
+
+    // 没记路径的 promoted（或者不知道当前助手在哪）：当作提过
+    writeFileSync(statePath(), JSON.stringify({ promoted: true, loginNotices: 0 }));
+    const g = fakes({ SCREENMEMO_APP_EXE: APP_EXE });
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, g.deps);
+    expect(g.shown[0]).not.toHaveProperty("promote");
+    writeFileSync(statePath(), JSON.stringify({ promoted: true, loginNotices: 0, promotedHelper: DEV }));
+    const h = fakes({ SCREENMEMO_APP_EXE: APP_EXE });
+    h.deps.helperPath = () => null;
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, h.deps);
+    expect(h.shown[0]).not.toHaveProperty("promote");
   });
 
   it("收到 promote-unavailable（Windows 10、超时）不写状态，下次启动再试", async () => {
@@ -387,10 +412,12 @@ describe("开机自启动：提到通知区域可见部分、开机通知（Wind
       writeFileSync(statePath(), broken);
       expect(readIndicatorState(dir)).toEqual({ promoted: false, loginNotices: 0 });
     }
-    writeFileSync(statePath(), JSON.stringify({ promoted: true, loginNotices: "x" }));
+    writeFileSync(statePath(), JSON.stringify({ promoted: true, loginNotices: "x", promotedHelper: "" }));
     expect(readIndicatorState(dir)).toEqual({ promoted: true, loginNotices: 0 });
-    writeFileSync(statePath(), JSON.stringify({ promoted: 1, loginNotices: 2.7, extra: true }));
+    writeFileSync(statePath(), JSON.stringify({ promoted: 1, loginNotices: 2.7, extra: true, promotedHelper: 3 }));
     expect(readIndicatorState(dir)).toEqual({ promoted: false, loginNotices: 2 });
+    writeFileSync(statePath(), JSON.stringify({ promoted: true, loginNotices: 1, promotedHelper: HELPER }));
+    expect(readIndicatorState(dir)).toEqual({ promoted: true, loginNotices: 1, promotedHelper: HELPER });
 
     writeFileSync(statePath(), "{ broken");
     const f = fakes(LOGIN);
@@ -399,10 +426,12 @@ describe("开机自启动：提到通知区域可见部分、开机通知（Wind
     expect(stateFile()).toEqual({ promoted: false, loginNotices: 1 });
   });
 
-  it("状态原子写：只写两个字段，不留临时文件", () => {
+  it("状态原子写：只写认识的字段，不留临时文件", () => {
     const state = Object.assign({ promoted: true, loginNotices: 2 }, { stray: 1 });
     writeIndicatorState(dir, state);
     expect(stateFile()).toEqual({ promoted: true, loginNotices: 2 });
+    writeIndicatorState(dir, { promoted: true, loginNotices: 2, promotedHelper: HELPER });
+    expect(stateFile()).toEqual({ promoted: true, loginNotices: 2, promotedHelper: HELPER });
     expect(tmpLeft()).toEqual([]);
   });
 
@@ -423,15 +452,18 @@ describe("开机自启动：提到通知区域可见部分、开机通知（Wind
     await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, f.deps);
     expect(f.shown).toEqual([{ tooltip: "ScreenMemo is recording", openLabel: "Open ScreenMemo", stopLabel: "Stop recording" }]);
     expect(existsSync(statePath())).toBe(false);
-    expect(firstShowExtras("darwin", LOGIN, { promoted: false, loginNotices: 0 }, "zh")).toEqual({});
-    expect(firstShowExtras("linux", LOGIN, { promoted: false, loginNotices: 0 }, "zh")).toEqual({});
+    expect(firstShowExtras("darwin", LOGIN, { promoted: false, loginNotices: 0 }, "zh", HELPER)).toEqual({});
+    expect(firstShowExtras("linux", LOGIN, { promoted: false, loginNotices: 0 }, "zh", HELPER)).toEqual({});
   });
 
-  it("firstShowExtras：只看平台、SCREENMEMO_LAUNCH 和状态", () => {
+  it("firstShowExtras：只看平台、SCREENMEMO_LAUNCH、状态和当前助手路径", () => {
     const fresh = { promoted: false, loginNotices: 0 };
-    expect(firstShowExtras("win32", LOGIN, fresh, "zh")).toEqual({ promote: true, notice: ZH_NOTICE });
-    expect(firstShowExtras("win32", LOGIN, { promoted: true, loginNotices: 2 }, "en")).toEqual({ notice: EN_NOTICE });
-    expect(firstShowExtras("win32", LOGIN, { promoted: true, loginNotices: 3 }, "en")).toEqual({});
-    expect(firstShowExtras("win32", {}, fresh, "en")).toEqual({ promote: true });
+    expect(firstShowExtras("win32", LOGIN, fresh, "zh", HELPER)).toEqual({ promote: true, notice: ZH_NOTICE });
+    expect(firstShowExtras("win32", LOGIN, { promoted: true, loginNotices: 2 }, "en", HELPER)).toEqual({ notice: EN_NOTICE });
+    expect(firstShowExtras("win32", LOGIN, { promoted: true, loginNotices: 3 }, "en", HELPER)).toEqual({});
+    expect(firstShowExtras("win32", {}, fresh, "en", HELPER)).toEqual({ promote: true });
+    const elsewhere = { promoted: true, loginNotices: 3, promotedHelper: "D:\\other\\screenmemo-native.exe" };
+    expect(firstShowExtras("win32", {}, elsewhere, "en", HELPER)).toEqual({ promote: true });
+    expect(firstShowExtras("win32", {}, { ...elsewhere, promotedHelper: HELPER.toLowerCase() }, "en", HELPER)).toEqual({});
   });
 });

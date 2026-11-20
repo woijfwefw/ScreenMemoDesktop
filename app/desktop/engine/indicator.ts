@@ -5,6 +5,7 @@ import { join, posix, win32 } from "node:path";
 import { ENGINE_ENV } from "../engine-spawn.js";
 import {
   hideIndicator,
+  nativeHelperPath,
   onNativeEvent,
   showIndicator,
   type IndicatorArgs,
@@ -21,6 +22,8 @@ import {
  * Windows 上开机自启动只有这个图标告诉用户「已经在录」，所以第一次显示时还附带两件一次性的事（macOS 的菜单栏图标本来就看得见，不做）：
  * - promote：Windows 11 默认把新图标收进「^」溢出区。还没成功提过就请助手把它提到可见部分；成功一次就记下，
  *   之后用户在系统设置里改回隐藏，我们绝不再改。助手报 promote-unavailable（Windows 10、超时）不记，下次启动再试。
+ *   系统的设置条目按 exe 路径区分，所以同时记下提的是哪个助手：换了路径（安装位置变了、开发版和安装版共用数据目录）
+ *   是另一个条目，照样提一次。
  * - notice：由登录拉起时弹一条系统通知说明正在后台录制，最多弹 LOGIN_NOTICE_LIMIT 次。
  * 这两件事的状态记在数据目录的 indicator-state.json（不写 config.json，免得和界面并发写）。
  */
@@ -41,6 +44,8 @@ export interface RecordingIndicatorDeps {
   showIndicator(args: IndicatorArgs): Promise<boolean>;
   hideIndicator(): Promise<boolean>;
   onNativeEvent(listener: NativeEventListener): () => void;
+  /** 原生助手 exe 的路径（找不到为 null）：通知区域的设置条目按它区分 */
+  helperPath(): string | null;
   spawn(command: string, args: string[], options: SpawnOptions): ChildProcess;
   env: NodeJS.ProcessEnv;
   /** 判断数据目录是不是平台默认值用（见 appEnvironment）；也决定要不要附带 promote / notice（只有 Windows） */
@@ -85,6 +90,8 @@ export interface IndicatorState {
   promoted: boolean;
   /** 由登录拉起时弹过几次开机通知 */
   loginNotices: number;
+  /** 提到可见区的是哪个助手 exe（系统的设置条目按 exe 路径区分）；没记就当任何助手都提过 */
+  promotedHelper?: string;
 }
 
 /** 读状态；文件没有、坏了或字段不对都当默认值（逐个字段看）。 */
@@ -97,6 +104,8 @@ export function readIndicatorState(dataDir: string): IndicatorState {
       if (record.promoted === true) state.promoted = true;
       const notices = record.loginNotices;
       if (typeof notices === "number" && Number.isFinite(notices) && notices > 0) state.loginNotices = Math.floor(notices);
+      const helper = record.promotedHelper;
+      if (typeof helper === "string" && helper !== "") state.promotedHelper = helper;
     }
   } catch {
     // 没有或读不了：当默认值
@@ -108,8 +117,10 @@ export function readIndicatorState(dataDir: string): IndicatorState {
 export function writeIndicatorState(dataDir: string, state: IndicatorState): void {
   const path = join(dataDir, INDICATOR_STATE_FILE);
   const temporary = `${path}.${process.pid}.tmp`;
+  const content: IndicatorState = { promoted: state.promoted, loginNotices: state.loginNotices };
+  if (state.promotedHelper !== undefined) content.promotedHelper = state.promotedHelper;
   try {
-    writeFileSync(temporary, JSON.stringify({ promoted: state.promoted, loginNotices: state.loginNotices }));
+    writeFileSync(temporary, JSON.stringify(content));
     renameSync(temporary, path);
   } catch (error) {
     try {
@@ -121,8 +132,15 @@ export function writeIndicatorState(dataDir: string, state: IndicatorState): voi
   }
 }
 
+/** 这个助手的图标已经提到过可见区：记过 promoted，且记的就是这个助手（没记路径、或者不知道当前助手在哪，都当作提过）。 */
+export function alreadyPromoted(state: IndicatorState, helper: string | null, platform: NodeJS.Platform): boolean {
+  if (!state.promoted) return false;
+  if (state.promotedHelper === undefined || helper === null) return true;
+  return samePath(state.promotedHelper, helper, platform);
+}
+
 /**
- * 第一次显示时附带的一次性要求：只有 Windows；还没成功提到过可见区就 promote；
+ * 第一次显示时附带的一次性要求：只有 Windows；这个助手还没成功提到过可见区就 promote；
  * 由登录拉起（SCREENMEMO_LAUNCH=login）且开机通知还没弹满 LOGIN_NOTICE_LIMIT 次就带 notice。
  */
 export function firstShowExtras(
@@ -130,10 +148,11 @@ export function firstShowExtras(
   env: NodeJS.ProcessEnv,
   state: IndicatorState,
   lang: IndicatorLanguage,
+  helper: string | null,
 ): Pick<IndicatorArgs, "promote" | "notice"> {
   if (platform !== "win32") return {};
   const extras: Pick<IndicatorArgs, "promote" | "notice"> = {};
-  if (!state.promoted) extras.promote = true;
+  if (!alreadyPromoted(state, helper, platform)) extras.promote = true;
   if (env[ENGINE_ENV.launch] === "login" && state.loginNotices < LOGIN_NOTICE_LIMIT) extras.notice = NOTICES[lang];
   return extras;
 }
@@ -142,6 +161,7 @@ const defaultDeps: RecordingIndicatorDeps = {
   showIndicator,
   hideIndicator,
   onNativeEvent,
+  helperPath: nativeHelperPath,
   spawn: (command, args, options) => spawn(command, args, options),
   env: process.env,
   platform: process.platform,
@@ -272,6 +292,7 @@ export async function startRecordingIndicator(
   const lang = resolveIndicatorLanguage(options.dataDir, deps.systemLocale());
   let current = indicatorArgsFor(lang, deps.env);
   let configTimer: ReturnType<typeof setTimeout> | undefined;
+  const helper = deps.platform === "win32" ? deps.helperPath() : null;
 
   const saveState = (change: (state: IndicatorState) => IndicatorState, what: string) => {
     try {
@@ -293,8 +314,13 @@ export async function startRecordingIndicator(
     } else if (event.action === "open") {
       openApp(deps);
     } else if (event.action === "promoted") {
-      // 只提这一次：之后用户在系统设置里改回隐藏，就照用户的来
-      saveState((state) => ({ ...state, promoted: true }), "图标已提到可见区");
+      // 这个助手只提这一次：之后用户在系统设置里改回隐藏，就照用户的来
+      saveState((state) => {
+        const next: IndicatorState = { ...state, promoted: true };
+        if (helper !== null) next.promotedHelper = helper;
+        else delete next.promotedHelper;
+        return next;
+      }, "图标已提到可见区");
       console.info("录制图标：已提到通知区域的可见部分");
     } else if (event.action === "promote-unavailable") {
       // 不记：下次启动再试（Windows 10 没有这个设置，每次只是多等 15 s 的后台线程）
@@ -317,7 +343,7 @@ export async function startRecordingIndicator(
     }, CONFIG_DEBOUNCE_MS);
   });
 
-  const extras = firstShowExtras(deps.platform, deps.env, readIndicatorState(options.dataDir), lang);
+  const extras = firstShowExtras(deps.platform, deps.env, readIndicatorState(options.dataDir), lang, helper);
   // 带上开机通知就先记一次（在显示之前记：哪怕这次显示出了问题，也不会因此每次开机都弹）
   if (extras.notice) saveState((latest) => ({ ...latest, loginNotices: latest.loginNotices + 1 }), "开机通知次数");
   try {

@@ -106,6 +106,18 @@ function helperPath(): string {
   return binary;
 }
 
+/**
+ * 原生助手可执行文件的路径；找不到返回 null。Windows 通知区域的设置条目按 exe 路径区分（开发版、装在别处的安装版各是各的），
+ * 录制图标据此记「提到可见区的是哪个助手」。
+ */
+export function nativeHelperPath(): string | null {
+  try {
+    return helperPath();
+  } catch {
+    return null;
+  }
+}
+
 const defaultDeps: NativeClientDeps = {
   spawnHelper: () => spawn(helperPath(), [], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true }),
   setTimeout: (callback, ms) => setTimeout(callback, ms),
