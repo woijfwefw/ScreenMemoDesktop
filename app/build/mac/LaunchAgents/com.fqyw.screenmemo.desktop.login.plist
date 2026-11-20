@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  登录时后台录制：app.setLoginItemSettings({ type: "agentService", serviceName: "com.fqyw.screenmemo.desktop.login.plist" })
+  通过 SMAppService 注册的就是这个文件（electron-builder.json 的 mac.extraFiles 把它放到 Contents/Library/LaunchAgents/）。
+  serviceName 要写完整文件名（带 .plist）：Electron 把它原样交给 SMAppService agentServiceWithPlistName，
+  后者按文件名在 Contents/Library/LaunchAgents/ 里找，不会自己补扩展名；Label 是文件名去掉 .plist。
+  拉起的是 app 主程序并带 background 启动参数（见 ProgramArguments）：只拉起引擎就退出，不建窗口。
+  （XML 注释里不能出现两个连字符，所以这里不写参数原文。）
+  RunAtLoad：登录时运行全靠它，但它也意味着 register() 当场就会把这个 agent 装进当前会话并跑一次
+  （用户在应用里打开开关、或在「系统设置 › 通用 › 登录项」里批准时都会）。这一次不是登录，
+  启动器要自己认出来、不拉起引擎，否则用户停掉的录制会被开关悄悄重新打开。
+  AbandonProcessGroup：启动器退出后不连带杀掉它拉起的引擎；不设 KeepAlive：启动器本来就该马上退出。
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.fqyw.screenmemo.desktop.login</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/ScreenMemoDesktop</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>Contents/MacOS/ScreenMemoDesktop</string>
+		<string>--background</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.fqyw.screenmemo.desktop</string>
+	</array>
+</dict>
+</plist>
