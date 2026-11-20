@@ -30,10 +30,13 @@ node scripts/perf/pick-frames.mjs --out D:\perf-samples\frames   # 挑一组样�
 - 每个脚本都支持 `--help`。
 - 选项也可以用环境变量给：`--frames` 没给时读 `SCREENMEMO_PERF_FRAMES`，`--models` 读 `SCREENMEMO_PERF_MODELS`，
   依此类推（`SCREENMEMO_PERF_` + 选项名大写、横线换下划线）。例外：`ab-ocr.mjs` 起的子进程不继承
-  `SCREENMEMO_PERF_SESSION / _DIST / _OUT / _NAME`（这几项按变体给），免得 shell 里留着的值悄悄混进基线。
+  `SCREENMEMO_PERF_SESSION / _DIST / _OUT / _NAME / _REC_CACHE`（这几项按变体给），免得 shell 里留着的值悄悄混进基线。
 - 要对比改动前的版本：把旧版本编译到另一个目录（例如另开一个 git worktree 编译），用 `--dist <那个目录>`
   （或 `ab-ocr.mjs` 的变体里写 `"dist"`）。第一期之前的编译产物（`84968e3` 以前）没有导出 `OCR_SESSION_OPTIONS`、
   `REC_BATCH_SIZE`：对它不能用 `--session`（会直接报错），结果里的批大小、宽度上限记为 `null`。
+  旧产物缺的东西结果里都如实标注：没有 `tuneSharp` 时 `tuneSharp` 记 `"unavailable"`（sharp 是默认设置，不会标成引擎设置）；
+  没有识别结果缓存（`cd6cb2d` 以前）时 `recognitionCache` 记 `null`；没有常驻连接（`data/connection.js`）时
+  `bench-queries.mjs` 只测「每次开库」，`--explain` 也在这种方式下记 SQL。
 - `.mjs` 不在两个 tsconfig 的 include（`src`、`desktop/**/*.ts`）里，文件名也不是 `*.test.*`，tsc / vitest 都不会收进去。
 - `.ps1` 存成带 BOM 的 UTF-8，Windows PowerShell 5.1 才能正确读中文。
 
@@ -67,14 +70,36 @@ node scripts/perf/pick-frames.mjs --out D:\perf-samples\frames   # 挑一组样�
 node scripts/perf/bench-ocr.mjs --frames D:\perf-samples\frames --out D:\perf-samples\out\after.json
 ```
 
-用引擎的 `PpOcr` 把样本识别一遍（先热身 1 帧，不计入）。会话参数、每批行数、宽度上限都是当前 `ocr.ts` 的；
-建 `PpOcr` 前和引擎的 OCR 工作线程一样调一次 `tuneSharp()`。
+用引擎的 `PpOcr` 把样本识别一遍。会话参数、每批行数、宽度上限、识别结果缓存的大小都是当前 `ocr.ts` 的；
+建 `PpOcr` 前和引擎的 OCR 工作线程一样调一次 `tuneSharp()`（结果里 `settings.tuneSharp`：`tuned`，旧产物没有是 `unavailable`）。
+
+热身（第一次推理要建线程池、分配内存）用的是一张**合成图**：第一帧反色 + 左右镜像，不计入、也不在测量集里。
+不能拿样本里的帧热身——识别结果缓存按送进识别模型的像素记，热身过的那帧再计入测量时几乎每行都命中，
+每帧 CPU 会少算（24 帧的样本上约 3%）。反色后每个文字框的像素都和原帧不同，测量帧要命中热身留下的缓存条目，
+得有一行文字和「反色又镜像」的文字逐像素相同，实际上不会发生。
+第一帧检测不到文字时换第二、三帧合成；都没有文字会提示「识别模型没热身」。
 
 - 输出：每帧 CPU 秒 `cpuPerFrame`、墙钟秒 `wallPerFrame`、检测 / 识别推理各占多少 CPU（`stageCpuPerFrame`，
   `other` 是解码、缩放、裁切、CTC 这些前后处理）、识别张量最大宽度、加载模型前后 / 结束 / 峰值 RSS，
   以及实际用的会话参数和批大小。行数有三个数，前后对比时看对的那个：
   `avgLines` 是输出文字的平均行数；`recBoxesPerFrame` 是每帧送进识别模型的文字框数（各批的 N 相加，和批大小无关）；
   `recRunsPerFrame` 是每帧跑了几次识别推理（现在一行一批，等于文字框数；旧代码 8 行一批时约为它的 1/8）。
+  有识别结果缓存时，命中的行不跑识别模型，`recBoxesPerFrame` / `recRunsPerFrame` 只数没命中的行。
+- `recognitionCache`：识别结果缓存（`PpOcr.recognitionCacheStats()`）在测量帧上的情况，热身的不算。
+  - `hits` 命中、没跑识别模型的行数；`misses` 没命中、跑了模型的行数（各遍合计）。`hits + misses` 是总行数，
+    一行一批时约等于 `avgLines × 帧数 × 遍数`，`misses` 约等于 `recBoxesPerFrame × 帧数 × 遍数`。
+  - `hitRate` = `hits / (hits + misses)`。识别推理的 CPU 大致按 `1 − hitRate` 缩小（命中的行还要缩放、算一次哈希，
+    但远小于推理），所以整帧 CPU 的节省小于命中率。命中率取决于样本帧彼此有多像：`pick-frames.mjs` 挑的是 7 天里
+    各应用随机的帧，帧与帧隔得远，命中率低（`ocr.ts` 注释里隔几小时到几天的 27 帧上是 11%）；连续录下来的帧菜单、
+    标题栏、侧栏、没滚动的正文都不变，命中率高得多（连续 30 帧上 36%）。引擎按录制顺序识别连续的帧，
+    实际命中率更接近后一种，随机样本上量到的偏保守。样本很少（`--limit` 几帧）时命中率没什么意义。
+  - `entries` 是结束时缓存里的条数（含热身留下的 `warmupEntries`），上限是 `settings.recCacheEntries`；
+    到了上限说明缓存装不下这组样本，最旧的被挤掉了。
+  - `enabled: false`：用 `--rec-cache 0` 关掉了。`recognitionCache: null`：这份编译产物没有这个缓存（`cd6cb2d` 以前）。
+- `byPass`：每一遍各自的每帧 CPU、墙钟和命中率 `recCacheHitRate`。有缓存时第 2 遍起这组样本的每一行都已经在缓存里，
+  命中率接近 100%，相当于「屏幕完全不动」，每帧 CPU 会低很多。所以和没有缓存的旧产物比每帧 CPU 时用 `--passes 1`
+  （噪声靠 `ab-ocr.mjs` 的 `--rounds` 抵消）；想看缓存之外的改动，用 `--rec-cache 0` 把缓存关掉再比。
+- `--rec-cache <n>`：识别结果缓存的条数上限，`0` 关掉；默认是 `ocr.ts` 的 `REC_CACHE_ENTRIES`。旧产物上不起作用（会提示）。
 - `--models <dir>`：模型来源（只读），默认应用数据目录下的 `models`；会先拷进临时目录。
 - `--tier best|medium|mobile`、`--limit <n>`、`--passes <n>`、`--below-normal`（降优先级，和引擎一样）。
 - `--session '<json>'`：只在本进程里覆盖会话参数做实验，例如 `'{"intraOpNumThreads":4,"extra":{}}'`
@@ -91,7 +116,11 @@ node scripts/perf/ab-ocr.mjs --frames D:\perf-samples\frames --rounds 2 `
 ```
 
 每个变体每遍起一个新的 node 进程跑 `bench-ocr.mjs`，按 A B A B 交替，最后按变体取中位数列表。
-变体可以写 `dist`（另一份编译产物，没写就显式用 `app/dist-desktop`）和 `session`（覆盖会话参数）。
+变体可以写 `dist`（另一份编译产物，没写就显式用 `app/dist-desktop`）、`session`（覆盖会话参数）和
+`recCache`（同 `--rec-cache`，`0` 关掉识别结果缓存）。
+每遍打一行结果，汇总表里「识别缓存」一列是 `recognitionCache` 的命中率（命中/未命中，条目数），各取中位数：
+「无」是产物里没有这个缓存，「关」是变体写了 `"recCache": 0`。拿新产物和旧产物比时，每帧 CPU 的差里有一部分来自缓存，
+看这一列知道占了多少；要把缓存的效果分开，加一个 `{"name":"after-nocache","recCache":0}` 变体一起跑。
 每次的结果 JSON 在 `--out-dir`（默认新建临时目录）；中途有一遍失败时，报错里会带上这个目录（已跑完的结果含识别文字，记得删）。
 `--frames/--models/--tier/--limit/--passes/--below-normal` 原样转给 `bench-ocr.mjs`。
 
@@ -116,7 +145,9 @@ node scripts/perf/compare-ocr.mjs --db $env:APPDATA\ScreenMemoDesktop\screenmemo
 ### bench-loop.mjs — 采集循环的内存
 
 按引擎主线程的流程（解析 → 去重 → 存帧）把样本跑 `--passes`（默认 2）遍，报结束时 RSS、峰值、堆、CPU 秒。
-默认和引擎一样先 `tuneSharp()`，`--untuned` 对比 sharp 默认设置。
+默认和引擎一样先 `tuneSharp()`，`--untuned` 对比 sharp 默认设置。结果里 `mode` / `tuneSharp` 按实际情况标：
+`tuned`「引擎设置（tuneSharp）」、`untuned`、`unavailable`（旧产物没有 `tuneSharp`，跑的其实是 sharp 默认设置）。
+`bench-capture.mjs` 的结果里也是这两个字段。
 
 ### bench-ocr-mem.mjs — OCR 工作线程的内存走势
 
@@ -140,8 +171,10 @@ node scripts/perf/bench-queries.mjs --data-dir D:\perf-samples\snap  # 复用已
 把 `SCREENMEMO_DATA_DIR` 指到快照目录，用数据层自己的 `queryCommands` 测：首次开库（含快照上的迁移）、
 `openDatabase()+close` 的单次开销、`home_stats`、今天和最大一天的整天 `day_frames`、`day_ocr_progress`，
 每项分「每次开库」和「常驻连接」（数据 worker 现在的用法）两种；再列整天帧的 JSON / 结构化克隆大小。
-`--explain` 记下每条命令实际执行的 SQL，打印 `EXPLAIN QUERY PLAN`（看有没有走索引）；只在常驻连接下记，
-而且先空跑一条命令把常驻连接打开，迁移检查的语句不会混进来。
+`--explain` 记下每条命令实际执行的 SQL（包一层 `DatabaseSync.prepare`），打印 `EXPLAIN QUERY PLAN`（看有没有走索引）。
+有常驻连接时在常驻连接下记，而且先空跑一条命令把常驻连接打开，迁移检查的语句不会混进来；
+没有常驻连接的旧产物在「每次开库」下记：先记下单纯开一次库会 prepare 哪些语句（迁移检查），记命令时把它们减掉
+（命令自己的 SQL 恰好和迁移检查同一句的话会一起被减掉，打印里会说减了几条）。
 快照会被迁移，所以 `--data-dir` 只能是副本（指到应用数据目录、仓库里都会被拒绝）。
 自动拍的临时快照在退出时删掉——包括拍到一半出错、跑的过程中出错、按 Ctrl+C（同步的 `VACUUM INTO` 要等它拍完才响应）；
 只有拍完整了又给了 `--keep` 才保留并打印路径。

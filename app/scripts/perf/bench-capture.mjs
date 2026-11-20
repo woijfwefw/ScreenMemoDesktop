@@ -1,7 +1,10 @@
 // 采集主线程每帧的几段开销：原生助手回传的解析（JSON + base64）→ pHash 去重 → 存帧（编码 + sha256 + 写文件 + 写库）。
 // 去重用引擎的 FrameDeduper，存帧用引擎的 Store.saveFrame（编码设置取 CaptureRules 的默认值），都对着临时数据目录。
 // 原生助手截到的是 PNG（带 alpha），这里把样本帧转成 RGBA PNG 来模拟。--alt 另外测几种备选编码（只用 sharp，不是引擎代码）。
-import { args, cpuSeconds, distDir, importDist, intArg, listFrames, machine, makeTemp, mb, peakRssMb, removeTemp, round } from "./lib.mjs";
+import {
+  TUNE_SHARP_LABELS, applyTuneSharp, args, cpuSeconds, distDir, importDist, intArg, listFrames, machine, makeTemp, mb,
+  peakRssMb, removeTemp, round,
+} from "./lib.mjs";
 
 const usage = `
 用法：node scripts/perf/bench-capture.mjs --frames <样本帧目录> [选项]
@@ -30,7 +33,7 @@ const { FrameDeduper } = await importDist(dist, "engine/dedupe.js");
 const { Store } = await importDist(dist, "engine/store.js");
 const { CaptureRules } = await importDist(dist, "engine/config.js");
 const { nativeModule } = await importDist(dist, "shared/runtime.js");
-if (!values.untuned) tuneSharp?.(); // 旧版本的编译产物里没有 tuneSharp
+const tuning = applyTuneSharp(tuneSharp, { skip: values.untuned }); // 旧版本的编译产物里没有 tuneSharp，如实记 unavailable
 const sharp = nativeModule("sharp");
 
 const temp = makeTemp("capture");
@@ -76,7 +79,7 @@ try {
   console.table(rows);
   console.log(JSON.stringify({
     frames: pngs.length, reps, savedRows: saved, avgPngKB: Math.round(pngs.reduce((a, b) => a + b.length, 0) / pngs.length / 1024),
-    tuned: !values.untuned, rssMB: mb(process.memoryUsage().rss), peakRssMB: peakRssMb(),
+    tuneSharp: tuning, mode: TUNE_SHARP_LABELS[tuning], rssMB: mb(process.memoryUsage().rss), peakRssMB: peakRssMb(),
     sharp: { concurrency: sharp.concurrency(), cache: sharp.cache() }, machine: machine(),
   }));
 } finally {

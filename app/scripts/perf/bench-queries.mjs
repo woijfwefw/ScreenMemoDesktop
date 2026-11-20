@@ -1,6 +1,7 @@
 // 界面轮询的数据命令有多快：用数据层自己的 queryCommands（编译产物 data/queries.js）对着一份数据库快照跑。
 // 两种连接方式都测：每条命令开库 + 关库（测试 / 主进程里直接调的走法），和数据 worker 现在用的常驻连接。
-// --explain 记下每条命令实际执行的 SQL，打印 EXPLAIN QUERY PLAN，看有没有走索引。
+// --explain 记下每条命令实际执行的 SQL（包一层 DatabaseSync.prepare），打印 EXPLAIN QUERY PLAN，看有没有走索引；
+// 有常驻连接时在常驻连接下记，没有 data/connection.js 的旧产物在「每次开库」下记（去掉开库时的迁移检查语句）。
 // 快照：--data-dir 给一个已有快照的目录（里面的 screenmemo.db 会被迁移，只动快照），
 // 否则从 --source（默认应用数据库）只读 VACUUM INTO 一份到临时目录，跑完删掉。
 import { createRequire } from "node:module";
@@ -64,21 +65,30 @@ try {
     ? (await importDist(dist, "data/connection.js")).enableSharedConnection
     : null;
 
-  // 记录 SQL：只在 recording 期间把 prepare 过的语句收进来（迁移等别的 prepare 不收）
+  // 记录 SQL：包一层 DatabaseSync.prepare，只在 recording 期间把 prepare 过的语句收进来（别的时候的 prepare 不收）
   let recording = null;
   const prepare = DatabaseSync.prototype.prepare;
   DatabaseSync.prototype.prepare = function (sql, ...rest) {
-    if (recording) recording.add(sql.replace(/\s+/g, " ").trim());
+    if (recording && typeof sql === "string") recording.add(sql.replace(/\s+/g, " ").trim());
     return prepare.call(this, sql, ...rest);
   };
+  const record = (fn) => {
+    const statements = new Set();
+    recording = statements;
+    try { fn(); } finally { recording = null; }
+    return statements;
+  };
   const plans = new Map();
+  // --explain 在哪种连接方式下记：有常驻连接时在常驻连接下记（开库、迁移检查只在第一条命令时跑，先空跑一条就不会混进来）；
+  // 旧产物没有 data/connection.js，只有「每次开库」，每条命令的 prepare 里都混着开库时迁移检查的语句：
+  // 先记下单纯开一次库会 prepare 哪些语句，记命令时减掉（命令自己的 SQL 恰好和迁移检查同一句的话会一起被减掉）
+  const explainMode = enableSharedConnection ? "常驻连接" : "每次开库";
+  let openStatements = new Set();
 
   const rows = [];
   function time(label, fn, n = reps) {
-    // 只在常驻连接下记：每次开库时 prepare 里还混着迁移检查的语句
-    if (values.explain && label.includes("[常驻连接]") && !plans.has(label)) {
-      recording = new Set();
-      try { fn(); } finally { plans.set(label, [...recording]); recording = null; }
+    if (values.explain && label.includes(`[${explainMode}]`) && !plans.has(label)) {
+      plans.set(label, [...record(fn)].filter((sql) => !openStatements.has(sql)));
     } else {
       fn(); // 热身
     }
@@ -93,6 +103,8 @@ try {
   openDatabase().close();
   rows.push({ 项目: "首次开库（含快照上的迁移）", "ms/次": round(performance.now() - firstOpen, 1) });
   time("openDatabase() + close（每条命令单独开库的开销）", () => openDatabase().close(), Math.max(reps, 20));
+  // 快照上的迁移在首次开库时已经跑完，这里记到的是之后每次开库都会跑的迁移检查
+  if (values.explain && !enableSharedConnection) openStatements = record(() => openDatabase().close());
 
   const pad = (n) => String(n).padStart(2, "0");
   const now = new Date();
@@ -137,10 +149,14 @@ try {
   console.log(JSON.stringify({ totalFrames: stats.totalCount, todayFrames: stats.todayCount, days: stats.dayCount, rssMB: mb(process.memoryUsage().rss), machine: machine() }));
 
   if (values.explain) {
+    if (!enableSharedConnection) {
+      console.log(`\n这份编译产物没有常驻连接（data/connection.js），SQL 是在「每次开库」下记的，已去掉开库时迁移检查的 ${openStatements.size} 条语句`);
+    }
     const db = openDatabase();
     try {
       for (const [label, statements] of plans) {
         console.log(`\n== ${label}`);
+        if (statements.length === 0) console.log("  （没记到 SQL）");
         for (const sql of statements) {
           let plan;
           try {

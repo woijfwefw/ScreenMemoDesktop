@@ -71,6 +71,25 @@ export function importDist(dist, rel) {
 }
 
 /**
+ * 照引擎的做法调 tuneSharp()（关 libvips 缓存、单线程），返回实际情况，结果里按它如实标注：
+ * "tuned" 调了；"untuned" 按 --untuned 没调；"unavailable" 这份编译产物没导出 tuneSharp（第一期之前的旧版本），
+ * sharp 用的是默认设置——和 "untuned" 一样，不能标成引擎设置。
+ */
+export function applyTuneSharp(tuneSharp, { skip = false } = {}) {
+  if (skip) return "untuned";
+  if (typeof tuneSharp !== "function") return "unavailable";
+  tuneSharp();
+  return "tuned";
+}
+
+/** applyTuneSharp 返回值的中文说明 */
+export const TUNE_SHARP_LABELS = {
+  tuned: "引擎设置（tuneSharp）",
+  untuned: "untuned（sharp 默认缓存、多线程）",
+  unavailable: "旧产物没有 tuneSharp（sharp 默认缓存、多线程）",
+};
+
+/**
  * 应用默认的数据目录（和 desktop/shared/paths.ts 的 dataDir() 同一套规则，但不 mkdir、不看 SCREENMEMO_DATA_DIR）。
  * 只用来：①当只读来源的默认值（模型、数据库）；②拒绝往里写。
  */
