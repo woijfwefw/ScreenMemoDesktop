@@ -34,7 +34,8 @@ npm run dev
 | 路径 | 内容 |
 |---|---|
 | `src/` | React 页面、AI 功能、`platform.ts` 桌面入口与流式 HTTP 适配 |
-| `desktop/main.ts` | Electron 主进程、窗口和桌面命令 |
+| `desktop/main.ts` | 薄入口：带 `--background`（登录项）时走 `desktop/login-launch.ts` 只拉起录制引擎，否则加载完整应用 |
+| `desktop/app-main.ts` | Electron 主进程、窗口和桌面命令 |
 | `desktop/preload.cts` | `contextBridge` 接口 |
 | `desktop/data-worker.ts`、`desktop/data/` | 数据查询、动态分段、图片与历史维护 |
 | `desktop/shared/` | 共享配置、数据库、原生桥接、路径和运行时 |

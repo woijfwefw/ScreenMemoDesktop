@@ -1,8 +1,21 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// macOS 注册前会在数据目录写「正在注册」标记：缺省的 dataDir() 换成临时目录，绝不碰真实数据目录
+const tmp = vi.hoisted(() => ({ dir: "" }));
+vi.mock("./shared/paths.js", () => ({ dataDir: () => tmp.dir }));
+
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
-  createLoginItem, LOGIN_ITEM_NAME, LOGIN_ITEM_REASON, loggingLoginItemPort, MAC_LOGIN_PLIST, MAC_LOGIN_SERVICE, plainArgs,
+  createLoginItem, LOGIN_ITEM_NAME, LOGIN_ITEM_REASON, LOGIN_ITEM_REGISTERING_FILE, LOGIN_ITEM_REGISTERING_MS,
+  loggingLoginItemPort, loginItemRegisteringRecently, MAC_LOGIN_PLIST, MAC_LOGIN_SERVICE, markLoginItemRegistering, plainArgs,
   type LoginItemPort, type LoginItemQuery, type LoginItemWrite,
 } from "./login-item.js";
+
+tmp.dir = mkdtempSync(join(tmpdir(), "sm-login-item-"));
+afterAll(() => rmSync(tmp.dir, { recursive: true, force: true }));
+const markerPath = () => join(tmp.dir, LOGIN_ITEM_REGISTERING_FILE);
 
 const EXE = "C:\\Users\\u\\AppData\\Local\\Programs\\ScreenMemoDesktop\\ScreenMemoDesktop.exe";
 const OLD_EXE = "D:\\Apps\\ScreenMemoDesktop\\ScreenMemoDesktop.exe";
@@ -338,6 +351,93 @@ describe("macOS：SMAppService agent", () => {
     const item = createLoginItem({ platform: "darwin", isPackaged: true, execPath: "/x", port: new FakeMacPort("enabled"), openExternal: (url) => { opened.push(url); } });
     await item.openSystemSettings();
     expect(opened).toEqual(["x-apple.systempreferences:com.apple.LoginItems-Settings.extension"]);
+  });
+
+  describe("注册前写「正在注册」标记（launchd 按 RunAtLoad 立刻拉起的那一次不录制）", () => {
+    beforeEach(() => rmSync(markerPath(), { force: true }));
+
+    it("register() 之前标记已经写好，内容是当前时间", () => {
+      const seen: boolean[] = [];
+      const port = new FakeMacPort("not-registered");
+      const set = port.set.bind(port);
+      port.set = (settings) => { seen.push(existsSync(markerPath())); set(settings); };
+      const before = Date.now();
+      macItem(port).sync(true);
+      expect(seen).toEqual([true]);
+      const at = Number(readFileSync(markerPath(), "utf8"));
+      expect(at).toBeGreaterThanOrEqual(before);
+      expect(at).toBeLessThanOrEqual(Date.now());
+    });
+
+    it("dataDir 选项指定写到哪里", () => {
+      const other = mkdtempSync(join(tmpdir(), "sm-login-item-dir-"));
+      try {
+        createLoginItem({ platform: "darwin", isPackaged: true, execPath: "/x", port: new FakeMacPort("not-found"), dataDir: () => other }).sync(true);
+        expect(existsSync(join(other, LOGIN_ITEM_REGISTERING_FILE))).toBe(true);
+        expect(existsSync(markerPath())).toBe(false);
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      ["已注册（enabled）想要开", "enabled", true],
+      ["要求批准想要开", "requires-approval", true],
+      ["想要关", "enabled", false],
+    ] as const)("%s：不注册，也不写标记", (_label, status, desired) => {
+      macItem(new FakeMacPort(status)).sync(desired);
+      expect(existsSync(markerPath())).toBe(false);
+    });
+
+    it("Windows 注册不写标记（Run 键不会立刻拉起）", () => {
+      windowsItem(new FakeWindowsPort()).item.sync(true);
+      expect(existsSync(markerPath())).toBe(false);
+    });
+
+    it("写不了标记也照常注册", () => {
+      const port = new FakeMacPort("not-registered");
+      const item = createLoginItem({ platform: "darwin", isPackaged: true, execPath: "/x", port, dataDir: () => join(tmp.dir, "不存在", "更深") });
+      expect(item.sync(true).status).toBe("ok");
+    });
+  });
+});
+
+describe("「正在注册」标记的读取（启动器用）", () => {
+  beforeEach(() => rmSync(markerPath(), { force: true }));
+
+  it("没有标记：false", () => {
+    expect(loginItemRegisteringRecently(tmp.dir)).toBe(false);
+  });
+
+  it("15 秒内：true，标记留着", () => {
+    const now = 1_800_000_000_000;
+    markLoginItemRegistering(tmp.dir, now - 3_000);
+    expect(loginItemRegisteringRecently(tmp.dir, now)).toBe(true);
+    expect(loginItemRegisteringRecently(tmp.dir, now + LOGIN_ITEM_REGISTERING_MS - 3_000)).toBe(true);
+    expect(existsSync(markerPath())).toBe(true);
+  });
+
+  it("过期：false，标记删掉", () => {
+    const now = 1_800_000_000_000;
+    markLoginItemRegistering(tmp.dir, now - LOGIN_ITEM_REGISTERING_MS - 1);
+    expect(loginItemRegisteringRecently(tmp.dir, now)).toBe(false);
+    expect(existsSync(markerPath())).toBe(false);
+  });
+
+  it("墙钟往回拨很多（标记来自很远的「未来」）：当作过期删掉", () => {
+    const now = 1_800_000_000_000;
+    markLoginItemRegistering(tmp.dir, now + 10 * 60_000);
+    expect(loginItemRegisteringRecently(tmp.dir, now)).toBe(false);
+    expect(existsSync(markerPath())).toBe(false);
+  });
+
+  it("内容读不出数字：按文件修改时间算", () => {
+    writeFileSync(markerPath(), "");
+    expect(loginItemRegisteringRecently(tmp.dir)).toBe(true);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(markerPath(), old, old);
+    expect(loginItemRegisteringRecently(tmp.dir)).toBe(false);
+    expect(existsSync(markerPath())).toBe(false);
   });
 });
 

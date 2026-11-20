@@ -1,21 +1,32 @@
 import { app, systemPreferences } from "electron";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { readConfig } from "./shared/config.js";
 import { dataDir } from "./shared/paths.js";
 import { spawnEngineDetached, type EngineSpawnOptions } from "./engine-spawn.js";
 import { engineRuntimePaths, openAtLoginAcknowledged, openAtLoginWanted, type EngineRuntimePaths } from "./engine-runtime.js";
+import { bootTimeMs, filePid, processState, type ProcessState } from "./engine/instance.js";
+import { captureIntervalOf, heartbeatStaleAfterMs } from "./shared/browser-policy.js";
+import { loginItemRegisteringRecently } from "./login-item.js";
 
 /*
  * 登录时的一次性启动器（登录项以 `ScreenMemoDesktop --background` 拉起，main.ts 分流到这里）。
  * 只做一件事：按设置拉起录制引擎，然后马上退出——不拿单实例锁、不建窗口、不等 ready（所以也不起 GPU 进程）。
  * 之后常驻的只有引擎和它的原生助手。
  *
- * 只 import electron、node:*、shared/paths、shared/config、engine-spawn、engine-runtime：
+ * 只 import electron、node:*、shared/paths、shared/config、shared/browser-policy（心跳过期的纯函数）、engine-spawn、
+ * engine-runtime、engine/instance（只用读 pid / process.kill(pid, 0) 的那几个函数）、login-item（「正在注册」标记）：
  * 碰 cli / mcp / browser-integration / data-client 会把完整应用的初始化带进来。
  * 退出一律用 app.exit：app.quit 会走 before-quit，在完整应用里那会按 stop_on_quit 停掉引擎。
- * 整个流程不起 PowerShell、不核对引擎身份（每次要 0.7 s）：两个引擎同时起来时由引擎自己的实例锁去重。
+ * 整个流程不起 PowerShell、不核对引擎身份（每次要 0.7 s）：engine.pid 的进程活着 + 心跳新鲜、而且之后心跳还在往前走，
+ * 才当引擎已在跑，省一次 node 启动。这个检查只为省一次启动，判断一律偏向拉起：漏判只多起一次 node，随后由引擎自己的
+ * 实例锁（带身份核对）去重；误判却会让整个登录会话都不录制。
  */
+
+/** 时钟误差的余量：os.uptime() 的误差 + 开机后对时（和 engine/instance.ts 的 BOOT_SLACK_MS 一致）；比 now 还晚这么多的心跳不认 */
+const CLOCK_SLACK_MS = 5_000;
+/** 确认心跳是否在走时，多久读一次 */
+const HEARTBEAT_POLL_MS = 500;
 
 /** spawnEngineDetached 返回的子进程里，启动器只用到 once */
 export interface SpawnedEngine {
@@ -37,13 +48,92 @@ export interface LoginLaunchDeps {
   log: (message: string) => void;
   /** 等 spawn / error 事件的上限，缺省 15 s */
   timeoutMs?: number;
+  /** 进程在不在（process.kill(pid, 0)）；测试注入 */
+  processState?: (pid: number) => ProcessState;
+  /** 墙钟毫秒；测试注入 */
+  now?: () => number;
+  /** 这次开机的时刻（墙钟毫秒）；测试注入，缺省按 os.uptime() 推算 */
+  bootTime?: () => number;
+  /** 确认心跳在走时的等待；测试注入 */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** 看一眼时 engine.pid 里的进程和它最后一次心跳（墙钟毫秒） */
+export interface EngineSighting {
+  pid: number;
+  beat: number;
+}
+
+/** engine.heartbeat 的时刻；没有文件、或写着 0（引擎退出时没删掉）返回 null。读不出数字（正好在写）用文件修改时间 */
+export function readHeartbeat(directory: string): number | null {
+  const heartbeatPath = join(directory, "engine.heartbeat");
+  try {
+    const text = readFileSync(heartbeatPath, "utf8").trim();
+    const value = Number(text);
+    const beat = text !== "" && Number.isSafeInteger(value) && value >= 0 ? value : statSync(heartbeatPath).mtimeMs;
+    return beat > 0 ? beat : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 看一眼：同一数据目录里像是有引擎在跑——engine.pid 的进程活着，engine.heartbeat 在 staleAfterMs 之内、这次开机之后、
+ * 不晚于现在（引擎每轮循环都写；停下时先删心跳）。只读文件 + process.kill(pid, 0)。光看这一眼还不够，见 heartbeatAdvances。
+ * - staleAfterMs 用宿主判断「是否在录」的同一个标准 heartbeatStaleAfterMs(采集间隔)，即 max(30 s, 3 × 采集间隔)，
+ *   不用引擎实例锁那个宽得多的 2 分钟。
+ * - 来自未来的心跳不认：墙钟被往回拨（双系统 RTC 一个存 UTC 一个存本地时间、开机后还没对时）时 now - beat 是负数，
+ *   开机时刻也跟着墙钟前移，两项检查都会放过它。
+ * - EPERM（denied）不算在跑：登录时不会已有提升权限运行的引擎，碰不了的基本是 pid 被系统进程复用了。
+ */
+export function runningEngine(directory: string, options: {
+  processState?: (pid: number) => ProcessState; now?: number; bootTime?: number; staleAfterMs?: number;
+} = {}): EngineSighting | null {
+  const pid = filePid(join(directory, "engine.pid"));
+  if (pid === undefined) return null;
+  if ((options.processState ?? processState)(pid) !== "alive") return null;
+  const beat = readHeartbeat(directory);
+  if (beat === null) return null;
+  const now = options.now ?? Date.now();
+  const bootedAt = options.bootTime ?? bootTimeMs(now);
+  const staleAfterMs = options.staleAfterMs ?? heartbeatStaleAfterMs(captureIntervalOf({}));
+  if (beat > now + CLOCK_SLACK_MS) return null;
+  if (now - beat > staleAfterMs) return null;
+  if (beat < bootedAt - CLOCK_SLACK_MS) return null;
+  return { pid, beat };
+}
+
+/**
+ * 再确认：看到的心跳之后还在往前走，才算引擎真在跑。
+ * 注销后马上重新登录（改缩放后「注销以应用」）、或快速启动下关机后很快开机时，上一个会话被直接结束的引擎留下的
+ * engine.pid / engine.heartbeat 还新鲜，os.uptime() 也不归零，旧 pid 又可能正好被登录时新起的同用户进程复用——
+ * 只看一眼会把不存在的引擎当成在跑。真在跑的引擎每个采集间隔写一次心跳，通常一个间隔内就能看到它前进；
+ * 等到这次看到的心跳按 staleAfterMs 过期（最多等 staleAfterMs）还没动、或者心跳被删了（引擎正在停），都当没有引擎。
+ * 只按次数数等待，不看墙钟：等的过程中对时把墙钟往回拨也不会越等越久。
+ */
+export async function heartbeatAdvances(directory: string, seen: EngineSighting, options: {
+  now: number; staleAfterMs: number; sleep?: (ms: number) => Promise<void>; pollMs?: number;
+}): Promise<boolean> {
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const pollMs = options.pollMs ?? HEARTBEAT_POLL_MS;
+  const waitMs = Math.max(0, Math.min(seen.beat, options.now) + options.staleAfterMs - options.now);
+  for (let waited = 0; waited < waitMs; waited += pollMs) {
+    await sleep(pollMs);
+    const beat = readHeartbeat(directory);
+    if (beat === null) return false;
+    if (beat > seen.beat) return true;
+  }
+  return false;
 }
 
 /**
  * 跑一遍启动器流程，返回退出码（已经调过 deps.exit）。
+ * - macOS 刚注册登录项（数据目录里有 15 秒内的 login-item.registering）：这是 register() 让 launchd 按 RunAtLoad
+ *   立刻拉起的一次，不是登录，什么都不做，退出码 0；过期的标记顺手删掉（见 login-item.ts 开头）。
  * - 设置关了（open_at_login 生效值为 false），或用户还没看到过这个选择（未 ack）：什么都不做，退出码 0。
  *   这是兜底：正常情况下这时登录项根本没注册；注销失败、或被别的工具留下时才会走到这里。
  * - macOS 没授权屏幕录制：什么都不做（不弹授权框），退出码 0。
+ * - 同一数据目录已有引擎在跑（见 runningEngine、heartbeatAdvances）：不再拉起，退出码 0。
  * - 拉起引擎：等到子进程的 spawn 事件才退出（0）；error 事件或同步抛错退出码 1。
  */
 export async function runLoginLaunch(deps: LoginLaunchDeps): Promise<number> {
@@ -54,6 +144,15 @@ export async function runLoginLaunch(deps: LoginLaunchDeps): Promise<number> {
   const log = (message: string): void => {
     try { deps.log(message); } catch { /* 日志写不了也照常退出 */ }
   };
+  const now = (): number => deps.now?.() ?? Date.now();
+
+  let directory: string | null = null;
+  try { directory = deps.dataDir(); } catch { /* 拿不到数据目录：跳过两项检查，拉起时照样会报错 */ }
+
+  if (directory !== null && loginItemRegisteringRecently(directory, now())) {
+    log("登录启动器：刚注册登录项时被系统立刻拉起，不是登录，不开始录制");
+    return finish(0);
+  }
 
   let config: Record<string, any>;
   try {
@@ -71,6 +170,18 @@ export async function runLoginLaunch(deps: LoginLaunchDeps): Promise<number> {
     if (access !== "granted") {
       log(`登录启动器：尚未授权屏幕录制（${access}），登录时不开始录制`);
       return finish(0);
+    }
+  }
+
+  if (directory !== null) {
+    const staleAfterMs = heartbeatStaleAfterMs(captureIntervalOf(config));
+    const seen = runningEngine(directory, { processState: deps.processState, now: now(), bootTime: deps.bootTime?.(), staleAfterMs });
+    if (seen !== null) {
+      if (await heartbeatAdvances(directory, seen, { now: now(), staleAfterMs, sleep: deps.sleep })) {
+        log(`登录启动器：录制引擎已在运行（pid ${seen.pid}），不再拉起`);
+        return finish(0);
+      }
+      log(`登录启动器：engine.pid（${seen.pid}）的进程还在，但心跳没再更新，当作没有引擎在跑`);
     }
   }
 

@@ -99,3 +99,24 @@ describe("CaptureRules · 浏览器策略", () => {
     expect(rules.browserPolicy.excludedDomains).toEqual([]);
   });
 });
+
+describe("CaptureRules · 内置排除", () => {
+  it.each([
+    "screenmemodesktop.exe", "ScreenMemoDesktop", "com.fqyw.screenmemo.desktop",
+    // 原生助手：录制图标的菜单弹出时前台可能是它
+    "screenmemo-native.exe", "ScreenMemo-Native.EXE", "screenmemo-native",
+    "loginwindow",
+  ])("%s 不截图，不用写进 excluded_apps", (appId) => {
+    const rules = new CaptureRules(dir);
+    rules.refresh();
+    expect(rules.isExcluded(appId)).toBe(true);
+  });
+
+  it("别的应用、没有前台应用：照常截图", () => {
+    const rules = new CaptureRules(dir);
+    rules.refresh();
+    expect(rules.isExcluded("screenmemo-native-helper.exe")).toBe(false);
+    expect(rules.isExcluded("notepad.exe")).toBe(false);
+    expect(rules.isExcluded(null)).toBe(false);
+  });
+});

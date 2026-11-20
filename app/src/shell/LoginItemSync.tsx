@@ -33,7 +33,26 @@ const NOTICE_MAC =
 const LOGIN_OFF_IN_STARTUP_APPS_WIN = "已在 Windows「启动应用」中关闭，要恢复请在那里重新打开。";
 const LOGIN_NEEDS_APPROVAL_MAC = "需要在「系统设置 › 通用 › 登录项」中允许 ScreenMemo。";
 const LOGIN_FAILED = "没能设置开机启动：{reason}";
+/** not-found 而主进程没给原因（旧主进程）时的说明 */
 const LOGIN_NOT_FOUND_REASON = "找不到 ScreenMemo 的登录项，请重新安装 ScreenMemo。";
+
+/**
+ * 主进程自己生成的失败原因是稳定的代码（desktop/login-item.ts 的 LOGIN_ITEM_REASON，loginItem.reason 和
+ * open_login_item_settings 抛出的错误里会出现），在这里翻成人话；系统抛出的原始错误信息不在表里，原样显示。
+ */
+const LOGIN_REASON_TEXT: Record<string, string> = {
+  "not-visible-after-register": "写入了开机启动，但系统里找不到它（可能被安全软件或策略拦截）",
+  "not-found-after-register": "系统找不到 ScreenMemo 的登录项（安装包可能不完整），请重新安装 ScreenMemo。",
+  "no-system-settings": "这个系统没有登录项设置",
+};
+
+/** 登录项失败原因（reason 或错误信息）→ 给用户看的一句话（已翻译）；不认识的原样返回，空的返回 null */
+export function loginItemReasonText(reason: string | undefined | null): string | null {
+  const code = reason?.trim();
+  if (!code) return null;
+  const known = Object.prototype.hasOwnProperty.call(LOGIN_REASON_TEXT, code) ? LOGIN_REASON_TEXT[code] : undefined;
+  return known ? t(known) : reason!;
+}
 
 /**
  * 登录项没生效时给用户看的一句话（已翻译）：在系统里被关掉 / 需要批准 / 注册失败 / 找不到登录项。
@@ -46,9 +65,9 @@ export function loginItemProblemText(item: LoginItemState | undefined, isMac = I
     case "requires-approval":
       return t(LOGIN_NEEDS_APPROVAL_MAC);
     case "error":
-      return tf(LOGIN_FAILED, { reason: item.reason || t("未知错误") });
+      return tf(LOGIN_FAILED, { reason: loginItemReasonText(item.reason) ?? t("未知错误") });
     case "not-found":
-      return tf(LOGIN_FAILED, { reason: item.reason || t(LOGIN_NOT_FOUND_REASON) });
+      return tf(LOGIN_FAILED, { reason: loginItemReasonText(item.reason) ?? t(LOGIN_NOT_FOUND_REASON) });
     default:
       return null;
   }

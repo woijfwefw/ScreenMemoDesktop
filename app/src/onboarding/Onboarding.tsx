@@ -611,9 +611,11 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                 </div>
                 <p className="ob-note ob-anim"
                   style={{ "--i": 3, maxWidth: "52ch" } as React.CSSProperties}>
-                  {permGranted === true
+                  {/* 授权失效时原生助手截屏直接报错，引擎只记一行「采集失败」、按间隔照常重试：不会有任何提醒，
+                      菜单栏的录制图标也照常显示——所以这里只说清楚后果和去哪儿查，不承诺提醒 */}
+                  {t(permGranted === true
                     ? "权限已生效。开发模式下它记在启动引擎的宿主应用名下，列表里暂时看不到 ScreenMemo 是正常的；正式安装版会以 ScreenMemo 自己的名字出现并申请授权。"
-                    : "开发模式下请在列表中勾选启动它的宿主应用（如终端 / Claude）；正式安装版会以 ScreenMemo 自己的名字出现。另外 macOS 会定期（约每月）要求重新确认授权，这是系统行为，届时会暂停记录并在托盘提醒你。"}
+                    : "开发模式下请在列表中勾选启动它的宿主应用（如终端 / Claude）；正式安装版会以 ScreenMemo 自己的名字出现。另外 macOS 会定期（约每月）要求重新确认授权，这是系统行为；授权失效期间截不到屏幕、不会记下任何画面，菜单栏的录制图标仍会显示，可在「设置 › 录制 › 屏幕录制权限」查看授权状态。")}
                 </p>
               </>
             )}

@@ -89,7 +89,7 @@
   --cb-size: 14px; --radio-size: 14px;
 
   /* 外壳几何 */
-  --titlebar-h: 48px;      /* 与 desktop/main.ts 的 titleBarOverlay.height 一致 */
+  --titlebar-h: 48px;      /* 与 desktop/app-main.ts 的 titleBarOverlay.height 一致 */
   --caption-w: 138px;      /* Windows / Linux 右上角原生按钮区（titleBarOverlay），任何元素不得进入 */
   --traffic-inset: 12px;   /* 非 macOS 默认；macOS 由 data-platform 覆写 */
   --sidebar-w: 240px;

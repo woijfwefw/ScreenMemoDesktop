@@ -1,4 +1,6 @@
-import { posix, win32 } from "node:path";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join, posix, win32 } from "node:path";
+import { dataDir as defaultDataDir } from "./shared/paths.js";
 
 /*
  * 登录项（登录系统时以 `ScreenMemoDesktop --background` 拉起一次性启动器，见 login-launch.ts）。
@@ -13,6 +15,45 @@ import { posix, win32 } from "node:path";
  *
  * 不 import electron：Electron 的 app.getLoginItemSettings / setLoginItemSettings 通过 LoginItemPort 注入，测试用假实现。
  */
+
+/* ---------------- macOS 注册时的「正在注册」标记 ----------------
+   SMAppService register() 之后，launchd 会按 plist 的 RunAtLoad 立刻拉起一次 `ScreenMemoDesktop --background`。
+   那不是「登录」，不该开始录制（用户可能正停着录制）。注册前在数据目录写下标记（内容是毫秒时间戳），
+   启动器（login-launch.ts）看到 15 秒内的标记就直接退出，看到过期的就删掉。
+   剩下的差异：用户之后在「系统设置 › 通用 › 登录项」里批准时，launchd 也会立刻拉起一次，那时离注册早已超过 15 秒——
+   - 完整应用开着、引擎在跑：启动器发现引擎已在运行（engine.pid 活着 + 心跳新鲜且还在往前走，通常要等一个采集间隔），
+     直接退出；
+   - 完整应用开着、但用户停了录制：启动器会拉起引擎、开始录制。启动器不拿单实例锁，认不出完整应用开着
+     （拿锁会让完整应用收到 second-instance、弹出窗口）。录制图标会出现在菜单栏，用户可以从那里停止；
+   - 完整应用没开：和登录时一样，按设置在后台开始录制。 */
+
+/** <数据目录>/login-item.registering */
+export const LOGIN_ITEM_REGISTERING_FILE = "login-item.registering";
+/** 标记的有效期：register() 之后 launchd 立刻拉起的那一次落在这段时间里 */
+export const LOGIN_ITEM_REGISTERING_MS = 15_000;
+
+/** 注册前调用：写下当前时间。写不了不影响注册（最坏是这一次被立刻拉起时开始录制） */
+export function markLoginItemRegistering(directory: string, now = Date.now()): void {
+  try { writeFileSync(join(directory, LOGIN_ITEM_REGISTERING_FILE), String(now)); } catch { /* 见上 */ }
+}
+
+/**
+ * 启动器调用：标记写下不到 15 秒返回 true（留着它，15 秒内再被拉起也一样跳过）；过期的删掉，返回 false。
+ * 内容读不出数字（正好在写）就用文件修改时间；墙钟被往回拨、标记显得来自「未来」也按同一个 15 秒窗口算。
+ */
+export function loginItemRegisteringRecently(directory: string, now = Date.now()): boolean {
+  const path = join(directory, LOGIN_ITEM_REGISTERING_FILE);
+  let at: number;
+  try {
+    const value = Number(readFileSync(path, "utf8").trim());
+    at = Number.isSafeInteger(value) && value > 0 ? value : statSync(path).mtimeMs;
+  } catch {
+    return false;
+  }
+  if (Math.abs(now - at) <= LOGIN_ITEM_REGISTERING_MS) return true;
+  try { rmSync(path, { force: true }); } catch { /* 删不掉下次再删 */ }
+  return false;
+}
 
 /** Windows Run 键的值名。固定写死（不用 AppUserModelId），卸载宏（build/installer.nsh）按这个名字删 */
 export const LOGIN_ITEM_NAME = "ScreenMemoDesktop";
@@ -118,6 +159,8 @@ export interface LoginItemOptions {
   memory?: { read(): string | null; write(path: string | null): void };
   /** 打开系统的登录项设置（shell.openExternal） */
   openExternal?: (url: string) => Promise<void> | void;
+  /** macOS 注册前写「正在注册」标记的数据目录；缺省 shared/paths 的 dataDir()（启动器读的也是它） */
+  dataDir?: () => string;
 }
 
 export interface LoginItemController {
@@ -284,7 +327,9 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
         macRegisterFailed = false;
         return macState(status);
       }
-      // not-registered / not-found（从没注册过）：注册，再按注册之后的状态报告
+      // not-registered / not-found（从没注册过）：注册，再按注册之后的状态报告。
+      // register() 会让 launchd 立刻拉起一次启动器：先写标记，那一次不开始录制（见文件开头）
+      markLoginItemRegistering((options.dataDir ?? defaultDataDir)());
       port.set({ openAtLogin: true, ...macQuery() });
       const after = port.get(macQuery()).status;
       macRegisterFailed = after === "not-found";

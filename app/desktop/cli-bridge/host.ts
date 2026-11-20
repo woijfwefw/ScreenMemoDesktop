@@ -63,7 +63,7 @@ interface BridgeRuntime {
 let runtime: BridgeRuntime | null = null;
 
 /**
- * main.ts 在 configureEngine 之后调用：发行版是 resources/engine/node(.exe) + resources/engine/desktop/cli-bridge/server.js，
+ * app-main.ts 在 configureEngine 之后调用：发行版是 resources/engine/node(.exe) + resources/engine/desktop/cli-bridge/server.js，
  * 开发版是 SCREENMEMO_NODE（或 PATH 上的 node）解析出的绝对路径 + dist-desktop/cli-bridge/server.js。
  * node 只认绝对路径：CLI 在它自己的环境里起这个命令，裸命令名靠不住；不是绝对路径就当没有。
  */

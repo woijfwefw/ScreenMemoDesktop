@@ -1,6 +1,6 @@
 /**
  * AI 助手页的后端调用（typed invoke 包装）。F 建的，M8 维护；命令在 desktop/data/queries.ts（数据 worker）和
- * desktop/main.ts（export_conversation：系统保存对话框）。
+ * desktop/app-main.ts（export_conversation：系统保存对话框）。
  *
  * 约定：
  * - 新命令可能还不存在：用户的主进程 / 数据 worker 没重启（开发时）或是老版本，报「未知桌面命令：xxx」。
