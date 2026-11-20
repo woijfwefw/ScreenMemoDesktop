@@ -1,16 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
 import { invoke } from "./platform";
 import Onboarding from "./onboarding/Onboarding";
-import Settings, { type EngineStatus, type EngineSettings } from "./pages/Settings";
-import Favorites from "./pages/Favorites";
-import Apps from "./pages/Apps";
-import Ai from "./pages/Ai";
-import Dynamics from "./pages/Dynamics";
+
+/* 按需加载的页面（加载逻辑见下方「按需加载的页面」）。这张表有意写在 import 中间、紧跟 Onboarding：
+   构建时 vite.config.ts 的 keepCssOrder 把动态 import() 当作写在同一位置的静态 import 来排样式顺序，
+   这里的位置和先后（AI 页在前：拆分前它经由设置页最先被引入）让合成的样式表和拆分前逐字节相同。
+   改动它的位置或先后会改变样式的层叠顺序：构建会对照 app/css-order.json 报错，确认界面无误后要同步更新那份期望顺序。 */
+const pageLoaders = {
+  ai: () => import("./pages/Ai"),
+  settings: () => import("./pages/Settings"),
+  favorites: () => import("./pages/Favorites"),
+  apps: () => import("./pages/Apps"),
+  dynamics: () => import("./pages/Dynamics"),
+  storage: () => import("./pages/storage/StoragePage"),
+} satisfies Partial<Record<Page, () => Promise<{ default: ComponentType<never> }>>>;
+import type { EngineStatus, EngineSettings } from "./pages/Settings";
 import type { AppInfo, FrameRow, HomeStats } from "./types";
-import { autoRunDay, getDynamicsRuntime, subscribeDynamicsRuntime } from "./ai/segments";
-import { loadAiSettings } from "./ai/settingsStore";
+import { getDynamicsRuntime, subscribeDynamicsRuntime } from "./ai/dynamicsRuntime";
 import { openSettingsSection } from "./settings/model";
-import StoragePage from "./pages/storage/StoragePage";
 import { initTheme } from "./theme";
 import { initMediaProtection } from "./mediaPrivacy";
 import { initPrivacy } from "./privacy";
@@ -19,6 +26,7 @@ import "./privacy.css";
 import type { Page } from "./shell/types";
 import Sidebar from "./shell/Sidebar";
 import LoginItemSync from "./shell/LoginItemSync";
+import { PageLoadBoundary, PageLoadError } from "./shell/PageLoadBoundary";
 import Titlebar, { type ShellMenu } from "./shell/Titlebar";
 import TimelinePage from "./timeline/TimelinePage";
 import Viewer from "./timeline/Viewer";
@@ -34,6 +42,72 @@ initMediaProtection();
 initPrivacy();
 
 const ONBOARD_KEY = "sm_onboarded";
+
+/* ---------------- 按需加载的页面 ----------------
+   首页是时间线（连同查看器、侧栏、标题栏）静态打进主包；其余页面各自一块，第一次进入时才加载：
+   AI 页带着 assistant-ui / shiki / katex / markdown，动态页和设置页带着 AI SDK 与各家提供商，
+   不访问就不进渲染进程的内存，冷启动也少解析一大块。
+   同一个页面只建一次加载 promise：idle 预取、切页前的等待、React.lazy 共用它。 */
+type LazyPage = keyof typeof pageLoaders;
+const pageLoads = new Map<LazyPage, Promise<unknown>>();
+const isLazyPage = (p: string): p is LazyPage => Object.prototype.hasOwnProperty.call(pageLoaders, p);
+
+/** 读一次 AI 设置（共享 store 顺带做一次幂等迁移，旧版「归纳借用对话模型」写成显式值）。
+ *  这个 store 连着 AI SDK 和各家提供商，不放在启动路径上：主界面空闲后、进 AI / 设置 / 动态页前、后台归纳首跑前，谁先到谁触发 */
+let aiSettingsWarm: Promise<unknown> | null = null;
+const warmAiSettings = () =>
+  (aiSettingsWarm ??= import("./ai/settingsStore")
+    .then((m) => m.loadAiSettings())
+    .catch(() => {
+      aiSettingsWarm = null;
+    }));
+/** 这几页一进来就读 AI 设置：页面代码和设置一起就绪再切过去，和拆分前（启动时就读好）看到的一样。
+ *  设置最多等 1 秒：读得慢就先进页面，页面本来就处理「设置还在读」的状态 */
+const NEEDS_AI_SETTINGS: ReadonlySet<LazyPage> = new Set<LazyPage>(["ai", "settings", "dynamics"]);
+const AI_SETTINGS_WAIT_MS = 1_000;
+
+function loadPage<P extends LazyPage>(p: P): ReturnType<(typeof pageLoaders)[P]> {
+  let pending = pageLoads.get(p);
+  if (!pending) {
+    const settingsReady = NEEDS_AI_SETTINGS.has(p)
+      ? Promise.race([warmAiSettings(), new Promise((r) => setTimeout(r, AI_SETTINGS_WAIT_MS))])
+      : null;
+    pending = Promise.all([pageLoaders[p](), settingsReady]).then(
+      ([m]) => m,
+      (e: unknown) => {
+        // 加载失败：丢掉这个 promise，下次 loadPage 会重新 import()。
+        // idle 预取失败时 React 还没调过页面的 lazy 工厂，下次进页面自然走到这里重新请求；
+        // 渲染时失败的话 React.lazy 会把失败永久记在 lazy 对象上，由 PageLoadBoundary 换一个新的 lazy（rebuildPage）
+        pageLoads.delete(p);
+        throw new PageLoadError(p, e);
+      },
+    );
+    pageLoads.set(p, pending);
+  }
+  return pending as ReturnType<(typeof pageLoaders)[P]>;
+}
+
+/** React.lazy 已经解析过的页面：再切过去是同步渲染，和静态引入时一样。
+ *  只预取过、还没被 React 渲染过的不算——React.lazy 第一次渲染总要挂起一下，得放在 transition 里，否则会露出空白 */
+const readyPages = new Set<LazyPage>();
+const ready = <M,>(p: LazyPage, m: M): M => {
+  readyPages.add(p);
+  return m;
+};
+const makeLazyPage = {
+  ai: () => lazy(() => loadPage("ai").then((m) => ready("ai", m))),
+  dynamics: () => lazy(() => loadPage("dynamics").then((m) => ready("dynamics", m))),
+  settings: () => lazy(() => loadPage("settings").then((m) => ready("settings", m))),
+  storage: () => lazy(() => loadPage("storage").then((m) => ready("storage", m))),
+  favorites: () => lazy(() => loadPage("favorites").then((m) => ready("favorites", m))),
+  apps: () => lazy(() => loadPage("apps").then((m) => ready("apps", m))),
+} satisfies Record<LazyPage, () => unknown>;
+/** 当前在用的 lazy 组件。渲染时加载失败后换一个新的（rebuildPage），下次进这页才会真的重新 import() */
+const lazyPages = {} as { [K in LazyPage]: ReturnType<(typeof makeLazyPage)[K]> };
+const rebuildPage = (p: LazyPage) => {
+  (lazyPages as Record<LazyPage, unknown>)[p] = makeLazyPage[p]();
+};
+for (const p of Object.keys(makeLazyPage) as LazyPage[]) rebuildPage(p);
 
 /* 左右两栏的开合偏好（localStorage 读写一律 try/catch：隐私模式 / 存储被禁时退回默认值）。
    宽窗口（≥1500）与窄窗口的右栏偏好分开记；窄窗口没记过时按宽度给默认值（<1200 默认收起）。 */
@@ -98,7 +172,38 @@ function reuseFrames(prev: FrameRow[], rows: FrameRow[]): FrameRow[] {
 /* ---------------- 主应用 ---------------- */
 
 function MainApp() {
-  const [page, setPage] = useState<Page>("timeline");
+  const [page, setPageNow] = useState<Page>("timeline");
+  /** 刚在这次事件里发起了「第一次进某页」的 transition（微任务里清掉）：同一次事件里随后的关查看器也归进去，见 closeViewer */
+  const lazyNavTick = useRef(false);
+  /* 切页。also：要和切页一起生效的其他状态更新（换天、定位到某段、关查看器、带上问 AI 的上下文……）。
+     第一次进某个按需加载的页面时，切页连同 also 整个放进 transition——React 先留着当前界面，代码到了再一次换过去：
+     不会先闪一下空白，也不会先露出半截变化（时间线先跳了天、查看器先关了，过一会儿才换页）。
+     进过的页面（以及时间线）照旧同步切换，和静态引入时一样 */
+  const goTo = useCallback((p: Page, also?: () => void) => {
+    if (isLazyPage(p) && !readyPages.has(p)) {
+      void loadPage(p).catch(() => {
+        /* 失败由 React.lazy（拿到的是同一个 promise）抛给 PageLoadBoundary；这里只是别留下未处理的 rejection */
+      });
+      lazyNavTick.current = true;
+      queueMicrotask(() => {
+        lazyNavTick.current = false;
+      });
+      startTransition(() => {
+        also?.();
+        setPageNow(p);
+      });
+    } else {
+      also?.();
+      setPageNow(p);
+    }
+  }, []);
+  // 给子组件的只有一个参数（侧栏、时间线等按 (p: Page) => void 调用）
+  const setPage = useCallback((p: Page) => goTo(p), [goTo]);
+  /** 页面代码加载失败（PageLoadBoundary 接住）：换掉那一页的 lazy，下次进入重新 import()；人先回到时间线 */
+  const onPageLoadError = useCallback((p: string) => {
+    if (isLazyPage(p)) rebuildPage(p);
+    setPageNow("timeline");
+  }, []);
   const [stats, setStats] = useState<HomeStats | null>(null);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
   const [selectedDay, setSelectedDay] = useState(todayStr());
@@ -491,7 +596,12 @@ function MainApp() {
   favFramesRef.current = favFrames;
   const openFavorite = useCallback((frame: FrameRow) => openViewer(frame, favFramesRef.current ?? [frame]), [openViewer]);
   const navigateViewer = useCallback((frame: FrameRow) => setViewer((v) => (v ? { ...v, frame } : v)), []);
-  const closeViewer = useCallback(() => setViewer(null), []);
+  // 查看器「打开那一段动态」会在 onOpenSegment 之后自己调 onClose：第一次去动态页时 openSegment 已经起了 transition，
+  // 这次关闭也放进去，和换页一起提交（否则查看器先关、露出时间线，过一会儿才换到动态页）
+  const closeViewer = useCallback(() => {
+    if (lazyNavTick.current) startTransition(() => setViewer(null));
+    else setViewer(null);
+  }, []);
   const viewerAppId = viewer?.frame.appId ?? null;
   useEffect(() => {
     if (viewerAppId) requestIcons([viewerAppId]);
@@ -550,10 +660,28 @@ function MainApp() {
     [page],
   );
 
-  // 启动时读一次 AI 设置：共享 store 顺带做一次幂等迁移（旧版「归纳借用对话模型」写成显式值），
-  // 后台归纳 30 秒后首跑时读到的 ai.json 已经是迁移后的
+  /* 主界面稳定下来以后（挂载 4 秒 + 浏览器空闲）：
+     - 读一次 AI 设置（顺带做幂等迁移），后台归纳 30 秒后首跑时读到的 ai.json 已经是迁移后的；
+     - 预取轻量页面的代码，第一次点过去基本是即时的。AI 页、动态页带着大块依赖（assistant-ui、shiki、katex、markdown），
+       不预取——没去过就不占渲染进程内存；去的时候由 setPage 的 transition 兜住，不闪空白 */
   useEffect(() => {
-    void loadAiSettings();
+    let idle: number | null = null;
+    const timer = setTimeout(() => {
+      const run = () => {
+        void warmAiSettings();
+        for (const p of ["settings", "favorites", "apps", "storage"] as const) {
+          void loadPage(p).catch(() => {
+            /* 预取失败不要紧：真进页面时会再请求 */
+          });
+        }
+      };
+      if (typeof window.requestIdleCallback === "function") idle = window.requestIdleCallback(run, { timeout: 10_000 });
+      else run();
+    }, 4_000);
+    return () => {
+      clearTimeout(timer);
+      if (idle != null) window.cancelIdleCallback?.(idle);
+    };
   }, []);
 
   // 自动归纳动态（对齐安卓端后台增量：应用开着就定期补全今天的事件卡片；
@@ -561,6 +689,9 @@ function MainApp() {
   useEffect(() => {
     // 自动归纳恒定开启：应用开着就持续把新时间段归纳成卡片
     const tick = async () => {
+      // 归纳要用 AI SDK 和各家提供商：到点了再加载这块，不压在启动路径上
+      await warmAiSettings();
+      const { autoRunDay } = await import("./ai/segments");
       await autoRunDay(todayStr(), appName);
       // 跨过午夜后昨天的尾窗再没有任何路径会规划它，顺手补一天
       const y = new Date(Date.now() - 86400000);
@@ -583,17 +714,22 @@ function MainApp() {
   // 侧栏「重建中 / 补全中」：切到正在处理的那一天，列表滚到正在归纳的那一段
   const openBatch = useCallback(() => {
     const p = getDynamicsRuntime().batch?.progress;
-    if (p?.dayLabel) pickDay(p.dayLabel);
-    const id = p?.segId;
-    if (id != null) setDynFocus({ id, seq: ++focusSeq.current, day: p?.dayLabel || undefined });
-    setPage("dynamics");
-  }, [pickDay]);
+    goTo("dynamics", () => {
+      if (p?.dayLabel) pickDay(p.dayLabel);
+      const id = p?.segId;
+      if (id != null) setDynFocus({ id, seq: ++focusSeq.current, day: p?.dayLabel || undefined });
+    });
+  }, [pickDay, goTo]);
   // 应用详情页的「相关动态」：到那一天并定位到那一段
-  const openSegment = useCallback((day: string, id: number) => {
-    pickDay(day);
-    setDynFocus({ id, seq: ++focusSeq.current, day });
-    setPage("dynamics");
-  }, [pickDay]);
+  const openSegment = useCallback(
+    (day: string, id: number) => {
+      goTo("dynamics", () => {
+        pickDay(day);
+        setDynFocus({ id, seq: ++focusSeq.current, day });
+      });
+    },
+    [pickDay, goTo],
+  );
   const todaySegments = useDaySegments(today);
 
   /* ---------- AI 助手页的跳转与「问 AI」 ---------- */
@@ -613,11 +749,15 @@ function MainApp() {
   /** 从时间线 / 搜索 / 动态 / 查看器点「问 AI」：切到 AI 页，AI 页开一个新对话并把上下文放进输入框（seq 只增，同一个上下文也能再问） */
   const [askAiRequest, setAskAiRequest] = useState<{ ctx: AskAiContext; seq: number } | null>(null);
   const askSeq = useRef(0);
-  const askAi = useCallback((ctx: AskAiContext) => {
-    setViewer(null);
-    setAskAiRequest({ ctx, seq: ++askSeq.current });
-    setPage("ai");
-  }, []);
+  const askAi = useCallback(
+    (ctx: AskAiContext) => {
+      goTo("ai", () => {
+        setViewer(null);
+        setAskAiRequest({ ctx, seq: ++askSeq.current });
+      });
+    },
+    [goTo],
+  );
   const clearAskAi = useCallback(() => setAskAiRequest(null), []);
   /** AI 页面包屑第三级（会话栏隐藏 / 浮层时的当前对话标题） */
   const [aiCrumb, setAiCrumb] = useState<string | null>(null);
@@ -647,6 +787,8 @@ function MainApp() {
     Date.now() - engine.lastHeartbeatMs > 90000;
   const recording = (engine?.running ?? false) && !hbStale;
   const devices = stats?.devices ?? [];
+  // 每次渲染现取：加载失败后 rebuildPage 换上的新 lazy 才会被用到
+  const { ai: Ai, dynamics: Dynamics, settings: Settings, storage: StoragePage, favorites: Favorites, apps: Apps } = lazyPages;
 
   return (
     <div
@@ -707,6 +849,11 @@ function MainApp() {
           crumbTail={page === "ai" ? aiCrumb : null}
         />
 
+        {/* 页面区只有这一个 Suspense 边界，而且一直挂着：切到还没加载的页面走 transition，React 留着当前页直到代码就绪；
+            万一真要露底（不在 transition 里的挂起），也只是一块空的画布，不转圈、不闪骨架。
+            外面的 PageLoadBoundary 只接页面代码加载失败：退回时间线，不让整个界面卸掉变白屏 */}
+        <PageLoadBoundary onLoadError={onPageLoadError}>
+        <Suspense fallback={<main className="page-canvas" aria-busy="true" />}>
         {page === "timeline" && (
           <TimelinePage
             day={selectedDay}
@@ -827,6 +974,8 @@ function MainApp() {
             />
           </main>
         )}
+        </Suspense>
+        </PageLoadBoundary>
       </div>
 
       {viewer && (
