@@ -1,3 +1,4 @@
+import type { ForkOptions } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,8 @@ import type { OcrResult } from "./ocr.js";
 import {
   BETWEEN_FRAMES_MS, ERROR_RETRY_MS, IDLE_POLL_MS, LOGIN_OCR_DELAY_MS, MAX_OCR_FAILURES, OCR_BACKLOG_POLL_MS, OCR_CHILD_FLAG,
   OCR_FAILED, OCR_IDLE_EXIT_MS, OCR_RESTART_BACKOFF_MS, OCR_STOP_TIMEOUT_MS, OOM_CRASH_GRACE, OUT_OF_MEMORY_BACKOFF_MS,
-  OcrQueue, OcrSupervisor, Waker, attachWake, crashLooksLikeOutOfMemory, isOutOfMemory, ocrStartDelayMs, runOcrLoop, scheduleOcrStart,
+  OcrQueue, OcrSupervisor, Waker, attachWake, crashLooksLikeOutOfMemory, isOutOfMemory, ocrForkOptions, ocrStartDelayMs, runOcrLoop,
+  scheduleOcrStart,
   type OcrChildHandle, type OcrChildMessage, type OcrLoopEnd, type OcrParentMessage, type OcrSupervisorOptions,
 } from "./ocr-worker.js";
 
@@ -526,6 +528,35 @@ describe("OCR 子进程的管理（假子进程、假时钟）", () => {
     h.supervisor.frameSaved();
     expect(h.children).toHaveLength(1);
     expect(h.children[0].received).toEqual([{ type: "wake" }, { type: "wake" }]);
+  });
+
+  it("fork 的选项：同一个 node、不带调试参数、继承输出加 IPC；只有 Windows 上 detached（不分配控制台和 conhost.exe）", () => {
+    const seen: Array<{ platform: NodeJS.Platform; options: ForkOptions }> = [];
+    for (const platform of ["win32", "darwin", "linux"] as const) {
+      const env = { SOME: "value" };
+      const supervisor = new OcrSupervisor({
+        childPath: "ocr-child.js",
+        config: { dataDir: directory, tier: "best", idleExitMs: OCR_IDLE_EXIT_MS },
+        hasPending: () => true,
+        env,
+        platform,
+        fork: (_path, args, options) => {
+          seen.push({ platform, options });
+          return new FakeChild(args) as unknown as OcrChildHandle;
+        },
+        log: { info: () => {}, warn: () => {} },
+      });
+      supervisor.start();
+      supervisor.halt();
+      expect(seen.at(-1)!.options.env).toBe(env);
+    }
+    expect(seen.map(({ platform, options }) => [platform, options.detached])).toEqual([["win32", true], ["darwin", undefined], ["linux", undefined]]);
+    for (const { options } of seen) {
+      expect(options).toMatchObject({ execArgv: [], stdio: ["ignore", "inherit", "inherit", "ipc"], windowsHide: true });
+    }
+    expect(ocrForkOptions("win32", ["ignore", "ignore", "ignore", "ipc"])).toEqual({
+      execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, detached: true,
+    });
   });
 
   it("start 之前（登录后推迟 90 秒内）存的帧不拉起；到点才拉起", () => {

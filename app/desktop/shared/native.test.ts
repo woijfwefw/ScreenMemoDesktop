@@ -13,6 +13,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CaptureRules } from "../engine/config.js";
 import {
   createNativeClient,
+  indicatorTextOnly,
   INDICATOR_RESTART_DELAYS_MS,
   NATIVE_EXIT_GRACE_MS,
   NATIVE_IDLE_RELEASE_MS,
@@ -443,6 +444,81 @@ describe("原生助手会话", () => {
     await clock.advance(INDICATOR_RESTART_DELAYS_MS[0]);
     expect(helpers).toHaveLength(1);
     expect(helpers[0].operations()).toEqual(["showIndicator"]);
+  });
+});
+
+describe("录制图标的一次性要求（开机通知、提到可见区）", () => {
+  const NOTICE = { title: "ScreenMemo 正在后台录制", text: "登录后已自动开始录制。" };
+  const ONE_SHOT = { ...ARGS, promote: true, notice: NOTICE };
+
+  it("原样交给助手；助手崩了重新显示时只带文案（不重复弹通知、不重复 promote），再崩也一样", async () => {
+    const { client, clock, helpers } = setup();
+    await client.showIndicator(ONE_SHOT);
+    expect(helpers[0].requests[0]).toMatchObject({ operation: "showIndicator", args: ONE_SHOT });
+
+    helpers[0].crash();
+    await settle();
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[0]);
+    expect(helpers).toHaveLength(2);
+    expect(helpers[1].requests[0]).toMatchObject({ operation: "showIndicator" });
+    expect(helpers[1].requests[0].args).toEqual(ARGS);
+
+    helpers[1].crash();
+    await settle();
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[1]);
+    expect(helpers).toHaveLength(3);
+    expect(helpers[2].requests[0].args).toEqual(ARGS);
+  });
+
+  it("助手收到请求、还没回复就崩了：可能已经弹过，重新显示也只带文案", async () => {
+    const { client, clock, helpers, warnings } = setup();
+    await client.call("frontmost");
+    helpers[0].autoRespond = false;
+    const shown = client.showIndicator(ONE_SHOT);
+    await settle();
+    expect(helpers[0].requests[1].args).toEqual(ONE_SHOT);
+    helpers[0].crash();
+    await expect(shown).rejects.toThrow("exited");
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[0]);
+    expect(helpers).toHaveLength(2);
+    expect(helpers[1].requests[0].args).toEqual(ARGS);
+    // 崩溃由 exit 处理（安排重新显示），不再另报一次「显示失败」
+    expect(warnings.filter((message) => message.startsWith("显示录制图标失败"))).toEqual([]);
+  });
+
+  it("助手拉不起来（根本没显示成）：重试时照样带上；显示成功后再崩就只带文案", async () => {
+    const clock = new FakeClock();
+    let attempts = 0;
+    const helpers: FakeHelper[] = [];
+    const client = createNativeClient({
+      spawnHelper: () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("Native helper is missing.");
+        const helper = new FakeHelper();
+        helpers.push(helper);
+        return helper as unknown as ChildProcess;
+      },
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      now: clock.now,
+      warn: () => {},
+    });
+    await expect(client.showIndicator(ONE_SHOT)).rejects.toThrow("missing");
+    await settle();
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[0]);
+    expect(helpers).toHaveLength(1);
+    expect(helpers[0].requests[0].args).toEqual(ONE_SHOT);
+
+    helpers[0].crash();
+    await settle();
+    await clock.advance(INDICATOR_RESTART_DELAYS_MS[INDICATOR_RESTART_DELAYS_MS.length - 1]);
+    expect(helpers).toHaveLength(2);
+    expect(helpers[1].requests[0].args).toEqual(ARGS);
+  });
+
+  it("indicatorTextOnly 只留文案字段", () => {
+    expect(indicatorTextOnly(ONE_SHOT)).toEqual(ARGS);
+    expect(indicatorTextOnly({ ...ARGS, openLabel: null, notice: null })).toEqual({ ...ARGS, openLabel: null });
   });
 });
 

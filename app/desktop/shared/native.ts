@@ -16,17 +16,34 @@ export interface InstalledApp {
   path?: string;
 }
 
-/** 录制图标的文案；openLabel 为 null 时菜单里不出现「打开」。 */
+/** 开机提醒（系统通知）的文案。 */
+export interface IndicatorNotice {
+  title: string;
+  text: string;
+}
+
+/**
+ * 录制图标的文案；openLabel 为 null 时菜单里不出现「打开」。
+ * promote / notice 是一次性的要求（只有 Windows 助手认，macOS 助手忽略），同一个助手进程各最多做一次：
+ * - promote：图标显示后把它提到通知区域的可见部分（Windows 11 默认收进「^」）。只在系统设置条目还没有 IsPromoted 时写，
+ *   用户已经选过的不动；找到自己的条目就用事件 {"event":"indicator","action":"promoted"} 告知，找不到是 "promote-unavailable"；
+ * - notice：图标进了通知区域后弹一次系统通知，点通知等同菜单里的「打开」；系统收下是 "notice-shown"，等满了还不行是 "notice-unavailable"。
+ */
 export interface IndicatorArgs {
   tooltip: string;
   openLabel: string | null;
   stopLabel: string;
+  promote?: boolean;
+  notice?: IndicatorNotice | null;
 }
 
-/** 录制图标上弹的一条系统通知（Windows 的气泡，Windows 10/11 上显示成通知中心的通知）。 */
-export interface IndicatorNotice {
-  title: string;
-  text: string;
+/** 去掉一次性的要求，只留文案：助手崩了重新显示时用，通知不再弹、不再提到可见区。 */
+export function indicatorTextOnly(args: IndicatorArgs): IndicatorArgs {
+  return { tooltip: args.tooltip, openLabel: args.openLabel, stopLabel: args.stopLabel };
+}
+
+function hasOneShots(args: IndicatorArgs): boolean {
+  return args.promote !== undefined || args.notice !== undefined;
 }
 
 /** 助手主动输出的事件行（不带 id），例如 {"event":"indicator","action":"stop"}。 */
@@ -87,6 +104,18 @@ function helperPath(): string {
   const binary = candidates.find((path) => existsSync(path));
   if (!binary) throw new Error("Native helper is missing. Build the native helper before starting ScreenMemo.");
   return binary;
+}
+
+/**
+ * 原生助手可执行文件的路径；找不到返回 null。Windows 通知区域的设置条目按 exe 路径区分（开发版、装在别处的安装版各是各的），
+ * 录制图标据此记「提到可见区的是哪个助手」。
+ */
+export function nativeHelperPath(): string | null {
+  try {
+    return helperPath();
+  } catch {
+    return null;
+  }
 }
 
 const defaultDeps: NativeClientDeps = {
@@ -216,7 +245,9 @@ export function createNativeClient(overrides: Partial<NativeClientDeps> = {}): N
       rejectPending(current, new Error(`Native helper exited (${signal ?? code ?? "unknown"}).`));
       if (wasCurrent) clearIdle();
       if (current.closing || !indicator) return;
-      // 显示录制图标期间助手没了：引擎会长期运行，必须把图标重新显示出来
+      // 显示录制图标期间助手没了：引擎会长期运行，必须把图标重新显示出来。
+      // 开机通知和提到可见区是一次性的，崩掉的助手可能已经做过（或做到一半）：重新显示只带文案
+      if (hasOneShots(indicator)) indicator = indicatorTextOnly(indicator);
       if (deps.now() - current.startedAt >= INDICATOR_STABLE_MS) restartAttempt = 0;
       deps.warn(`原生助手意外退出（${signal ?? code ?? "unknown"}），稍后重新显示录制图标`);
       scheduleIndicatorRestart();
@@ -244,11 +275,18 @@ export function createNativeClient(overrides: Partial<NativeClientDeps> = {}): N
 
   function pushIndicator(args: IndicatorArgs): Promise<boolean> {
     const request = call<boolean>("showIndicator", { ...args });
-    request.catch((error) => {
-      if (indicator !== args) return;
-      deps.warn("显示录制图标失败，稍后重试", error);
-      scheduleIndicatorRestart();
-    });
+    request.then(
+      () => {
+        // 助手确认显示了：一次性的要求已经交出去，之后重新显示（崩溃重启）只带文案
+        if (indicator === args && hasOneShots(args)) indicator = indicatorTextOnly(args);
+      },
+      (error) => {
+        // 没显示成（例如助手拉不起来）：一次性的要求还没做，重试时照样带上；助手崩了的情况在 exit 里已经去掉了
+        if (indicator !== args) return;
+        deps.warn("显示录制图标失败，稍后重试", error);
+        scheduleIndicatorRestart();
+      },
+    );
     return request;
   }
 
@@ -335,22 +373,16 @@ export function visionRecognize(imagePath: string): Promise<string> {
   return client.call("visionRecognize", { imagePath });
 }
 
-/** 显示录制图标（托盘 / 菜单栏），直到 hideIndicator、disposeNative 或进程退出；显示期间助手不做空闲释放，崩了会自动重新显示。 */
+/**
+ * 显示录制图标（托盘 / 菜单栏），直到 hideIndicator、disposeNative 或进程退出；显示期间助手不做空闲释放，
+ * 崩了会自动重新显示（只带文案：开机通知不再弹、不再提到可见区）。
+ */
 export function showIndicator(args: IndicatorArgs): Promise<boolean> {
   return client.showIndicator(args);
 }
 
 export function hideIndicator(): Promise<boolean> {
   return client.hideIndicator();
-}
-
-/**
- * 在正在显示的录制图标上弹一条系统通知；图标没在显示时返回 false。只有 Windows 的助手支持（通知区域的新图标默认收在
- * 「^」里，任务栏上看不到，靠它告诉用户在录、去哪儿停）；macOS 的菜单栏图标一直看得见，不用。
- * 不像 showIndicator 那样记下来、助手重启后重发：通知只弹一次。
- */
-export function notifyIndicator(notice: IndicatorNotice): Promise<boolean> {
-  return client.call("indicatorNotice", { title: notice.title, text: notice.text });
 }
 
 /** 订阅助手主动发来的事件行；返回取消订阅的函数。 */
