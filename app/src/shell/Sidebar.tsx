@@ -52,7 +52,6 @@ export const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     title: "数据",
     items: [
       { key: "storage", label: "存储", icon: HardDrive },
-      { key: "import", label: "手机导入", icon: Smartphone, soon: true },
     ],
   },
 ];

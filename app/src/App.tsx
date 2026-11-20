@@ -17,7 +17,7 @@ import { initPrivacy } from "./privacy";
 // 隐私遮挡的样式：全部规则挂在 :root[data-privacy="on"] 下，不靠层叠顺序取胜，放在这里和开关一起加载
 import "./privacy.css";
 import type { Page } from "./shell/types";
-import Sidebar, { PAGE_META } from "./shell/Sidebar";
+import Sidebar from "./shell/Sidebar";
 import Titlebar, { type ShellMenu } from "./shell/Titlebar";
 import TimelinePage from "./timeline/TimelinePage";
 import Viewer from "./timeline/Viewer";
@@ -62,14 +62,6 @@ const writePref = (key: string, value: boolean) => {
 const dayKey = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const todayStr = () => dayKey(new Date());
-
-const PLACEHOLDER: Partial<Record<Page, { title: string; desc: string; points: string[] }>> = {
-  import: {
-    title: "手机导入",
-    desc: "导入 ScreenMemo 安卓端的 ZIP 备份，两端记录按设备合并到同一条时间线。",
-    points: ["按 device_id 分区合并，无冲突", "导入后手机帧出现在时间线与搜索里", "路线图下一优先级，正在开发"],
-  },
-};
 
 /** highlight：从 AI 打开时带上的检索词（查看器里 OCR 高亮）；不给就用搜索框的词 */
 type ViewerState = { frame: FrameRow; list: FrameRow[]; highlight?: string };
@@ -632,8 +624,6 @@ function MainApp() {
     Date.now() - engine.lastHeartbeatMs > 90000;
   const recording = (engine?.running ?? false) && !hbStale;
   const devices = stats?.devices ?? [];
-  const placeholder = PLACEHOLDER[page];
-  const PlaceholderIcon = PAGE_META[page].icon;
 
   return (
     <div
@@ -812,25 +802,6 @@ function MainApp() {
                 setPage("settings");
               }}
             />
-          </main>
-        )}
-
-        {placeholder && (
-          <main className="page-canvas">
-            <div className="st-page ph-page">
-              <div className="ph-icon">
-                <PlaceholderIcon size={24} strokeWidth={1.75} aria-hidden />
-              </div>
-              <h1 className="st-title" style={{ marginBottom: 4 }}>
-                {placeholder.title} <span className="tag tag-accent">规划中</span>
-              </h1>
-              <p className="ph-desc">{placeholder.desc}</p>
-              <ul className="ph-points">
-                {placeholder.points.map((p) => (
-                  <li key={p}>{p}</li>
-                ))}
-              </ul>
-            </div>
           </main>
         )}
       </div>
