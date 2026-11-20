@@ -3,15 +3,21 @@
  * 覆盖：不带 id 的事件行分发、带 id 的响应、空闲 60 s 释放（A14）、录制图标显示期间不释放、助手崩了重新显示图标。
  */
 import type { ChildProcess } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { CaptureRules } from "../engine/config.js";
 import {
   createNativeClient,
   INDICATOR_RESTART_DELAYS_MS,
   NATIVE_EXIT_GRACE_MS,
   NATIVE_IDLE_RELEASE_MS,
+  normalizeFrontmost,
+  screenMemoAppId,
   type NativeEvent,
 } from "./native.js";
 
@@ -23,7 +29,7 @@ interface Request {
 
 class FakeHelper extends EventEmitter {
   readonly stdin = new PassThrough();
-  readonly stdout = new PassThrough();
+  readonly stdout: PassThrough;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
   readonly requests: Request[] = [];
@@ -33,9 +39,16 @@ class FakeHelper extends EventEmitter {
   autoRespond = true;
   /** true 时 stdin 关了也不退出（模拟卡住的助手） */
   ignoreEof = false;
+  /**
+   * 像真助手那样串行：主线程写响应时管道满了就卡在那儿，写完之前读不到下一行、也读不到 stdin 的 EOF。
+   * respondBlocking 的写入和 EOF 都排在这个队列里。
+   */
+  private work: Promise<void> = Promise.resolve();
 
-  constructor() {
+  /** stdoutHighWaterMark：管道缓冲大小，用来模拟背压（真实管道约 64 KB） */
+  constructor(options: { stdoutHighWaterMark?: number } = {}) {
     super();
+    this.stdout = new PassThrough(options.stdoutHighWaterMark === undefined ? {} : { highWaterMark: options.stdoutHighWaterMark });
     createInterface({ input: this.stdin }).on("line", (line) => {
       const request = JSON.parse(line) as Request;
       this.requests.push(request);
@@ -43,12 +56,30 @@ class FakeHelper extends EventEmitter {
     });
     this.stdin.on("finish", () => {
       this.stdinEnded = true;
-      if (!this.ignoreEof) this.exit(0, null);
+      if (!this.ignoreEof) this.work = this.work.then(() => this.exit(0, null));
     });
   }
 
   respond(id: number, result: unknown): void {
     this.stdout.write(`${JSON.stringify({ id, result })}\n`);
+  }
+
+  /**
+   * 分块写一个（大）响应：块与块之间让出事件循环（真实助手写管道需要时间），某块写满管道就等对面读走（drain）。
+   * 第一块同步写出，返回写完的 Promise。
+   */
+  respondBlocking(id: number, result: unknown, chunkSize = 4096): Promise<void> {
+    const text = `${JSON.stringify({ id, result })}\n`;
+    const write = async () => {
+      for (let offset = 0; offset < text.length; offset += chunkSize) {
+        if (offset > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        if (this.exitCode !== null || this.signalCode !== null) return;
+        if (!this.stdout.write(text.slice(offset, offset + chunkSize))) await once(this.stdout, "drain");
+      }
+    };
+    const done = write();
+    this.work = this.work.then(() => done);
+    return done;
   }
 
   fail(id: number, error: string): void {
@@ -125,13 +156,13 @@ async function settle(): Promise<void> {
   for (let index = 0; index < 5; index += 1) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-function setup() {
+function setup(helperOptions: { stdoutHighWaterMark?: number } = {}) {
   const clock = new FakeClock();
   const helpers: FakeHelper[] = [];
   const warnings: string[] = [];
   const client = createNativeClient({
     spawnHelper: () => {
-      const helper = new FakeHelper();
+      const helper = new FakeHelper(helperOptions);
       helpers.push(helper);
       return helper as unknown as ChildProcess;
     },
@@ -358,6 +389,30 @@ describe("原生助手会话", () => {
     expect(helpers[0].killed).toBe(true);
   });
 
+  it("dispose 时还有大响应在途（停止正赶上 capture）：继续读走丢掉，助手写完、读到 EOF 自己退出，不被强杀", async () => {
+    // 管道缓冲 1 KB、响应 256 KB：不读走的话助手第一块就卡住
+    const { client, clock, helpers } = setup({ stdoutHighWaterMark: 1024 });
+    await client.call("frontmost");
+    const helper = helpers[0];
+    helper.autoRespond = false;
+    const pending = client.call("capture");
+    await settle();
+    // 助手刚开始写这个响应（只写出第一块），引擎就停了
+    const written = helper.respondBlocking(helper.requests[1].id, { bytes: "x".repeat(256 * 1024), width: 1, height: 1 });
+    client.dispose();
+    await expect(pending).rejects.toThrow("disposed");
+
+    for (let round = 0; round < 500 && helper.exitCode === null; round += 1) await settle();
+    expect(helper.stdinEnded).toBe(true);
+    expect(helper.exitCode).toBe(0);
+    expect(helper.killed).toBe(false);
+    await written;
+    // 正常退出后强杀计时器也撤了
+    expect(clock.pending()).toBe(0);
+    await clock.advance(NATIVE_EXIT_GRACE_MS);
+    expect(helper.killed).toBe(false);
+  });
+
   it("助手正常退出后不留强杀计时器", async () => {
     const { client, clock } = setup();
     await client.call("frontmost");
@@ -388,5 +443,38 @@ describe("原生助手会话", () => {
     await clock.advance(INDICATOR_RESTART_DELAYS_MS[0]);
     expect(helpers).toHaveLength(1);
     expect(helpers[0].operations()).toEqual(["showIndicator"]);
+  });
+});
+
+describe("frontmost：前台是原生助手自己（录制图标的菜单）时记成 ScreenMemo", () => {
+  it("助手的 appId 换成 ScreenMemo 自己的，标题和 pid 不变；其他应用原样", () => {
+    expect(normalizeFrontmost({ appId: "screenmemo-native.exe", windowTitle: null, pid: 7 }, "win32")).toEqual({
+      appId: "screenmemodesktop.exe",
+      windowTitle: null,
+      pid: 7,
+    });
+    expect(normalizeFrontmost({ appId: "ScreenMemo-Native.EXE", windowTitle: "x" }, "win32").appId).toBe("screenmemodesktop.exe");
+    expect(normalizeFrontmost({ appId: "screenmemo-native", windowTitle: null }, "darwin").appId).toBe("com.fqyw.screenmemo.desktop");
+    const other = { appId: "notepad.exe", windowTitle: "a.txt", pid: 9 };
+    expect(normalizeFrontmost(other, "win32")).toBe(other);
+    const none = { appId: null, windowTitle: null };
+    expect(normalizeFrontmost(none, "win32")).toBe(none);
+  });
+
+  it("换成的 appId 在引擎的内置排除名单里：菜单不会被截成帧", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sm-native-rules-"));
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const rules = new CaptureRules(dir);
+      for (const platform of ["win32", "darwin"] as const) {
+        expect(rules.isExcluded(screenMemoAppId(platform))).toBe(true);
+        expect(rules.isExcluded(normalizeFrontmost({ appId: "screenmemo-native.exe", windowTitle: null }, platform).appId)).toBe(true);
+      }
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

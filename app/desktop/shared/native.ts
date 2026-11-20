@@ -148,6 +148,10 @@ export function createNativeClient(overrides: Partial<NativeClientDeps> = {}): N
     current.closing = true;
     if (session === current) session = undefined;
     current.lines.close();
+    // readline 的 close 会暂停 stdout 并摘掉自己的 data 监听。还有在途的响应（例如停止时正赶上 capture，几 MB 的 base64）
+    // 就会把管道塞满，助手卡在写 stdout 上，读不到 stdin 的 EOF，只能等宽限期后被强杀（托盘留残影）。
+    // 所以继续把 stdout 读出来丢掉，让助手写完、读到 EOF、自己收掉图标退出。
+    current.child.stdout?.resume();
     current.child.stdin?.end();
     if (current.child.exitCode !== null || current.child.signalCode !== null) return;
     const kill = unref(deps.setTimeout(() => current.child.kill(), NATIVE_EXIT_GRACE_MS));
@@ -279,8 +283,25 @@ export function createNativeClient(overrides: Partial<NativeClientDeps> = {}): N
 
 const client = createNativeClient();
 
-export function frontmost(): Promise<FrontmostApp> {
-  return client.call("frontmost");
+/** 原生助手自己的 appId（Windows 是 exe 文件名，macOS 没有 bundle id 时是可执行文件名）。 */
+const HELPER_APP_IDS = new Set(["screenmemo-native.exe", "screenmemo-native"]);
+
+/** ScreenMemo 自己的界面在 frontmost 里的 appId；引擎的内置排除名单里有它（engine/config.ts 的 BUILTIN_EXCLUDED）。 */
+export function screenMemoAppId(platform: NodeJS.Platform = process.platform): string {
+  return platform === "darwin" ? "com.fqyw.screenmemo.desktop" : "screenmemodesktop.exe";
+}
+
+/**
+ * 前台是原生助手自己时（Windows 上点开录制图标的菜单，助手会把自己的隐藏窗口设成前台；用 Esc 关掉菜单后也还是它），
+ * 把它记成 ScreenMemo 自己：录制图标的菜单就是 ScreenMemo 的界面，不该被截成帧、也不该在按应用统计里多出一个内部进程。
+ */
+export function normalizeFrontmost(app: FrontmostApp, platform: NodeJS.Platform = process.platform): FrontmostApp {
+  if (app.appId === null || !HELPER_APP_IDS.has(app.appId.toLowerCase())) return app;
+  return { ...app, appId: screenMemoAppId(platform) };
+}
+
+export async function frontmost(): Promise<FrontmostApp> {
+  return normalizeFrontmost(await client.call<FrontmostApp>("frontmost"));
 }
 
 export async function capture(): Promise<{ bytes: Buffer; width: number; height: number }> {

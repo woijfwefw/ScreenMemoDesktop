@@ -30,6 +30,11 @@ internal static class ScreenMemoNative
     private static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr icon);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool AllowSetForegroundWindow(int processId);
+
+    /// <summary>AllowSetForegroundWindow 的 ASFW_ANY：任何进程都可以把自己的窗口设成前台。</summary>
+    private const int ASFW_ANY = -1;
 
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer
     {
@@ -214,7 +219,13 @@ internal static class ScreenMemoNative
             icon.Text = tooltip.Length > 63 ? tooltip.Substring(0, 63) : tooltip;
             var menu = new ContextMenu();
             if (!String.IsNullOrEmpty(openLabel))
-                menu.MenuItems.Add(new MenuItem(MenuText(openLabel), (sender, e) => Emit("open")));
+                menu.MenuItems.Add(new MenuItem(MenuText(openLabel), (sender, e) =>
+                {
+                    // 应用由引擎（后台的 node，不是前台进程）拉起，按 Windows 的前台锁规则它的窗口拿不到前台，
+                    // 只会在任务栏闪烁。点菜单这一刻前台是助手自己（弹菜单时设过），趁现在把前台权限放给接下来拉起 / 唤醒的应用
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    Emit("open");
+                }));
             menu.MenuItems.Add(new MenuItem(MenuText(stopLabel), (sender, e) => Emit("stop")));
             var previous = icon.ContextMenu;
             icon.ContextMenu = menu;

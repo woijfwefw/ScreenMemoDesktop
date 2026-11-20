@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { readFileSync, renameSync, watch, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, posix, win32 } from "node:path";
 import { ENGINE_ENV } from "../engine-spawn.js";
 import {
   hideIndicator,
@@ -35,6 +36,9 @@ export interface RecordingIndicatorDeps {
   onNativeEvent(listener: NativeEventListener): () => void;
   spawn(command: string, args: string[], options: SpawnOptions): ChildProcess;
   env: NodeJS.ProcessEnv;
+  /** 判断数据目录是不是平台默认值用（见 appEnvironment） */
+  platform: NodeJS.Platform;
+  homedir(): string;
   /** 系统界面语言（BCP 47），config 里没有 ui_lang 时用 */
   systemLocale(): string;
   /** 监听数据目录里的文件变化（只关心 config.json，用来跟着界面切换语言）；监听不了返回 null */
@@ -58,6 +62,8 @@ const defaultDeps: RecordingIndicatorDeps = {
   onNativeEvent,
   spawn: (command, args, options) => spawn(command, args, options),
   env: process.env,
+  platform: process.platform,
+  homedir,
   systemLocale: () => Intl.DateTimeFormat().resolvedOptions().locale,
   watchDir(directory, listener) {
     try {
@@ -116,15 +122,48 @@ function appArguments(env: NodeJS.ProcessEnv): string[] {
   return [];
 }
 
+/** 平台默认的数据目录：和 shared/paths.ts 的 dataDir() 同一套算法，只是不看 SCREENMEMO_DATA_DIR。 */
+export function platformDefaultDataDir(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, home: string): string {
+  const path = platform === "win32" ? win32 : posix;
+  if (platform === "darwin") return path.join(home, "Library", "Application Support", "ScreenMemoDesktop");
+  if (platform === "win32") return path.join(env.APPDATA ?? path.join(home, "AppData", "Roaming"), "ScreenMemoDesktop");
+  return path.join(home, ".local", "share", "ScreenMemoDesktop");
+}
+
+function samePath(left: string, right: string, platform: NodeJS.Platform): boolean {
+  const path = platform === "win32" ? win32 : posix;
+  const a = path.resolve(left);
+  const b = path.resolve(right);
+  // Windows 和 macOS（默认的 APFS）文件名不分大小写
+  return platform === "win32" || platform === "darwin" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * 「打开 ScreenMemo」时给应用的环境变量：引擎的环境去掉引擎专用的变量。
+ * - LAUNCH / APP_EXE / APP_ARGS / ELECTRON_RUN_AS_NODE：应用不是登录启动器拉起的，也不该当成 node 跑。
+ * - SCREENMEMO_DATA_DIR：spawnEngineDetached 总会给引擎设它，数据目录是默认值时也设。原样带给应用的话，
+ *   应用会以为数据目录被自定义过（浏览器宿主改写成绝对路径启动器、诊断里标「(SCREENMEMO_DATA_DIR)」），
+ *   所以等于平台默认目录时去掉，只有用户真的自定义过才保留。
+ * - SCREENMEMO_RESOURCES：应用自己会算（main.ts 的 ??=），不带。
+ */
+export function appEnvironment(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, home: string): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = { ...env };
+  delete result[ENGINE_ENV.launch];
+  delete result[ENGINE_ENV.appExe];
+  delete result[ENGINE_ENV.appArgs];
+  delete result[ENGINE_ENV.resources];
+  delete result.ELECTRON_RUN_AS_NODE;
+  const dataDir = result[ENGINE_ENV.dataDir];
+  if (dataDir !== undefined && (dataDir === "" || samePath(dataDir, platformDefaultDataDir(platform, env, home), platform))) {
+    delete result[ENGINE_ENV.dataDir];
+  }
+  return result;
+}
+
 function openApp(deps: RecordingIndicatorDeps): void {
   const exe = deps.env[ENGINE_ENV.appExe];
   if (!exe) return;
-  // 引擎专用的变量不带给应用：应用不是由登录启动器拉起的，也不该当成 node 跑
-  const env: NodeJS.ProcessEnv = { ...deps.env };
-  delete env[ENGINE_ENV.launch];
-  delete env[ENGINE_ENV.appExe];
-  delete env[ENGINE_ENV.appArgs];
-  delete env.ELECTRON_RUN_AS_NODE;
+  const env = appEnvironment(deps.env, deps.platform, deps.homedir());
   try {
     const child = deps.spawn(exe, appArguments(deps.env), { detached: true, stdio: "ignore", windowsHide: false, env });
     child.on("error", (error) => deps.warn("从录制图标打开 ScreenMemo 失败", error));

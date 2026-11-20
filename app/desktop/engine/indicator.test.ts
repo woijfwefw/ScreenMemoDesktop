@@ -9,7 +9,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IndicatorArgs, NativeEventListener } from "../shared/native.js";
 import {
+  appEnvironment,
   indicatorArgsFor,
+  platformDefaultDataDir,
   resolveIndicatorLanguage,
   startRecordingIndicator,
   type RecordingIndicatorDeps,
@@ -25,6 +27,8 @@ afterEach(() => {
 });
 
 const APP_EXE = "C:\\Program Files\\ScreenMemoDesktop\\ScreenMemoDesktop.exe";
+const HOME = "C:\\Users\\someone";
+const APPDATA = "C:\\Users\\someone\\AppData\\Roaming";
 
 function fakes(env: NodeJS.ProcessEnv = {}, locale = "en-US") {
   const shown: IndicatorArgs[] = [];
@@ -58,6 +62,8 @@ function fakes(env: NodeJS.ProcessEnv = {}, locale = "en-US") {
       return child as unknown as ChildProcess;
     },
     env,
+    platform: "win32",
+    homedir: () => HOME,
     systemLocale: () => locale,
     watchDir: (_directory, listener) => {
       watchListener = listener;
@@ -120,6 +126,38 @@ describe("录制图标的文案和语言", () => {
   });
 });
 
+describe("「打开 ScreenMemo」给应用的环境变量", () => {
+  it("平台默认数据目录和 paths.ts 同一套算法（不看 SCREENMEMO_DATA_DIR）", () => {
+    expect(platformDefaultDataDir("win32", { APPDATA }, HOME)).toBe(APPDATA + "\\ScreenMemoDesktop");
+    expect(platformDefaultDataDir("win32", {}, HOME)).toBe(HOME + "\\AppData\\Roaming\\ScreenMemoDesktop");
+    expect(platformDefaultDataDir("darwin", {}, "/Users/someone")).toBe("/Users/someone/Library/Application Support/ScreenMemoDesktop");
+    expect(platformDefaultDataDir("linux", {}, "/home/someone")).toBe("/home/someone/.local/share/ScreenMemoDesktop");
+    expect(platformDefaultDataDir("win32", { APPDATA, SCREENMEMO_DATA_DIR: "D:\\x" }, HOME)).toBe(APPDATA + "\\ScreenMemoDesktop");
+  });
+
+  it("等于默认目录（大小写、末尾分隔符、/ 和 \\ 不同也算）就去掉；自定义的保留；RESOURCES 总是去掉", () => {
+    const base = { APPDATA, PATH: "C:\\Windows", SCREENMEMO_RESOURCES: "C:\\r" };
+    for (const same of [
+      APPDATA + "\\ScreenMemoDesktop",
+      APPDATA.toLowerCase() + "\\screenmemodesktop\\",
+      "C:/Users/someone/AppData/Roaming/ScreenMemoDesktop",
+    ]) {
+      expect(appEnvironment({ ...base, SCREENMEMO_DATA_DIR: same }, "win32", HOME)).toEqual({ APPDATA, PATH: "C:\\Windows" });
+    }
+    expect(appEnvironment({ ...base, SCREENMEMO_DATA_DIR: "D:\\ScreenMemoData" }, "win32", HOME)).toEqual({
+      APPDATA,
+      PATH: "C:\\Windows",
+      SCREENMEMO_DATA_DIR: "D:\\ScreenMemoData",
+    });
+
+    const mac = "/Users/someone/Library/Application Support/ScreenMemoDesktop";
+    expect(appEnvironment({ SCREENMEMO_DATA_DIR: mac }, "darwin", "/Users/someone")).toEqual({});
+    expect(appEnvironment({ SCREENMEMO_DATA_DIR: "/Volumes/Data/sm" }, "darwin", "/Users/someone")).toEqual({
+      SCREENMEMO_DATA_DIR: "/Volumes/Data/sm",
+    });
+  });
+});
+
 describe("startRecordingIndicator", () => {
   it("启动即显示图标，按 config.ui_lang 选文案", async () => {
     writeFileSync(join(dir, "config.json"), JSON.stringify({ ui_lang: "zh" }));
@@ -152,8 +190,10 @@ describe("startRecordingIndicator", () => {
       SCREENMEMO_APP_EXE: APP_EXE,
       SCREENMEMO_APP_ARGS: JSON.stringify(["D:\\app", "--flag"]),
       SCREENMEMO_LAUNCH: "login",
-      SCREENMEMO_DATA_DIR: dir,
+      SCREENMEMO_DATA_DIR: APPDATA + "\\ScreenMemoDesktop",
+      SCREENMEMO_RESOURCES: "C:\\Program Files\\ScreenMemoDesktop\\resources",
       ELECTRON_RUN_AS_NODE: "1",
+      APPDATA,
       PATH: "C:\\Windows",
     };
     const f = fakes(env);
@@ -164,13 +204,21 @@ describe("startRecordingIndicator", () => {
     expect(command).toBe(APP_EXE);
     expect(args).toEqual(["D:\\app", "--flag"]);
     expect(options).toMatchObject({ detached: true, stdio: "ignore", windowsHide: false });
-    expect(options.env).toEqual({ SCREENMEMO_DATA_DIR: dir, PATH: "C:\\Windows" });
+    // 数据目录是默认值：不带给应用，否则应用会当成自定义数据目录（浏览器宿主改写、诊断标注都会错）
+    expect(options.env).toEqual({ APPDATA, PATH: "C:\\Windows" });
     expect(child.unrefed).toBe(true);
     // 拉起失败只记日志，不让引擎崩
     child.emit("error", new Error("ENOENT"));
     expect(f.warnings).toContain("从录制图标打开 ScreenMemo 失败");
     // 原环境没被改
     expect(env.SCREENMEMO_LAUNCH).toBe("login");
+  });
+
+  it("用户真的自定义过数据目录：拉起应用时保留 SCREENMEMO_DATA_DIR", async () => {
+    const f = fakes({ SCREENMEMO_APP_EXE: APP_EXE, SCREENMEMO_DATA_DIR: dir, APPDATA });
+    await startRecordingIndicator({ dataDir: dir, enginePid: 4242 }, f.deps);
+    f.emit("open");
+    expect(f.spawned[0].options.env).toEqual({ SCREENMEMO_DATA_DIR: dir, APPDATA });
   });
 
   it("SCREENMEMO_APP_ARGS 缺省或坏掉时不带参数", async () => {
