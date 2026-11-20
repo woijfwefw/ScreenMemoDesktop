@@ -85,3 +85,30 @@ export function watchDayOcr(
     stopPolling();
   };
 }
+
+type OcrFrame = { id: number; ocrText: string | null };
+
+/**
+ * 查看器打开时拿的是帧的快照（{ frame, list }），按天重拉补上的 OCR 文字进不去。用刚从库里拉回来的帧（fresh，
+ * day_frames 的返回值；不能用 frames 状态，星标 / 备注的本地补丁也会改它，里面的 OCR 文字可能比快照还旧）按 id 把
+ * 快照里的 ocrText 补成最新的：只换 ocrText，别的字段原样留着（从搜索结果打开的帧带着命中框 ocrRegions，day_frames 不带）。
+ * frame 和 list 里同 id 的那一项用同一个新对象；什么都没变就原样返回 state（setState 不触发重画）。
+ */
+export function syncOcrText<F extends OcrFrame, S extends { frame: F; list: F[] }>(state: S, fresh: readonly OcrFrame[]): S {
+  if (!fresh.length) return state;
+  const byId = new Map(fresh.map((f) => [f.id, f]));
+  const patched = new Map<number, F>();
+  const patch = (f: F): F => {
+    const done = patched.get(f.id);
+    if (done) return done;
+    const next = byId.get(f.id);
+    if (!next || next.ocrText === f.ocrText) return f;
+    const updated = { ...f, ocrText: next.ocrText };
+    patched.set(f.id, updated);
+    return updated;
+  };
+  const list = state.list.map(patch);
+  const frame = patch(state.frame);
+  if (!patched.size) return state;
+  return { ...state, frame, list };
+}

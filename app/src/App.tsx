@@ -25,7 +25,7 @@ import { useDaySegments } from "./timeline/useDaySegments";
 import { markIconMissing, setIconRequester, useAppPalette } from "./timeline/appColor";
 import { rankApps } from "./timeline/bins";
 import { AiTitlebarSlot, type AskAiContext } from "./pages/ai/index";
-import { liveDayCount, startVisiblePolling, watchDayOcr } from "./refreshPolicy";
+import { liveDayCount, startVisiblePolling, syncOcrText, watchDayOcr } from "./refreshPolicy";
 
 initTheme();
 initMediaProtection();
@@ -231,6 +231,8 @@ function MainApp() {
         const same = framesDay.current === day;
         framesDay.current = day;
         setFrames((prev) => (same ? reuseFrames(prev, rows) : rows));
+        // 查看器开着时拿的是打开那会儿的快照：把这次补上的 OCR 文字同步进去，不用关了重开才看得到
+        setViewer((v) => (v ? syncOcrText(v, rows) : v));
       })
       .catch(() => {
         if (cancelled) return;

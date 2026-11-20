@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { liveDayCount, startVisiblePolling, watchDayOcr, type VisibilitySource } from "./refreshPolicy";
+import { liveDayCount, startVisiblePolling, syncOcrText, watchDayOcr, type VisibilitySource } from "./refreshPolicy";
 
 /** 假的 document：hidden 可改，setHidden 时像浏览器一样派发 visibilitychange */
 function fakeDocument(hidden: boolean) {
@@ -198,6 +198,32 @@ describe("watchDayOcr（过去某天的 OCR 进度变了才重拉）", () => {
     await tick(0);
     expect(onChange).toHaveBeenCalledTimes(1);
     stop();
+  });
+
+  it("syncOcrText：开着的查看器补上最新的 OCR 文字，只换 ocrText，frame 和 list 里是同一个新对象", () => {
+    type F = { id: number; ocrText: string | null; ocrRegions: string | null };
+    const a: F = { id: 1, ocrText: null, ocrRegions: "[[0,0,1,1]]" };
+    const b: F = { id: 2, ocrText: "旧", ocrRegions: null };
+    const c: F = { id: 3, ocrText: "不变", ocrRegions: null };
+    const state = { frame: a, list: [c, b, a], highlight: "x" };
+
+    const next = syncOcrText(state, [
+      { id: 1, ocrText: "补上了" },
+      { id: 2, ocrText: "新" },
+      { id: 3, ocrText: "不变" },
+      { id: 9, ocrText: "别的帧" },
+    ]);
+    expect(next).not.toBe(state);
+    expect(next.highlight).toBe("x");
+    expect(next.frame).toEqual({ id: 1, ocrText: "补上了", ocrRegions: "[[0,0,1,1]]" });
+    expect(next.list[2]).toBe(next.frame);
+    expect(next.list[1]).toEqual({ id: 2, ocrText: "新", ocrRegions: null });
+    expect(next.list[0]).toBe(c);
+
+    // 什么都没变（或重拉的是别的天）：原样返回，不触发重画
+    expect(syncOcrText(next, [{ id: 1, ocrText: "补上了" }, { id: 3, ocrText: "不变" }])).toBe(next);
+    expect(syncOcrText(next, [{ id: 7, ocrText: "x" }])).toBe(next);
+    expect(syncOcrText(next, [])).toBe(next);
   });
 
   it("停止后不再轮询，迟到的结果也不回调", async () => {
