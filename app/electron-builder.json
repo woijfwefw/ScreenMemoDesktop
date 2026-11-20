@@ -36,6 +36,12 @@
       }
     ]
   },
+  "nsis": {
+    "oneClick": true,
+    "perMachine": false,
+    "runAfterFinish": true,
+    "include": "build/installer.nsh"
+  },
   "mac": {
     "target": "dmg",
     "icon": "build/icon.icns",
@@ -50,6 +56,12 @@
         "from": "native/bin",
         "to": "native",
         "filter": ["screenmemo-native"]
+      }
+    ],
+    "extraFiles": [
+      {
+        "from": "build/mac/LaunchAgents/com.fqyw.screenmemo.desktop.login.plist",
+        "to": "Library/LaunchAgents/com.fqyw.screenmemo.desktop.login.plist"
       }
     ]
   }

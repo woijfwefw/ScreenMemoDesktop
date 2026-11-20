@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  登录时后台录制：app.setLoginItemSettings({ type: "agentService", serviceName: "com.fqyw.screenmemo.desktop.login" })
+  通过 SMAppService 注册的就是这个文件（electron-builder.json 的 mac.extraFiles 把它放到 Contents/Library/LaunchAgents/）。
+  拉起的是 app 主程序并带 background 启动参数（见 ProgramArguments）：只拉起引擎就退出，不建窗口。
+  （XML 注释里不能出现两个连字符，所以这里不写参数原文。）
+  AbandonProcessGroup：启动器退出后不连带杀掉它拉起的引擎；不设 KeepAlive：启动器本来就该马上退出。
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.fqyw.screenmemo.desktop.login</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/ScreenMemoDesktop</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>Contents/MacOS/ScreenMemoDesktop</string>
+		<string>--background</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.fqyw.screenmemo.desktop</string>
+	</array>
+</dict>
+</plist>
