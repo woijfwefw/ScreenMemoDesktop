@@ -30,7 +30,6 @@ const CORE_EN: Record<string, string> = {
   "动态": "Moments",
   "AI 助手": "AI Assistant",
   "存储": "Storage",
-  "手机导入": "Phone Import",
   "设置": "Settings",
   "规划中": "Planned",
   // 顶栏/底栏
@@ -210,18 +209,42 @@ const CORE_EN: Record<string, string> = {
   "未授权": "Not granted",
   "检测中": "Checking",
   "打开应用时自动开始录制": "Start recording when the app opens",
-  "启动 ScreenMemo 时自动拉起采集引擎（已授权屏幕录制时才会拉起）":
-    "Launch the capture engine when ScreenMemo starts (only when screen recording is granted)",
+  "点开 ScreenMemo 时如果没在录制，就自动开始（需已授权屏幕录制）。":
+    "When you open ScreenMemo and it isn't recording, start recording (Screen Recording must be allowed).",
   "开始或停止录制，查看引擎进程与心跳": "Start or stop recording, and see the engine process and heartbeat",
   "关闭 ScreenMemo 时会一起停止": "stops when ScreenMemo closes",
   "关闭 ScreenMemo 时停止录制": "Stop recording when ScreenMemo closes",
-  "关掉窗口时一起停止采集引擎；关闭这项后窗口关掉仍会在后台继续录制，而且目前没有托盘图标，屏幕上看不到正在录制":
-    "Stop the capture engine when the window closes. With this off, recording continues in the background after the window closes, and there is no tray icon yet, so nothing on screen shows it",
-  "关掉窗口时一起停止采集引擎；关闭这项后窗口关掉仍会在后台继续录制":
-    "Stop the capture engine when the window closes; with this off, recording continues in the background after the window closes",
-  "窗口关掉后仍在后台继续录制；目前没有托盘图标，屏幕上看不到正在录制，要停止需重新打开 ScreenMemo":
-    "Recording continues in the background after the window closes. There is no tray icon yet, so nothing on screen shows it; reopen ScreenMemo to stop it",
+  "关掉窗口时一起停止录制。": "Closing the window also stops recording.",
+  "关掉窗口后继续在后台录制，可从通知区域的录制图标停止。":
+    "Recording continues after you close the window. Stop it from the recording icon in the notification area.",
+  "关掉窗口后继续在后台录制，可从菜单栏的录制图标停止。":
+    "Recording continues after you close the window. Stop it from the recording icon in the menu bar.",
+  "已开启「登录时后台录制」：关窗口会停止录制，直到下次登录或再次打开 ScreenMemo。":
+    "Recording at sign-in is on: closing the window stops recording until you next sign in or open ScreenMemo.",
   "重启 ScreenMemo 后才能使用这个选项": "Restart ScreenMemo to use this option",
+  // —— 登录时后台录制（设置 › 录制引擎第一行、引导「权限」那一步、升级后的一次性提示）
+  "登录系统时在后台开始录制": "Record in the background when you sign in",
+  "登录电脑后只启动录制，不打开窗口，占用内存最少；通知区域会显示录制图标。需要时再点开 ScreenMemo。":
+    "After you sign in, only the recorder starts: no window, minimal memory. A recording icon appears in the notification area. Open ScreenMemo whenever you need it.",
+  "登录电脑后只启动录制，不打开窗口，占用内存最少；菜单栏会显示录制图标。需要时再点开 ScreenMemo。":
+    "After you sign in, only the recorder starts: no window, minimal memory. A recording icon appears in the menu bar. Open ScreenMemo whenever you need it.",
+  "已在 Windows「启动应用」中关闭，要恢复请在那里重新打开。":
+    "Turned off in Windows Startup apps. Turn it back on there to resume.",
+  "打开启动应用设置": "Open Startup apps",
+  "需要在「系统设置 › 通用 › 登录项」中允许 ScreenMemo。": "Allow ScreenMemo in System Settings › General › Login Items.",
+  "打开系统设置": "Open System Settings",
+  "尚未授权屏幕录制，登录时不会开始录制。": "Screen Recording isn't allowed yet, so nothing is recorded at sign-in.",
+  "没能设置开机启动：{reason}": "Couldn't set up sign-in launch: {reason}",
+  "未知错误": "unknown error",
+  "找不到 ScreenMemo 的登录项，请重新安装 ScreenMemo。": "ScreenMemo's login item is missing. Reinstall ScreenMemo.",
+  "开发版不会注册开机启动。": "Development builds don't register a sign-in item.",
+  "这个系统不支持登录时启动。": "This system doesn't support starting at sign-in.",
+  "登录电脑时在后台开始录制（不打开窗口，可随时在设置里关闭）":
+    "Start recording in the background when I sign in (no window; change it anytime in Settings)",
+  "已开启登录时后台录制：开机后只录制、不打开窗口；关掉窗口也会继续录制，可从通知区域的录制图标停止。":
+    "Recording at sign-in is on: after you sign in, only the recorder starts, with no window. Closing the window keeps recording too; stop it from the recording icon in the notification area.",
+  "已开启登录时后台录制：开机后只录制、不打开窗口；关掉窗口也会继续录制，可从菜单栏的录制图标停止。":
+    "Recording at sign-in is on: after you sign in, only the recorder starts, with no window. Closing the window keeps recording too; stop it from the recording icon in the menu bar.",
   "每隔多久截取一帧；修改即时生效，无需重启引擎": "How often a frame is captured; changes apply immediately without restarting the engine",
   "{n} 秒": "{n} s",
   "{n} 秒（自定义）": "{n} s (custom)",

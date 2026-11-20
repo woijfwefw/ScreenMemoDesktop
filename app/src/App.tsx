@@ -18,6 +18,7 @@ import { initPrivacy } from "./privacy";
 import "./privacy.css";
 import type { Page } from "./shell/types";
 import Sidebar from "./shell/Sidebar";
+import LoginItemSync from "./shell/LoginItemSync";
 import Titlebar, { type ShellMenu } from "./shell/Titlebar";
 import TimelinePage from "./timeline/TimelinePage";
 import Viewer from "./timeline/Viewer";
@@ -847,6 +848,7 @@ function MainApp() {
           onOpenSegment={openSegment}
         />
       )}
+      <LoginItemSync onOpenSettings={() => setPage("settings")} />
     </div>
   );
 }

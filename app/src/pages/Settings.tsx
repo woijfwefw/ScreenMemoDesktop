@@ -29,6 +29,8 @@ import { BrowserSection, refreshBrowserAlert, useBrowserAlert } from "../setting
 import { BROWSER_SEARCH_ENTRIES } from "../settings/browserSearchEntries";
 import { Group, Row, Status, ThemePicker } from "../settings/parts";
 import { AiAssistantIcon } from "../shell/AiIcon";
+import { loginItemActionLabel, loginItemProblemText } from "../shell/LoginItemSync";
+import { errorText } from "../settings/browserModel";
 import {
   CATEGORIES,
   SECTION_EVENT,
@@ -45,13 +47,52 @@ import {
 import "../settings/settings.css";
 
 export type EngineStatus = { running: boolean; pid: number | null; lastHeartbeatMs: number | null };
+/** 登录项（开机启动）在系统里的状态，主进程 engine_settings 返回 */
+export type LoginItemStatus =
+  | "ok"
+  | "off"
+  | "disabled-by-system"
+  | "requires-approval"
+  | "not-found"
+  | "dev"
+  | "unsupported"
+  | "error";
+export type LoginItemState = {
+  supported: boolean;
+  registered: boolean;
+  /** 系统里是否允许（Windows「启动应用」/ macOS「登录项」）；查不到时 null */
+  approvedBySystem: boolean | null;
+  status: LoginItemStatus;
+  reason?: string;
+};
 export type EngineSettings = {
   captureIntervalMs: number;
   phashThreshold: number;
   autoStart: boolean;
   /** 关闭 ScreenMemo 时一起停止采集引擎；旧主进程不返回这个字段 */
   stopOnQuit?: boolean;
+  /** 登录系统时在后台开始录制（生效值）；旧主进程不返回这几个字段 */
+  openAtLogin?: boolean;
+  /** 用户已经看到过这个选择（引导里的复选框，或升级后的一次性提示） */
+  openAtLoginAck?: boolean;
+  loginItem?: LoginItemState;
 };
+
+/** 登录项相关的字段只经 set_open_at_login 改，不随 save_engine_settings 回写 */
+const engineSettingsToSave = ({ openAtLogin: _a, openAtLoginAck: _b, loginItem: _c, ...rest }: EngineSettings) => rest;
+
+const IS_MAC = typeof navigator !== "undefined" && navigator.userAgent.includes("Mac");
+
+/* 录制引擎分组的文案（中文即 key，英文在 i18n.ts）。Windows 说「通知区域」，macOS 说「菜单栏」 */
+const OPEN_AT_LOGIN_DESC_WIN =
+  "登录电脑后只启动录制，不打开窗口，占用内存最少；通知区域会显示录制图标。需要时再点开 ScreenMemo。";
+const OPEN_AT_LOGIN_DESC_MAC =
+  "登录电脑后只启动录制，不打开窗口，占用内存最少；菜单栏会显示录制图标。需要时再点开 ScreenMemo。";
+const AUTOSTART_DESC = "点开 ScreenMemo 时如果没在录制，就自动开始（需已授权屏幕录制）。";
+const STOP_ON_QUIT_ON = "关掉窗口时一起停止录制。";
+const STOP_ON_QUIT_OFF_WIN = "关掉窗口后继续在后台录制，可从通知区域的录制图标停止。";
+const STOP_ON_QUIT_OFF_MAC = "关掉窗口后继续在后台录制，可从菜单栏的录制图标停止。";
+const STOP_ON_QUIT_WITH_LOGIN = "已开启「登录时后台录制」：关窗口会停止录制，直到下次登录或再次打开 ScreenMemo。";
 type AppInfo = { id: string; name: string; path?: string | null };
 type OcrStatus = { backend: string; ready: boolean; pendingReocr: number };
 type QualitySettings = {
@@ -188,6 +229,32 @@ export default function Settings({
       .catch(() => {});
   }, []);
 
+  // 登录项的系统状态：用户点〔打开启动应用设置〕/〔打开系统设置〕去系统里改完回来，窗口重新获得焦点 / 变为可见时重读一次。
+  // 只合并登录项那两个字段，不覆盖正在保存的其他设置；正在切换开关时不读（以 set_open_at_login 的返回为准）
+  const loginBusyRef = useRef(false);
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "hidden" || loginBusyRef.current) return;
+      invoke<EngineSettings>("engine_settings")
+        .then((s) => {
+          if (!s || loginBusyRef.current) return;
+          setSettings((prev) =>
+            prev &&
+            (prev.openAtLogin !== s.openAtLogin || JSON.stringify(prev.loginItem) !== JSON.stringify(s.loginItem))
+              ? { ...prev, openAtLogin: s.openAtLogin, loginItem: s.loginItem }
+              : prev,
+          );
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+
   // 权限实时探测（打开设置页期间轮询）
   useEffect(() => {
     const check = () => invoke<boolean>("screen_permission_granted").then(setPerm).catch(() => {});
@@ -198,8 +265,30 @@ export default function Settings({
 
   const saveSettings = useCallback((next: EngineSettings) => {
     setSettings(next);
-    invoke("save_engine_settings", { settings: next }).catch(() => {});
+    invoke("save_engine_settings", { settings: engineSettingsToSave(next) }).catch(() => {});
   }, []);
+
+  // 登录时后台录制：主进程写 config、改登录项，返回新的 engine_settings（打开时 stop_on_quit 一并变成关）
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const setOpenAtLogin = async (enabled: boolean) => {
+    if (loginBusy || !settings) return;
+    const before = settings;
+    loginBusyRef.current = true;
+    setLoginBusy(true);
+    setLoginError(null);
+    setSettings({ ...before, openAtLogin: enabled });
+    try {
+      setSettings(await invoke<EngineSettings>("set_open_at_login", { enabled }));
+    } catch (e) {
+      setSettings(before);
+      // 去掉 Electron IPC 的外壳（Error invoking remote method …: Error:），只留主进程给的原因
+      setLoginError(errorText(e) || t("未知错误"));
+    } finally {
+      loginBusyRef.current = false;
+      setLoginBusy(false);
+    }
+  };
 
   const toggleEngine = async () => {
     if (busy) return;
@@ -376,6 +465,36 @@ export default function Settings({
     "合并后最长跨度 跨度 时长 连锁 最大时间间隔 间隔 空档 最多原始事件数 事件 最大图片数 图片 采样 帧 数量 分钟 span gap events images";
   const QUALITY_CHILD_KEYS = "图片格式 格式 WebP JPEG PNG 无损 有损 质量 清晰度 format quality";
 
+  // 「登录系统时在后台开始录制」这一行：按登录项在系统里的实际状态补一句说明，必要时给一个去系统设置的按钮
+  const loginItem = settings?.loginItem;
+  const loginStatus = loginItem?.status;
+  /** 开关不可用：开发版从不注册登录项；系统不支持 */
+  const loginLocked = loginStatus === "dev" || loginStatus === "unsupported" || loginItem?.supported === false;
+  const loginNote: string | null =
+    settings && settings.openAtLogin === undefined
+      ? t("重启 ScreenMemo 后才能使用这个选项")
+      : loginStatus === "dev"
+        ? t("开发版不会注册开机启动。")
+        : loginLocked
+          ? t("这个系统不支持登录时启动。")
+          : // 被系统关掉 / 需要批准 / 注册失败 / 找不到登录项（文案和升级提示共用）
+            (loginItemProblemText(loginItem, IS_MAC) ??
+            (IS_MAC && settings?.openAtLogin && perm === false
+              ? t("尚未授权屏幕录制，登录时不会开始录制。")
+              : null));
+  /** 被系统拦下时给的跳转按钮文字（已翻译；open_login_item_settings 打开对应的系统设置页） */
+  const loginAction = loginLocked ? null : loginItemActionLabel(loginItem, IS_MAC);
+  const openAtLoginDesc = (
+    <>
+      {t(IS_MAC ? OPEN_AT_LOGIN_DESC_MAC : OPEN_AT_LOGIN_DESC_WIN)}
+      {loginNote && (
+        <span className="set-row-desc-note" style={{ display: "block", marginTop: 2 }}>
+          {loginNote}
+        </span>
+      )}
+    </>
+  );
+
   const entries: Entry[] = [
     // —— 通用
     {
@@ -447,6 +566,35 @@ export default function Settings({
 
     // —— 录制
     {
+      id: "openAtLogin",
+      cat: "recording",
+      group: "录制引擎",
+      title: "登录系统时在后台开始录制",
+      desc: IS_MAC ? OPEN_AT_LOGIN_DESC_MAC : OPEN_AT_LOGIN_DESC_WIN,
+      keywords: "开机 登录 自启动 启动项 后台 托盘 login startup sign in boot background tray",
+      node: (
+        <Fragment>
+          <Row id="openAtLogin" title={t("登录系统时在后台开始录制")} desc={openAtLoginDesc}>
+            {loginAction && (
+              <Button onClick={() => invoke("open_login_item_settings").catch(() => {})}>{loginAction}</Button>
+            )}
+            <Switch
+              key={settings ? "ready" : "loading"}
+              checked={settings?.openAtLogin ?? false}
+              disabled={!settings || settings.openAtLogin === undefined || loginBusy || loginLocked}
+              onChange={(next) => void setOpenAtLogin(next)}
+              ariaLabel={t("登录系统时在后台开始录制")}
+            />
+          </Row>
+          {loginError && (
+            <div className="set-row-error" role="alert">
+              {tf("没能设置开机启动：{reason}", { reason: loginError })}
+            </div>
+          )}
+        </Fragment>
+      ),
+    },
+    {
       id: "engine",
       cat: "recording",
       group: "录制引擎",
@@ -510,14 +658,11 @@ export default function Settings({
       cat: "recording",
       group: "录制引擎",
       title: "打开应用时自动开始录制",
-      desc: "启动 ScreenMemo 时自动拉起采集引擎（已授权屏幕录制时才会拉起）",
-      keywords: "自动 启动 开机 auto start",
+      desc: AUTOSTART_DESC,
+      // 不含「开机」：搜「开机」只该找到上面的「登录系统时在后台开始录制」
+      keywords: "自动 启动 打开 auto start open",
       node: (
-        <Row
-          id="autostart"
-          title={t("打开应用时自动开始录制")}
-          desc={t("启动 ScreenMemo 时自动拉起采集引擎（已授权屏幕录制时才会拉起）")}
-        >
+        <Row id="autostart" title={t("打开应用时自动开始录制")} desc={t(AUTOSTART_DESC)}>
           <Switch
             key={settings ? "ready" : "loading"}
             checked={settings?.autoStart ?? false}
@@ -533,7 +678,7 @@ export default function Settings({
       cat: "recording",
       group: "录制引擎",
       title: "关闭 ScreenMemo 时停止录制",
-      desc: "关掉窗口时一起停止采集引擎；关闭这项后窗口关掉仍会在后台继续录制，而且目前没有托盘图标，屏幕上看不到正在录制",
+      desc: STOP_ON_QUIT_ON,
       keywords: "关闭 退出 后台 停止 窗口 托盘 quit close exit background stop",
       node: (
         <Row
@@ -543,8 +688,12 @@ export default function Settings({
             settings && settings.stopOnQuit === undefined
               ? "重启 ScreenMemo 后才能使用这个选项"
               : settings?.stopOnQuit === false
-                ? "窗口关掉后仍在后台继续录制；目前没有托盘图标，屏幕上看不到正在录制，要停止需重新打开 ScreenMemo"
-                : "关掉窗口时一起停止采集引擎；关闭这项后窗口关掉仍会在后台继续录制",
+                ? IS_MAC
+                  ? STOP_ON_QUIT_OFF_MAC
+                  : STOP_ON_QUIT_OFF_WIN
+                : settings?.openAtLogin === true
+                  ? STOP_ON_QUIT_WITH_LOGIN
+                  : STOP_ON_QUIT_ON,
           )}
         >
           <Switch
@@ -1087,6 +1236,7 @@ export default function Settings({
         return (
           <>
             <Group label={t("录制引擎")}>
+              {row("openAtLogin")}
               {row("engine")}
               {row("permission")}
               {row("autostart")}
