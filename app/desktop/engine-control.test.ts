@@ -629,6 +629,152 @@ describe("ensureCurrentEngine：应用更新后换上新引擎", () => {
     await expect(ensureCurrentEngine()).resolves.toBe("current");
     expect(readPid(pidFile())).toBe(next);
   }, 30_000);
+
+  it("等 engine.build 的那几秒里用户点了「停止录制」：引擎停好、连停止请求都删了，也不再拉起新的", async () => {
+    const { ensureCurrentEngine, engineCommands } = await control();
+    // 更早的引擎（不写 engine.build），engine.pid 是刚写的：判定前要等最多 3 秒看它补不补写
+    process.env.FAKE_ENGINE_EXIT_MS = "200";
+    const old = await spawnEngine("graceful", "-");
+    process.env.FAKE_ENGINE_STAMP = "1";
+    const upgrading = ensureCurrentEngine();
+    await delay(300);
+    // 还在等 engine.build，没动旧引擎
+    expect(existsSync(stopFile())).toBe(false);
+    await expect(Promise.resolve(engineCommands.stop_engine({}))).resolves.toMatchObject({ running: false });
+    expect(await waitFor(() => !alive(old), 5000)).toBe(true);
+    // 真引擎退出时删掉写着自己 pid 的停止请求，假引擎也一样
+    expect(existsSync(stopFile())).toBe(false);
+    await expect(upgrading).resolves.toBe("skipped");
+    expect(existsSync(join(tmp.dir, "launch.json"))).toBe(false);
+    expect(readPid(pidFile())).toBeNull();
+    await expect(Promise.resolve(engineCommands.engine_status({}))).resolves.toMatchObject({ running: false });
+  }, 30_000);
+
+  it("等 engine.build 的那几秒里引擎被录制图标菜单停掉（不经过 stop_engine）：不再拉起新的", async () => {
+    const { ensureCurrentEngine, engineCommands } = await control();
+    process.env.FAKE_ENGINE_EXIT_MS = "200";
+    const old = await spawnEngine("graceful", "-");
+    process.env.FAKE_ENGINE_STAMP = "1";
+    const upgrading = ensureCurrentEngine();
+    await delay(300);
+    // 录制图标菜单的「停止录制」：引擎自己的助手直接写下停止请求（engine/indicator.ts 的 writeStopRequest）
+    writeFileSync(stopFile(), String(old));
+    expect(await waitFor(() => !alive(old), 5000)).toBe(true);
+    await expect(upgrading).resolves.toBe("not-running");
+    expect(existsSync(join(tmp.dir, "launch.json"))).toBe(false);
+    await expect(Promise.resolve(engineCommands.engine_status({}))).resolves.toMatchObject({ running: false });
+  }, 30_000);
+
+  it("录制图标菜单的停止请求已经写下、引擎还在收尾：不插手，也不拉起", async () => {
+    const { ensureCurrentEngine } = await control();
+    process.env.FAKE_ENGINE_EXIT_MS = "1500";
+    const old = await spawnEngine("graceful", "v1");
+    writeFileSync(stopFile(), String(old));
+    await expect(ensureCurrentEngine()).resolves.toBe("skipped");
+    expect(await waitFor(() => !alive(old), 5000)).toBe(true);
+    expect(existsSync(join(tmp.dir, "launch.json"))).toBe(false);
+  }, 30_000);
+
+  it("退出时（不停引擎）调过 settleEngineUpgrade：之后到点的 ensureCurrentEngine 什么都不做，旧的接着录", async () => {
+    const { ensureCurrentEngine, settleEngineUpgrade } = await control();
+    const old = await spawnEngine("honor", "v1");
+    const started = Date.now();
+    await settleEngineUpgrade(5_000);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await expect(ensureCurrentEngine()).resolves.toBe("not-running");
+    expect(alive(old)).toBe(true);
+    expect(existsSync(stopFile())).toBe(false);
+    expect(existsSync(join(tmp.dir, "launch.json"))).toBe(false);
+  }, 30_000);
+
+  it("等 engine.build 的时候开始不停引擎的退出：不动旧的，settleEngineUpgrade 不用等满那几秒", async () => {
+    const { ensureCurrentEngine, settleEngineUpgrade } = await control();
+    // 更早的引擎、engine.pid 刚写：本来要等 3 秒看它补不补写 engine.build
+    const old = await spawnEngine("honor", "-");
+    const upgrading = ensureCurrentEngine();
+    await delay(300);
+    const started = Date.now();
+    await settleEngineUpgrade(10_000);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    await expect(upgrading).resolves.toBe("skipped");
+    expect(alive(old)).toBe(true);
+    expect(existsSync(stopFile())).toBe(false);
+    expect(existsSync(join(tmp.dir, "launch.json"))).toBe(false);
+  }, 30_000);
+
+  it("退出时（不停引擎）旧的已经在收尾：settleEngineUpgrade 等到新的换上才返回", async () => {
+    const { ensureCurrentEngine, settleEngineUpgrade } = await control();
+    process.env.FAKE_ENGINE_EXIT_MS = "600";
+    const old = await spawnEngine("graceful", "v1");
+    process.env.FAKE_ENGINE_STAMP = "1";
+    let outcome: string | undefined;
+    const upgrading = ensureCurrentEngine().then((value) => { outcome = value; return value; });
+    expect(await waitFor(() => readPid(stopFile()) === old, 5000)).toBe(true);
+    await settleEngineUpgrade(20_000);
+    expect(outcome).toBe("restarted");
+    await upgrading;
+    expect(alive(old)).toBe(false);
+    const next = readPid(pidFile());
+    expect(next).not.toBeNull();
+    expect(next).not.toBe(old);
+    expect(alive(next!)).toBe(true);
+  }, 30_000);
+
+  it("退出时（不停引擎）旧的不理停止请求：settleEngineUpgrade 最多等 timeoutMs 就返回", async () => {
+    const { ensureCurrentEngine, settleEngineUpgrade, stopEngineForQuit } = await control();
+    const old = await spawnEngine("ignore", "v1");
+    process.env.FAKE_ENGINE_STAMP = "1";
+    let settled = false;
+    const upgrading = ensureCurrentEngine().finally(() => { settled = true; });
+    expect(await waitFor(() => readPid(stopFile()) === old, 5000)).toBe(true);
+    const started = Date.now();
+    await settleEngineUpgrade(800);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(700);
+    expect(elapsed).toBeLessThan(5_000);
+    expect(settled).toBe(false);
+    // 真应用这时已经退出了；测试里按「关闭时停止录制」收个尾，再结束掉旧引擎，换引擎就此结束、不再拉起
+    await expect(stopEngineForQuit(300)).resolves.toBe("timeout");
+    process.kill(old);
+    await expect(upgrading).resolves.toBe("skipped");
+    expect(existsSync(join(tmp.dir, "launch.json"))).toBe(false);
+  }, 30_000);
+
+  it("换的途中按「关闭时停止录制」退出（旧的正在收尾）：不再拉起新的，最后没有引擎在跑", async () => {
+    const { ensureCurrentEngine, stopEngineForQuit } = await control();
+    process.env.FAKE_ENGINE_EXIT_MS = "800";
+    const old = await spawnEngine("graceful", "v1");
+    process.env.FAKE_ENGINE_STAMP = "1";
+    const upgrading = ensureCurrentEngine();
+    expect(await waitFor(() => readPid(stopFile()) === old, 5000)).toBe(true);
+    await expect(stopEngineForQuit(10_000)).resolves.toBe("stopped");
+    await expect(upgrading).resolves.toBe("skipped");
+    expect(existsSync(join(tmp.dir, "launch.json"))).toBe(false);
+    expect(await waitFor(() => !alive(old), 5000)).toBe(true);
+    expect(readPid(pidFile())).toBeNull();
+  }, 30_000);
+
+  it("换的途中按「关闭时停止录制」退出（新的已经拉起、还没写 engine.pid）：新的也收到停止请求，最后没有引擎在跑", async () => {
+    const { ensureCurrentEngine, stopEngineForQuit } = await control();
+    const old = await spawnEngine("honor", "v1");
+    process.env.FAKE_ENGINE_STAMP = "1";
+    process.env.FAKE_ENGINE_BOOT_MS = "1500";
+    const upgrading = ensureCurrentEngine();
+    // 新引擎一起来就写 launch.json，1.5 秒后才写 engine.pid
+    expect(await waitFor(() => existsSync(join(tmp.dir, "launch.json")), 10_000)).toBe(true);
+    expect(alive(old)).toBe(false);
+    await expect(stopEngineForQuit(10_000)).resolves.toBe("stopped");
+    const next = readPid(stopFile());
+    expect(next).not.toBeNull();
+    expect(next).not.toBe(old);
+    extraPids.push(next!);
+    expect(await waitFor(() => !alive(next!), 5000)).toBe(true);
+    expect(["restarted", "failed"]).toContain(await upgrading);
+    // 之后也不会再拉起
+    await delay(300);
+    const left = readPid(pidFile());
+    if (left !== null) expect(alive(left)).toBe(false);
+  }, 30_000);
 });
 
 describe("拉起参数带 --disable-warning：真实的身份查询照样认得出引擎", () => {

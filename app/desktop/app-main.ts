@@ -481,7 +481,10 @@ void app.whenReady().then(async () => {
   }, 3_000);
   // 应用更新后（macOS 拖进「应用程序」覆盖没有停引擎的钩子，开发版每次都重新编译），在跑的可能还是旧代码的引擎：
   // 比对构建标识，旧的就停掉、换成这一版的。原来没在录就什么都不做。等窗口出来、界面的第一轮状态查询认过引擎之后再做
+  // 已经在退出就不做了：停了旧的、还没拉起新的时应用就退出，用户选了「关闭时不停止录制」，录制却会停下
+  // （engine-control 那边 settleEngineUpgrade 之后也不会再开始换，这里是双保险）
   setTimeout(() => {
+    if (quitting) return;
     void ensureCurrentEngine().then((outcome) => {
       if (outcome !== "not-running" && outcome !== "current") console.info(`录制引擎版本检查：${outcome}`);
     });

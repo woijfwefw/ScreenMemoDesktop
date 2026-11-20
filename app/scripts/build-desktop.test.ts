@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { BUILD_INFO_FILE, engineBuildHash, writeBuildInfo } from "./build-desktop.mjs";
+import { BUILD_INFO_FILE, engineBuildHash, engineBuildInputs, writeBuildInfo } from "./build-desktop.mjs";
 
 let roots: string[] = [];
 
@@ -72,5 +72,87 @@ describe("构建标识", () => {
     // 再写一次（已经有 build-info.json）：哈希不受它影响，结果不变
     expect(await writeBuildInfo(root)).toBe(build);
     expect(readdirSync(root).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+});
+
+describe("构建标识：编译产物之外的输入（版本号、原生助手）", () => {
+  beforeEach(() => { roots = []; });
+  afterEach(() => {
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+  });
+
+  /** 假的 app 目录：package.json、两个平台的原生助手源码、build-native.mjs、应用图标，外加 dist-desktop */
+  function fakeApp(version = "0.1.0") {
+    const app = fakeDist({
+      "package.json": JSON.stringify({ name: "screenmemo-desktop", version }),
+      "native/windows/ScreenMemoNative.cs": "class A {}\n",
+      "native/macos/ScreenMemoNative.swift": "struct A {}\n",
+      "scripts/build-native.mjs": "export {};\n",
+      "build/icon.ico": "ico",
+      ...Object.fromEntries(Object.entries(FILES).map(([name, content]) => [`dist-desktop/${name}`, content])),
+    });
+    return { app, dist: join(app, "dist-desktop") };
+  }
+
+  const hashOf = async (app: string, dist: string, platform: string) =>
+    engineBuildHash(dist, await engineBuildInputs(app, platform));
+
+  it("按平台列出：版本号、build-native.mjs、本平台的原生助手源码（Windows 还有图标），键是排好序的相对路径", async () => {
+    const { app } = fakeApp();
+    const keys = async (platform: string) => (await engineBuildInputs(app, platform)).map((input: { key: string }) => input.key);
+    expect(await keys("win32")).toEqual([
+      "build/icon.ico", "native/windows/ScreenMemoNative.cs", "package.json#version", "scripts/build-native.mjs",
+    ]);
+    expect(await keys("darwin")).toEqual([
+      "native/macos/ScreenMemoNative.swift", "package.json#version", "scripts/build-native.mjs",
+    ]);
+  });
+
+  it("只改了版本号（发版）：哈希变", async () => {
+    const { app, dist } = fakeApp("0.1.0");
+    const before = await hashOf(app, dist, "win32");
+    expect(await hashOf(app, dist, "win32")).toBe(before);
+    writeFileSync(join(app, "package.json"), JSON.stringify({ name: "screenmemo-desktop", version: "0.1.1" }));
+    expect(await hashOf(app, dist, "win32")).not.toBe(before);
+  });
+
+  it("只改了本平台的原生助手源码（JS 一个字没动）：哈希变；改的是别的平台的源码：不变", async () => {
+    const { app, dist } = fakeApp();
+    const windows = await hashOf(app, dist, "win32");
+    const mac = await hashOf(app, dist, "darwin");
+    writeFileSync(join(app, "native", "windows", "ScreenMemoNative.cs"), "class A { int b; }\n");
+    expect(await hashOf(app, dist, "win32")).not.toBe(windows);
+    expect(await hashOf(app, dist, "darwin")).toBe(mac);
+    writeFileSync(join(app, "native", "macos", "ScreenMemoNative.swift"), "struct A { let b = 1 }\n");
+    expect(await hashOf(app, dist, "darwin")).not.toBe(mac);
+  });
+
+  it("编译参数（build-native.mjs）或 Windows 图标变了：哈希变", async () => {
+    const { app, dist } = fakeApp();
+    const before = await hashOf(app, dist, "win32");
+    writeFileSync(join(app, "scripts", "build-native.mjs"), "export const flags = ['/optimize+'];\n");
+    const flags = await hashOf(app, dist, "win32");
+    expect(flags).not.toBe(before);
+    writeFileSync(join(app, "build", "icon.ico"), "ico v2");
+    expect(await hashOf(app, dist, "win32")).not.toBe(flags);
+  });
+
+  it("列出的文件不存在（没有原生助手源码的检出）也照常算出哈希，和存在时不同", async () => {
+    const { app, dist } = fakeApp();
+    const before = await hashOf(app, dist, "win32");
+    rmSync(join(app, "build", "icon.ico"));
+    rmSync(join(app, "native"), { recursive: true });
+    const after = await hashOf(app, dist, "win32");
+    expect(after).toMatch(/^[0-9a-f]{16}$/);
+    expect(after).not.toBe(before);
+  });
+
+  it("writeBuildInfo 带上这些输入：写出的就是带输入的哈希，和只看编译产物的不同", async () => {
+    const { app, dist } = fakeApp();
+    const inputs = await engineBuildInputs(app, "win32");
+    const build = await writeBuildInfo(dist, inputs);
+    expect(build).toBe(await engineBuildHash(dist, inputs));
+    expect(build).not.toBe(await engineBuildHash(dist));
+    expect(JSON.parse(readFileSync(join(dist, BUILD_INFO_FILE), "utf8"))).toEqual({ engineBuild: build });
   });
 });
