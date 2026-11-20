@@ -127,6 +127,31 @@ describe("渲染包拆分", () => {
     expect(staticSpecs).not.toContain("./ai/settingsStore");
   });
 
+  it("页面代码加载失败有兜底：Suspense 外包着 PageLoadBoundary，失败后换一个新的 lazy", () => {
+    const boundary = app.indexOf("<PageLoadBoundary");
+    expect(boundary, "App.tsx 的页面区没有 PageLoadBoundary").toBeGreaterThan(-1);
+    expect(boundary).toBeLessThan(app.indexOf("<Suspense"));
+    // React.lazy 会把失败永久记在 lazy 对象上：不换新的，下次进这页也不会重新 import()
+    expect(app).toMatch(/onPageLoadError = useCallback\([^{]*\{[^}]*rebuildPage\(p\)/);
+    expect(app).toContain("<PageLoadBoundary onLoadError={onPageLoadError}>");
+    // 加载失败抛的是 PageLoadError（边界只接这一种）
+    expect(app).toMatch(/throw new PageLoadError\(p, e\)/);
+  });
+
+  it("跳去动态页 / AI 页时，换天、定位、关查看器和切页一起提交（goTo 的 also），不先单独生效", () => {
+    for (const name of ["openBatch", "openSegment", "askAi"]) {
+      const start = app.indexOf(`const ${name} = useCallback(`);
+      expect(start, `App.tsx 里没有 ${name}`).toBeGreaterThan(-1);
+      // 到下一个 useCallback 结尾为止（openBatch 的写法会多带上 openSegment，不影响判断）
+      const end = app.indexOf("\n  );", start);
+      const body = app.slice(start, end < 0 ? undefined : end);
+      const goTo = body.indexOf("goTo(");
+      expect(goTo, `${name} 没有走 goTo`).toBeGreaterThan(-1);
+      expect(body.slice(0, goTo), `${name} 在 goTo 之前就改了状态`).not.toMatch(/\b(set[A-Z]\w*|pickDay)\(/);
+      expect(body, `${name} 还在用 setPage`).not.toMatch(/\bsetPage\(/);
+    }
+  });
+
   it("首页的静态依赖里没有懒加载页面和大块依赖", () => {
     const { files, packages } = startupGraph(join(SRC, "main.tsx"));
     // 先确认确实走到了首页：时间线和查看器在里面
