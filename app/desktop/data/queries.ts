@@ -1324,6 +1324,47 @@ export function dayFramesSql(columns: string): string {
     `;
 }
 
+/** dayOcrSignature 最多逐个列出这么多种 ocr_engine，再多的合成一项（正常只有 NULL、'failed' 和一两个引擎名） */
+const OCR_ENGINE_KINDS_MAX = 32;
+
+/**
+ * 某一天帧的 OCR 进度签名（day_ocr_progress）：这一天里每种 ocr_engine 各有几帧，拼成一个字符串（NULL 记成「-」）。
+ * 时间线选中过去某天时拿它当 day_frames 的重拉依赖：OCR worker 按 captured_at 倒序先做新帧，积压的旧帧晚些才写
+ * ocr_text，schema 19 还会把失败的帧放回队列重做一次。OCR worker 每处理一帧都会把它从一种 ocr_engine 挪到另一种
+ * （NULL → 引擎名 / 'failed'，换了引擎时旧引擎名 → 新引擎名，'failed' → NULL），这一天的签名就跟着变；帧数变了也会变。
+ *
+ * 不写成按天 GROUP BY ocr_engine：captured_at 范围走 idx_screenshots_captured 得逐行回表读 ocr_engine，而它排在
+ * ocr_text 后面，长 OCR 文字的溢出页也要跟着读。这里先在 idx_screenshots_ocr_pick (ocr_engine, captured_at)（schema 19 建）
+ * 上一个个跳出全库有哪几种 ocr_engine，再对每种按 (ocr_engine = ?, captured_at 范围) 在同一个索引上数：全程只读索引，
+ * 代价跟这一天的帧数走，不随总帧数涨。参数：start, end（同 dayRange）
+ */
+export function dayOcrSignature(db: DatabaseSync, start: number, end: number): string {
+  // 只记这一天里有的种类（数是 0 的不写）：别的天出现 / 消失一种 ocr_engine 不会让这一天的签名变
+  const parts: string[] = [];
+  const push = (kind: string, n: unknown) => {
+    if (Number(n) > 0) parts.push(`${kind}:${Number(n)}`);
+  };
+  push("-", db.prepare(
+    "SELECT count(*) AS n FROM screenshots WHERE ocr_engine IS NULL AND captured_at >= ? AND captured_at < ?",
+  ).get(start, end)!.n);
+  const first = db.prepare("SELECT ocr_engine AS engine FROM screenshots WHERE ocr_engine IS NOT NULL ORDER BY ocr_engine LIMIT 1");
+  const next = db.prepare("SELECT ocr_engine AS engine FROM screenshots WHERE ocr_engine > ? ORDER BY ocr_engine LIMIT 1");
+  const count = db.prepare("SELECT count(*) AS n FROM screenshots WHERE ocr_engine = ? AND captured_at >= ? AND captured_at < ?");
+  let row = first.get();
+  for (let kinds = 0; row; kinds += 1) {
+    const engine = row.engine as string;
+    if (kinds === OCR_ENGINE_KINDS_MAX) {
+      push("…", db.prepare(
+        "SELECT count(*) AS n FROM screenshots WHERE ocr_engine >= ? AND captured_at >= ? AND captured_at < ?",
+      ).get(engine, start, end)!.n);
+      break;
+    }
+    push(String(engine), count.get(engine, start, end)!.n);
+    row = next.get(engine);
+  }
+  return parts.join("|");
+}
+
 export const queryCommands: Record<string, (args: any) => any> = {
   home_stats: () => withDatabase((db) => {
     const today = new Date();
@@ -1372,6 +1413,12 @@ export const queryCommands: Record<string, (args: any) => any> = {
     const columns = args.regions === false ? FRAME_COLUMNS_NO_REGIONS : FRAME_COLUMNS;
     return db.prepare(dayFramesSql(columns))
       .all(start, end, args.all ? -1 : args.limit ?? 1000, args.offset ?? 0).map(frameRows());
+  }),
+
+  // 这一天帧的 OCR 进度签名（见 dayOcrSignature）：时间线选中过去某天时轮询它，变了才重拉 day_frames
+  day_ocr_progress: (args) => withDatabase((db) => {
+    const [start, end] = dayRange(args.day);
+    return dayOcrSignature(db, start, end);
   }),
 
   search_frames: (args) => withDatabase((db) => {

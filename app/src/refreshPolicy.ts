@@ -45,8 +45,43 @@ export function startVisiblePolling(
 
 /**
  * 时间线按天拉帧要跟着哪个「今天的帧数」重拉：只有选中的就是今天时才跟 todayCount 走（录制中每 15 秒会变）；
- * 选中过去某天时那天的帧不会再变，返回固定的 null，todayCount 变了也不整天重拉（大的一天要 0.6 s、克隆 9 MB）。
+ * 选中过去某天时返回固定的 null，todayCount 变了也不整天重拉（大的一天要 0.6 s、克隆 9 MB）。
+ * 过去某天的帧数基本不变，但 OCR 文字会晚到（OCR worker 先做新帧，积压的旧帧、放回队列重做的失败帧晚些才写 ocr_text），
+ * 那一路由 watchDayOcr 盯着。
  */
 export function liveDayCount(selectedDay: string, today: string, todayCount: number | null | undefined): number | null {
   return selectedDay === today ? todayCount ?? null : null;
+}
+
+/**
+ * 选中过去某天时盯着那天的 OCR 进度（fetchSignature 取 day_ocr_progress 的签名），只在可见时轮询（startVisiblePolling）。
+ * 第一次拿到的签名只当基线（刚拉过 day_frames，不用再拉）；之后签名变了才调 onChange（让 day_frames 重拉一次），
+ * 没变就什么都不做。取签名失败的那次跳过，基线不动。返回停止函数；停止后迟到的结果也不再回调。
+ */
+export function watchDayOcr(
+  fetchSignature: () => Promise<string>,
+  onChange: () => void,
+  intervalMs: number,
+  source: VisibilitySource = document,
+): () => void {
+  let baseline: string | undefined;
+  let stopped = false;
+  const stopPolling = startVisiblePolling(
+    () => {
+      fetchSignature()
+        .then((signature) => {
+          if (stopped) return;
+          const changed = baseline !== undefined && signature !== baseline;
+          baseline = signature;
+          if (changed) onChange();
+        })
+        .catch(() => {});
+    },
+    intervalMs,
+    source,
+  );
+  return () => {
+    stopped = true;
+    stopPolling();
+  };
 }

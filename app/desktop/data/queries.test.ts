@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "../shared/db.js";
-import { USAGE_GAP_CAP_MS, dayFramesSql, homeUsage, queryCommands } from "./queries.js";
+import { USAGE_GAP_CAP_MS, dayFramesSql, dayOcrSignature, homeUsage, queryCommands } from "./queries.js";
 
 const T = (d: number, h: number, m: number, s = 0) => new Date(2026, 10, d, h, m, s).getTime();
 const NOW = T(14, 18, 0);
@@ -243,5 +243,118 @@ describe("day_frames：按 captured_at 范围取，能走 captured_at 索引", (
     expect(rows.map((f: { id: number }) => f.id)).toEqual([6, 5, 4, 3, 2, 7, 1]);
     expect(rows[0].absPath).toBe(join(tmp.dir, "f/6.webp"));
     expect(rows.every((f: { ocrRegions: unknown }) => f.ocrRegions === null)).toBe(true);
+  });
+});
+
+/* ---------------- day_ocr_progress：过去某天的 OCR 进度签名 ---------------- */
+
+const DAY = (d: number): [number, number] => [new Date(2026, 10, d).getTime(), new Date(2026, 10, d + 1).getTime()];
+
+/** 两天的帧（11-18 积压着没 OCR 的帧、失败的帧、旧引擎做过的帧；11-19 全做完了），OCR 文字很长（行比索引大得多） */
+function ocrFixture(): DatabaseSync {
+  const db = openDatabase(":memory:");
+  db.exec("INSERT INTO devices (id, name, platform) VALUES ('d1', 'pc', 'windows')");
+  const shot = db.prepare(`
+    INSERT INTO screenshots (id, device_id, captured_at, file_path, content_hash, ocr_text, ocr_engine)
+    VALUES (?, 'd1', ?, ?, ?, ?, ?)
+  `);
+  const engines = [null, "ppocr-v5", "failed", "ppocr-v4", null, "ppocr-v5"];
+  for (let i = 1; i <= 240; i += 1) {
+    const day = i <= 120 ? 18 : 19;
+    const engine = day === 19 ? "ppocr-v5" : engines[i % engines.length];
+    shot.run(i, new Date(2026, 10, day, 9, 0).getTime() + i * 60_000, `f/${i}.webp`, `o${i}`, engine && engine !== "failed" ? "字".repeat(4000) : null, engine);
+  }
+  return db;
+}
+
+/** 签名拆回「ocr_engine → 帧数」（去掉 0），和直接 GROUP BY 的结果对照 */
+function parseSignature(signature: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const part of signature.split("|")) {
+    const at = part.lastIndexOf(":");
+    const n = Number(part.slice(at + 1));
+    if (n > 0) out[part.slice(0, at)] = n;
+  }
+  return out;
+}
+
+function groupByEngine(db: DatabaseSync, [start, end]: [number, number]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const row of db.prepare(
+    "SELECT ocr_engine AS engine, count(*) AS n FROM screenshots WHERE captured_at >= ? AND captured_at < ? GROUP BY ocr_engine",
+  ).all(start, end)) out[row.engine == null ? "-" : String(row.engine)] = Number(row.n);
+  return out;
+}
+
+describe("day_ocr_progress：过去某天的 OCR 进度签名", () => {
+  it("和按天 GROUP BY ocr_engine 数出来的一样（有 / 没有 schema 19 的索引都一样）", () => {
+    const db = ocrFixture();
+    try {
+      for (const d of [17, 18, 19]) expect(parseSignature(dayOcrSignature(db, ...DAY(d)))).toEqual(groupByEngine(db, DAY(d)));
+      db.exec("CREATE INDEX IF NOT EXISTS idx_screenshots_ocr_pick ON screenshots(ocr_engine, captured_at)");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_screenshots_captured ON screenshots(captured_at)");
+      for (const d of [17, 18, 19]) expect(parseSignature(dayOcrSignature(db, ...DAY(d)))).toEqual(groupByEngine(db, DAY(d)));
+      expect(dayOcrSignature(db, ...DAY(17))).toBe("");
+      expect(dayOcrSignature(db, ...DAY(19))).toBe("ppocr-v5:120");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("那天的帧做完 OCR、失败、换引擎重做、失败的放回队列，签名都会变；别的天的 OCR 不影响它", () => {
+    const db = ocrFixture();
+    try {
+      const sig = () => dayOcrSignature(db, ...DAY(18));
+      const seen = new Set([sig()]);
+      const step = (sql: string) => {
+        db.exec(sql);
+        const next = sig();
+        expect(seen.has(next)).toBe(false);
+        seen.add(next);
+      };
+      // 和 OCR worker 一样的写法：完成（NULL → 引擎名）、识别失败（→ 'failed'）、换了引擎重做（旧引擎名 → 新的）
+      step("UPDATE screenshots SET ocr_text = 'a', ocr_engine = 'ppocr-v5' WHERE id = (SELECT max(id) FROM screenshots WHERE id <= 120 AND ocr_engine IS NULL)");
+      step("UPDATE screenshots SET ocr_engine = 'failed' WHERE id = (SELECT max(id) FROM screenshots WHERE id <= 120 AND ocr_engine IS NULL)");
+      step("UPDATE screenshots SET ocr_text = 'b', ocr_engine = 'ppocr-v5' WHERE id = (SELECT max(id) FROM screenshots WHERE id <= 120 AND ocr_engine = 'ppocr-v4')");
+      // schema 19：失败的帧放回队列
+      step("UPDATE screenshots SET ocr_engine = NULL WHERE id <= 120 AND ocr_engine = 'failed'");
+      // 头一回出现的引擎名
+      step("UPDATE screenshots SET ocr_text = 'c', ocr_engine = 'vision' WHERE id = (SELECT max(id) FROM screenshots WHERE id <= 120 AND ocr_engine IS NULL)");
+
+      const before = sig();
+      db.exec("UPDATE screenshots SET ocr_engine = 'failed' WHERE id = 200");
+      db.exec("UPDATE screenshots SET note = 'x' WHERE id = 10");
+      expect(sig()).toBe(before);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("有 idx_screenshots_ocr_pick（schema 19 建）时全程只读这个覆盖索引：不扫表、不回表、不另外排序", () => {
+    const db = ocrFixture();
+    try {
+      db.exec("CREATE INDEX IF NOT EXISTS idx_screenshots_ocr_pick ON screenshots(ocr_engine, captured_at)");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_screenshots_captured ON screenshots(captured_at)");
+      const [start, end] = DAY(18);
+      const steps = [
+        plan(db, "SELECT count(*) AS n FROM screenshots WHERE ocr_engine IS NULL AND captured_at >= ? AND captured_at < ?", start, end),
+        plan(db, "SELECT ocr_engine AS engine FROM screenshots WHERE ocr_engine IS NOT NULL ORDER BY ocr_engine LIMIT 1"),
+        plan(db, "SELECT ocr_engine AS engine FROM screenshots WHERE ocr_engine > ? ORDER BY ocr_engine LIMIT 1", "failed"),
+        plan(db, "SELECT count(*) AS n FROM screenshots WHERE ocr_engine = ? AND captured_at >= ? AND captured_at < ?", "ppocr-v5", start, end),
+      ];
+      for (const step of steps) {
+        const text = step.join(" | ");
+        expect(text).toContain("SEARCH screenshots USING COVERING INDEX idx_screenshots_ocr_pick");
+        expect(text).not.toMatch(/SCAN|TEMP B-TREE/);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("命令按本地日取：过去那天的签名，换一天就是那天的", () => {
+    expect(queryCommands.day_ocr_progress({ day: "2026-11-14" })).toBe("-:7");
+    expect(queryCommands.day_ocr_progress({ day: "2026-11-13" })).toBe("");
+    expect(() => queryCommands.day_ocr_progress({ day: "nope" })).toThrow();
   });
 });

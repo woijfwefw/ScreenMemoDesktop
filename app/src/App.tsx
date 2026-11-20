@@ -25,7 +25,7 @@ import { useDaySegments } from "./timeline/useDaySegments";
 import { markIconMissing, setIconRequester, useAppPalette } from "./timeline/appColor";
 import { rankApps } from "./timeline/bins";
 import { AiTitlebarSlot, type AskAiContext } from "./pages/ai/index";
-import { liveDayCount, startVisiblePolling } from "./refreshPolicy";
+import { liveDayCount, startVisiblePolling, watchDayOcr } from "./refreshPolicy";
 
 initTheme();
 initMediaProtection();
@@ -202,9 +202,24 @@ function MainApp() {
     if (stats?.starredCount != null) setFavCount(stats.starredCount);
   }, [stats]);
 
+  // 选中过去某天时，那天的帧 OCR 文字会晚到（OCR worker 先做新帧，积压的旧帧、放回队列重做的失败帧晚些才写），
+  // 查看器里的文字直接取自 day_frames 的帧。15 秒问一次那天的 OCR 进度签名（只读索引，便宜），变了才让下面重拉。
+  // 这个 effect 要排在 day_frames 那个前面：签名先于帧取到，中间写进来的 OCR 顶多让下一轮多拉一次，不会漏。
+  // 换天、存储变化时 day_frames 本来就会重拉，这里也跟着重取基线，不会再多拉一次。
+  const [ocrRevision, setOcrRevision] = useState(0);
+  useEffect(() => {
+    if (isToday) return;
+    return watchDayOcr(
+      () => invoke<string>("day_ocr_progress", { day: selectedDay }),
+      () => setOcrRevision((value) => value + 1),
+      15000,
+    );
+  }, [selectedDay, isToday, storageRevision]);
+
   // 当天帧：整天全部拉下来（活动条、右栏、小时分组、「最早一帧」都按全天算），不带 OCR 区域坐标
   // （命中框只在搜索结果里画）。同一天的刷新沿用没变的帧对象，见 reuseFrames。
-  // 只有选中今天时才跟着 todayCount 重拉（liveDayCount）；过去某天只在换天、存储变化时拉
+  // 选中今天时跟着 todayCount 重拉（liveDayCount，录制中每 15 秒会变，OCR 先做新帧，跟得上）；
+  // 过去某天在换天、存储变化、那天的 OCR 进度变了（ocrRevision）时重拉
   const dayCount = liveDayCount(selectedDay, today, stats?.todayCount);
   const framesDay = useRef("");
   useEffect(() => {
@@ -225,7 +240,7 @@ function MainApp() {
     return () => {
       cancelled = true;
     };
-  }, [selectedDay, dayCount, storageRevision]);
+  }, [selectedDay, dayCount, storageRevision, ocrRevision]);
 
   // 搜索（防抖；cancelled 防清空后迟到的响应把 UI 拽回搜索态）
   useEffect(() => {

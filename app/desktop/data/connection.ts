@@ -9,7 +9,8 @@ import { dataDir } from "../shared/paths.js";
  *
  * 原来每条命令都 openDatabase()：开库 + 在 BEGIN IMMEDIATE 里跑一遍迁移，每次约 10.8 ms，而且要拿一次写锁，
  * 和引擎写帧抢锁（只读的 home_stats / day_frames 也一样）。数据 worker 起来时调 enableSharedConnection()，
- * 之后整个进程只开一次库、只迁移一次，命令都复用这条连接。
+ * 之后经 withDatabase 的命令（目前是 queries.ts 的）都复用这一条连接，只在第一次开库时迁移一次。
+ * segments / media / aiFrames / storage 的命令还是各自 openDatabase()，还没接过来（见 data-worker.ts）。
  *
  * 没打开常驻（测试直接调命令、主进程里调）时跟原来一样：每次开库、用完就关，测试结束删临时目录不会被占着的库文件挡住。
  *
