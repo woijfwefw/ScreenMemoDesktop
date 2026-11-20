@@ -37,6 +37,8 @@ import { previewSegment } from "./segmentResult";
 import { redactSecrets } from "./redact";
 import { effectiveBrowserAi } from "./settingsStore";
 import { toDaySegment } from "../timeline/segmentsView";
+// runtime 是 ES 模块的活绑定：patchRuntime 换了新对象，这里读到的也是新的
+import { patchRuntime, runtime, type BatchProgress, type BatchRuntime } from "./dynamicsRuntime";
 
 export { finalizeSegmentV2 } from "./segmentFinalize";
 
@@ -812,63 +814,10 @@ export async function autoRunDay(
   }
 }
 
-/** 批量执行进度（补全/重建共用） */
-export type BatchProgress = {
-  dayLabel: string;
-  dayIndex: number;
-  dayTotal: number;
-  segDone: number;
-  segTotal: number;
-  /** 当前正在归纳的窗口 id（UI 据此在对应卡片上显示流式文本） */
-  segId?: number;
-  /** 当前子步骤（归纳完成后进入合并判定/合并总结时显示） */
-  stage?: string;
-};
-
-/* ---------------- 批量运行时状态（模块级，不随页面卸载消失） ---------------- */
-
-/**
- * 批量补全/重建的进度住在模块里，而不是 Dynamics 组件的 state 里。
- *
- * 批量本身就是一个模块级的异步循环：切到别的页面时组件被卸载，
- * 状态跟着没了——回来看到的是「补全/重建」两个按钮，用户完全不知道
- * 后台还在跑，再点一次还会把正在跑的那次抢占掉。
- */
-export type BatchRuntime = {
-  kind: "backfill" | "rebuild";
-  progress: BatchProgress;
-  /** 用户已点停止，正在等待当前请求/子进程退出。 */
-  cancelling: boolean;
-  /** 最近一条流式响应（工具栏流水条） */
-  ticker: string;
-  /** 各窗口的流式文本（卡片里的流式区） */
-  streamText: Record<number, string>;
-};
-
-type DynamicsRuntime = {
-  batch: BatchRuntime | null;
-  error: string | null;
-  /** 段落数据发生变化的计数：页面据此刷新列表，不用再往下传回调 */
-  revision: number;
-};
-
-let runtime: DynamicsRuntime = { batch: null, error: null, revision: 0 };
-const runtimeListeners = new Set<() => void>();
-
-export const subscribeDynamicsRuntime = (fn: () => void) => {
-  runtimeListeners.add(fn);
-  return () => {
-    runtimeListeners.delete(fn);
-  };
-};
-/** useSyncExternalStore 要求未变化时引用稳定：只在 patch 时换新对象 */
-export const getDynamicsRuntime = () => runtime;
-
-function patchRuntime(patch: Partial<DynamicsRuntime>) {
-  runtime = { ...runtime, ...patch };
-  runtimeListeners.forEach((fn) => fn());
-}
-export const clearDynamicsError = () => patchRuntime({ error: null });
+/* 批量进度类型与运行时 store 搬到了 ./dynamicsRuntime（不依赖 AI SDK）：
+   首页的侧栏、时间线右栏只订阅它，不用为此把整套归纳代码拉进主包。这里照旧转出，原来的引用不用改。 */
+export type { BatchProgress, BatchRuntime } from "./dynamicsRuntime";
+export { clearDynamicsError, getDynamicsRuntime, subscribeDynamicsRuntime } from "./dynamicsRuntime";
 
 function patchBatch(patch: Partial<BatchRuntime>) {
   if (!runtime.batch) return;

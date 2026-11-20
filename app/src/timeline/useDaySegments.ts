@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "../platform";
-import { getDynamicsRuntime, subscribeDynamicsRuntime, type SegmentRow } from "../ai/segments";
+import { getDynamicsRuntime, subscribeDynamicsRuntime } from "../ai/dynamicsRuntime";
+import type { SegmentRow } from "../ai/segments";
 import { toDaySegment, type DaySegment } from "./segmentsView";
 
 /** 后台自动归纳每 3 分钟跑一轮且不发通知，靠这个轮询跟上；批量补全/重建会直接 bump revision */

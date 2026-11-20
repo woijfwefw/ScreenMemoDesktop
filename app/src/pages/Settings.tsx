@@ -18,7 +18,7 @@ import { currentLang, langPref, setLangPref, tf, useT, type LangPref } from "../
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
 import { NumField } from "../ui/NumField";
-import { AiIntegrationsCard } from "./Ai";
+import { AiIntegrationsCard } from "./ai/AiIntegrations";
 import { useAiSettings } from "../ai/settingsStore";
 import { PRESET_CARDS } from "../ai/presets";
 import { AiServicesSection } from "../settings/ai/AiServicesSection";

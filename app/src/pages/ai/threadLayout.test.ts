@@ -196,8 +196,9 @@ describe("DOM 约定（页面 CSS、DOM 查询、隐私遮挡、测试按这些�
     expect(handler).toMatch(/layerStack\.size\(\) > 0\) return/);
     // 编辑并重发：提示里保留「会删除此后的对话」的完整提醒
     expect(page).toContain('hint={t("编辑并重新发送（会删除此后的对话）")}');
-    // MCP 传输下拉不包在 <label> 里，名字指向这一行的标签文字
-    expect(page).toMatch(/<div className="ai-integration-row">\s*<span id=\{transportLabelId\}>/);
-    expect(page).toMatch(/labelledBy=\{transportLabelId\}/);
+    // MCP 传输下拉不包在 <label> 里，名字指向这一行的标签文字（Skills/MCP 管理卡已从 Ai.tsx 搬到 AiIntegrations.tsx）
+    const integrations = source("./AiIntegrations.tsx");
+    expect(integrations).toMatch(/<div className="ai-integration-row">\s*<span id=\{transportLabelId\}>/);
+    expect(integrations).toMatch(/labelledBy=\{transportLabelId\}/);
   });
 });
