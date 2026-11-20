@@ -1,9 +1,10 @@
 // Windows 原生助手（native/windows/ScreenMemoNative.cs）：用 build-native.mjs 真编译一份到临时目录（不碰 native/bin 里
 // 可能正被后台录制使用的助手），核对版本资源里的产品名（通知区域设置和系统通知显示的就是它），再编一个引用这个 exe 的小程序，
 // 调用 NotifyIconSettings / TrayNotice 的纯函数：ExecutablePath 里 {KNOWNFOLDERID} 的展开、认出属于自己 exe 的条目、
-// 什么时候写 IsPromoted、开机通知的重试节奏。不运行助手本身、不碰注册表。只在 Windows 上跑（要 .NET Framework 自带的 csc）。
+// 什么时候写 IsPromoted、开机通知的重试节奏。另外核对它是 GUI 子系统，并真的跑一下助手，只发不碰系统的请求（不显示图标、
+// 不截屏），看管道上的 UTF-8 收发。不碰注册表。只在 Windows 上跑（要 .NET Framework 自带的 csc）。
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -118,6 +119,34 @@ describe.skipIf(process.platform !== "win32")("Windows 原生助手（编译产�
   it("版本资源里的文件说明和产品名是 ScreenMemo（不是 screenmemo-native.exe）；暂存目录不留下", () => {
     expect(run([`version\t${helper}`])).toEqual(["ScreenMemo|ScreenMemo|screenmemo-native.exe"]);
     expect(readdirSync(dir).filter((name) => name.startsWith("screenmemo-native"))).toEqual(["screenmemo-native.exe"]);
+  });
+
+  it("按 GUI 子系统编译：没有控制台的父进程（引擎、Electron）拉起它时，Windows 不再配隐藏控制台和 conhost.exe", () => {
+    const image = readFileSync(helper);
+    const header = image.readUInt32LE(0x3c);
+    expect(image.toString("latin1", header, header + 4)).toBe("PE\0\0");
+    // 可选头里 Subsystem 的偏移（PE32 / PE32+ 一样）：2 = IMAGE_SUBSYSTEM_WINDOWS_GUI，3 = 控制台
+    expect(image.readUInt16LE(header + 4 + 20 + 68)).toBe(2);
+  });
+
+  it("没有控制台也照样走管道：请求按 UTF-8 读、响应按 UTF-8 写（中文不乱），stdin 关了就退出，stderr 干净", () => {
+    // 只用不碰系统的请求：不认识的操作、坏的 JSON、缺参数的 showIndicator（参数检查在显示图标之前）
+    const result = spawnSync(helper, [], {
+      input: ['{"id":"请求-1","operation":"nope"}', "not json", '{"id":3,"operation":"showIndicator","args":{"tooltip":"录制中"}}', ""].join("\n"),
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 30_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toBe("");
+    // 原样是 UTF-8 的中文（不是 \u 转义、也不是 ANSI 代码页）
+    expect(result.stdout).toContain('"id":"请求-1"');
+    const lines = result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { id: unknown; error?: string });
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toEqual({ id: "请求-1", error: "Unknown native operation: nope" });
+    expect(lines[1].id).toBeNull();
+    expect(typeof lines[1].error).toBe("string");
+    expect(lines[2]).toEqual({ id: 3, error: "A stop label is required." });
   });
 
   it("ExecutablePath 以 {KNOWNFOLDERID} 开头就展开成完整路径；普通路径原样；GUID 坏了或不认识就是 null", () => {

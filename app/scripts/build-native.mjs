@@ -68,7 +68,9 @@ export async function buildNative({ force = false, outputDir = join(appDir, "nat
     command = await windowsCompiler();
     args = [
       "/nologo",
-      "/target:exe",
+      // GUI 子系统：助手只走管道（stdin / stdout）和托盘图标，用不着控制台。按控制台程序编译的话，父进程（Electron、
+      // 以 DETACHED_PROCESS 拉起的录制引擎）都没有控制台，Windows 就给每个助手新建一个隐藏的控制台和 conhost.exe
+      "/target:winexe",
       "/optimize+",
       `/out:${staged}`,
       "/r:System.Drawing.dll",

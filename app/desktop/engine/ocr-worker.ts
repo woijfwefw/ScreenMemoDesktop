@@ -368,6 +368,28 @@ export function scheduleOcrStart(start: () => void, options: { env?: NodeJS.Proc
   };
 }
 
+/**
+ * fork OCR 子进程的选项（不含 env）。子进程用引擎同一个 node（打包后是 resources/engine/node.exe），不带调试参数。
+ *
+ * Windows 上 detached（libuv 用 DETACHED_PROCESS 拉起）：引擎自己是以 DETACHED_PROCESS 拉起的、没有控制台，
+ * node.exe 又是控制台程序，不 detached 的话 Windows 给每个 OCR 子进程新建一个隐藏的控制台和 conhost.exe（约 11 MB 工作集；
+ * 只要 stdio 里有 inherit，libuv 连 CREATE_NO_WINDOW 都不加，就算加了也照样有 conhost）。DETACHED_PROCESS 下没有控制台，
+ * stdout / stderr 照样继承引擎的（engine.log 的句柄是显式传过去的），IPC 照常。
+ * 代价：libuv 只把不 detached 的子进程放进引擎「随父进程关闭」的作业对象，detached 的不放，引擎被强杀时系统不会顺手结束它。
+ * 这由 ocr-child 自己兜住：IPC 一断（引擎没了）就放下手上的帧退出，不在识别中最多再等 DISCONNECT_EXIT_MS。
+ * 引擎自己要是在别的作业里（被别的程序拉起），子进程照样在里面：libuv 不加 CREATE_BREAKAWAY_FROM_JOB。
+ * macOS / Linux 上 detached 是 setsid，没有控制台的问题，不用。
+ */
+export function ocrForkOptions(platform: NodeJS.Platform, stdio?: StdioOptions): ForkOptions {
+  const options: ForkOptions = {
+    execArgv: [],
+    stdio: stdio ?? ['ignore', 'inherit', 'inherit', 'ipc'],
+    windowsHide: true,
+  };
+  if (platform === 'win32') options.detached = true;
+  return options;
+}
+
 /** OcrSupervisor 用到的那部分 ChildProcess（测试里换成假的） */
 export type OcrChildHandle = Pick<ChildProcess, 'pid' | 'connected' | 'send' | 'kill' | 'once' | 'on'>;
 
@@ -393,6 +415,8 @@ export interface OcrSupervisorOptions {
   /** 默认继承引擎的 stdout / stderr（打包后就是 engine.log），再加一条 IPC */
   stdio?: StdioOptions;
   env?: NodeJS.ProcessEnv;
+  /** 决定 fork 的选项（见 ocrForkOptions），默认 process.platform；测试里换 */
+  platform?: NodeJS.Platform;
   fork?: (modulePath: string, args: string[], options: ForkOptions) => OcrChildHandle;
   log?: Pick<Console, 'info' | 'warn'>;
 }
@@ -488,11 +512,8 @@ export class OcrSupervisor {
     let child: OcrChildHandle;
     try {
       child = fork(childPath, [OCR_CHILD_FLAG, JSON.stringify(config)], {
-        // 引擎是用 node 直接跑的（打包后是 resources/engine/node.exe），子进程用同一个 node、不带调试参数
-        execArgv: [],
+        ...ocrForkOptions(this.options.platform ?? process.platform, this.options.stdio),
         env: this.options.env ?? process.env,
-        stdio: this.options.stdio ?? ['ignore', 'inherit', 'inherit', 'ipc'],
-        windowsHide: true,
       });
     } catch (error) {
       this.log.warn('拉起 OCR 子进程失败', error);

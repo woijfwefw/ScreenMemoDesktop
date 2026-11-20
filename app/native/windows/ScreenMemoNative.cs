@@ -44,6 +44,24 @@ internal static class ScreenMemoNative
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool Shell_NotifyIcon(int message, ref NotifyIconData data);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PeekMessage(out NativeMessage message, IntPtr window, uint filterMin, uint filterMax, uint remove);
+
+    private const uint PM_NOREMOVE = 0x0;
+
+    /// <summary>MSG。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMessage
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public int ptX;
+        public int ptY;
+    }
 
     /// <summary>AllowSetForegroundWindow 的 ASFW_ANY：任何进程都可以把自己的窗口设成前台。</summary>
     private const int ASFW_ANY = -1;
@@ -78,16 +96,37 @@ internal static class ScreenMemoNative
     // 响应行（主线程）和录制图标的事件行（图标线程）都写 stdout，必须整行互斥，不能交错
     private static readonly object OutputLock = new object();
 
+    // 父进程给的 stdout 管道（Main 里打开）
+    private static TextWriter Output = TextWriter.Null;
+
+    /// <summary>
+    /// 助手按 GUI 子系统编译（/target:winexe，见 scripts/build-native.mjs）：没有控制台，Windows 不再给每个助手配一个
+    /// 隐藏的控制台和 conhost.exe（约 11 MB）。stdin / stdout / stderr 是父进程（Electron 主进程或录制引擎）给的管道和文件，
+    /// 照样能用，只是不能碰控制台本身：Console.InputEncoding / OutputEncoding 的 setter 要调 SetConsoleCP，没有控制台时
+    /// 抛 IOException；不设的话 Console.In / Out / Error 按 GetConsoleCP() 返回的 0 用系统 ANSI 代码页，中文全乱。
+    /// 所以三个标准流都按句柄直接打开、明确用 UTF-8（不带 BOM）。
+    /// </summary>
     [STAThread]
     private static void Main()
     {
-        Console.InputEncoding = new UTF8Encoding(false);
-        Console.OutputEncoding = new UTF8Encoding(false);
+        var utf8 = new UTF8Encoding(false);
+        var errors = new StreamWriter(Console.OpenStandardError(), utf8) { AutoFlush = true };
+        Console.SetError(TextWriter.Synchronized(errors));
+        // 未处理的异常写进 stderr（引擎拉起时就是 engine.log）：GUI 子系统下 CLR 自己往 stderr 打的只有一句
+        // 「由于 Exception.ToString() 失败，因此无法打印异常字符串」，看不出是什么异常
+        AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
+        {
+            try { Console.Error.WriteLine("[screenmemo-native] 未处理的异常：" + e.ExceptionObject); } catch (Exception) { }
+        };
         SetProcessDPIAware();
-        // 正常退出（stdin 关闭、Ctrl+C）时把托盘图标收掉，避免通知区域留下残影
+        EndLaunchFeedback();
+        Output = new StreamWriter(Console.OpenStandardOutput(), utf8, 64 * 1024);
+        // 正常退出（stdin 关闭）时把托盘图标收掉，避免通知区域留下残影。stdout 管道断了（父进程没了）时写入被静默忽略
+        // （Console.OpenStandardOutput 的流对 ERROR_BROKEN_PIPE / ERROR_NO_DATA 不抛错），和原来的 Console.Out 一样
         AppDomain.CurrentDomain.ProcessExit += (sender, e) => RecordingIndicator.Shutdown();
+        var input = new StreamReader(Console.OpenStandardInput(), utf8, false);
         string line;
-        while ((line = Console.ReadLine()) != null)
+        while ((line = input.ReadLine()) != null)
         {
             object id = null;
             try
@@ -114,10 +153,25 @@ internal static class ScreenMemoNative
         var text = Json.Serialize(value);
         lock (OutputLock)
         {
-            Console.Out.Write(text);
-            Console.Out.Write('\n');
-            Console.Out.Flush();
+            Output.Write(text);
+            Output.Write('\n');
+            Output.Flush();
         }
+    }
+
+    /// <summary>
+    /// 按 CreateProcess 的约定，GUI 子系统的程序被拉起时（父进程没加 STARTF_FORCEOFFFEEDBACK，libuv 不加），系统把鼠标指针换成
+    /// 「后台工作中」，等它第一次取消息、队列是空的（输入空闲）才换回来，否则要等好几秒。助手的主线程一直阻塞在读 stdin、
+    /// 从不取消息，所以一开始就空取一次：每次拉起助手（开始录制、登录、助手崩了重启）指针都不该转圈。
+    /// </summary>
+    private static void EndLaunchFeedback()
+    {
+        try
+        {
+            NativeMessage message;
+            PeekMessage(out message, IntPtr.Zero, 0, 0, PM_NOREMOVE);
+        }
+        catch (Exception) { } // 只影响指针样子
     }
 
     private static object Handle(string operation, Dictionary<string, object> args)

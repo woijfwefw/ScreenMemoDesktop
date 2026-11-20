@@ -5,8 +5,8 @@
  * （正在识别的帧放下不写，留给下一个子进程）、wake 真的经 IPC 叫醒空闲的子进程、崩溃 / 模型加载失败 /
  * 就绪后读库出错时按退避重启、内存不足时报退避后退出由主进程到点再拉起。
  */
-import { fork, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -15,7 +15,7 @@ import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../shared/db.js";
 import {
-  IDLE_POLL_MS, MAX_OCR_FAILURES, OCR_CHILD_FLAG, OCR_FAILED, OcrQueue, OcrSupervisor,
+  IDLE_POLL_MS, MAX_OCR_FAILURES, OCR_CHILD_FLAG, OCR_FAILED, OcrQueue, OcrSupervisor, ocrForkOptions,
   type OcrChildConfig, type OcrChildHandle, type OcrSupervisorOptions,
 } from "./ocr-worker.js";
 
@@ -296,16 +296,17 @@ describe("真的 OCR 子进程", () => {
   });
 
   it("引擎被强杀（IPC 断开）：子进程自己发现并退出，不留孤儿", { timeout: 30_000 }, async () => {
-    // 假引擎：fork 子进程，子进程就绪后打印它的 pid，然后一直挂着
+    // 假引擎：用和 OcrSupervisor 一样的选项 fork 子进程（Windows 上 detached），子进程就绪后打印它的 pid，然后一直挂着
     const engineScript = join(bundleDir, "fake-engine.mjs");
     writeFileSync(engineScript, `
       import { fork } from "node:child_process";
-      const child = fork(process.argv[2], [${JSON.stringify(OCR_CHILD_FLAG)}, process.argv[3]], { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [] });
+      const child = fork(process.argv[2], [${JSON.stringify(OCR_CHILD_FLAG)}, process.argv[3]], JSON.parse(process.argv[4]));
       child.on("message", (message) => { if (message.type === "ready") console.log("child " + child.pid); });
       setInterval(() => {}, 1000);
     `);
     const config: OcrChildConfig = { dataDir: directory, tier: "best", idleExitMs: 60_000 };
-    const engine = spawn(process.execPath, [engineScript, bundle, JSON.stringify(config)], {
+    const forkOptions = ocrForkOptions(process.platform, ["ignore", "ignore", "ignore", "ipc"]);
+    const engine = spawn(process.execPath, [engineScript, bundle, JSON.stringify(config), JSON.stringify(forkOptions)], {
       stdio: ["ignore", "pipe", "inherit"],
       env: { ...process.env, FAKE_OCR_LOG: logFile },
       windowsHide: true,
@@ -319,9 +320,49 @@ describe("真的 OCR 子进程", () => {
     // 强杀引擎（Windows 上是 TerminateProcess，引擎来不及做任何事）
     process.kill(engine.pid!, "SIGKILL");
     await exitCode(engine);
-    // 子进程空闲（idleExitMs 60 秒），不会因为空闲退出。Windows 上 libuv 把非 detached 的子进程放进一个
-    // 「随父进程关闭」的作业对象，引擎一死它就被系统结束；macOS / Linux 上靠下一个用例的 IPC 断开自己退出
+    // 子进程空闲（idleExitMs 60 秒），不会因为空闲退出。Windows 上它是 detached 拉起的，不在引擎「随父进程关闭」的
+    // 作业对象里，系统不会随引擎结束它：全靠 IPC 断开后自己退出（各平台都一样）
     expect(await until(() => !isAlive(childPid), 8_000)).toBe(true);
+    expect(logLines()).toContain(`close ${childPid}`);
+  });
+
+  it.runIf(process.platform === "win32")("Windows：没有控制台的引擎拉起的子进程也没有控制台（不多出 conhost.exe）；IPC、继承的输出照常，引擎被强杀后照样退出", { timeout: 30_000 }, async () => {
+    const out = join(directory, "child-output.log");
+    const engineScript = join(bundleDir, "fake-engine-console.mjs");
+    // 假引擎：自己以 DETACHED_PROCESS 拉起（和真引擎一样没有控制台），再按 OcrSupervisor 的选项 fork 子进程（输出继承引擎的，
+    // 引擎的输出写进文件）；子进程就绪后打印 pid
+    writeFileSync(engineScript, `
+      import { fork } from "node:child_process";
+      const child = fork(process.argv[2], [${JSON.stringify(OCR_CHILD_FLAG)}, process.argv[3]], JSON.parse(process.argv[4]));
+      child.on("message", (message) => { if (message.type === "ready") console.log("child " + child.pid); });
+      setInterval(() => {}, 1000);
+    `);
+    const config: OcrChildConfig = { dataDir: directory, tier: "best", idleExitMs: 60_000 };
+    const forkOptions = ocrForkOptions("win32");
+    const log = openSync(out, "a");
+    const engine = spawn(process.execPath, [engineScript, bundle, JSON.stringify(config), JSON.stringify(forkOptions)], {
+      detached: true,
+      stdio: ["ignore", log, log],
+      env: { ...process.env, FAKE_OCR_LOG: logFile },
+      windowsHide: true,
+    });
+    closeSync(log);
+    spawned.push(engine);
+    const output = () => (existsSync(out) ? readFileSync(out, "utf8") : "");
+    expect(await until(() => /child (\d+)/.test(output()), 10_000)).toBe(true);
+    const childPid = Number(/child (\d+)/.exec(output())![1]);
+    const listing = spawnSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-Command",
+      `Get-CimInstance Win32_Process -Filter "ParentProcessId=${childPid} or ParentProcessId=${engine.pid}" | ForEach-Object { $_.Name + ' ' + $_.ParentProcessId }`,
+    ], { encoding: "utf8", windowsHide: true, timeout: 20_000 });
+    const children = listing.stdout.trim().split(/\r?\n/).filter(Boolean);
+    expect(children).toContain(`node.exe ${engine.pid}`);
+    expect(children.filter((line) => line.startsWith("conhost.exe"))).toEqual([]);
+    process.kill(engine.pid!, "SIGKILL");
+    await exitCode(engine);
+    expect(await until(() => !isAlive(childPid), 8_000)).toBe(true);
+    // IPC 断开后子进程正常收尾，日志照样写进引擎的输出
+    expect(await until(() => output().includes("和引擎的连接断了"), 2_000)).toBe(true);
   });
 
   it("IPC 断开：子进程发现后关掉模型会话、自己干净退出", { timeout: 30_000 }, async () => {
