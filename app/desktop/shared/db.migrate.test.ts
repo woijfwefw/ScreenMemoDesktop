@@ -16,15 +16,15 @@ vi.mock("./paths.js", () => ({ dataDir: () => tmp.dir, resourcesDir: () => tmp.d
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { addCleanFrameRanges, idRuns, openDatabase, screenshotIdGaps } from "./db.js";
 
 /**
  * 现在的 SCHEMA_VERSION：从 15 升上来一次升到最新（16 之后 17 又给 ai_conversations 加了列，见 desktop/data/conversations.test.ts；
- * 18 加了 ai_context_texts，见文件末尾）
+ * 18 加了 ai_context_texts；19 加了 OCR 队列的列和索引，都见文件末尾）
  */
-const CURRENT_VERSION = 18;
+const CURRENT_VERSION = 19;
 
 beforeAll(() => {
   tmp.dir = mkdtempSync(join(tmpdir(), "sm-db-migrate-"));
@@ -327,6 +327,122 @@ describe("升到 18：ai_context_texts", () => {
       expect(again.prepare("SELECT count(*) AS n FROM ai_context_texts").get()!.n).toBe(2);
     } finally {
       again.close();
+    }
+  });
+});
+
+describe("升到 19：OCR 队列", () => {
+  /** 一个 18 版的库：没有 ocr_failures 列和两个新索引；帧 1 没识别，2、4 标了 failed，3 识别过 */
+  function v18Database(name: string): string {
+    const path = join(tmp.dir, `${name}.db`);
+    const db = openDatabase(path);
+    try {
+      db.exec(`DROP INDEX idx_screenshots_ocr_pick;
+        DROP INDEX idx_screenshots_captured;
+        ALTER TABLE screenshots DROP COLUMN ocr_failures;
+        INSERT INTO devices (id, name, platform) VALUES ('d1', 'pc', 'windows');`);
+      const frame = db.prepare(`INSERT INTO screenshots (id, device_id, captured_at, file_path, content_hash, ocr_text, ocr_engine)
+        VALUES (?, 'd1', ?, ?, ?, ?, ?)`);
+      frame.run(1, 1000, "f/1.webp", "h1", null, null);
+      frame.run(2, 2000, "f/2.webp", "h2", null, "failed");
+      frame.run(3, 3000, "f/3.webp", "h3", "hello", "ppocr-v6-small");
+      frame.run(4, 4000, "f/4.webp", "h4", "old text", "failed");
+      db.exec("PRAGMA user_version = 18");
+    } finally {
+      db.close();
+    }
+    return path;
+  }
+
+  function frames(db: DatabaseSync) {
+    return db.prepare("SELECT id, ocr_engine, ocr_failures, ocr_text FROM screenshots ORDER BY id").all()
+      .map((r) => [Number(r.id), r.ocr_engine, Number(r.ocr_failures), r.ocr_text]);
+  }
+
+  function indexes(db: DatabaseSync): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (const name of ["idx_screenshots_ocr_pick", "idx_screenshots_captured"]) {
+      out[name] = db.prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno").all(name).map((r) => String(r.name));
+    }
+    return out;
+  }
+
+  it("从 18 升上来：加列和两个索引，标了 failed 的帧放回队列（识别过的文字留着）", () => {
+    const path = v18Database("v18-ocr");
+    const db = openDatabase(path);
+    try {
+      expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(CURRENT_VERSION);
+      expect(indexes(db)).toEqual({ idx_screenshots_ocr_pick: ["ocr_engine", "captured_at"], idx_screenshots_captured: ["captured_at"] });
+      expect(frames(db)).toEqual([
+        [1, null, 0, null],
+        [2, null, 0, null],
+        [3, "ppocr-v6-small", 0, "hello"],
+        [4, null, 0, "old text"],
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("失败帧只放回一次：之后又标了 failed、老引擎把版本写回 18，再升回来也不再放", () => {
+    const path = v18Database("v18-ocr-once");
+    openDatabase(path).close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("UPDATE screenshots SET ocr_engine = 'failed', ocr_failures = 3 WHERE id = 2; PRAGMA user_version = 18;");
+    } finally {
+      db.close();
+    }
+    const reopened = openDatabase(path);
+    try {
+      expect(Number(reopened.prepare("PRAGMA user_version").get()!.user_version)).toBe(CURRENT_VERSION);
+      expect(frames(reopened)[1]).toEqual([2, "failed", 3, null]);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("已是 19 的库：开库不写库（别的连接看到的 data_version 不变），反复开都一样", () => {
+    const path = v18Database("v19-noop");
+    openDatabase(path).close();
+    const watcher = new DatabaseSync(path);
+    try {
+      const version = () => Number(watcher.prepare("PRAGMA data_version").get()!.data_version);
+      const before = version();
+      const snapshot = () => {
+        const db = openDatabase(path);
+        try {
+          return { frames: frames(db), indexes: indexes(db), version: Number(db.prepare("PRAGMA user_version").get()!.user_version) };
+        } finally {
+          db.close();
+        }
+      };
+      const first = snapshot();
+      const second = snapshot();
+      expect(second).toEqual(first);
+      expect(version()).toBe(before);
+      // 对照：别的连接真写了库时 data_version 会变
+      const writer = openDatabase(path);
+      try {
+        writer.exec("UPDATE screenshots SET ocr_failures = 1 WHERE id = 1");
+      } finally {
+        writer.close();
+      }
+      expect(version()).not.toBe(before);
+    } finally {
+      watcher.close();
+    }
+  });
+
+  it("全新的库：建表时就有 ocr_failures，两个索引都在", () => {
+    const db = openDatabase(join(tmp.dir, "fresh-19.db"));
+    try {
+      expect(Number(db.prepare("PRAGMA user_version").get()!.user_version)).toBe(CURRENT_VERSION);
+      expect(db.prepare("SELECT dflt_value, \"notnull\" AS nn FROM pragma_table_info('screenshots') WHERE name = 'ocr_failures'").get())
+        .toEqual({ dflt_value: "0", nn: 1 });
+      expect(indexes(db)).toEqual({ idx_screenshots_ocr_pick: ["ocr_engine", "captured_at"], idx_screenshots_captured: ["captured_at"] });
+    } finally {
+      db.close();
     }
   });
 });

@@ -374,6 +374,63 @@ function decodeCtc(output: import('onnxruntime-node').Tensor, dictionary: readon
   return texts;
 }
 
+/**
+ * 两个模型共用的会话参数。
+ * - 关掉 CPU arena：每帧、每批文字行的张量形状都不一样，arena 会留住见过的最大一次、从不归还
+ *   （十帧 1920x1080 后 2.4 GB，跑几个小时约 4 GB），把引擎内存耗尽。关掉后每次推理用完就释放。
+ * - 2 个线程、线程池不自旋：4 线程加自旋时，线程在等活的空档里空转吃 CPU，机器忙的时候浪费最大。
+ *   实测每帧 OCR 11.8 → 8.9 CPU 秒（机器忙时 15.9–19.4 → 10.4），峰值约少 50 MB，识别文字逐字相同；
+ *   代价是一帧的墙钟时间 3.1 → 5.2–6.5 秒，连续变化时排几帧队，屏幕一停就追上。
+ *   extra 是 onnxruntime 的会话配置项（session.intra_op.allow_spinning 等），onnxruntime-node 1.30 实测生效。
+ */
+export const OCR_SESSION_OPTIONS: import('onnxruntime-node').InferenceSession.SessionOptions = {
+  executionProviders: ['cpu'],
+  intraOpNumThreads: 2,
+  interOpNumThreads: 1,
+  enableCpuMemArena: false,
+  extra: { session: { intra_op: { allow_spinning: '0' }, inter_op: { allow_spinning: '0' } } },
+};
+
+/** 识别模型的输入高度（PP-OCR rec 固定 48） */
+export const REC_HEIGHT = 48;
+/** 识别输入的最小宽度（短词补白到这个宽度，和训练时一致） */
+export const REC_MIN_WIDTH = 320;
+/**
+ * 识别输入的最大宽度（宽高比上限 25）。超长的一行（整屏宽的标题栏、日志行）原来按原宽高比送进去，
+ * 一批 8 行时输出张量最大 184 MB；封顶后最大 86 MB，样本上字符召回 99.9%。
+ */
+export const REC_MAX_WIDTH = 1200;
+/**
+ * 每批识别几行。原来 8 行一批、补白到这批里最宽的一行，内存峰值跟着最宽的行翻 8 倍；
+ * 一行一批后 OCR 峰值 804 → 674 MB、rec 少约 11% CPU，文字差异极小（字符召回 99.7%，相似度 0.996）。
+ * 系统内存吃紧时 OCR 不容易因为 bad_alloc 失败；以后按文字行像素缓存识别结果也要求一行一批（结果只取决于这一行）。
+ */
+export const REC_BATCH_SIZE = 1;
+
+/** 一批文字行（各自的宽高比）送进识别模型的张量宽度：补白到最宽的一行，不小于 REC_MIN_WIDTH、不大于 REC_MAX_WIDTH */
+export function recognitionTensorWidth(ratios: readonly number[]): number {
+  return Math.trunc(REC_HEIGHT * Math.min(REC_MAX_WIDTH / REC_HEIGHT, Math.max(REC_MIN_WIDTH / REC_HEIGHT, ...ratios)));
+}
+
+let sharpTuned = false;
+
+/**
+ * 引擎（采集主线程、OCR 工作线程）里第一次用 sharp 之前调一次：关掉 libvips 的操作缓存、只用一个线程。
+ * 缓存对一次性的截图编码 / 解码没有命中，只占内存；多线程在后台录屏时只是和前台应用抢 CPU。
+ * 采集循环 119 → 约 90 MB，峰值 215 → 约 140 MB。设置是整个进程的，重复调用只生效一次。
+ */
+export function tuneSharp(): void {
+  if (sharpTuned) return;
+  sharpTuned = true;
+  try {
+    const sharp = nativeModule<typeof import('sharp').default>('sharp');
+    sharp.cache(false);
+    sharp.concurrency(1);
+  } catch (error) {
+    console.warn('设置 sharp 缓存和线程数失败', error);
+  }
+}
+
 export class PpOcr {
   private constructor(private readonly ort: OrtModule, private readonly detector: OrtSession, private readonly recognizer: OrtSession, private readonly dictionary: string[], readonly engine: string) {}
 
@@ -382,14 +439,9 @@ export class PpOcr {
     const content = await readFile(models.dictionary, 'utf8');
     const characters = content.split(/\r?\n/).filter(line => line.length > 0).map(line => [...line][0]);
     const ort = nativeModule<OrtModule>('onnxruntime-node');
-    // Tensor shapes change with every frame and every batch of text lines. The
-    // CPU arena keeps the largest run it has ever seen and never gives it back
-    // (2.4 GB after ten 1920x1080 frames, ~4 GB after a few hours), which ran
-    // the engine out of memory. Without it each run frees what it used.
-    const options: import('onnxruntime-node').InferenceSession.SessionOptions = { executionProviders: ['cpu'], intraOpNumThreads: 4, interOpNumThreads: 1, enableCpuMemArena: false };
-    const detector = await ort.InferenceSession.create(models.detection, options);
+    const detector = await ort.InferenceSession.create(models.detection, OCR_SESSION_OPTIONS);
     try {
-      const recognizer = await ort.InferenceSession.create(models.recognition, options);
+      const recognizer = await ort.InferenceSession.create(models.recognition, OCR_SESSION_OPTIONS);
       return new PpOcr(ort, detector, recognizer, ['', ...characters, ' '], models.engine);
     } catch (error) {
       await detector.release();
@@ -421,20 +473,21 @@ export class PpOcr {
     }
     crops.sort((a, b) => a.ratio - b.ratio);
     const texts = new Map<number, string>();
-    for (let start = 0; start < crops.length; start += 8) {
-      const batch = crops.slice(start, start + 8);
-      const tensorWidth = Math.trunc(48 * Math.max(320 / 48, ...batch.map(crop => crop.ratio)));
-      const tensorPlane = tensorWidth * 48;
+    for (let start = 0; start < crops.length; start += REC_BATCH_SIZE) {
+      const batch = crops.slice(start, start + REC_BATCH_SIZE);
+      const tensorWidth = recognitionTensorWidth(batch.map(crop => crop.ratio));
+      const tensorPlane = tensorWidth * REC_HEIGHT;
       const tensor = new Float32Array(batch.length * tensorPlane * 3);
       for (let index = 0; index < batch.length; index++) {
         const crop = batch[index];
-        const cropWidth = Math.min(tensorWidth, Math.ceil(48 * crop.ratio));
-        const normalized = resizeTriangle(crop.image, cropWidth, 48);
-        for (let y = 0; y < 48; y++) for (let x = 0; x < cropWidth; x++) for (let channel = 0; channel < 3; channel++) {
+        // 超过宽度上限的长行按上限横向压缩（不截断），整行文字都还在
+        const cropWidth = Math.min(tensorWidth, Math.ceil(REC_HEIGHT * crop.ratio));
+        const normalized = resizeTriangle(crop.image, cropWidth, REC_HEIGHT);
+        for (let y = 0; y < REC_HEIGHT; y++) for (let x = 0; x < cropWidth; x++) for (let channel = 0; channel < 3; channel++) {
           tensor[index * tensorPlane * 3 + channel * tensorPlane + y * tensorWidth + x] = (normalized.data[(y * cropWidth + x) * 3 + 2 - channel] / 255 - 0.5) / 0.5;
         }
       }
-      const recognition = await this.recognizer.run({ [this.recognizer.inputNames[0]]: new this.ort.Tensor('float32', tensor, [batch.length, 3, 48, tensorWidth]) });
+      const recognition = await this.recognizer.run({ [this.recognizer.inputNames[0]]: new this.ort.Tensor('float32', tensor, [batch.length, 3, REC_HEIGHT, tensorWidth]) });
       const decoded = decodeCtc(recognition[this.recognizer.outputNames[0]], this.dictionary);
       for (let index = 0; index < batch.length; index++) texts.set(batch[index].index, decoded[index] ?? '');
     }

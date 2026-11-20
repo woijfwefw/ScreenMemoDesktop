@@ -8,11 +8,19 @@ import type { EffectiveEncode } from "./config.js";
 
 const sharp = nativeModule<typeof import("sharp").default>("sharp");
 
+export interface StoreOptions {
+  /**
+   * 一帧的行写进库之后调（重复帧没写库就不调）。引擎主线程用它叫醒 OCR 工作线程：必须在行写进库之后，
+   * 不然工作线程醒来取不到这帧，又要等 30 秒兜底轮询。
+   */
+  onFrameSaved?: (id: number) => void;
+}
+
 export class Store {
   readonly db: ReturnType<typeof openDatabase>;
   readonly deviceId: string;
 
-  constructor(readonly directory: string) {
+  constructor(readonly directory: string, private readonly options: StoreOptions = {}) {
     mkdirSync(join(directory, "screenshots"), { recursive: true });
     this.db = openDatabase(join(directory, "screenmemo.db"));
     const idFile = join(directory, "device_id");
@@ -46,7 +54,9 @@ export class Store {
       (device_id, captured_at, file_path, content_hash, app_id, window_title, ocr_text, file_size)
       VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`)
       .run(this.deviceId, capturedAt, relative, contentHash, appId, windowTitle, bytes.length);
-    return Number(result.lastInsertRowid);
+    const id = Number(result.lastInsertRowid);
+    this.options.onFrameSaved?.(id);
+    return id;
   }
 
   filePathOf(id: number): string | undefined {
