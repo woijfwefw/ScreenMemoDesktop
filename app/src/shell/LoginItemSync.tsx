@@ -4,7 +4,10 @@
  * - 启动时 engine_settings 一次：
  *   - openAtLoginAck 为 false 且 openAtLogin 为 true（= 老用户升级，config 里没写过这个键，缺省视为开）：
  *     调 set_open_at_login({ enabled: true }) 把它确认下来，按返回的登录项状态在右下角提示一次
- *     （ok → 已开启；被系统拦下 / 注册失败 → 对应的说明 + 〔设置〕；dev / 不支持 → 不提示）。成功之后 ack 为 true，下次启动不会再提示；
+ *     （ok → 已开启；被系统拦下 / 注册失败 → 对应的说明 + 〔设置〕）。成功之后 ack 为 true，下次启动不会再提示；
+ *     开发版 / 不支持的系统（engine_settings 的 loginItem 是 dev / unsupported）上什么都不做：登录项不会生效，
+ *     set_open_at_login 却会顺带把「关闭时停止录制」改成关、把 ack 写成 true，而这时没有提示可弹——用户关掉窗口录制照样继续，
+ *     dev 版和打包版又共用数据目录，之后装上打包版也不会再提示就注册了登录项；
  *   - 其余情况调 sync_login_item()：主进程按 config 对齐注册（路径变了就改写；用户在系统里关掉的不会被重新打开）。
  * - 引导「权限」那一步的复选框：点「进入 ScreenMemo」时 Onboarding 调 saveOnboardingLoginChoice()；
  *   那次调用失败（或超时）时选择记进 localStorage，主界面挂载后再写一次（写成功才删，失败留到下次启动），
@@ -154,6 +157,11 @@ export function startLoginItemSync(): Promise<Notice | null> {
   return (startup ??= runStartup());
 }
 
+/** 登录项在这里根本不会生效（开发版不注册、系统不支持）：不替用户确认缺省的「开」 */
+function loginItemUnavailable(item: LoginItemState | undefined): boolean {
+  return !!item && (item.supported === false || item.status === "dev" || item.status === "unsupported");
+}
+
 /** 升级时 set_open_at_login 返回的登录项状态 → 提示什么（dev / 不支持 / 没有状态时不提示） */
 function upgradeNotice(s: EngineSettings | null | undefined): Notice | null {
   const item = s?.loginItem;
@@ -181,6 +189,8 @@ async function runStartup(): Promise<Notice | null> {
   // 旧主进程不认登录项：什么都不做
   if (!settings || settings.openAtLogin === undefined) return null;
   if (settings.openAtLoginAck !== true && settings.openAtLogin === true) {
+    // 开发版 / 不支持：不调 set_open_at_login，不写 ack、不动 stop_on_quit（见文件头）；也不用对齐（还没 ack，主进程本来就不动系统）
+    if (loginItemUnavailable(settings.loginItem)) return null;
     try {
       return upgradeNotice(await invoke<EngineSettings>("set_open_at_login", { enabled: true }));
     } catch {

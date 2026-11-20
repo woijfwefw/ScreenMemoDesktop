@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Checkbox } from "../ui/Checkbox";
 import { Button } from "../ui/Button";
 import { invoke } from "../platform";
@@ -8,6 +8,47 @@ import type { EngineSettings } from "../pages/Settings";
 import logoUrl from "../assets/logo.png";
 
 const IS_MAC = navigator.userAgent.includes("Mac");
+
+/* 「权限」那一步复选框下面的说明（中文即 key，英文在 i18n.ts）：勾着进入时 set_open_at_login(true) 会顺带把
+   「关闭时停止录制」改成关，关掉窗口后引擎继续录——和升级后的一次性提示（shell/LoginItemSync）说的是同一件事。
+   Windows 说「通知区域」，macOS 说「菜单栏」 */
+const LOGIN_CLOSE_NOTE_WIN = "勾选后，关掉窗口也会继续录制，可从通知区域的录制图标停止。";
+const LOGIN_CLOSE_NOTE_MAC = "勾选后，关掉窗口也会继续录制，可从菜单栏的录制图标停止。";
+
+/** 自己处理 Enter 的元素（按钮、链接）：焦点在它上面时 Enter 由它自己处理（按钮是原生 click） */
+const ownsEnter = (n: Element) =>
+  n.localName === "button" ||
+  (n.localName === "a" && n.hasAttribute("href")) ||
+  n.getAttribute("role") === "button" ||
+  n.getAttribute("role") === "link";
+/** 录入文字的元素（文本框、多行文本、下拉、可编辑区域）：按键都归它自己 */
+const takesText = (n: Element) => {
+  const editable = n.getAttribute("contenteditable");
+  return n.localName === "input" || n.localName === "textarea" || n.localName === "select" || (editable !== null && editable !== "false");
+};
+const fromTargetUp = (el: Element | null, test: (n: Element) => boolean) => {
+  for (let n = el; n; n = n.parentElement) if (test(n)) return true;
+  return false;
+};
+
+/**
+ * 引导的全局快捷键（Enter 下一步，← / Esc 上一步）这一下归不归引导：
+ * - 文字输入（「记录范围」那一步的筛选框等）：按键都归它自己（← 是移光标），返回 null；
+ * - 复选框 / 单选框：原生只认空格切换，Enter、Esc 都没有动作，照常翻页——鼠标点过「权限」那一步的复选框后焦点留在它上面，
+ *   主按钮上的「继续 ↩」也得照样灵；单选框的方向键在组里挪选中项，留给它；
+ * - 按钮、链接：Enter 由它自己处理，这里再 next() 会连跳两步；← / Esc 照常上一步。
+ */
+export function onboardingKeyAction(key: string, target: EventTarget | null): "next" | "back" | null {
+  const el = target instanceof Element ? target : null;
+  const inputType =
+    el?.localName === "input" ? String((el as HTMLInputElement).type || el.getAttribute("type") || "text").toLowerCase() : null;
+  const toggle = inputType === "checkbox" || inputType === "radio";
+  if (!toggle && fromTargetUp(el, takesText)) return null;
+  if (key === "Enter") return fromTargetUp(el, ownsEnter) ? null : "next";
+  if (key === "Escape") return "back";
+  if (key === "ArrowLeft") return inputType === "radio" ? null : "back";
+  return null;
+}
 
 /**
  * 引导的步骤（按顺序）。用户反馈 2026-11-19：去掉「搜一个词，跳回那一刻」演示和最后的「准备就绪」，
@@ -467,12 +508,15 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
   const loginTouched = useRef(false);
   /** 读到的已确认值（重新走引导时）：没改就不再写，免得 set_open_at_login 顺带把用户手动打开的「关闭时停止录制」改回关 */
   const loadedAckValue = useRef<boolean | null>(null);
+  /** 重新走引导、之前确认过「开」时读到的「关闭时停止录制」：勾着不改就不会再写，关窗口停不停录制看它 */
+  const [ackedStopOnQuit, setAckedStopOnQuit] = useState<boolean | null>(null);
   useEffect(() => {
     let alive = true;
     invoke<EngineSettings>("engine_settings")
       .then((s) => {
         if (!alive || s?.openAtLoginAck !== true || typeof s.openAtLogin !== "boolean") return;
         loadedAckValue.current = s.openAtLogin;
+        if (s.openAtLogin && typeof s.stopOnQuit === "boolean") setAckedStopOnQuit(s.stopOnQuit);
         if (!loginTouched.current) setOpenAtLogin(s.openAtLogin);
       })
       .catch(() => {});
@@ -480,6 +524,10 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
       alive = false;
     };
   }, []);
+  // 勾着进入以后，关掉窗口还会不会接着录：会写 set_open_at_login(true) 时一定会（它把 stop_on_quit 写成关）；
+  // 之前确认过「开」、勾着不改时不写，就看现在的 stop_on_quit（用户手动打开过「关闭时停止录制」就不会）
+  const closeKeepsRecording = ackedStopOnQuit !== true;
+  const loginNoteId = useId();
 
   // 最后一步（记录范围）点继续 = 直接进入主页：先把登录时后台录制的选择交给主进程（失败不挡住进入）。
   // 之前确认过且这次没改：不调（主界面挂载后 LoginItemSync 走 sync_login_item 对齐注册）
@@ -498,13 +546,9 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement) return; // 输入框内不拦截按键
-      // 焦点在按钮 / 链接 / 文本框等可交互元素上时 Enter 由它自己处理（按钮是原生 click），这里再 next() 会连跳两步
-      const interactive =
-        e.target instanceof Element &&
-        e.target.closest("button, a[href], input, textarea, select, [role=button], [role=link], [contenteditable]") !== null;
-      if (e.key === "Enter" && !interactive) next();
-      if (e.key === "ArrowLeft" || e.key === "Escape") back();
+      const action = onboardingKeyAction(e.key, e.target);
+      if (action === "next") next();
+      else if (action === "back") back();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -577,12 +621,12 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
         {kind === "permission" && (
           <div className="ob-center">
             <h1 className="ob-title ob-anim" style={{ "--i": 0 } as React.CSSProperties}>
-              {IS_MAC ? "屏幕录制权限" : "无需额外权限"}
+              {t(IS_MAC ? "屏幕录制权限" : "无需额外权限")}
             </h1>
             <p className="ob-sub ob-anim" style={{ "--i": 1 } as React.CSSProperties}>
-              {IS_MAC
+              {t(IS_MAC
                 ? "授权后，下面的时间线才会真正开始流动。现在设置或以后再说都可以。"
-                : "Windows 上截屏能力开箱即用，直接进入下一步。"}
+                : "Windows 上截屏不需要另外授权。")}
             </p>
             {IS_MAC && (
               <>
@@ -627,7 +671,13 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                   setOpenAtLogin(v);
                 }}
                 label={t("登录电脑时在后台开始录制（不打开窗口，可随时在设置里关闭）")}
+                aria-describedby={closeKeepsRecording ? loginNoteId : undefined}
               />
+              {closeKeepsRecording && (
+                <p id={loginNoteId} className="ob-note" style={{ maxWidth: "52ch", margin: "6px auto 0" }}>
+                  {t(IS_MAC ? LOGIN_CLOSE_NOTE_MAC : LOGIN_CLOSE_NOTE_WIN)}
+                </p>
+              )}
             </div>
           </div>
         )}

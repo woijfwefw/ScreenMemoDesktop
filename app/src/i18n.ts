@@ -254,6 +254,15 @@ const CORE_EN: Record<string, string> = {
   "这个系统不支持登录时启动。": "This system doesn't support starting at sign-in.",
   "登录电脑时在后台开始录制（不打开窗口，可随时在设置里关闭）":
     "Start recording in the background when I sign in (no window; change it anytime in Settings)",
+  "勾选后，关掉窗口也会继续录制，可从通知区域的录制图标停止。":
+    "While this is checked, closing the window doesn't stop recording. Stop it from the recording icon in the notification area.",
+  "勾选后，关掉窗口也会继续录制，可从菜单栏的录制图标停止。":
+    "While this is checked, closing the window doesn't stop recording. Stop it from the recording icon in the menu bar.",
+  // 引导「权限」那一步的标题和副标题（屏幕录制权限 见上）
+  "无需额外权限": "No extra permission needed",
+  "Windows 上截屏不需要另外授权。": "Windows doesn't need any extra permission to capture the screen.",
+  "授权后，下面的时间线才会真正开始流动。现在设置或以后再说都可以。":
+    "Once you allow it, the timeline below starts filling in. You can set this up now or later.",
   "已开启登录时后台录制：开机后只录制、不打开窗口；关掉窗口也会继续录制，可从通知区域的录制图标停止。":
     "Recording at sign-in is on: after you sign in, only the recorder starts, with no window. Closing the window keeps recording too; stop it from the recording icon in the notification area.",
   "已开启登录时后台录制：开机后只录制、不打开窗口；关掉窗口也会继续录制，可从菜单栏的录制图标停止。":
