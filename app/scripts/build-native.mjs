@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { access, mkdir, readdir, rename, stat, unlink } from "node:fs/promises";
+import { access, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,23 +7,47 @@ const scriptPath = fileURLToPath(import.meta.url);
 const appDir = resolve(dirname(scriptPath), "..");
 
 // 原生助手由后台录制进程常驻使用（关窗后录制照常继续），Windows 不允许覆盖正在运行的 exe。
-// 所以：源码没变就不编译；要编译时先编到临时文件，再换上去——目标被占用就把旧文件改名挪开
+// 所以：源码没变就不编译；要编译时先编到暂存目录，再换上去——目标被占用就把旧文件改名挪开
 // （运行中的 exe 可以改名，进程不受影响），挪开的旧文件等下次编译时再删。
 const LOCKED = new Set(["EPERM", "EACCES", "EBUSY"]);
+// 暂存目录，里面用最终的文件名编译：C# 的程序集名和版本资源里的原始文件名（OriginalFilename / InternalName）
+// 都取自 /out 的文件名，编成 screenmemo-native.new.exe 再改名的话它们就一直带着 .new。
+// 以前的暂存是同名的文件（screenmemo-native.new[.exe]），清理时一起删。
+const STAGING = "screenmemo-native.new";
 
-/** @param {{ force?: boolean }} [options] force：不管是否最新都重新编译（打包用）。 */
-export async function buildNative({ force = false } = {}) {
+/** .NET Framework 4 自带的 C# 编译器（Windows 都有）；找不到就抛错。测试编译小程序时也用它。 */
+export async function windowsCompiler() {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows";
+  const candidates = ["Framework64", "Framework"].map((framework) =>
+    join(systemRoot, "Microsoft.NET", framework, "v4.0.30319", "csc.exe"),
+  );
+  for (const candidate of candidates) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  throw new Error("The .NET Framework C# compiler was not found");
+}
+
+/**
+ * @param {{ force?: boolean; outputDir?: string }} [options]
+ *   force：不管是否最新都重新编译（打包用）。outputDir：编到哪个目录，默认 native/bin（测试编到临时目录，不碰正在用的助手）。
+ */
+export async function buildNative({ force = false, outputDir = join(appDir, "native", "bin") } = {}) {
   const windows = process.platform === "win32";
   if (!windows && process.platform !== "darwin") {
     throw new Error("Native desktop builds require Windows or macOS");
   }
-  const outputDir = join(appDir, "native", "bin");
   await mkdir(outputDir, { recursive: true });
 
   const name = windows ? "screenmemo-native.exe" : "screenmemo-native";
   const ext = windows ? ".exe" : "";
   const output = join(outputDir, name);
-  const staged = join(outputDir, `screenmemo-native.new${ext}`);
+  const stagingDir = join(outputDir, STAGING);
+  const staged = join(stagingDir, name);
   const source = windows
     ? join(appDir, "native", "windows", "ScreenMemoNative.cs")
     : join(appDir, "native", "macos", "ScreenMemoNative.swift");
@@ -31,29 +55,17 @@ export async function buildNative({ force = false } = {}) {
   const icon = join(appDir, "build", "icon.ico");
   const inputs = windows ? [source, scriptPath, icon] : [source, scriptPath];
 
-  await removeLeftovers(outputDir, staged);
+  await removeLeftovers(outputDir);
   if (!force && (await isUpToDate(output, inputs))) {
     console.log(`[native] ${name} is up to date, skipping compilation`);
     return;
   }
+  await mkdir(stagingDir, { recursive: true });
 
   let command;
   let args;
   if (windows) {
-    const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows";
-    const candidates = ["Framework64", "Framework"].map((framework) =>
-      join(systemRoot, "Microsoft.NET", framework, "v4.0.30319", "csc.exe"),
-    );
-    for (const candidate of candidates) {
-      try {
-        await access(candidate);
-        command = candidate;
-        break;
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-      }
-    }
-    if (!command) throw new Error("The .NET Framework C# compiler was not found");
+    command = await windowsCompiler();
     args = [
       "/nologo",
       "/target:exe",
@@ -88,6 +100,7 @@ export async function buildNative({ force = false } = {}) {
     });
   });
   await replaceBinary(staged, output, ext);
+  await rm(stagingDir, { recursive: true, force: true });
 }
 
 async function isUpToDate(output, inputs) {
@@ -104,15 +117,14 @@ async function isUpToDate(output, inputs) {
   return true;
 }
 
-/** 删掉上次挪开的旧助手和没换上去的临时文件；仍在运行的删不掉，留到下次。 */
-async function removeLeftovers(outputDir, staged) {
+/** 删掉上次挪开的旧助手和没换上去的暂存；仍在运行的删不掉，留到下次。 */
+async function removeLeftovers(outputDir) {
   for (const entry of await readdir(outputDir)) {
-    const path = join(outputDir, entry);
-    if (!entry.startsWith("screenmemo-native.old-") && path !== staged) continue;
+    if (!entry.startsWith("screenmemo-native.old-") && !entry.startsWith(STAGING)) continue;
     try {
-      await unlink(path);
+      await rm(join(outputDir, entry), { recursive: true, force: true });
     } catch (error) {
-      if (error.code !== "ENOENT" && !LOCKED.has(error.code)) throw error;
+      if (!LOCKED.has(error.code)) throw error;
     }
   }
 }

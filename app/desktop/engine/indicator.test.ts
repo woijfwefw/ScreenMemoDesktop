@@ -3,17 +3,22 @@
  */
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IndicatorArgs, NativeEventListener } from "../shared/native.js";
 import {
   appEnvironment,
+  firstShowExtras,
+  INDICATOR_STATE_FILE,
   indicatorArgsFor,
+  LOGIN_NOTICE_LIMIT,
   platformDefaultDataDir,
+  readIndicatorState,
   resolveIndicatorLanguage,
   startRecordingIndicator,
+  writeIndicatorState,
   type RecordingIndicatorDeps,
 } from "./indicator.js";
 
@@ -163,7 +168,8 @@ describe("startRecordingIndicator", () => {
     writeFileSync(join(dir, "config.json"), JSON.stringify({ ui_lang: "zh" }));
     const f = fakes({ SCREENMEMO_APP_EXE: APP_EXE }, "en-US");
     await startRecordingIndicator({ dataDir: dir, enginePid: 4242 }, f.deps);
-    expect(f.shown).toEqual([{ tooltip: "ScreenMemo 正在录制", openLabel: "打开 ScreenMemo", stopLabel: "停止录制" }]);
+    // 不是登录拉起：没有开机通知；还没提到过可见区：带 promote
+    expect(f.shown).toEqual([{ tooltip: "ScreenMemo 正在录制", openLabel: "打开 ScreenMemo", stopLabel: "停止录制", promote: true }]);
   });
 
   it("没有 SCREENMEMO_APP_EXE：菜单里没有「打开」，收到 open 也不拉起任何东西", async () => {
@@ -280,5 +286,152 @@ describe("startRecordingIndicator", () => {
     f.configChanged("config.json");
     await vi.advanceTimersByTimeAsync(1_000);
     expect(f.shown).toHaveLength(2);
+  });
+});
+
+describe("开机自启动：提到通知区域可见部分、开机通知（Windows）", () => {
+  const LOGIN = { SCREENMEMO_APP_EXE: APP_EXE, SCREENMEMO_LAUNCH: "login" };
+  const ZH_NOTICE = {
+    title: "ScreenMemo 正在后台录制",
+    text: "登录后已自动开始录制。点击通知区域的 ScreenMemo 图标可以打开或停止。",
+  };
+  const EN_NOTICE = {
+    title: "ScreenMemo is recording in the background",
+    text: "Recording started when you signed in. Click the ScreenMemo icon in the notification area to open or stop it.",
+  };
+  const statePath = () => join(dir, INDICATOR_STATE_FILE);
+  const stateFile = () => JSON.parse(readFileSync(statePath(), "utf8")) as unknown;
+  const tmpLeft = () => readdirSync(dir).filter((name) => name.endsWith(".tmp"));
+
+  it("登录拉起：前 3 次带开机通知并把次数记进 indicator-state.json，第 4 次起不带", async () => {
+    for (let launch = 1; launch <= LOGIN_NOTICE_LIMIT + 1; launch += 1) {
+      const f = fakes(LOGIN, "en-US");
+      const indicator = await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, f.deps);
+      if (launch <= LOGIN_NOTICE_LIMIT) expect(f.shown[0].notice).toEqual(EN_NOTICE);
+      else expect(f.shown[0]).not.toHaveProperty("notice");
+      expect(stateFile()).toEqual({ promoted: false, loginNotices: Math.min(launch, LOGIN_NOTICE_LIMIT) });
+      indicator.dispose();
+    }
+    expect(LOGIN_NOTICE_LIMIT).toBe(3);
+    expect(tmpLeft()).toEqual([]);
+    // 不写 config.json（避免和界面并发写）
+    expect(existsSync(join(dir, "config.json"))).toBe(false);
+  });
+
+  it("开机通知的文案跟随界面语言（config.ui_lang，否则系统语言）", async () => {
+    const zh = fakes(LOGIN, "zh-CN");
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, zh.deps);
+    expect(zh.shown[0].notice).toEqual(ZH_NOTICE);
+
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ ui_lang: "en" }));
+    const en = fakes(LOGIN, "zh-CN");
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, en.deps);
+    expect(en.shown[0].notice).toEqual(EN_NOTICE);
+  });
+
+  it("不是登录拉起（用户打开应用、没有 SCREENMEMO_LAUNCH）：不带开机通知，也不记次数", async () => {
+    for (const env of [{ SCREENMEMO_APP_EXE: APP_EXE, SCREENMEMO_LAUNCH: "app" }, { SCREENMEMO_APP_EXE: APP_EXE }]) {
+      const f = fakes(env);
+      await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, f.deps);
+      expect(f.shown[0]).not.toHaveProperty("notice");
+      expect(f.shown[0].promote).toBe(true);
+    }
+    expect(existsSync(statePath())).toBe(false);
+  });
+
+  it("收到 promoted 就记下（保留通知次数），之后启动不再请求 promote", async () => {
+    const first = fakes(LOGIN);
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, first.deps);
+    expect(first.shown[0].promote).toBe(true);
+    first.emit("promoted");
+    expect(stateFile()).toEqual({ promoted: true, loginNotices: 1 });
+    expect(tmpLeft()).toEqual([]);
+
+    const second = fakes(LOGIN);
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, second.deps);
+    expect(second.shown[0]).not.toHaveProperty("promote");
+    // 开机通知照常按次数算
+    expect(second.shown[0].notice).toEqual(EN_NOTICE);
+    expect(stateFile()).toEqual({ promoted: true, loginNotices: 2 });
+  });
+
+  it("收到 promote-unavailable（Windows 10、超时）不写状态，下次启动再试", async () => {
+    const first = fakes({ SCREENMEMO_APP_EXE: APP_EXE });
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, first.deps);
+    first.emit("promote-unavailable");
+    expect(existsSync(statePath())).toBe(false);
+
+    const second = fakes({ SCREENMEMO_APP_EXE: APP_EXE });
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, second.deps);
+    expect(second.shown[0].promote).toBe(true);
+  });
+
+  it("界面切换语言后重新显示只换文案，不再带开机通知和 promote", async () => {
+    vi.useFakeTimers();
+    const f = fakes(LOGIN, "en-US");
+    const indicator = await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, f.deps);
+    expect(f.shown[0]).toMatchObject({ promote: true, notice: EN_NOTICE });
+
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ ui_lang: "zh" }));
+    f.configChanged("config.json");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(f.shown).toHaveLength(2);
+    expect(f.shown[1]).toEqual({ tooltip: "ScreenMemo 正在录制", openLabel: "打开 ScreenMemo", stopLabel: "停止录制" });
+    // 换语言不算又弹了一次
+    expect(stateFile()).toEqual({ promoted: false, loginNotices: 1 });
+    indicator.dispose();
+  });
+
+  it("状态文件损坏或字段不对时当默认值（逐个字段），并被正常写回", async () => {
+    for (const broken of ["{ broken", "[]", "null", JSON.stringify({ promoted: "yes", loginNotices: -2 }), JSON.stringify({ loginNotices: "2" })]) {
+      writeFileSync(statePath(), broken);
+      expect(readIndicatorState(dir)).toEqual({ promoted: false, loginNotices: 0 });
+    }
+    writeFileSync(statePath(), JSON.stringify({ promoted: true, loginNotices: "x" }));
+    expect(readIndicatorState(dir)).toEqual({ promoted: true, loginNotices: 0 });
+    writeFileSync(statePath(), JSON.stringify({ promoted: 1, loginNotices: 2.7, extra: true }));
+    expect(readIndicatorState(dir)).toEqual({ promoted: false, loginNotices: 2 });
+
+    writeFileSync(statePath(), "{ broken");
+    const f = fakes(LOGIN);
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, f.deps);
+    expect(f.shown[0]).toMatchObject({ promote: true, notice: EN_NOTICE });
+    expect(stateFile()).toEqual({ promoted: false, loginNotices: 1 });
+  });
+
+  it("状态原子写：只写两个字段，不留临时文件", () => {
+    const state = Object.assign({ promoted: true, loginNotices: 2 }, { stray: 1 });
+    writeIndicatorState(dir, state);
+    expect(stateFile()).toEqual({ promoted: true, loginNotices: 2 });
+    expect(tmpLeft()).toEqual([]);
+  });
+
+  it("写状态失败只记日志：图标照常显示", async () => {
+    // 数据目录里同名的是个目录：rename 会失败
+    mkdirSync(statePath());
+    writeFileSync(join(statePath(), "keep"), "");
+    const f = fakes(LOGIN);
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, f.deps);
+    expect(f.shown).toHaveLength(1);
+    expect(f.warnings.some((message) => message.startsWith("录制图标：记录开机通知次数失败"))).toBe(true);
+    expect(tmpLeft()).toEqual([]);
+  });
+
+  it("macOS（菜单栏图标本来就看得见）：不带 promote、不带开机通知，也不写状态", async () => {
+    const f = fakes(LOGIN);
+    f.deps.platform = "darwin";
+    await startRecordingIndicator({ dataDir: dir, enginePid: 1 }, f.deps);
+    expect(f.shown).toEqual([{ tooltip: "ScreenMemo is recording", openLabel: "Open ScreenMemo", stopLabel: "Stop recording" }]);
+    expect(existsSync(statePath())).toBe(false);
+    expect(firstShowExtras("darwin", LOGIN, { promoted: false, loginNotices: 0 }, "zh")).toEqual({});
+    expect(firstShowExtras("linux", LOGIN, { promoted: false, loginNotices: 0 }, "zh")).toEqual({});
+  });
+
+  it("firstShowExtras：只看平台、SCREENMEMO_LAUNCH 和状态", () => {
+    const fresh = { promoted: false, loginNotices: 0 };
+    expect(firstShowExtras("win32", LOGIN, fresh, "zh")).toEqual({ promote: true, notice: ZH_NOTICE });
+    expect(firstShowExtras("win32", LOGIN, { promoted: true, loginNotices: 2 }, "en")).toEqual({ notice: EN_NOTICE });
+    expect(firstShowExtras("win32", LOGIN, { promoted: true, loginNotices: 3 }, "en")).toEqual({});
+    expect(firstShowExtras("win32", {}, fresh, "en")).toEqual({ promote: true });
   });
 });

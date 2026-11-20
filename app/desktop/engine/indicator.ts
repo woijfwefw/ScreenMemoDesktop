@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { readFileSync, renameSync, watch, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { ENGINE_ENV } from "../engine-spawn.js";
@@ -8,6 +8,7 @@ import {
   onNativeEvent,
   showIndicator,
   type IndicatorArgs,
+  type IndicatorNotice,
   type NativeEvent,
   type NativeEventListener,
 } from "../shared/native.js";
@@ -16,6 +17,12 @@ import {
  * 录制图标（Windows 通知区域 / macOS 菜单栏），由录制引擎在录制期间显示：后台录屏必须看得见。
  * 菜单「停止录制」写 engine.stop（内容是引擎自己的 pid），引擎照常走停止流程，停下时图标随助手一起消失；
  * 「打开 ScreenMemo」拉起 SCREENMEMO_APP_EXE（应用已开着时由 second-instance 把窗口叫到前面）。
+ *
+ * Windows 上开机自启动只有这个图标告诉用户「已经在录」，所以第一次显示时还附带两件一次性的事（macOS 的菜单栏图标本来就看得见，不做）：
+ * - promote：Windows 11 默认把新图标收进「^」溢出区。还没成功提过就请助手把它提到可见部分；成功一次就记下，
+ *   之后用户在系统设置里改回隐藏，我们绝不再改。助手报 promote-unavailable（Windows 10、超时）不记，下次启动再试。
+ * - notice：由登录拉起时弹一条系统通知说明正在后台录制，最多弹 LOGIN_NOTICE_LIMIT 次。
+ * 这两件事的状态记在数据目录的 indicator-state.json（不写 config.json，免得和界面并发写）。
  */
 
 export type IndicatorLanguage = "zh" | "en";
@@ -36,7 +43,7 @@ export interface RecordingIndicatorDeps {
   onNativeEvent(listener: NativeEventListener): () => void;
   spawn(command: string, args: string[], options: SpawnOptions): ChildProcess;
   env: NodeJS.ProcessEnv;
-  /** 判断数据目录是不是平台默认值用（见 appEnvironment） */
+  /** 判断数据目录是不是平台默认值用（见 appEnvironment）；也决定要不要附带 promote / notice（只有 Windows） */
   platform: NodeJS.Platform;
   homedir(): string;
   /** 系统界面语言（BCP 47），config 里没有 ui_lang 时用 */
@@ -53,8 +60,83 @@ const LABELS: Record<IndicatorLanguage, { tooltip: string; open: string; stop: s
   en: { tooltip: "ScreenMemo is recording", open: "Open ScreenMemo", stop: "Stop recording" },
 };
 
+const NOTICES: Record<IndicatorLanguage, IndicatorNotice> = {
+  zh: {
+    title: "ScreenMemo 正在后台录制",
+    text: "登录后已自动开始录制。点击通知区域的 ScreenMemo 图标可以打开或停止。",
+  },
+  en: {
+    title: "ScreenMemo is recording in the background",
+    text: "Recording started when you signed in. Click the ScreenMemo icon in the notification area to open or stop it.",
+  },
+};
+
 /** config.json 写完到读它之间留一点时间，合并连续的几次变化 */
 const CONFIG_DEBOUNCE_MS = 300;
+
+/** 由登录拉起时最多弹几次开机通知：前几次让用户知道它在后台录、图标在哪，之后就不打扰了 */
+export const LOGIN_NOTICE_LIMIT = 3;
+
+/** 数据目录里记录图标一次性操作的文件（只有引擎写） */
+export const INDICATOR_STATE_FILE = "indicator-state.json";
+
+export interface IndicatorState {
+  /** 已经成功把图标提到过通知区域的可见部分 */
+  promoted: boolean;
+  /** 由登录拉起时弹过几次开机通知 */
+  loginNotices: number;
+}
+
+/** 读状态；文件没有、坏了或字段不对都当默认值（逐个字段看）。 */
+export function readIndicatorState(dataDir: string): IndicatorState {
+  const state: IndicatorState = { promoted: false, loginNotices: 0 };
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(dataDir, INDICATOR_STATE_FILE), "utf8"));
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      if (record.promoted === true) state.promoted = true;
+      const notices = record.loginNotices;
+      if (typeof notices === "number" && Number.isFinite(notices) && notices > 0) state.loginNotices = Math.floor(notices);
+    }
+  } catch {
+    // 没有或读不了：当默认值
+  }
+  return state;
+}
+
+/** 原子写状态（临时文件 + rename），读的一方不会看到写了一半的文件。 */
+export function writeIndicatorState(dataDir: string, state: IndicatorState): void {
+  const path = join(dataDir, INDICATOR_STATE_FILE);
+  const temporary = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify({ promoted: state.promoted, loginNotices: state.loginNotices }));
+    renameSync(temporary, path);
+  } catch (error) {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      // 临时文件删不掉也无害，下次写会覆盖
+    }
+    throw error;
+  }
+}
+
+/**
+ * 第一次显示时附带的一次性要求：只有 Windows；还没成功提到过可见区就 promote；
+ * 由登录拉起（SCREENMEMO_LAUNCH=login）且开机通知还没弹满 LOGIN_NOTICE_LIMIT 次就带 notice。
+ */
+export function firstShowExtras(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  state: IndicatorState,
+  lang: IndicatorLanguage,
+): Pick<IndicatorArgs, "promote" | "notice"> {
+  if (platform !== "win32") return {};
+  const extras: Pick<IndicatorArgs, "promote" | "notice"> = {};
+  if (!state.promoted) extras.promote = true;
+  if (env[ENGINE_ENV.launch] === "login" && state.loginNotices < LOGIN_NOTICE_LIMIT) extras.notice = NOTICES[lang];
+  return extras;
+}
 
 const defaultDeps: RecordingIndicatorDeps = {
   showIndicator,
@@ -187,8 +269,17 @@ export async function startRecordingIndicator(
 ): Promise<RecordingIndicator> {
   const deps: RecordingIndicatorDeps = { ...defaultDeps, ...overrides };
   let disposed = false;
-  let current = indicatorArgsFor(resolveIndicatorLanguage(options.dataDir, deps.systemLocale()), deps.env);
+  const lang = resolveIndicatorLanguage(options.dataDir, deps.systemLocale());
+  let current = indicatorArgsFor(lang, deps.env);
   let configTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const saveState = (change: (state: IndicatorState) => IndicatorState, what: string) => {
+    try {
+      writeIndicatorState(options.dataDir, change(readIndicatorState(options.dataDir)));
+    } catch (error) {
+      deps.warn(`录制图标：记录${what}失败`, error);
+    }
+  };
 
   const unsubscribe = deps.onNativeEvent((event: NativeEvent) => {
     if (disposed || event.event !== "indicator") return;
@@ -201,6 +292,13 @@ export async function startRecordingIndicator(
       }
     } else if (event.action === "open") {
       openApp(deps);
+    } else if (event.action === "promoted") {
+      // 只提这一次：之后用户在系统设置里改回隐藏，就照用户的来
+      saveState((state) => ({ ...state, promoted: true }), "图标已提到可见区");
+      console.info("录制图标：已提到通知区域的可见部分");
+    } else if (event.action === "promote-unavailable") {
+      // 不记：下次启动再试（Windows 10 没有这个设置，每次只是多等 15 s 的后台线程）
+      console.info("录制图标：没能提到通知区域的可见部分（系统不支持或超时），下次启动再试");
     }
   });
 
@@ -211,6 +309,7 @@ export async function startRecordingIndicator(
     configTimer = deps.setTimeout(() => {
       configTimer = undefined;
       if (disposed) return;
+      // 只换文案：开机通知、提到可见区都是第一次显示时的一次性要求，这里不再带
       const next = indicatorArgsFor(resolveIndicatorLanguage(options.dataDir, deps.systemLocale()), deps.env);
       if (sameArgs(next, current)) return;
       current = next;
@@ -218,8 +317,11 @@ export async function startRecordingIndicator(
     }, CONFIG_DEBOUNCE_MS);
   });
 
+  const extras = firstShowExtras(deps.platform, deps.env, readIndicatorState(options.dataDir), lang);
+  // 带上开机通知就先记一次（在显示之前记：哪怕这次显示出了问题，也不会因此每次开机都弹）
+  if (extras.notice) saveState((latest) => ({ ...latest, loginNotices: latest.loginNotices + 1 }), "开机通知次数");
   try {
-    await deps.showIndicator(current);
+    await deps.showIndicator({ ...current, ...extras });
   } catch (error) {
     deps.warn("显示录制图标失败（稍后自动重试）", error);
   }

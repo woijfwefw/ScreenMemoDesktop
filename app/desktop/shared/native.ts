@@ -16,11 +16,34 @@ export interface InstalledApp {
   path?: string;
 }
 
-/** 录制图标的文案；openLabel 为 null 时菜单里不出现「打开」。 */
+/** 开机提醒（系统通知）的文案。 */
+export interface IndicatorNotice {
+  title: string;
+  text: string;
+}
+
+/**
+ * 录制图标的文案；openLabel 为 null 时菜单里不出现「打开」。
+ * promote / notice 是一次性的要求（只有 Windows 助手认，macOS 助手忽略），同一个助手进程各最多做一次：
+ * - promote：图标显示后把它提到通知区域的可见部分（Windows 11 默认收进「^」），结果用事件
+ *   {"event":"indicator","action":"promoted"} / "promote-unavailable" 告知；
+ * - notice：图标可见后弹一次系统通知，点通知等同菜单里的「打开」。
+ */
 export interface IndicatorArgs {
   tooltip: string;
   openLabel: string | null;
   stopLabel: string;
+  promote?: boolean;
+  notice?: IndicatorNotice | null;
+}
+
+/** 去掉一次性的要求，只留文案：助手崩了重新显示时用，通知不再弹、不再提到可见区。 */
+export function indicatorTextOnly(args: IndicatorArgs): IndicatorArgs {
+  return { tooltip: args.tooltip, openLabel: args.openLabel, stopLabel: args.stopLabel };
+}
+
+function hasOneShots(args: IndicatorArgs): boolean {
+  return args.promote !== undefined || args.notice !== undefined;
 }
 
 /** 助手主动输出的事件行（不带 id），例如 {"event":"indicator","action":"stop"}。 */
@@ -210,7 +233,9 @@ export function createNativeClient(overrides: Partial<NativeClientDeps> = {}): N
       rejectPending(current, new Error(`Native helper exited (${signal ?? code ?? "unknown"}).`));
       if (wasCurrent) clearIdle();
       if (current.closing || !indicator) return;
-      // 显示录制图标期间助手没了：引擎会长期运行，必须把图标重新显示出来
+      // 显示录制图标期间助手没了：引擎会长期运行，必须把图标重新显示出来。
+      // 开机通知和提到可见区是一次性的，崩掉的助手可能已经做过（或做到一半）：重新显示只带文案
+      if (hasOneShots(indicator)) indicator = indicatorTextOnly(indicator);
       if (deps.now() - current.startedAt >= INDICATOR_STABLE_MS) restartAttempt = 0;
       deps.warn(`原生助手意外退出（${signal ?? code ?? "unknown"}），稍后重新显示录制图标`);
       scheduleIndicatorRestart();
@@ -238,11 +263,18 @@ export function createNativeClient(overrides: Partial<NativeClientDeps> = {}): N
 
   function pushIndicator(args: IndicatorArgs): Promise<boolean> {
     const request = call<boolean>("showIndicator", { ...args });
-    request.catch((error) => {
-      if (indicator !== args) return;
-      deps.warn("显示录制图标失败，稍后重试", error);
-      scheduleIndicatorRestart();
-    });
+    request.then(
+      () => {
+        // 助手确认显示了：一次性的要求已经交出去，之后重新显示（崩溃重启）只带文案
+        if (indicator === args && hasOneShots(args)) indicator = indicatorTextOnly(args);
+      },
+      (error) => {
+        // 没显示成（例如助手拉不起来）：一次性的要求还没做，重试时照样带上；助手崩了的情况在 exit 里已经去掉了
+        if (indicator !== args) return;
+        deps.warn("显示录制图标失败，稍后重试", error);
+        scheduleIndicatorRestart();
+      },
+    );
     return request;
   }
 
@@ -329,7 +361,10 @@ export function visionRecognize(imagePath: string): Promise<string> {
   return client.call("visionRecognize", { imagePath });
 }
 
-/** 显示录制图标（托盘 / 菜单栏），直到 hideIndicator、disposeNative 或进程退出；显示期间助手不做空闲释放，崩了会自动重新显示。 */
+/**
+ * 显示录制图标（托盘 / 菜单栏），直到 hideIndicator、disposeNative 或进程退出；显示期间助手不做空闲释放，
+ * 崩了会自动重新显示（只带文案：开机通知不再弹、不再提到可见区）。
+ */
 export function showIndicator(args: IndicatorArgs): Promise<boolean> {
   return client.showIndicator(args);
 }
