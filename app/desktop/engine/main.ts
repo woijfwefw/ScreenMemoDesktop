@@ -1,13 +1,14 @@
 import { unlinkSync, watch, writeFileSync } from "node:fs";
-import { setPriority } from "node:os";
+import { constants as osConstants, setPriority } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { dataDir } from "../shared/paths.js";
 import { capture, disposeNative, frontmost, type FrontmostApp } from "../shared/native.js";
 import { CaptureRules } from "./config.js";
 import { FrameDeduper } from "./dedupe.js";
-import { recognizeVision } from "./ocr.js";
+import { recognizeVision, tuneSharp } from "./ocr.js";
 import type { OcrTier } from "./ocr-models.js";
+import { scheduleOcrStart, type OcrStartSchedule, type OcrWakeMessage, type OcrWorkerData } from "./ocr-worker.js";
 import { Store } from "./store.js";
 import { acquireInstance, filePid } from "./instance.js";
 import { BrowserGuard, type GuardReason } from "./browser-guard.js";
@@ -50,6 +51,7 @@ async function main(): Promise<void> {
   let wake: (() => void) | undefined;
   let store: Store | undefined;
   let worker: Worker | undefined;
+  let ocrStart: OcrStartSchedule | undefined;
   let ppReady = false;
   const stopPath = join(directory, "engine.stop");
   const stop = () => {
@@ -66,34 +68,48 @@ async function main(): Promise<void> {
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
-    if (process.platform !== "win32") {
-      try { setPriority(0, 10); } catch (error) { console.warn("设置采集优先级失败", error); }
-    }
+    // 后台录屏不和前台应用抢 CPU：整个进程（采集、编码、OCR 工作线程）降到「低于正常」。
+    // Windows 上 PRIORITY_BELOW_NORMAL 对应 BELOW_NORMAL_PRIORITY_CLASS，其他平台是 nice 10。CPU 秒数不变，只是让路。
+    try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch (error) { console.warn("设置采集优先级失败", error); }
+    // 第一次用 sharp（Store 编码、去重算 pHash）之前：不要 libvips 的操作缓存、只用一个线程
+    tuneSharp();
     store = new Store(directory);
     const rules = new CaptureRules(directory);
     const tier = modelTier(rules.ocrModel);
     writeOcrStatus(directory, tier, false);
-    worker = new Worker(new URL("./ocr-worker.js", import.meta.url), { workerData: { dataDir: directory, tier } });
-    worker.on("message", (message: {type?: string; message?: string}) => {
-      if (message.type === "ready") {
-        ppReady = true;
-        writeOcrStatus(directory, tier, true);
-      } else if (message.type === "error") {
-        console.warn("PP-OCR 初始化失败", message.message);
-      }
-    });
-    worker.on("error", (error) => {
-      ppReady = false;
-      writeOcrStatus(directory, tier, false);
-      console.warn("OCR 工作线程失败", error);
-    });
-    worker.on("exit", (code) => {
-      ppReady = false;
-      if (!stopping) {
+    const startOcr = () => {
+      if (stopping) return;
+      const workerData: OcrWorkerData = { role: "ocr", dataDir: directory, tier };
+      const ocrWorker = new Worker(new URL("./ocr-worker.js", import.meta.url), { workerData });
+      worker = ocrWorker;
+      ocrWorker.on("message", (message: {type?: string; message?: string}) => {
+        if (message.type === "ready") {
+          ppReady = true;
+          writeOcrStatus(directory, tier, true);
+        } else if (message.type === "error") {
+          console.warn("PP-OCR 初始化失败", message.message);
+        }
+      });
+      ocrWorker.on("error", (error) => {
+        ppReady = false;
         writeOcrStatus(directory, tier, false);
-        console.warn("OCR 工作线程已退出", { code });
-      }
-    });
+        console.warn("OCR 工作线程失败", error);
+      });
+      ocrWorker.on("exit", (code) => {
+        ppReady = false;
+        if (!stopping) {
+          writeOcrStatus(directory, tier, false);
+          console.warn("OCR 工作线程已退出", { code });
+        }
+      });
+    };
+    // 由登录拉起时 OCR（连同模型加载）推迟一会儿再起，开机最忙的那段时间只截图；推迟期间存的帧之后照样补上
+    ocrStart = scheduleOcrStart(startOcr);
+    // 存完一帧叫醒 OCR 工作线程（它空闲时只是 30 秒兜底查一次库）
+    const wakeOcr = () => {
+      const message: OcrWakeMessage = { type: "wake" };
+      try { worker?.postMessage(message); } catch (error) { console.warn("通知 OCR 工作线程失败", error); }
+    };
 
     const fallbackInterval = envInteger("SM_CAPTURE_INTERVAL_MS", 5000);
     const fallbackThreshold = envInteger("SM_PHASH_THRESHOLD", 12);
@@ -150,7 +166,9 @@ async function main(): Promise<void> {
                 if (id !== null) {
                   saved += 1;
                   if (app.appId !== null) lastPerApp.set(app.appId, capturedAt);
-                  if (process.platform === "darwin" && !ppReady && !stopping) {
+                  wakeOcr();
+                  // 登录后推迟 OCR 的这段时间也不用 Vision 顶上：PP-OCR 起来后反正要重识别一遍
+                  if (process.platform === "darwin" && !ppReady && !stopping && !ocrStart.deferred()) {
                     const relative = store.filePathOf(id);
                     if (relative) {
                       try {
@@ -183,6 +201,7 @@ async function main(): Promise<void> {
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
     disposeNative();
+    ocrStart?.cancel();
     try { if (worker) await worker.terminate(); }
     finally {
       try { store?.close(); }

@@ -8,8 +8,9 @@ import { dataDir } from "./paths.js";
  * 和两个只收这张小表的部分索引。加列不改写已有行，建索引只读这张表本行的前几列（不碰 context_json 的溢出页），不扫大表。
  * 18：ai_context_texts（「模型上下文」的大段原文：给 AI 的说明、工具目录，同一对话按 hash 去重，跟着对话一起删）。
  * 只建一张新表；升上来时清掉老版本删对话时留下的孤儿行（只读这张小表），不改写已有行。
+ * 19：screenshots 加 ocr_failures（OCR 识别失败的次数）和两个索引，见 migrateOcrQueue。
  */
-const SCHEMA_VERSION = 18;
+const SCHEMA_VERSION = 19;
 
 /** 平时等别的连接（引擎、宿主、数据 worker）放开写锁的上限 */
 const BUSY_TIMEOUT_MS = 5000;
@@ -97,7 +98,8 @@ function migrate(db: DatabaseSync, path: string): void {
         ocr_engine TEXT,
         file_size INTEGER NOT NULL DEFAULT 0,
         ocr_regions TEXT,
-        history_compressed INTEGER NOT NULL DEFAULT 0
+        history_compressed INTEGER NOT NULL DEFAULT 0,
+        ocr_failures INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_screenshots_time ON screenshots(device_id, captured_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_screenshots_hash ON screenshots(content_hash);
@@ -402,7 +404,8 @@ function migrate(db: DatabaseSync, path: string): void {
       );
     `);
     if (version < 16) migrateDeletedFrames(db);
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    migrateOcrQueue(db);
+    if (version !== SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
@@ -529,6 +532,30 @@ function migrateConversationList(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_ai_conv_deleted
       ON ai_conversations(deleted_at) WHERE deleted_at IS NOT NULL;
   `);
+}
+
+/**
+ * 升到 19：OCR 队列和按时间取帧。幂等（按列 / 索引在不在判断），每次开库都可以重跑；已是 19 时只查几次 sqlite_master，不写库。
+ * - idx_screenshots_ocr_pick(ocr_engine, captured_at)：OCR 工作线程取下一帧（engine/ocr-worker.ts 的 OcrQueue）。
+ *   原来的取帧查询带 OR，用不上索引，每次整表扫描再排序（2 万帧 144 ms）；拆开后走这个索引约 0.08 ms。
+ * - idx_screenshots_captured(captured_at)：时间线、统计按时间范围取帧，不再随总帧数线性变慢。
+ * - ocr_failures：这一帧 OCR 失败过几次。原来一次失败就永久标成 'failed'，系统内存吃紧（onnxruntime 的 bad_alloc）时
+ *   一批帧就这样丢了 OCR；现在内存类错误不算失败、过一两分钟重试，别的错误累计 3 次才标 'failed'。
+ *   加这一列的那一次把已经标了 'failed' 的帧放回队列（ocr_engine 置 NULL，ocr_failures 从 0 记起），只放这一次：
+ *   更新期间还在跑的老引擎后开库会把版本写回 18，但不会删列，再升回来时看到列已经在，不会再放。
+ * 建 idx_screenshots_ocr_pick 要把 screenshots 整表读一遍（ocr_engine 排在 OCR 全文后面，大行要顺着溢出页读），
+ * 和 f333589 补 idx_screenshots_app_time 那次一样，大库冷缓存要几秒；别的连接开库按 UPGRADE_BUSY_TIMEOUT_MS 等它做完。
+ * 先建索引再放回失败帧：UPDATE 走这个索引，不用再扫一遍表。
+ */
+function migrateOcrQueue(db: DatabaseSync): void {
+  db.exec("CREATE INDEX IF NOT EXISTS idx_screenshots_ocr_pick ON screenshots(ocr_engine, captured_at)");
+  if (!hasColumn(db, "screenshots", "ocr_failures")) {
+    db.exec(`
+      UPDATE screenshots SET ocr_engine = NULL WHERE ocr_engine = 'failed';
+      ALTER TABLE screenshots ADD COLUMN ocr_failures INTEGER NOT NULL DEFAULT 0;
+    `);
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_screenshots_captured ON screenshots(captured_at)");
 }
 
 /** 库里从没有过网页记录，也没有删记录时留下的记号（这两张表还没建时也算没有） */
