@@ -32,7 +32,7 @@ vi.mock("./shared/paths.js", () => ({
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnEngineDetached } from "./engine-spawn.js";
+import { engineArgs, spawnEngineDetached } from "./engine-spawn.js";
 import { heartbeatStaleAfterMs } from "./shared/browser-policy.js";
 import type { ProcessState } from "./engine/instance.js";
 import {
@@ -207,7 +207,8 @@ describe("登录启动器", () => {
     expect(proc.calls).toHaveLength(1);
     const [command, args, options] = proc.calls[0].args as [string, string[], any];
     expect(command).toBe(RUNTIME.nodePath);
-    expect(args).toEqual([RUNTIME.entryPath]);
+    // node 参数（--disable-warning=…）在入口脚本之前，和引擎实际拉起的参数同一份
+    expect(args).toEqual(engineArgs(RUNTIME.entryPath));
     expect(options).toMatchObject({ cwd: tmp.dir, detached: true, windowsHide: true });
     expect(options.env).toMatchObject({
       SCREENMEMO_DATA_DIR: tmp.dir,

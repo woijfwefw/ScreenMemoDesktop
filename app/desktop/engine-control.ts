@@ -1,9 +1,10 @@
 import { execFile, type ChildProcess } from "node:child_process";
-import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { appendFileSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { LOCK_FRESH_MS, parseWindowsProcess, windowsProcessQueryArgs } from "./engine/instance.js";
+import { buildInfoPath, readBuildInfo, readEngineBuild, type EngineBuildStamp } from "./engine/build-stamp.js";
 import { spawnEngineDetached } from "./engine-spawn.js";
 import type { CommandMap } from "./shared/commands.js";
 import { dataDir } from "./shared/paths.js";
@@ -47,11 +48,26 @@ const IDENTITY_TRUST_MS = LOCK_FRESH_MS;
 /** 自己拉起的引擎退出后，最多再等这么久看看是不是另一个引擎（登录启动器同时拉起的）抢先拿到了实例锁 */
 const RACE_GRACE_MS = 5_000;
 
+/**
+ * 引擎拿到实例锁（写 engine.pid）之后马上写 engine.build，两者之间只有一瞬。engine.pid 是这么久之内写的，
+ * 而 engine.build 还不是它的，就再等一会儿（最多 STAMP_WAIT_MS）再判定，免得把刚起来的新引擎当成旧版换掉。
+ */
+const STAMP_GRACE_MS = 10_000;
+const STAMP_WAIT_MS = 3_000;
+
 let runtime: EngineRuntime | undefined;
 let starting: Promise<EngineStatus> | undefined;
 let child: ChildProcess | undefined;
 /** 正在按「关闭时停止录制」退出：不再拉起新引擎 */
 let quitRequested = false;
+/** 正在把旧版引擎换成本版的（见 ensureCurrentEngine） */
+let upgrading: Promise<EngineUpgradeOutcome> | undefined;
+/** 旧引擎已经退出、新引擎还没起来：engine_status 照样报在录，界面不闪一下「已暂停」 */
+let restarting = false;
+/** stop_engine 的次数：换引擎途中用户点了「停止录制」，就不再拉起新引擎 */
+let stopRequests = 0;
+/** 应用正在退出（不停引擎的那种，见 settleEngineUpgrade）：不再开始新的换引擎 */
+let upgradesClosed = false;
 
 /**
  * 「engine.pid 里的这个 pid 核对过了」：只认同一个 pid、同一份 engine.pid（修改时间相同）。
@@ -207,6 +223,12 @@ async function status(): Promise<EngineStatus> {
   };
 }
 
+/** 界面轮询的 engine_status：换引擎的空档（旧的已退出、新的还没写 engine.pid）也算在录，pid 为 null */
+async function engineStatus(): Promise<EngineStatus> {
+  const current = await status();
+  return !current.running && restarting ? { ...current, running: true } : current;
+}
+
 async function stopLegacy(engine: EngineProcess): Promise<void> {
   const confirmed = await runningEngine();
   if (confirmed?.pid !== engine.pid || confirmed.kind !== "legacy") return;
@@ -276,6 +298,136 @@ async function startEngine(): Promise<EngineStatus> {
   return starting;
 }
 
+/** 记一行到 engine.log（和登录启动器同样的格式）并打到控制台；写不了日志不影响流程 */
+function logEngine(message: string): void {
+  console.info(message);
+  try { appendFileSync(join(dataDir(), "engine.log"), `[${new Date().toISOString()}] ${message}\n`); }
+  catch { /* 日志写不了照常继续 */ }
+}
+
+export type EngineUpgradeOutcome =
+  /** 没有引擎在跑（或运行时没配置、正在退出、核对版本的途中引擎自己退出了）：什么都不做，不会因此开始录制 */
+  | "not-running"
+  /** 在跑的就是本版的引擎 */
+  | "current"
+  /** 旧版的 memo-engine：沿用原来的处理（点开始录制时 start() 停掉它、换成 node 引擎） */
+  | "legacy"
+  /** 读不到本应用的 build-info.json，没法比对，不动 */
+  | "unknown"
+  /**
+   * 有人已经在停它，或者换的途中用户停了录制、应用开始退出：没有拉起新的。还没动旧的时就停手（这时开始不停引擎的
+   * 退出，旧的接着录）；已经让旧的停了的，是用户停了录制或按「关闭时停止录制」退出
+   */
+  | "skipped"
+  | "restarted"
+  /** 旧的停了，新的没起来（详情在 engine.log） */
+  | "failed";
+
+/**
+ * 在跑的 node 引擎的 engine.build（只认写着它 pid 的那份）。刚起来的引擎可能还没来得及写，见 STAMP_GRACE_MS。
+ * 返回 null：没有（更早的引擎不写它）、或者是别的引擎留下的。cancelled() 为真（等的途中用户停了录制、应用开始退出）就不再等。
+ */
+async function engineStamp(directory: string, pid: number, cancelled: () => boolean): Promise<EngineBuildStamp | null> {
+  const deadline = Date.now() + STAMP_WAIT_MS;
+  while (true) {
+    const stamp = readEngineBuild(directory);
+    if (stamp?.pid === pid) return stamp;
+    const pidAt = modifiedAt(join(directory, "engine.pid"));
+    if (pidAt === null || Date.now() - pidAt > STAMP_GRACE_MS || Date.now() >= deadline || cancelled()) return null;
+    await delay(100);
+  }
+}
+
+/**
+ * 应用更新后换上新引擎。引擎是独立常驻进程：Windows 覆盖安装前安装器会停掉它，但 macOS 拖拽覆盖没有这样的钩子，
+ * 开发版每次 npm run dev 都重新编译——新版应用启动后认出的「在跑的引擎」可能还是旧代码。
+ * 比对数据目录里的 engine.build（引擎启动时记下的构建标识）和本应用入口脚本旁边的 build-info.json：
+ * 不同、或者没有 engine.build（更早的引擎不写它），就按停止协议停掉旧的、以 launch=app 拉起新的。
+ * - 只在原来就有引擎在跑时才换；没在跑就什么都不做（不会因此开始录制）。旧版的 memo-engine 不在这里处理。
+ * - 换的途中用户点了「停止录制」（按钮或录制图标菜单）、或者按「关闭时停止录制」退出：不再拉起新的。
+ *   不停引擎的那种退出（settleEngineUpgrade）：还没动旧的就不动了，旧的接着录；已经在停旧的，就照样拉起新的。
+ * - 用户点「开始录制」和这里拉起共用同一次 start()，不会起两个。
+ * 从不抛错；同时只跑一次。app-main 在窗口出来后调一次。
+ */
+export function ensureCurrentEngine(): Promise<EngineUpgradeOutcome> {
+  if (!upgrading) {
+    upgrading = upgradeEngine().catch((error): EngineUpgradeOutcome => {
+      logEngine(`检查录制引擎版本失败：${error instanceof Error ? error.message : String(error)}`);
+      return "failed";
+    }).finally(() => { upgrading = undefined; });
+  }
+  return upgrading;
+}
+
+/**
+ * 退出时（不停止引擎的那种）等正在进行的换引擎做完，最多 timeoutMs：旧引擎已经收到停止请求，这时不等就退出，
+ * 新引擎就没人拉起了，后台录制会就此停下。没在换就马上返回。从不抛错。
+ * 调了它就是在退出：之后再调 ensureCurrentEngine 什么都不做（返回 not-running）——不然退出途中才开始的换引擎
+ * 停了旧的、还没来得及拉起新的，应用就退出了，用户选了「关闭时不停止录制」，录制却停了。
+ */
+export async function settleEngineUpgrade(timeoutMs = 10_000): Promise<void> {
+  upgradesClosed = true;
+  const pending = upgrading;
+  if (!pending) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([pending, new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function upgradeEngine(): Promise<EngineUpgradeOutcome> {
+  // 一进来、任何 await 之前就记下：之后（等 start()、核对身份、等 engine.build 的这几秒）用户点的「停止录制」都要算上
+  const generation = stopRequests;
+  if (!runtime || quitRequested || upgradesClosed) return "not-running";
+  // 正在拉起（自动启动、用户点了开始）：拉起的要么是在跑的那个，要么是本版的新引擎，等它有了结果再看
+  if (starting) await starting.catch(() => undefined);
+  const current = await runningEngine();
+  if (current === null) return "not-running";
+  if (current.kind === "legacy") return "legacy";
+  const infoPath = buildInfoPath(dirname(dirname(runtime.entryPath)));
+  const expected = readBuildInfo(infoPath);
+  if (expected === null) {
+    logEngine(`读不到本应用的引擎构建标识（${infoPath}），不核对在跑的录制引擎是不是新版`);
+    return "unknown";
+  }
+  const directory = dataDir();
+  const cancelled = () => stopRequests !== generation || quitRequested || upgradesClosed;
+  const stamp = await engineStamp(directory, current.pid, cancelled);
+  if (stamp?.build === expected) return "current";
+  // 上面等的这段时间里用户点了「停止录制」、或者应用开始退出：不插手，也不拉起
+  // （引擎可能已经停好、连停止请求都删了，下面光看 engine.stop 认不出来；不停引擎的退出则让旧的接着录）
+  if (cancelled()) return "skipped";
+  // 引擎已经自己退出了（录制图标菜单里的「停止录制」、崩溃）：没有要换的，也不因此开始录制。
+  // 从这里到 stopProcess 写下停止请求之间没有 await，不会再错过
+  if (!processAlive(current.pid) || readNumber(join(directory, "engine.pid")) !== current.pid) return "not-running";
+  // 已经有人在停它（停止请求写的就是它，比如录制图标菜单）：不插手，也不再拉起
+  if (readNumber(join(directory, "engine.stop")) === current.pid) return "skipped";
+  logEngine(stamp
+    ? `在跑的录制引擎（pid ${current.pid}）是旧版（构建 ${stamp.build}，本应用 ${expected}），换成新版`
+    : `在跑的录制引擎（pid ${current.pid}）没有记下构建标识，是更早的版本，换成新版（构建 ${expected}）`);
+  await stopProcess(current);
+  // 等旧引擎退出的这段时间里用户停了录制、或者按「关闭时停止录制」退出应用：不再拉起。
+  // 不停引擎的那种退出（upgradesClosed）照样拉起：旧的已经停了，settleEngineUpgrade 正等着新的起来
+  if (stopRequests !== generation || quitRequested) {
+    logEngine("旧版录制引擎已停止；期间录制被停止或应用正在退出，不再拉起新版");
+    return "skipped";
+  }
+  restarting = true;
+  try {
+    // 和 start_engine 共用同一次 start()：用户刚好在这时点了开始，也只起一个
+    const next = await startEngine();
+    logEngine(`已换上新版录制引擎（pid ${next.pid ?? "?"}）`);
+    return "restarted";
+  } catch (error) {
+    logEngine(`换新版录制引擎失败：${error instanceof Error ? error.message : String(error)}`);
+    return "failed";
+  } finally {
+    restarting = false;
+  }
+}
+
 /** 停止请求：引擎只认写着自己 pid 的 engine.stop（见 engine/main.ts），写给别的 pid 也无害。 */
 function writeStopFile(pid: number): void {
   const path = join(dataDir(), "engine.stop");
@@ -284,19 +436,25 @@ function writeStopFile(pid: number): void {
   renameSync(temporary, path);
 }
 
-/**
- * 写下停止控制文件并等引擎退出；signal 中止时不再等。current 在循环前已经核对过身份，等待时每轮只看 engine.pid
- * 还是不是这一份（引擎退出前最后一步删掉它）、进程还在不在（读文件 + kill(pid, 0)，不到 1 ms），不再查身份。
- */
+/** 写下停止控制文件并等引擎退出；signal 中止时不再等。 */
 async function requestStop(signal?: AbortSignal): Promise<"stopped" | "not-running"> {
   // 启动失败不影响停止：照样去看还有没有引擎在跑
   if (starting) await starting.catch(() => undefined);
   if (signal?.aborted) throw signal.reason;
   const current = await runningEngine();
   if (current === null) return "not-running";
+  await stopProcess(current, signal);
+  return "stopped";
+}
+
+/**
+ * 停掉核对过身份的这个引擎并等它退出。current 在循环前已经核对过身份，等待时每轮只看 engine.pid
+ * 还是不是这一份（引擎退出前最后一步删掉它）、进程还在不在（读文件 + kill(pid, 0)，不到 1 ms），不再查身份。
+ */
+async function stopProcess(current: EngineProcess, signal?: AbortSignal): Promise<void> {
   if (current.kind === "legacy") {
     await stopLegacy(current);
-    return "stopped";
+    return;
   }
   writeStopFile(current.pid);
   const pidPath = join(dataDir(), "engine.pid");
@@ -312,10 +470,11 @@ async function requestStop(signal?: AbortSignal): Promise<"stopped" | "not-runni
     }
     await delay(100);
   }
-  return "stopped";
 }
 
 async function stopEngine(): Promise<EngineStatus> {
+  // 同步记下：正在换引擎的话，旧的停了就不再拉起新的（已经拉起的，下面的 requestStop 等它起来后停掉）
+  stopRequests += 1;
   await requestStop();
   return status();
 }
@@ -371,7 +530,7 @@ export async function stopEngineForQuit(timeoutMs = 8000): Promise<QuitStopOutco
 }
 
 export const engineCommands: CommandMap = {
-  engine_status: status,
+  engine_status: engineStatus,
   start_engine: startEngine,
   stop_engine: stopEngine,
 };
