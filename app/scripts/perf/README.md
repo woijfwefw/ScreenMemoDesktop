@@ -1,0 +1,180 @@
+# 性能测量脚本
+
+改性能相关的代码前后，用同一套脚本、同一组样本各测一遍，对比数字。这些脚本**测的是当前代码**：
+引擎、数据层的部分都从编译产物（`app/dist-desktop`）里 import 真实实现（`PpOcr`、`FrameDeduper`、`Store`、
+`queryCommands`、`openDatabase`……），不在脚本里复制一份逻辑，所以代码改了不用改脚本。
+
+## 规矩
+
+- **样本不进仓库。** 样本帧是你自己的截图，数据库快照里是你全部的 OCR 文字，都只放在仓库外的本地文件夹里，
+  脚本通过参数读。`bench-ocr.mjs --out`、`ab-ocr.mjs` 的输出里也有识别出来的文字，用完删掉，不要提交。
+- **不往应用的真实数据目录里写。** 所有要写的位置（输出、快照、临时数据目录）都会检查，落在
+  `%APPDATA%\ScreenMemoDesktop`（macOS `~/Library/Application Support/ScreenMemoDesktop`）里就拒绝。
+  真实数据库只会被**只读**打开，或者先用 `VACUUM INTO` 拷一份快照再折腾快照。真实的模型目录只读，先拷进临时目录再加载。
+- **跑引擎基准（OCR、截图编码）前先在应用里暂停录制**，不然录制引擎和基准抢 CPU，数字不可比。
+  暂停不了就用 `ab-ocr.mjs` 让新旧两版交替各跑 2 遍（A B A B）抵消负载漂移，并记下当时的系统负载。
+- 结果里都带一份 `machine`（CPU 型号、核数、内存、node 版本），换机器的数字不要直接比。
+
+## 准备
+
+```powershell
+cd app
+node scripts/build-desktop.mjs          # 把 desktop/ 编译到 dist-desktop/（脚本 import 的就是它）
+node scripts/perf/pick-frames.mjs --out D:\perf-samples\frames   # 挑一组样本（只做一次，之后固定用这组）
+```
+
+- 每个脚本都支持 `--help`。
+- 选项也可以用环境变量给：`--frames` 没给时读 `SCREENMEMO_PERF_FRAMES`，`--models` 读 `SCREENMEMO_PERF_MODELS`，
+  依此类推（`SCREENMEMO_PERF_` + 选项名大写、横线换下划线）。
+- 要对比改动前的版本：把旧版本编译到另一个目录（例如另开一个 git worktree 编译），用 `--dist <那个目录>`
+  （或 `ab-ocr.mjs` 的变体里写 `"dist"`）。
+- `.mjs` 不在两个 tsconfig 的 include（`src`、`desktop/**/*.ts`）里，文件名也不是 `*.test.*`，tsc / vitest 都不会收进去。
+- `.ps1` 存成带 BOM 的 UTF-8，Windows PowerShell 5.1 才能正确读中文。
+
+## 和计划里测量表的对应
+
+| 测量表里的指标 | 用哪个脚本 |
+|---|---|
+| 每帧 OCR CPU / 墙钟 / 峰值 RSS（同一组样本） | `bench-ocr.mjs`；前后对比用 `ab-ocr.mjs` 交替跑；文字有没有变用 `compare-ocr.mjs` |
+| 截图、编码、去重每帧 | `bench-capture.mjs` |
+| 引擎在线采样 10 分钟（正常使用） | `sample-engine.ps1` + `db-check.mjs`（存帧数、待 OCR 数） |
+| 屏幕不动 5 分钟 | `sample-engine.ps1`（看平均核数、工作集） |
+| 截图循环内存 | `bench-loop.mjs` |
+| 窗口可见时每分钟起几个 PowerShell | `count-spawns.ps1` |
+| day_frames（今天 / 最大一天）、home_stats、开库开销 | `bench-queries.mjs`（自动对快照跑；`snapshot-db.mjs` 可以单独拍快照复用） |
+| 启动器存活时间和峰值 | `launcher-probe.ps1`（打包版） |
+| 登录后 60 s 的进程 | 手测：注销再登录，60 s 后跑 `procs.ps1` |
+| Electron 各状态的内存（发行版） | 手测：窗口开着时跑 `procs.ps1` / `sample-app.ps1`，关窗口后再跑一次 `procs.ps1`（应当一个 Electron 进程都不剩） |
+| OCR 空闲时卸载模型能省多少（第 2 期 RSS 目标） | `bench-ocr-mem.mjs` |
+
+## 各脚本
+
+### pick-frames.mjs — 挑样本帧
+
+从最近 `--days`（默认 7）天里帧数最多的前 `--apps`（默认 12）个应用，每个随机挑 `--per-app`（默认 2）帧已经 OCR 过的，
+拷到 `--out`，文件名改成「帧 id.扩展名」，再写一份 `meta.json`。数据库只读打开（默认应用数据目录里的库，`--db` 可换）。
+`--out` 不能在仓库里、不能在应用数据目录里、必须是空目录。
+
+### bench-ocr.mjs — 每帧 OCR 开销
+
+```powershell
+node scripts/perf/bench-ocr.mjs --frames D:\perf-samples\frames --out D:\perf-samples\out\after.json
+```
+
+用引擎的 `PpOcr` 把样本识别一遍（先热身 1 帧，不计入）。会话参数、每批行数、宽度上限都是当前 `ocr.ts` 的；
+建 `PpOcr` 前和引擎的 OCR 工作线程一样调一次 `tuneSharp()`。
+
+- 输出：每帧 CPU 秒 `cpuPerFrame`、墙钟秒 `wallPerFrame`、检测 / 识别推理各占多少 CPU（`stageCpuPerFrame`，
+  `other` 是解码、缩放、裁切、CTC 这些前后处理）、平均文字行数、识别张量最大宽度、加载模型前后 / 结束 / 峰值 RSS，
+  以及实际用的会话参数和批大小。
+- `--models <dir>`：模型来源（只读），默认应用数据目录下的 `models`；会先拷进临时目录。
+- `--tier best|medium|mobile`、`--limit <n>`、`--passes <n>`、`--below-normal`（降优先级，和引擎一样）。
+- `--session '<json>'`：只在本进程里覆盖会话参数做实验，例如 `'{"intraOpNumThreads":4,"extra":{}}'`
+  （`extra: {}` 就是去掉「线程池不自旋」）。
+- `--out`：汇总 + 每帧识别文字，给 `compare-ocr.mjs` 用。**含隐私文字。**
+
+### ab-ocr.mjs — A/B 交替
+
+```powershell
+node scripts/perf/ab-ocr.mjs --frames D:\perf-samples\frames --rounds 2 `
+  --variant '{\"name\":\"before\",\"dist\":\"D:\\old-build\\dist-desktop\"}' `
+  --variant '{\"name\":\"after\"}'
+```
+
+每个变体每遍起一个新的 node 进程跑 `bench-ocr.mjs`，按 A B A B 交替，最后按变体取中位数列表。
+变体可以写 `dist`（另一份编译产物）和 `session`（覆盖会话参数）。每次的结果 JSON 在 `--out-dir`（默认新建临时目录）。
+`--frames/--models/--tier/--limit/--passes/--below-normal` 原样转给 `bench-ocr.mjs`。
+
+### compare-ocr.mjs — 识别文字有没有变
+
+```powershell
+node scripts/perf/compare-ocr.mjs --base before.json after.json
+node scripts/perf/compare-ocr.mjs --db $env:APPDATA\ScreenMemoDesktop\screenmemo.db after.json
+```
+
+相似度 = 1 − 编辑距离 / 较长一方字数（去掉空白），`identical` 是完全相同的帧数，`charRecall` 是基准里的字符有多少还在
+（衡量「还能不能搜到」）。`--db` 时和引擎存进库里的文字比（只读打开；样本文件名得是帧 id，只比 `ocr_engine` 相同的行，
+`--any-engine` 不限）。注意库里的文字是当时的代码识别的，改过识别参数后本来就会有差别。
+
+### bench-capture.mjs — 采集主线程每帧开销
+
+助手回传解析（JSON + base64）、`FrameDeduper.changed` 去重、`Store.saveFrame` 存帧（编码 + sha256 + 写文件 + 写库，
+编码设置取 `CaptureRules` 的默认值，写进临时数据目录）各要多少 CPU / 墙钟毫秒。原生助手截到的是带 alpha 的 PNG，
+脚本把样本转成 RGBA PNG 模拟。`--untuned` 不调 `tuneSharp()` 做对比；`--alt` 另外测几种备选编码（只用 sharp）。
+默认用前 20 帧（`--limit`）。
+
+### bench-loop.mjs — 采集循环的内存
+
+按引擎主线程的流程（解析 → 去重 → 存帧）把样本跑 `--passes`（默认 2）遍，报结束时 RSS、峰值、堆、CPU 秒。
+默认和引擎一样先 `tuneSharp()`，`--untuned` 对比 sharp 默认设置。
+
+### bench-ocr-mem.mjs — OCR 工作线程的内存走势
+
+在 worker_thread 里（和引擎一样）建 `PpOcr`，依次报：空 node、模型加载完空闲、识别 `--limit`（默认 12）帧后、
+`close()` 释放会话后、线程退出后的 RSS。用来估「空闲时卸载模型」能省多少。
+
+### snapshot-db.mjs — 数据库快照
+
+只读打开来源库（默认应用数据库，`--source` 可换），`VACUUM INTO` 到 `--out-dir`（默认新建临时目录）。
+快照可以给 `bench-queries.mjs --data-dir` 反复用。
+
+### bench-queries.mjs — 界面轮询的查询
+
+```powershell
+node scripts/perf/bench-queries.mjs --explain                      # 自动拍快照、跑完删掉
+node scripts/perf/bench-queries.mjs --data-dir D:\perf-samples\snap  # 复用已有快照
+```
+
+把 `SCREENMEMO_DATA_DIR` 指到快照目录，用数据层自己的 `queryCommands` 测：首次开库（含快照上的迁移）、
+`openDatabase()+close` 的单次开销、`home_stats`、今天和最大一天的整天 `day_frames`、`day_ocr_progress`，
+每项分「每次开库」和「常驻连接」（数据 worker 现在的用法）两种；再列整天帧的 JSON / 结构化克隆大小。
+`--explain` 记下每条命令实际执行的 SQL，打印 `EXPLAIN QUERY PLAN`（看有没有走索引）。
+快照会被迁移，所以 `--data-dir` 只能是副本（指到应用数据目录会被拒绝）。
+
+### db-check.mjs — 在线采样的配套
+
+只读打开数据库（默认应用数据库），报最近 `--since` 秒（默认 600）存了几帧、帧间隔中位数 / p10 / p90、
+待 OCR 数、失败数、各 OCR 引擎的帧数、总帧数和总大小。
+
+### sample-engine.ps1 — 引擎在线采样
+
+```powershell
+powershell -File scripts/perf/sample-engine.ps1 -Seconds 600
+node scripts/perf/db-check.mjs --since 600
+```
+
+每 `-Step` 秒（默认 5）记一次录制引擎和它的子进程（原生助手）的 CPU 累计秒、工作集、私有内存、线程数，写 CSV
+（`-Out`，默认系统临时目录），结束时给每个进程的 CPU 秒、平均核数、内存平均 / 最大。合计 CPU 秒除以
+`db-check.mjs` 的 `savedInWindow` 就是每帧 CPU 秒。`-EnginePid` 不给时自动找命令行带 `engine\main.js` 的进程。
+「屏幕不动 5 分钟」也用它（`-Seconds 300`，看平均核数和工作集）。
+
+### count-spawns.ps1 — 主进程起子进程的频率
+
+窗口开着时数 `-Seconds`（默认 60）秒内主进程新起了几个 `-ChildName`（默认 `powershell.exe`）。
+`-MainPid` 不给时自动找（打包版 `ScreenMemoDesktop.exe`、开发版 `electron.exe` 里不带 `--type=` 的那个）。
+100 ms 查一次，特别短命的进程可能漏数。
+
+### sample-app.ps1 — Electron 各进程
+
+一段时间里主进程、渲染、GPU、utility 各进程的 CPU 秒、平均核%、工作集（当前 / 最大）、私有内存，
+以及这段时间主进程起的短命子进程（powershell / reg / conhost）和它们的命令行。
+
+### procs.ps1 — 进程快照
+
+列出和 ScreenMemo 有关的进程（主进程、子进程、引擎、原生助手）和内存合计。`-Pattern` 可换匹配规则。
+
+### launcher-probe.ps1 — 登录启动器
+
+用 `--background` 启动应用（登录项的启动方式），量启动器进程的存活毫秒数、峰值工作集、私有内存，以及有没有拉起新的引擎进程。
+**这会真的走登录启动流程**：设置里开了开机自启时会拉起录制引擎开始录屏。只想量启动器本身，就先把
+`SCREENMEMO_DATA_DIR` 设成一个空的临时目录。第一次是冷缓存，后面几次是热缓存。
+
+## 没有收进来的
+
+- 截图裁切缓存命中率（旧 `bench-cache.mjs`）：需要一份 OCR 内部函数（检测框、裁切）的拷贝，和「测当前代码」冲突；
+  不在测量表里。真要做按文字行缓存时，再把需要的函数从 `ocr.ts` 导出来测。
+- 查询修法验证（旧 `fixes.mjs`）：当时是在快照上手工建索引看前后差别，索引已经进了 schema；
+  现在用 `bench-queries.mjs --explain` 看实际 SQL 有没有走索引。
+- Electron 内存 harness：它要在一个自制的 Electron 主进程里模拟应用的 IPC，等于复制主进程逻辑；
+  现在关窗口就整个退出，直接对真实应用跑 `procs.ps1` / `sample-app.ps1` 即可。
+- 启动器模拟器（旧 eprobe）：当时启动器还没写，用假应用模拟；现在 `launcher-probe.ps1` 直接量真实启动器。
