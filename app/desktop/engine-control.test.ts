@@ -5,7 +5,7 @@ const tmp = vi.hoisted(() => ({ dir: "" }));
 vi.mock("./shared/paths.js", () => ({ dataDir: () => tmp.dir }));
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -13,6 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 // 假引擎：（可选地先等一会儿再）写 engine.pid；honor 时像真引擎一样，看到 engine.stop 里是自己的 pid 就退出。
 // 数据目录和模式优先取 start_engine 传下来的环境变量，直接 spawn 时取命令行参数。
 // crash：一起来就以非 0 退出；yield：像真引擎拿不到实例锁时那样，看到别人的锁目录就退出（先留个记号）。
+// graceful：像真引擎的收尾那样，看到停止请求先删心跳，过一会儿（FAKE_ENGINE_EXIT_MS）才删 engine.pid 退出。
 // 环境里的 SCREENMEMO_LAUNCH / SCREENMEMO_APP_EXE / SCREENMEMO_APP_ARGS 原样记进 launch.json，好核对拉起参数。
 const FAKE_ENGINE = `
 const fs = require("fs"), path = require("path");
@@ -32,9 +33,18 @@ if (mode === "yield" && fs.existsSync(path.join(dir, "engine.lock"))) {
 // 和真引擎一样：先拿锁写 pid，进了主循环才检查停止请求
 setTimeout(() => {
   fs.writeFileSync(path.join(dir, "engine.pid"), String(process.pid));
+  let exiting = false;
   setInterval(() => {
-    if (mode !== "honor") return;
-    try { if (Number(fs.readFileSync(path.join(dir, "engine.stop"), "utf8")) === process.pid) process.exit(0); } catch {}
+    if ((mode !== "honor" && mode !== "graceful") || exiting) return;
+    try { if (Number(fs.readFileSync(path.join(dir, "engine.stop"), "utf8")) !== process.pid) return; } catch { return; }
+    if (mode === "honor") process.exit(0);
+    exiting = true;
+    try { fs.unlinkSync(path.join(dir, "engine.heartbeat")); } catch {}
+    setTimeout(() => {
+      try { fs.unlinkSync(path.join(dir, "engine.stop")); } catch {}
+      try { fs.unlinkSync(path.join(dir, "engine.pid")); } catch {}
+      process.exit(0);
+    }, Number(process.env.FAKE_ENGINE_EXIT_MS || 1500));
   }, 100);
 }, bootMs);
 `;
@@ -163,7 +173,7 @@ describe("进程身份缓存（A1）与 start() 竞态", () => {
   const spawned: ChildProcess[] = [];
 
   /** 直接拉起一个写 engine.pid 的假引擎（不经过 start_engine） */
-  async function spawnEngine(mode: "honor" | "ignore") {
+  async function spawnEngine(mode: "honor" | "ignore" | "graceful") {
     const process_ = spawn(process.execPath, [entry, tmp.dir, mode], { stdio: "ignore", windowsHide: true });
     spawned.push(process_);
     expect(await waitFor(() => readPid(pidFile()) === process_.pid, 5000)).toBe(true);
@@ -264,6 +274,88 @@ describe("进程身份缓存（A1）与 start() 竞态", () => {
     expect(Date.now() - started).toBeLessThan(5000);
     expect(alive(pid)).toBe(false);
     expect(query).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
+  /** 假时钟冻结时 waitFor 的期限不会到：改按次数等 */
+  const settle = async (probe: () => boolean, tries = 200) => {
+    for (let i = 0; i < tries && !probe(); i += 1) await delay(50);
+    return probe();
+  };
+
+  it("核对过两分钟以上再停止：引擎收尾时先删心跳、过一会儿才删 engine.pid，这段时间的等待也不查身份", async () => {
+    const control = await loadControl();
+    const query = engineQuery();
+    control.setProcessQuery(query);
+    const pid = await spawnEngine("graceful");
+    expect(await statusOf(control)).toMatchObject({ running: true, pid });
+    expect(query).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 3 * 60_000);
+    // 引擎一直在按时写心跳
+    const heartbeat = join(tmp.dir, "engine.heartbeat");
+    writeFileSync(heartbeat, String(Date.now()));
+    let settled = false;
+    const stopping = Promise.resolve(control.engineCommands.stop_engine({})).finally(() => { settled = true; });
+    // 引擎看到停止请求，删了心跳，还没删 engine.pid：停止还在等
+    expect(await settle(() => !existsSync(heartbeat))).toBe(true);
+    expect(readPid(pidFile())).toBe(pid);
+    await delay(300);
+    expect(settled).toBe(false);
+    await expect(stopping).resolves.toMatchObject({ running: false });
+    expect(await settle(() => !alive(pid))).toBe(true);
+    expect(query).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
+  it("退出途中（心跳删了、停止请求是刚写给它的）engine_status 也不查身份；停止请求放久了、或写给别人的才重新核对", async () => {
+    const control = await loadControl();
+    const query = engineQuery();
+    control.setProcessQuery(query);
+    const pid = await spawnEngine("ignore");
+    await statusOf(control);
+    expect(query).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 3 * 60_000);
+    const stampStop = (target: number, ageMs: number) => {
+      writeFileSync(stopFile(), String(target));
+      const at = new Date(Date.now() - ageMs);
+      utimesSync(stopFile(), at, at);
+    };
+    // 没有心跳文件；停止请求按（假）时钟是刚写的
+    stampStop(pid, 1_000);
+    expect(await statusOf(control)).toMatchObject({ running: true, pid });
+    expect(query).toHaveBeenCalledTimes(1);
+    // 停止请求写给的是别的 pid：不算在退出途中
+    stampStop(pid + 1, 1_000);
+    expect(await statusOf(control)).toMatchObject({ running: true, pid });
+    expect(query).toHaveBeenCalledTimes(2);
+    // 再过三分钟，写给它的停止请求也是三分钟前的了：重新核对
+    vi.setSystemTime(Date.now() + 3 * 60_000);
+    stampStop(pid, 3 * 60_000);
+    expect(await statusOf(control)).toMatchObject({ running: true, pid });
+    expect(query).toHaveBeenCalledTimes(3);
+  }, 30_000);
+
+  it("同一个 pid 同时进来 10 个 engine_status：只起一次身份查询；查询出错时也只起一次、下一轮再查", async () => {
+    const control = await loadControl();
+    const query = vi.fn(async (_pid: number) => {
+      await delay(200);
+      return { executable: process.execPath, command: `"${process.execPath}" "${entry}"` };
+    });
+    control.setProcessQuery(query);
+    const pid = await spawnEngine("ignore");
+    const results = await Promise.all(Array.from({ length: 10 }, () => statusOf(control)));
+    for (const result of results) expect(result).toMatchObject({ running: true, pid });
+    expect(query).toHaveBeenCalledTimes(1);
+    const failing = vi.fn(async (_pid: number): Promise<null> => {
+      await delay(200);
+      throw new Error("PowerShell 超时");
+    });
+    control.setProcessQuery(failing);
+    const failed = await Promise.all(Array.from({ length: 5 }, () => statusOf(control)));
+    for (const result of failed) expect(result).toMatchObject({ running: false });
+    expect(failing).toHaveBeenCalledTimes(1);
+    await statusOf(control);
+    expect(failing).toHaveBeenCalledTimes(2);
   }, 30_000);
 
   it("start_engine 经 spawnEngineDetached 拉起：launch=app，appLaunch 原样转给引擎", async () => {

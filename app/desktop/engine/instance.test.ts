@@ -157,20 +157,31 @@ describe("acquireInstance：按开机时间判断锁过期（A16）", () => {
     expect(bootTimeMs()).toBeLessThanOrEqual(Date.now());
   });
 
-  it("快速重启：心跳早于开机，即使旧 pid 被提升权限的进程复用（denied）也拿得到锁，而且不用查进程身份", () => {
+  it("快速重启：心跳早于开机，即使旧 pid 被提升权限的进程复用（denied）也拿得到锁", () => {
     leftoverMinuteAgo(process.pid);
     const isEngine = vi.fn((): boolean | null => null);
     // 开机已经十分钟：这些文件是这次开机写的、心跳还新鲜，宁可等心跳过期也不抢锁（复审 guard-engine#3 照旧）
     expect(acquireInstance(dir, ME, { ...denied(isEngine), bootTime: () => Date.now() - 10 * 60_000 })).toBeUndefined();
     expect(isEngine).toHaveBeenCalled();
-    // 30 秒前刚开机：一分钟前写的 pid、锁、心跳都属于上一次开机，写它们的进程不可能还活着
+    // 30 秒前刚开机：一分钟前写的 pid、锁、心跳都属于上一次开机，写它们的进程不可能还活着。
+    // 身份照样要查（认不出才看心跳），确认是引擎时不能被开机时刻推翻（见下一个用例）
     isEngine.mockClear();
     const release = acquireInstance(dir, ME, { ...denied(isEngine), bootTime: () => Date.now() - 30_000 });
     expect(release).toBeTypeOf("function");
-    expect(isEngine).not.toHaveBeenCalled();
+    expect(isEngine).toHaveBeenCalled();
     expect(readFileSync(join(dir, "engine.pid"), "utf8")).toBe(String(ME));
     expect(readFileSync(join(dir, "engine.lock", "pid"), "utf8")).toBe(String(ME));
     release!();
+  });
+
+  it("pid 文件早于推算的开机时刻（开机后对时把墙钟往前拨了）、但确认就是引擎：照样让着，不抢锁", () => {
+    leftoverMinuteAgo(process.pid);
+    const bootTime = () => Date.now() - 30_000;
+    expect(acquireInstance(dir, ME, { isEngine: () => true, processState: () => "alive", bootTime })).toBeUndefined();
+    // 提升权限运行、但命令行读得到、认得出是引擎：同样让着
+    expect(acquireInstance(dir, ME, { ...denied(() => true), bootTime })).toBeUndefined();
+    expect(readFileSync(join(dir, "engine.pid"), "utf8")).toBe(String(process.pid));
+    expect(readFileSync(join(dir, "engine.lock", "pid"), "utf8")).toBe(String(process.pid));
   });
 
   it("只有心跳是上一次开机的、engine.pid 是这次开机写的（引擎刚起来还没写心跳）：认不出身份时照旧让着", () => {

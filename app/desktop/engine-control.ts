@@ -67,6 +67,17 @@ interface VerifiedIdentity {
 }
 let verified: VerifiedIdentity | undefined;
 
+/**
+ * 正在进行的身份查询：同一个 pid、同一份 engine.pid 的查询同时只起一个（打开应用时 engine_status 和自动启动的
+ * start_engine 前后脚进来；登录时机器忙、PowerShell 超过 5 秒，窗口的轮询会叠起来），后来的都等这一个。结束（不论成败）就清掉。
+ */
+interface PendingLookup {
+  pid: number;
+  pidFileMtimeMs: number;
+  promise: Promise<ProcessInfo | null>;
+}
+let pending: PendingLookup | undefined;
+
 async function defaultProcessQuery(pid: number): Promise<ProcessInfo | null> {
   if (process.platform === "win32") {
     const result = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
@@ -89,6 +100,7 @@ let queryProcess: ProcessQuery = defaultProcessQuery;
 export function setProcessQuery(query?: ProcessQuery): void {
   queryProcess = query ?? defaultProcessQuery;
   verified = undefined;
+  pending = undefined;
 }
 
 export function configureEngine(options: EngineRuntime): void {
@@ -139,7 +151,7 @@ function identify(pid: number, info: ProcessInfo | null): EngineProcess | null {
 /**
  * engine.pid 里那个进程是不是在跑的引擎。同一个 pid 只核对一次身份（Windows 上一次 PowerShell 要 0.7 CPU-s、
  * 80 多 MB），之后只看进程还在不在（kill(pid, 0)，不到 1 ms）和心跳；窗口每 5 秒一次的 engine_status、
- * start() / requestStop() 的等待循环都走这里。
+ * start() 的等待循环都走这里（requestStop() 的等待循环连这里都不走，见下）。缓存没命中时，同时进来的调用共用一次查询。
  */
 async function runningEngine(): Promise<EngineProcess | null> {
   const directory = dataDir();
@@ -157,11 +169,27 @@ async function runningEngine(): Promise<EngineProcess | null> {
   if (cached && cached.pid === pid && cached.pidFileMtimeMs === pidFileMtimeMs) {
     // 刚核对过，或者引擎还在按时写心跳：信任之前的结论
     if (now - cached.verifiedAt <= IDENTITY_TRUST_MS) return cached.engine;
-    const heartbeat = readNumber(join(directory, "engine.heartbeat"));
-    if (cached.engine !== null && heartbeat !== null && now - heartbeat <= IDENTITY_TRUST_MS) return cached.engine;
+    if (cached.engine !== null) {
+      const heartbeatPath = join(directory, "engine.heartbeat");
+      const heartbeat = readNumber(heartbeatPath);
+      if (heartbeat !== null && now - heartbeat <= IDENTITY_TRUST_MS) return cached.engine;
+      // 正在退出：引擎收尾的第一步就删心跳，要等 worker、数据库都关好才删 engine.pid。心跳没了、停止请求写的是它、
+      // 而且是刚写的，就是在退出途中，照旧信任（崩溃会留下旧心跳；停止请求放久了也不算，免得 pid 复用后一直认错）
+      const stopPath = join(directory, "engine.stop");
+      const stopAt = modifiedAt(stopPath);
+      if (modifiedAt(heartbeatPath) === null && readNumber(stopPath) === pid
+        && stopAt !== null && now - stopAt <= IDENTITY_TRUST_MS) return cached.engine;
+    }
+  }
+  let lookup = pending;
+  if (!lookup || lookup.pid !== pid || lookup.pidFileMtimeMs !== pidFileMtimeMs) {
+    const started: PendingLookup = { pid, pidFileMtimeMs, promise: Promise.resolve().then(() => queryProcess(pid)) };
+    const clear = () => { if (pending === started) pending = undefined; };
+    started.promise.then(clear, clear);
+    pending = lookup = started;
   }
   let info: ProcessInfo | null;
-  try { info = await queryProcess(pid); }
+  try { info = await lookup.promise; }
   catch { return null; }
   const engine = identify(pid, info);
   // 查询期间 engine.pid 可能已经换了（新引擎刚写下）：只缓存和查询时对得上的结论
@@ -257,7 +285,10 @@ function writeStopFile(pid: number): void {
   renameSync(temporary, path);
 }
 
-/** 写下停止控制文件并等引擎退出；signal 中止时不再等。等待循环走身份缓存，每轮只读文件、kill(pid, 0)。 */
+/**
+ * 写下停止控制文件并等引擎退出；signal 中止时不再等。current 在循环前已经核对过身份，等待时每轮只看 engine.pid
+ * 还是不是这一份（引擎退出前最后一步删掉它）、进程还在不在（读文件 + kill(pid, 0)，不到 1 ms），不再查身份。
+ */
 async function requestStop(signal?: AbortSignal): Promise<"stopped" | "not-running"> {
   // 启动失败不影响停止：照样去看还有没有引擎在跑
   if (starting) await starting.catch(() => undefined);
@@ -269,8 +300,17 @@ async function requestStop(signal?: AbortSignal): Promise<"stopped" | "not-runni
     return "stopped";
   }
   writeStopFile(current.pid);
-  while ((await runningEngine())?.pid === current.pid) {
+  const pidPath = join(dataDir(), "engine.pid");
+  const pidFileMtimeMs = modifiedAt(pidPath);
+  let confirmedAt = Date.now();
+  // engine.pid 被删掉或改写（正常退出最后一步删它）、或者进程没了（崩溃），就是退出了
+  while (readNumber(pidPath) === current.pid && modifiedAt(pidPath) === pidFileMtimeMs && processAlive(current.pid)) {
     if (signal?.aborted) throw signal.reason;
+    // 退出卡了很久：偶尔走一次完整核对，兜住「崩溃留下 engine.pid、两轮检查之间 pid 又被别的进程复用」这种情况
+    if (Date.now() - confirmedAt > IDENTITY_TRUST_MS) {
+      if ((await runningEngine())?.pid !== current.pid) break;
+      confirmedAt = Date.now();
+    }
     await delay(100);
   }
   return "stopped";
