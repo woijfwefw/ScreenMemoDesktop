@@ -73,6 +73,9 @@ async function main(): Promise<void> {
   const stop = () => {
     if (stopping) return;
     stopping = true;
+    // 马上（同步）不再拉起 OCR 子进程：这一刻可能正有一帧在编码、写库，存完回调 frameSaved、或者兜底轮询到点，
+    // 都不能再拉起一个要先加载模型才会理睬停止的子进程
+    ocr?.halt();
     indicator?.dispose();
     disposeNative();
     wake?.();
@@ -90,8 +93,9 @@ async function main(): Promise<void> {
     try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch (error) { console.warn("设置采集优先级失败", error); }
     // 第一次用 sharp（Store 编码、去重算 pHash）之前：不要 libvips 的操作缓存、只用一个线程
     tuneSharp();
-    // 存完一帧（行已经写进库）：OCR 子进程活着就叫醒它，不在就查一次有没有待识别的帧、有就拉起
-    const savedStore = new Store(directory, { onFrameSaved: () => ocr?.frameSaved() });
+    // 存完一帧（行已经写进库）：OCR 子进程活着就叫醒它，不在就查一次有没有待识别的帧、有就拉起。
+    // 已经决定停止时不理（这帧是停止前截的、编码时停止请求才到）：仍是待识别，下次再识别
+    const savedStore = new Store(directory, { onFrameSaved: () => { if (!stopping) ocr?.frameSaved(); } });
     store = savedStore;
     const rules = new CaptureRules(directory);
     const tier = modelTier(rules.ocrModel);
@@ -104,7 +108,8 @@ async function main(): Promise<void> {
       childPath: fileURLToPath(new URL("./ocr-child.js", import.meta.url)),
       config: { dataDir: directory, tier, idleExitMs: envInteger("SM_OCR_IDLE_EXIT_MS", OCR_IDLE_EXIT_MS) },
       hasPending: () => queue.next() !== undefined,
-      frameCrashed: (id) => { queue.fail(id, new Error("OCR 子进程识别这帧时崩溃")); },
+      // 像是内存不足的崩溃给的 error 会被认成暂时性的：不计次数、不标失败
+      frameCrashed: (id, error) => { queue.fail(id, error); },
       onReady: (ready, engine) => {
         if (ready && engine && engine !== queue.engine) queue = new OcrQueue(savedStore.db, engine);
         if (ready === ppReady) return;
@@ -209,7 +214,7 @@ async function main(): Promise<void> {
     indicator?.dispose();
     disposeNative();
     ocrStart?.cancel();
-    // 通知 OCR 子进程做完手上这帧就退出，等它退出（超时就结束它），不留孤儿进程；之后才关库
+    // 通知 OCR 子进程马上退出（正在识别的帧放下，仍是待识别），等它退出（超时就结束它），不留孤儿进程；之后才关库
     try { await ocr?.stop(); }
     finally {
       try { store?.close(); }

@@ -34,14 +34,26 @@ export const OCR_BACKLOG_POLL_MS = 60_000;
 export const OCR_RESTART_BACKOFF_MS = { min: 5_000, max: 300_000 } as const;
 /** 子进程活过这么久再异常退出，退避从头算（不是连续失败） */
 export const OCR_STABLE_MS = 600_000;
-/** 引擎停止时等 OCR 子进程自己退出的上限，超时就 kill */
+/**
+ * 引擎停止时等 OCR 子进程自己退出的上限，超时就 kill。正在识别的子进程收到 stop 会放下这帧马上退出（不等它做完，
+ * 一帧要 5 秒上下），平常零点几秒就退了；这个上限只兜加载模型、卡住之类的情况
+ */
 export const OCR_STOP_TIMEOUT_MS = 5_000;
+/**
+ * 同一帧连着这么多次「像是内存不足」的崩溃（crashLooksLikeOutOfMemory）都按内存不足处理、不算这帧的失败；
+ * 再崩就照常算：真正每次都让进程 abort 的坏帧不会被无限重试。系统内存吃紧时 Fatal OOM 远少于能接住的 bad_alloc
+ * （11 月那段日志里是 1 比 68），同一帧连崩几次的几乎只有坏帧
+ */
+export const OOM_CRASH_GRACE = 3;
 /** 子进程 exit 之后最多等这么久的 close（IPC 里剩下的消息），过了就当它已经收完 */
 const EXIT_WITHOUT_CLOSE_MS = 1_000;
 /** 拉起 OCR 子进程时带的参数：子进程入口据此认出自己（再跟一个 JSON 的 OcrChildConfig） */
 export const OCR_CHILD_FLAG = '--screenmemo-ocr-child';
 
-/** 主进程发给 OCR 子进程的消息：wake = 刚存了一帧，空闲等待中就马上去取；stop = 引擎要停了，做完手上这帧就退出 */
+/**
+ * 主进程发给 OCR 子进程的消息：wake = 刚存了一帧，空闲等待中就马上去取；stop = 引擎要停了，马上退出
+ * （正在识别的帧放下、不写结果，仍是待识别，下次再识别）
+ */
 export type OcrParentMessage = { type: 'wake' } | { type: 'stop' };
 /** 兼容旧名：刚存了一帧 */
 export type OcrWakeMessage = Extract<OcrParentMessage, { type: 'wake' }>;
@@ -50,7 +62,8 @@ export type OcrWakeMessage = Extract<OcrParentMessage, { type: 'wake' }>;
  * - ready：模型加载成功（engine 是识别结果里记的引擎名）；
  * - error：模型加载失败或识别循环出错（子进程随后以非 0 退出）；
  * - frame：开始识别 id 这帧 / id 为 null 表示这帧的结果（或失败次数）已经写进库。子进程在识别中途崩溃时，
- *   主进程据此给这帧记一次失败，同一帧把 OCR 进程弄崩 MAX_OCR_FAILURES 次就标失败，不会无限重启；
+ *   主进程据此给这帧记一次失败，同一帧把 OCR 进程弄崩 MAX_OCR_FAILURES 次就标失败，不会无限重启
+ *   （像是内存不足的崩溃按内存不足处理、不计次数，见 crashLooksLikeOutOfMemory、OOM_CRASH_GRACE）；
  * - backoff：系统内存不足，ms 毫秒内别再拉起（子进程随后释放模型、关库、以 0 退出；不算崩溃，不改就绪状态）。
  */
 export type OcrChildMessage =
@@ -68,11 +81,11 @@ const PICK_INDEX = 'idx_screenshots_ocr_pick';
 
 export interface OcrFailure {
   /**
-   * 系统内存吃紧（isOutOfMemory）：不是这帧的问题，过一会儿再试，这次失败本身不会让帧被标失败
-   * （次数照记，之后再遇到别的错误时一起算进 MAX_OCR_FAILURES）
+   * 系统内存吃紧（isOutOfMemory）：不是这帧的问题，过一会儿再试。不计次数，不会让帧被标失败——内存压力能持续
+   * 一两个小时，每次退避重试都记一次的话，之后随便一次别的错误（或一次 Fatal OOM 崩溃）就会把它标成失败
    */
   transient: boolean;
-  /** 这帧累计失败了几次（含这次） */
+  /** 这帧累计的非暂时性失败次数（含这次；暂时性的不计） */
   failures: number;
   /** 这次之后是否已标成 OCR_FAILED（不再重试） */
   gaveUp: boolean;
@@ -88,6 +101,24 @@ export interface OcrFailure {
 export function isOutOfMemory(error: unknown): boolean {
   const message = error instanceof Error ? `${error.message} ${(error as NodeJS.ErrnoException).code ?? ''}` : String(error);
   return /bad[_ ]alloc|bad allocation|out of memory|allocation failed|failed to allocate|not enough memory|\bENOMEM\b/i.test(message);
+}
+
+/** Windows 的 STATUS_NO_MEMORY */
+const STATUS_NO_MEMORY = 0xC0000017;
+
+/**
+ * OCR 子进程在识别中途这样退出（没来得及发 error），多半是系统内存不足、不是这帧的问题。系统提交内存耗尽时，
+ * 分配失败不一定是接得住的 bad_alloc：V8 扩堆、onnxruntime 给输出张量建 ArrayBuffer（napi_create_arraybuffer）失败时
+ * V8 直接 Fatal OOM，进程当场退出（11/11 的 engine.log 里就有一次）。
+ * - Windows：134 是 node 遇到 V8 致命错误时的退出码；3 是 C 运行库的 abort()（原生代码里没接住的 std::bad_alloc
+ *   走 std::terminate）；0xC0000017 是 STATUS_NO_MEMORY。
+ * - macOS / Linux：同样的情况是 SIGABRT；macOS 内存吃紧时还会被系统直接 SIGKILL（jetsam）。
+ * 引擎自己结束子进程只在停止时（那时不记失败），所以 SIGKILL 不会是自己杀的。
+ */
+export function crashLooksLikeOutOfMemory(code: number | null, signal: NodeJS.Signals | null): boolean {
+  if (signal === 'SIGABRT' || signal === 'SIGKILL') return true;
+  if (code === null) return false;
+  return code === 134 || code === 3 || code >>> 0 === STATUS_NO_MEMORY;
 }
 
 /**
@@ -133,7 +164,8 @@ export class OcrQueue {
     this.pickEngine = db.prepare(OcrQueue.PICK_ENGINE_SQL);
     this.save = db.prepare('UPDATE screenshots SET ocr_text = ?, ocr_engine = ?, ocr_regions = ? WHERE id = ?');
     this.markEmpty = db.prepare('UPDATE screenshots SET ocr_engine = ? WHERE id = ?');
-    this.failure = db.prepare(`UPDATE screenshots SET ocr_failures = ocr_failures + 1,
+    // 右边的 ocr_failures 都是改之前的值；暂时性失败两个参数都是 0：不计次数、不标失败（只为拿回这一行，看帧还在不在）
+    this.failure = db.prepare(`UPDATE screenshots SET ocr_failures = ocr_failures + ?,
         ocr_engine = CASE WHEN ? AND ocr_failures + 1 >= ? THEN '${OCR_FAILED}' ELSE ocr_engine END
       WHERE id = ? RETURNING ocr_failures, ocr_engine`);
   }
@@ -167,12 +199,13 @@ export class OcrQueue {
   }
 
   /**
-   * 记一次识别失败。内存吃紧时 ocr_engine 不动（NULL 的还是 NULL，过一会儿再取到它）；
+   * 记一次识别失败。内存吃紧时什么都不改（ocr_engine NULL 的还是 NULL，过一会儿再取到它；也不计次数）；
    * 别的错误累计 MAX_OCR_FAILURES 次才标 OCR_FAILED。帧已经被删了时返回 failures 0。
    */
   fail(id: number, error: unknown): OcrFailure {
     const transient = isOutOfMemory(error);
-    const row = this.failure.get(transient ? 0 : 1, MAX_OCR_FAILURES, id) as { ocr_failures: number; ocr_engine: string | null } | undefined;
+    const counted = transient ? 0 : 1;
+    const row = this.failure.get(counted, counted, MAX_OCR_FAILURES, id) as { ocr_failures: number; ocr_engine: string | null } | undefined;
     return { transient, failures: Number(row?.ocr_failures ?? 0), gaveUp: row?.ocr_engine === OCR_FAILED };
   }
 }
@@ -240,7 +273,7 @@ export interface OcrLoopOptions {
 
 /**
  * 识别循环怎么结束的：idle = 空闲到 idleExitMs；stopped = stopped() 返回了 true；
- * out-of-memory = 系统内存不足，backoffMs 之后再试（这帧仍是待识别，失败次数记了一次但不会因此标失败）。
+ * out-of-memory = 系统内存不足，backoffMs 之后再试（这帧仍是待识别，不计失败次数）。
  */
 export type OcrLoopEnd =
   | { reason: 'idle' }
@@ -287,7 +320,7 @@ export async function runOcrLoop(options: OcrLoopOptions): Promise<OcrLoopEnd> {
       if (outcome.transient) {
         // 内存吃紧时新帧也一样会失败：整段退避都不识别。不在这里干等——那样一直占着模型会话和识别时长大的堆
         const backoff = oom.min + Math.floor(random() * (oom.max - oom.min));
-        console.warn(`OCR 识别失败 (${frame.id})：系统内存不足，${Math.round(backoff / 1000)} 秒后重试（第 ${outcome.failures} 次）: ${message}`);
+        console.warn(`OCR 识别失败 (${frame.id})：系统内存不足，${Math.round(backoff / 1000)} 秒后重试（不算这帧的失败）: ${message}`);
         return { reason: 'out-of-memory', backoffMs: backoff };
       } else if (outcome.gaveUp) {
         console.warn(`OCR 识别失败 (${frame.id})，已失败 ${outcome.failures} 次，不再重试: ${message}`);
@@ -344,14 +377,19 @@ export interface OcrSupervisorOptions {
   config: OcrChildConfig;
   /** 主进程这边查有没有待识别的帧（Store 的库连接上走 OcrQueue.next，亚毫秒级） */
   hasPending(): boolean;
-  /** 子进程在识别某帧的中途崩溃了（没来得及写结果、也没报错）：给这帧记一次失败 */
-  frameCrashed?(id: number): void;
-  /** 子进程加载模型成功（true，带引擎名）/ 加载失败、出错、崩溃（false） */
+  /**
+   * 子进程在识别某帧的中途崩溃了（没来得及写结果、也没报错）：按 error 给这帧记一次失败（OcrQueue.fail）。
+   * 像是内存不足的崩溃给的 error 会被 isOutOfMemory 认出（不计次数、不标失败）
+   */
+  frameCrashed?(id: number, error: Error): void;
+  /** 子进程加载模型成功（true，带引擎名）/ 加载失败、出错、崩溃（false；像是内存不足的崩溃不改） */
   onReady?(ready: boolean, engine?: string): void;
   backlogPollMs?: number;
   backoffMs?: { min: number; max: number };
   stableMs?: number;
   stopTimeoutMs?: number;
+  /** 内存不足退避取区间里哪个点；测试里换成固定的 */
+  random?: () => number;
   /** 默认继承引擎的 stdout / stderr（打包后就是 engine.log），再加一条 IPC */
   stdio?: StdioOptions;
   env?: NodeJS.ProcessEnv;
@@ -367,7 +405,10 @@ export interface OcrSupervisorOptions {
  * - 存完一帧（frameSaved）：子进程活着就发 wake，不在就查一次有没有待识别的帧。另外每 backlogPollMs 兜底查一次。
  * - 子进程以非 0 退出（模型加载失败、崩溃、被杀）：从 backoffMs.min 起翻倍退避，最多 backoffMs.max，不会每秒狂拉。
  * - 子进程报了内存不足（backoff）后干净退出：按它给的时长推迟下次拉起，不算崩溃、不改就绪状态。
- * - stop：通知子进程做完手上这帧就退出，等它退出（最多 stopTimeoutMs，超时 kill）。
+ * - 识别中途像是被内存不足带走（crashLooksLikeOutOfMemory）：和报了内存不足一样，按 1–2 分钟退避、不算崩溃、
+ *   不改就绪状态，这帧不计失败；同一帧连着这样崩超过 OOM_CRASH_GRACE 次才照常算。
+ * - halt：引擎决定停止的那一刻（同步）就不再拉起；stop：再通知子进程马上退出（正在识别的帧放下，仍是待识别），
+ *   等它退出（最多 stopTimeoutMs，超时 kill）。
  */
 export class OcrSupervisor {
   private child: OcrChildHandle | undefined;
@@ -386,6 +427,8 @@ export class OcrSupervisor {
   private reportedError = false;
   /** 子进程报了内存不足：这个时间之前别再拉起（不算崩溃退避） */
   private requestedRetryAt: number | undefined;
+  /** 连着几次「像是内存不足」的崩溃都落在同一帧上（别的退出方式清零） */
+  private oomCrashes: { frame: number; count: number } | undefined;
   private spawnedAt = 0;
   /** 拉起过几次（日志和测试用） */
   spawnCount = 0;
@@ -503,6 +546,8 @@ export class OcrSupervisor {
     const requestedRetryAt = this.requestedRetryAt;
     this.requestedRetryAt = undefined;
     if (this.stopping) return;
+    const oomCrashes = this.oomCrashes;
+    this.oomCrashes = undefined;
     if (code === 0) {
       this.failures = 0;
       if (requestedRetryAt !== undefined) {
@@ -517,6 +562,21 @@ export class OcrSupervisor {
       return;
     }
     const now = Date.now();
+    const how = signal ?? code ?? 'unknown';
+    if (!this.reportedError && crashedFrame !== null && crashLooksLikeOutOfMemory(code, signal)) {
+      const count = oomCrashes?.frame === crashedFrame ? oomCrashes.count + 1 : 1;
+      this.oomCrashes = { frame: crashedFrame, count };
+      if (count <= OOM_CRASH_GRACE) {
+        // 和子进程报了内存不足一样：退避 1–2 分钟等系统缓过来，不算崩溃（不翻倍崩溃退避、不改就绪状态），这帧不计失败
+        const range = this.options.config.oomBackoffMs ?? OUT_OF_MEMORY_BACKOFF_MS;
+        const wait = range.min + Math.floor((this.options.random ?? Math.random)() * (range.max - range.min));
+        this.retryAt = Math.max(now + wait, requestedRetryAt ?? 0);
+        this.recordCrash(crashedFrame, new Error(`OCR 子进程识别这帧时退出（${how}），多半是系统内存不足（out of memory）`));
+        this.log.warn(`OCR 子进程识别中途退出，像是系统内存不足，${Math.round(wait / 1000)} 秒后再试`, { code, signal, frame: crashedFrame, times: count });
+        this.check();
+        return;
+      }
+    }
     if (started && now - this.spawnedAt >= (this.options.stableMs ?? OCR_STABLE_MS)) this.failures = 0;
     this.failures += 1;
     const backoff = this.options.backoffMs ?? OCR_RESTART_BACKOFF_MS;
@@ -524,12 +584,14 @@ export class OcrSupervisor {
     this.retryAt = Math.max(now + wait, requestedRetryAt ?? 0);
     if (!this.reportedError) {
       this.options.onReady?.(false);
-      if (crashedFrame !== null) {
-        try { this.options.frameCrashed?.(crashedFrame); } catch (error) { this.log.warn('记录崩溃帧失败', error); }
-      }
+      if (crashedFrame !== null) this.recordCrash(crashedFrame, new Error(`OCR 子进程识别这帧时崩溃（${how}）`));
     }
     this.log.warn(`OCR 子进程异常退出，${Math.round(wait / 1000)} 秒后再试`, { code, signal, failures: this.failures, frame: crashedFrame });
     this.check();
+  }
+
+  private recordCrash(frame: number, error: Error): void {
+    try { this.options.frameCrashed?.(frame, error); } catch (failure) { this.log.warn('记录崩溃帧失败', failure); }
   }
 
   private send(child: OcrChildHandle, message: OcrParentMessage): void {
@@ -539,14 +601,24 @@ export class OcrSupervisor {
     } catch (error) { this.log.warn('通知 OCR 子进程失败', error); }
   }
 
-  /** 引擎停止：不再拉起；子进程做完手上这帧就退出，等它退出，超时就 kill */
-  async stop(): Promise<void> {
+  /**
+   * 引擎决定停止的那一刻（同步，引擎的 stop() 里马上调）：从此不再拉起子进程，清掉定时器。
+   * 从决定停止到引擎收尾时调 stop() 之间，最后一次采集可能还在编码、写库（无损 WebP 约 1 秒）：那时存下的帧、
+   * 到点的兜底轮询都不能再拉起一个子进程——它要先加载模型（每次都校验 30–140 MB 的模型文件）才会理睬 stop，
+   * 停止白白多花零点几到一两秒，还多一次几百 MB 的内存峰值。正在跑的子进程由随后的 stop() 通知退出。
+   */
+  halt(): void {
     this.stopping = true;
     this.enabled = false;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.retryTimer = undefined;
     this.pollTimer = undefined;
+  }
+
+  /** 引擎停止：不再拉起（halt）；通知子进程马上退出（正在识别的帧放下，仍是待识别），等它退出，超时就 kill */
+  async stop(): Promise<void> {
+    this.halt();
     const child = this.child;
     const gone = this.gone;
     if (!child || !gone) return;

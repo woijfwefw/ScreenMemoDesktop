@@ -21,7 +21,8 @@ import {
 
 /**
  * 假的 ./ocr.js：识别结果是文件名。每一步都往 FAKE_OCR_LOG 里追加一行（带 pid），测试据此看哪个进程识别了哪帧；
- * FAKE_OCR_MODE 控制失败方式（oom-once 用 FAKE_OCR_MARK 文件记「已经失败过一次」），FAKE_OCR_RECOGNIZE_MS 让识别慢一点。
+ * FAKE_OCR_MODE 控制失败方式（oom-once / fatal-oom-once 用 FAKE_OCR_MARK 文件记「已经失败过一次」），
+ * FAKE_OCR_RECOGNIZE_MS 让识别慢一点，FAKE_OCR_CREATE_MS 让加载模型慢一点。
  */
 const FAKE_OCR = `
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
@@ -29,12 +30,14 @@ import { basename } from "node:path";
 const mode = process.env.FAKE_OCR_MODE ?? "";
 const log = (line) => { if (process.env.FAKE_OCR_LOG) appendFileSync(process.env.FAKE_OCR_LOG, line + " " + process.pid + "\\n"); };
 const recognizeMs = Number(process.env.FAKE_OCR_RECOGNIZE_MS ?? 0);
+const createMs = Number(process.env.FAKE_OCR_CREATE_MS ?? 0);
 export function tuneSharp() {}
 export class PpOcr {
   engine = "fake-engine";
   static async create() {
     log("create");
     if (mode === "create-fails") throw new Error("下载 OCR 模型失败（测试）");
+    if (createMs) await new Promise((resolve) => setTimeout(resolve, createMs));
     return new PpOcr();
   }
   async recognize(path) {
@@ -46,6 +49,11 @@ export class PpOcr {
     if (mode === "oom-once" && !existsSync(process.env.FAKE_OCR_MARK)) {
       writeFileSync(process.env.FAKE_OCR_MARK, "");
       throw new Error("bad allocation");
+    }
+    // 第一次识别时 V8 Fatal OOM（给输出张量分配 ArrayBuffer 失败）：JS 里接不住，node 以 134 退出，来不及发 error
+    if (mode === "fatal-oom-once" && !existsSync(process.env.FAKE_OCR_MARK)) {
+      writeFileSync(process.env.FAKE_OCR_MARK, "");
+      process.reallyExit(134);
     }
     if (recognizeMs) await new Promise((resolve) => setTimeout(resolve, recognizeMs));
     return { text: "text of " + name, regions: "", engine: "fake-engine" };
@@ -132,7 +140,8 @@ function supervise(options: {
     childPath: bundle,
     config: { dataDir: directory, tier: "best", idleExitMs: options.idleExitMs ?? 60_000, ...options.config },
     hasPending: () => queue.next() !== undefined,
-    frameCrashed: (id) => { queue.fail(id, new Error("OCR 子进程识别这帧时崩溃")); },
+    // 和引擎（main.ts）一样：按主进程给的错误记失败，像是内存不足的崩溃不计次数
+    frameCrashed: (id, error) => { queue.fail(id, error); },
     onReady: (value) => ready.push(value),
     stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: { ...process.env, FAKE_OCR_LOG: logFile, ...options.env },
@@ -241,24 +250,43 @@ describe("真的 OCR 子进程", () => {
     expect(watched.forks.length).toBeGreaterThan(1);
   });
 
-  it("引擎停止：子进程做完手上这帧就退出；不按时退出的被结束", { timeout: 30_000 }, async () => {
+  it("引擎停止时正在识别（一帧要 5 秒上下）：放下这帧马上退出，不等它做完、不等满 5 秒被结束；这帧仍待识别、不计失败，下次再识别", { timeout: 30_000 }, async () => {
     frame(1, 1_000);
-    const watched = supervise({ env: { FAKE_OCR_RECOGNIZE_MS: "800" } });
+    const watched = supervise({ env: { FAKE_OCR_RECOGNIZE_MS: "6000" } });
     watched.supervisor.start();
     expect(await until(() => logLines().some((line) => line.startsWith("recognize 1.webp")), 5_000)).toBe(true);
     const child = watched.forks[0].child;
     const started = Date.now();
     await watched.supervisor.stop();
-    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(Date.now() - started).toBeLessThan(1_500);
     expect(child.exitCode).toBe(0);
-    expect(ocrText(1)).toBe("text of 1.webp");
     expect(isAlive(child.pid!)).toBe(false);
+    expect(ocrRow(1)).toEqual({ ocr_engine: null, ocr_failures: 0 });
+    // 引擎下次起来：照样识别它
+    const next = supervise();
+    next.supervisor.start();
+    expect(await until(() => ocrText(1) !== null, 5_000)).toBe(true);
+    expect(ocrText(1)).toBe("text of 1.webp");
+  });
 
-    // 识别卡住（60 秒）：等 stopTimeoutMs 就结束它
+  it("引擎停止时子进程空闲或正在加载模型：空闲的马上正常收尾退出；卡在加载模型里不理睬的，等 stopTimeoutMs 就结束它", { timeout: 30_000 }, async () => {
+    frame(1, 1_000);
+    const idle = supervise();
+    idle.supervisor.start();
+    expect(await until(() => ocrText(1) !== null, 5_000)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const idleChild = idle.forks[0].child;
+    const idleAt = Date.now();
+    await idle.supervisor.stop();
+    expect(Date.now() - idleAt).toBeLessThan(2_000);
+    expect(idleChild.exitCode).toBe(0);
+    expect(logLines()).toContain(`close ${idleChild.pid}`);
+
+    // 加载模型要 60 秒（下载中、机器很卡）：收到 stop 也要等加载完才理睬，超时就结束它
     frame(2, 2_000);
-    const stuck = supervise({ env: { FAKE_OCR_RECOGNIZE_MS: "60000" }, extra: { stopTimeoutMs: 500 } });
+    const stuck = supervise({ env: { FAKE_OCR_CREATE_MS: "60000" }, extra: { stopTimeoutMs: 500 } });
     stuck.supervisor.start();
-    expect(await until(() => logLines().some((line) => line.startsWith("recognize 2.webp")), 5_000)).toBe(true);
+    expect(await until(() => logLines().filter((line) => line.startsWith("create")).length === 2, 5_000)).toBe(true);
     const stuckChild = stuck.forks[0].child;
     const stopAt = Date.now();
     await stuck.supervisor.stop();
@@ -410,7 +438,8 @@ describe("真的 OCR 子进程", () => {
     // 不占着模型会话和库等 1–2 分钟：已经关了、进程已经退了
     expect(logLines()).toContain(`close ${first.pid}`);
     expect(isAlive(first.pid!)).toBe(false);
-    expect(ocrRow(1)).toEqual({ ocr_engine: null, ocr_failures: 1 });
+    // 不计次数：内存压力再久，也不会因为之后一两次别的错误把这帧标失败
+    expect(ocrRow(1)).toEqual({ ocr_engine: null, ocr_failures: 0 });
     // 退避期间存帧也不拉起
     frame(2, 2_000);
     while (Date.now() - exitedAt < 500) {
@@ -423,8 +452,29 @@ describe("真的 OCR 子进程", () => {
     expect(watched.forks).toHaveLength(2);
     expect(watched.forks[1].at - watched.forks[0].at).toBeGreaterThanOrEqual(1_000);
     expect(watched.ready).toEqual([true, true]);
-    expect(ocrRow(1)).toEqual({ ocr_engine: ENGINE, ocr_failures: 1 });
+    expect(ocrRow(1)).toEqual({ ocr_engine: ENGINE, ocr_failures: 0 });
     expect(watched.maxAlive()).toBe(1);
+  });
+
+  it("识别中途 V8 Fatal OOM（以 134 退出、没来得及报错）：按内存不足退避后再拉起，不算崩溃退避、不改就绪状态，这帧不计失败", { timeout: 30_000 }, async () => {
+    frame(1, 1_000);
+    const watched = supervise({
+      env: { FAKE_OCR_MODE: "fatal-oom-once", FAKE_OCR_MARK: join(directory, "fatal.mark") },
+      config: { oomBackoffMs: { min: 1_000, max: 1_000 } },
+      // 要是算成崩溃，60 秒后才会再拉起
+      extra: { backoffMs: { min: 60_000, max: 60_000 } },
+    });
+    watched.supervisor.start();
+    const first = watched.forks[0].child;
+    expect(await exitCode(first)).toBe(134);
+    expect(await until(() => !watched.supervisor.running(), 3_000)).toBe(true);
+    expect(ocrRow(1)).toEqual({ ocr_engine: null, ocr_failures: 0 });
+    // 1 秒（内存不足的退避）后再拉起，这次识别成功
+    expect(await until(() => ocrText(1) !== null, 8_000)).toBe(true);
+    expect(watched.forks).toHaveLength(2);
+    expect(watched.forks[1].at - watched.forks[0].at).toBeGreaterThanOrEqual(1_000);
+    expect(ocrRow(1)).toEqual({ ocr_engine: ENGINE, ocr_failures: 0 });
+    expect(watched.ready).toEqual([true, true]);
   });
 
   it("IPC 断开时正在识别：不做完这帧、不写结果，马上退出；这帧留给下一个子进程，不会两个进程同时识别它", { timeout: 30_000 }, async () => {

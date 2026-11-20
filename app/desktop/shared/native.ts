@@ -23,6 +23,12 @@ export interface IndicatorArgs {
   stopLabel: string;
 }
 
+/** 录制图标上弹的一条系统通知（Windows 的气泡，Windows 10/11 上显示成通知中心的通知）。 */
+export interface IndicatorNotice {
+  title: string;
+  text: string;
+}
+
 /** 助手主动输出的事件行（不带 id），例如 {"event":"indicator","action":"stop"}。 */
 export interface NativeEvent {
   event: string;
@@ -336,6 +342,15 @@ export function showIndicator(args: IndicatorArgs): Promise<boolean> {
 
 export function hideIndicator(): Promise<boolean> {
   return client.hideIndicator();
+}
+
+/**
+ * 在正在显示的录制图标上弹一条系统通知；图标没在显示时返回 false。只有 Windows 的助手支持（通知区域的新图标默认收在
+ * 「^」里，任务栏上看不到，靠它告诉用户在录、去哪儿停）；macOS 的菜单栏图标一直看得见，不用。
+ * 不像 showIndicator 那样记下来、助手重启后重发：通知只弹一次。
+ */
+export function notifyIndicator(notice: IndicatorNotice): Promise<boolean> {
+  return client.call("indicatorNotice", { title: notice.title, text: notice.text });
 }
 
 /** 订阅助手主动发来的事件行；返回取消订阅的函数。 */
