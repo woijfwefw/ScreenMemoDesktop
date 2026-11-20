@@ -3,6 +3,8 @@ import { Checkbox } from "../ui/Checkbox";
 import { Button } from "../ui/Button";
 import { invoke } from "../platform";
 import { tf, useT } from "../i18n";
+import { saveOnboardingLoginChoice } from "../shell/LoginItemSync";
+import type { EngineSettings } from "../pages/Settings";
 import logoUrl from "../assets/logo.png";
 
 const IS_MAC = navigator.userAgent.includes("Mac");
@@ -460,10 +462,34 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
     };
   }, [kind]);
 
-  // 最后一步（记录范围）点继续 = 直接进入主页
+  // 「权限」那一步的「登录时后台录制」：缺省勾选；重新走引导时沿用用户之前确认过的值（还没确认过的仍按缺省）
+  const [openAtLogin, setOpenAtLogin] = useState(true);
+  const loginTouched = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    invoke<EngineSettings>("engine_settings")
+      .then((s) => {
+        if (alive && !loginTouched.current && s?.openAtLoginAck === true && typeof s.openAtLogin === "boolean") {
+          setOpenAtLogin(s.openAtLogin);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 最后一步（记录范围）点继续 = 直接进入主页：先把登录时后台录制的选择交给主进程（失败不挡住进入）
+  const finishing = useRef(false);
+  const finish = useCallback(async () => {
+    if (finishing.current) return;
+    finishing.current = true;
+    await saveOnboardingLoginChoice(openAtLogin);
+    onDone();
+  }, [openAtLogin, onDone]);
   const next = useCallback(
-    () => (step === TOTAL - 1 ? onDone() : setStep((s) => s + 1)),
-    [step, onDone],
+    () => (step === TOTAL - 1 ? void finish() : setStep((s) => s + 1)),
+    [step, finish],
   );
   const back = useCallback(() => setStep((s) => Math.max(0, s - 1)), []);
 
@@ -588,6 +614,16 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
                 </p>
               </>
             )}
+            <div className="ob-login ob-anim" style={{ "--i": IS_MAC ? 4 : 2, marginTop: 20 } as React.CSSProperties}>
+              <Checkbox
+                checked={openAtLogin}
+                onCheckedChange={(v) => {
+                  loginTouched.current = true;
+                  setOpenAtLogin(v);
+                }}
+                label={t("登录电脑时在后台开始录制（不打开窗口，可随时在设置里关闭）")}
+              />
+            </div>
           </div>
         )}
 
