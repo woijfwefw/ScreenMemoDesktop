@@ -25,6 +25,7 @@ import { useDaySegments } from "./timeline/useDaySegments";
 import { markIconMissing, setIconRequester, useAppPalette } from "./timeline/appColor";
 import { rankApps } from "./timeline/bins";
 import { AiTitlebarSlot, type AskAiContext } from "./pages/ai/index";
+import { liveDayCount, startVisiblePolling, syncOcrText, watchDayOcr } from "./refreshPolicy";
 
 initTheme();
 initMediaProtection();
@@ -131,16 +132,17 @@ function MainApp() {
   const today = dayKey(new Date(now));
   const isToday = selectedDay === today;
 
-  // 统计，15 秒轻刷新（reloadStats：星标等本地改动后立刻对一次账）
+  // 统计，15 秒轻刷新（reloadStats：星标等本地改动后立刻对一次账）。窗口隐藏时不轮询，变回可见立刻刷新一次
   const reloadStats = useRef<() => void>(() => {});
   useEffect(() => {
-    const load = () => invoke<HomeStats>("home_stats").then(setStats).catch(() => {});
+    const load = () => {
+      invoke<HomeStats>("home_stats").then(setStats).catch(() => {});
+    };
     reloadStats.current = load;
-    load();
-    const t = setInterval(load, 15000);
+    const stop = startVisiblePolling(load, 15000);
     window.addEventListener("sm-storage-updated", load);
     return () => {
-      clearInterval(t);
+      stop();
       window.removeEventListener("sm-storage-updated", load);
     };
   }, []);
@@ -164,13 +166,14 @@ function MainApp() {
     return () => window.removeEventListener("sm-storage-updated", refresh);
   }, []);
 
-  // 引擎状态，5 秒轮询
-  useEffect(() => {
-    const load = () => invoke<EngineStatus>("engine_status").then(setEngine).catch(() => {});
-    load();
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
-  }, []);
+  // 引擎状态，5 秒轮询；窗口隐藏时不轮询，变回可见立刻刷新一次
+  useEffect(
+    () =>
+      startVisiblePolling(() => {
+        invoke<EngineStatus>("engine_status").then(setEngine).catch(() => {});
+      }, 5000),
+    [],
+  );
 
   // 启动时自动拉起引擎（设置里可关；未授权屏幕录制时不拉起）
   const autoStartFired = useRef(false);
@@ -199,8 +202,25 @@ function MainApp() {
     if (stats?.starredCount != null) setFavCount(stats.starredCount);
   }, [stats]);
 
+  // 选中过去某天时，那天的帧 OCR 文字会晚到（OCR worker 先做新帧，积压的旧帧、放回队列重做的失败帧晚些才写），
+  // 查看器里的文字直接取自 day_frames 的帧。15 秒问一次那天的 OCR 进度签名（只读索引，便宜），变了才让下面重拉。
+  // 这个 effect 要排在 day_frames 那个前面：签名先于帧取到，中间写进来的 OCR 顶多让下一轮多拉一次，不会漏。
+  // 换天、存储变化时 day_frames 本来就会重拉，这里也跟着重取基线，不会再多拉一次。
+  const [ocrRevision, setOcrRevision] = useState(0);
+  useEffect(() => {
+    if (isToday) return;
+    return watchDayOcr(
+      () => invoke<string>("day_ocr_progress", { day: selectedDay }),
+      () => setOcrRevision((value) => value + 1),
+      15000,
+    );
+  }, [selectedDay, isToday, storageRevision]);
+
   // 当天帧：整天全部拉下来（活动条、右栏、小时分组、「最早一帧」都按全天算），不带 OCR 区域坐标
   // （命中框只在搜索结果里画）。同一天的刷新沿用没变的帧对象，见 reuseFrames。
+  // 选中今天时跟着 todayCount 重拉（liveDayCount，录制中每 15 秒会变，OCR 先做新帧，跟得上）；
+  // 过去某天在换天、存储变化、那天的 OCR 进度变了（ocrRevision）时重拉
+  const dayCount = liveDayCount(selectedDay, today, stats?.todayCount);
   const framesDay = useRef("");
   useEffect(() => {
     const day = selectedDay;
@@ -211,6 +231,8 @@ function MainApp() {
         const same = framesDay.current === day;
         framesDay.current = day;
         setFrames((prev) => (same ? reuseFrames(prev, rows) : rows));
+        // 查看器开着时拿的是打开那会儿的快照：把这次补上的 OCR 文字同步进去，不用关了重开才看得到
+        setViewer((v) => (v ? syncOcrText(v, rows) : v));
       })
       .catch(() => {
         if (cancelled) return;
@@ -220,7 +242,7 @@ function MainApp() {
     return () => {
       cancelled = true;
     };
-  }, [selectedDay, stats?.todayCount, storageRevision]);
+  }, [selectedDay, dayCount, storageRevision, ocrRevision]);
 
   // 搜索（防抖；cancelled 防清空后迟到的响应把 UI 拽回搜索态）
   useEffect(() => {

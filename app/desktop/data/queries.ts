@@ -3,8 +3,9 @@ import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import { readBrowserPolicy } from "../shared/browser-policy.js";
 import { domainMatches, normalizeDomainRule } from "../shared/browser-url.js";
 import { readConfig } from "../shared/config.js";
-import { openDatabase, searchIds } from "../shared/db.js";
+import { searchIds } from "../shared/db.js";
 import { dataDir } from "../shared/paths.js";
+import { withDatabase } from "./connection.js";
 
 const FRAME_COLUMNS = "id, captured_at, file_path, app_id, ocr_text, device_id, starred, note, ocr_regions, file_size, window_title";
 /** 不带 OCR 区域坐标（约占一行的 3/4）：时间线整天拉取用；命中框只在搜索结果里画，搜索走 search_frames */
@@ -12,10 +13,19 @@ const FRAME_COLUMNS_NO_REGIONS = FRAME_COLUMNS.replace("ocr_regions", "NULL AS o
 const MESSAGE_COLUMNS = "id, role, content, parts_json, created_at";
 
 export function frameRow(row: any) {
+  return frameRowIn(dataDir(), row);
+}
+
+/** 一批行在循环外取一次 dataDir()：查询里写 .map(frameRows())（frameRow 每行都取一次目录，留给零散的调用和别的模块） */
+export function frameRows(directory = dataDir()) {
+  return (row: any) => frameRowIn(directory, row);
+}
+
+function frameRowIn(directory: string, row: any) {
   return {
     id: Number(row.id),
     capturedAt: Number(row.captured_at),
-    absPath: join(dataDir(), row.file_path),
+    absPath: join(directory, row.file_path),
     appId: row.app_id ?? null,
     ocrText: row.ocr_text ?? null,
     deviceId: row.device_id,
@@ -47,15 +57,6 @@ function conversationRow(row: any) {
     pinned: Number(row.pinned ?? 0) !== 0,
     source: (row.source as string | null | undefined) ?? null,
   };
-}
-
-function withDatabase<T>(action: (db: DatabaseSync) => T): T {
-  const db = openDatabase();
-  try {
-    return action(db);
-  } finally {
-    db.close();
-  }
 }
 
 function transaction<T>(db: DatabaseSync, action: () => T): T {
@@ -107,7 +108,7 @@ export function titleKey(raw: unknown): string {
   return s.length > 200 ? s.slice(0, 200) : s;
 }
 
-/** 在这个连接上注册 sm_title_key（每次 withDatabase 都是新连接） */
+/** 在这个连接上注册 sm_title_key（不开常驻连接时每次 withDatabase 都是新连接；常驻连接上重复注册只是覆盖同一个函数） */
 function registerTitleKey(db: DatabaseSync) {
   db.function("sm_title_key", { deterministic: true }, (raw) => titleKey(raw));
 }
@@ -1288,11 +1289,80 @@ function aiSearchFrames(db: DatabaseSync, args: any) {
     const items = ids.length === 0 ? [] : db.prepare(`
       SELECT ${FRAME_COLUMNS} FROM screenshots WHERE id IN (${ids.map(() => "?").join(",")})
       ORDER BY captured_at DESC, id DESC
-    `).all(...ids).map(frameRow);
+    `).all(...ids).map(frameRows());
     return { totalCount, hasMore: offset + items.length < totalCount, items };
   } finally {
     db.exec("COMMIT");
   }
+}
+
+/**
+ * 首页统计的应用数 / 总大小 / 星标数。原来是一条 SQL，里面的 sum(starred <> 0) 让它用不上任何覆盖索引，
+ * 只能把带 OCR 全文的 screenshots 整表扫一遍（2.2 万帧 130 ms，每 15 s 一次）。拆成两条：
+ * - apps / bytes 只碰 app_id、file_size：走覆盖索引 idx_screenshots_app_time (app_id, captured_at, file_size)，不回表；
+ * - 星标数走部分索引 idx_screenshots_starred（WHERE starred = 1）。starred 只会被写成 0 / 1
+ *   （set_star；列是 NOT NULL DEFAULT 0），所以和原来的 sum(starred <> 0) 数出来一样；收藏页、存储页也都按 starred = 1 数。
+ */
+export function homeUsage(db: DatabaseSync): { apps: number; bytes: number; starred: number } {
+  const usage = db.prepare(
+    "SELECT count(DISTINCT app_id) AS apps, coalesce(sum(file_size),0) AS bytes FROM screenshots",
+  ).get()!;
+  const starred = db.prepare("SELECT count(*) AS n FROM screenshots WHERE starred = 1").get()!;
+  return { apps: Number(usage.apps), bytes: Number(usage.bytes), starred: Number(starred.n) };
+}
+
+/**
+ * 按天拉帧：条件只写 captured_at 的范围（本地日的 [0 点, 次日 0 点)），不在 captured_at 上套 date() 之类的函数，
+ * 这样能走 idx_screenshots_captured (captured_at)（schema 19）按范围找、倒着读就是要的顺序（索引里同一时刻按 rowid 排，
+ * 正好是 id），不用全表扫描再排序。参数：start, end, limit, offset
+ */
+export function dayFramesSql(columns: string): string {
+  return `
+      SELECT ${columns} FROM screenshots
+      WHERE captured_at >= ? AND captured_at < ?
+      ORDER BY captured_at DESC, id DESC LIMIT ? OFFSET ?
+    `;
+}
+
+/** dayOcrSignature 最多逐个列出这么多种 ocr_engine，再多的合成一项（正常只有 NULL、'failed' 和一两个引擎名） */
+const OCR_ENGINE_KINDS_MAX = 32;
+
+/**
+ * 某一天帧的 OCR 进度签名（day_ocr_progress）：这一天里每种 ocr_engine 各有几帧，拼成一个字符串（NULL 记成「-」）。
+ * 时间线选中过去某天时拿它当 day_frames 的重拉依赖：OCR worker 按 captured_at 倒序先做新帧，积压的旧帧晚些才写
+ * ocr_text，schema 19 还会把失败的帧放回队列重做一次。OCR worker 每处理一帧都会把它从一种 ocr_engine 挪到另一种
+ * （NULL → 引擎名 / 'failed'，换了引擎时旧引擎名 → 新引擎名，'failed' → NULL），这一天的签名就跟着变；帧数变了也会变。
+ *
+ * 不写成按天 GROUP BY ocr_engine：captured_at 范围走 idx_screenshots_captured 得逐行回表读 ocr_engine，而它排在
+ * ocr_text 后面，长 OCR 文字的溢出页也要跟着读。这里先在 idx_screenshots_ocr_pick (ocr_engine, captured_at)（schema 19 建）
+ * 上一个个跳出全库有哪几种 ocr_engine，再对每种按 (ocr_engine = ?, captured_at 范围) 在同一个索引上数：全程只读索引，
+ * 代价跟这一天的帧数走，不随总帧数涨。参数：start, end（同 dayRange）
+ */
+export function dayOcrSignature(db: DatabaseSync, start: number, end: number): string {
+  // 只记这一天里有的种类（数是 0 的不写）：别的天出现 / 消失一种 ocr_engine 不会让这一天的签名变
+  const parts: string[] = [];
+  const push = (kind: string, n: unknown) => {
+    if (Number(n) > 0) parts.push(`${kind}:${Number(n)}`);
+  };
+  push("-", db.prepare(
+    "SELECT count(*) AS n FROM screenshots WHERE ocr_engine IS NULL AND captured_at >= ? AND captured_at < ?",
+  ).get(start, end)!.n);
+  const first = db.prepare("SELECT ocr_engine AS engine FROM screenshots WHERE ocr_engine IS NOT NULL ORDER BY ocr_engine LIMIT 1");
+  const next = db.prepare("SELECT ocr_engine AS engine FROM screenshots WHERE ocr_engine > ? ORDER BY ocr_engine LIMIT 1");
+  const count = db.prepare("SELECT count(*) AS n FROM screenshots WHERE ocr_engine = ? AND captured_at >= ? AND captured_at < ?");
+  let row = first.get();
+  for (let kinds = 0; row; kinds += 1) {
+    const engine = row.engine as string;
+    if (kinds === OCR_ENGINE_KINDS_MAX) {
+      push("…", db.prepare(
+        "SELECT count(*) AS n FROM screenshots WHERE ocr_engine >= ? AND captured_at >= ? AND captured_at < ?",
+      ).get(engine, start, end)!.n);
+      break;
+    }
+    push(String(engine), count.get(engine, start, end)!.n);
+    row = next.get(engine);
+  }
+  return parts.join("|");
 }
 
 export const queryCommands: Record<string, (args: any) => any> = {
@@ -1310,11 +1380,7 @@ export const queryCommands: Record<string, (args: any) => any> = {
       SELECT date(captured_at/1000, 'unixepoch', 'localtime') AS day, count(*) AS count
       FROM screenshots GROUP BY day ORDER BY day DESC
     `).all().map((row) => ({ day: row.day, count: Number(row.count) }));
-    const usage = db.prepare(`
-      SELECT count(DISTINCT app_id) AS apps, coalesce(sum(file_size),0) AS bytes,
-             coalesce(sum(starred <> 0),0) AS starred
-      FROM screenshots
-    `).get()!;
+    const usage = homeUsage(db);
     return {
       totalCount: Number(total.count),
       todayCount: Number(todayCount.count),
@@ -1322,9 +1388,9 @@ export const queryCommands: Record<string, (args: any) => any> = {
       devices,
       days,
       dayCount: days.length,
-      appCount: Number(usage.apps),
-      totalSize: Number(usage.bytes),
-      starredCount: Number(usage.starred),
+      appCount: usage.apps,
+      totalSize: usage.bytes,
+      starredCount: usage.starred,
     };
   }),
 
@@ -1345,11 +1411,14 @@ export const queryCommands: Record<string, (args: any) => any> = {
   day_frames: (args) => withDatabase((db) => {
     const [start, end] = dayRange(args.day);
     const columns = args.regions === false ? FRAME_COLUMNS_NO_REGIONS : FRAME_COLUMNS;
-    return db.prepare(`
-      SELECT ${columns} FROM screenshots
-      WHERE captured_at >= ? AND captured_at < ?
-      ORDER BY captured_at DESC, id DESC LIMIT ? OFFSET ?
-    `).all(start, end, args.all ? -1 : args.limit ?? 1000, args.offset ?? 0).map(frameRow);
+    return db.prepare(dayFramesSql(columns))
+      .all(start, end, args.all ? -1 : args.limit ?? 1000, args.offset ?? 0).map(frameRows());
+  }),
+
+  // 这一天帧的 OCR 进度签名（见 dayOcrSignature）：时间线选中过去某天时轮询它，变了才重拉 day_frames
+  day_ocr_progress: (args) => withDatabase((db) => {
+    const [start, end] = dayRange(args.day);
+    return dayOcrSignature(db, start, end);
   }),
 
   search_frames: (args) => withDatabase((db) => {
@@ -1359,7 +1428,7 @@ export const queryCommands: Record<string, (args: any) => any> = {
       SELECT ${FRAME_COLUMNS} FROM screenshots
       WHERE id IN (${ids.map(() => "?").join(",")})
       ORDER BY captured_at DESC, id DESC
-    `).all(...ids).map(frameRow);
+    `).all(...ids).map(frameRows());
   }),
 
   // AI 对话 search_screenshots_ocr：按文字找 / 按时间列，时间、应用都在 SQL 里筛，带真实总数（见 aiSearchFrames）
@@ -1381,7 +1450,7 @@ export const queryCommands: Record<string, (args: any) => any> = {
       SELECT ${FRAME_COLUMNS} FROM screenshots
       WHERE captured_at >= ? AND captured_at < ?${appFilter}${title.sql}
       ORDER BY captured_at ASC, id ASC LIMIT ? OFFSET ?
-    `).all(...params).map(frameRow);
+    `).all(...params).map(frameRows());
   }),
 
   frames_by_ids: (args) => withDatabase((db) => {
@@ -1391,7 +1460,7 @@ export const queryCommands: Record<string, (args: any) => any> = {
       SELECT ${FRAME_COLUMNS} FROM screenshots
       WHERE id IN (${ids.map(() => "?").join(",")})
       ORDER BY captured_at ASC, id ASC
-    `).all(...ids).map(frameRow);
+    `).all(...ids).map(frameRows());
   }),
 
   app_stats: () => withDatabase((db) => db.prepare(`
@@ -1432,13 +1501,14 @@ export const queryCommands: Record<string, (args: any) => any> = {
       `).all(sinceMs).map((row) => ({ appId: String(row.app_id), day: String(row.day), count: Number(row.count) }));
       // 同一毫秒有两帧时保留 id 大的那一帧
       const latestBy = new Map<string, ReturnType<typeof frameRow>>();
+      const toFrame = frameRows();
       for (const row of db.prepare(`
         SELECT s.id, s.captured_at, s.file_path, s.app_id, s.ocr_text, s.device_id, s.starred, s.note,
                NULL AS ocr_regions, s.file_size, s.window_title
         FROM (SELECT app_id, max(captured_at) AS m FROM screenshots GROUP BY app_id) g
         JOIN screenshots s ON s.app_id IS g.app_id AND s.captured_at = g.m
       `).all()) {
-        const frame = frameRow(row);
+        const frame = toFrame(row);
         const key = frame.appId ?? "";
         const prev = latestBy.get(key);
         if (!prev || frame.id > prev.id) latestBy.set(key, frame);
@@ -1480,7 +1550,7 @@ export const queryCommands: Record<string, (args: any) => any> = {
   favorite_frames: (args = {}) => withDatabase((db) => db.prepare(`
     SELECT ${FRAME_COLUMNS} FROM screenshots
     WHERE starred = 1 ORDER BY captured_at DESC, id DESC LIMIT ? OFFSET ?
-  `).all(args.limit ?? 2000, args.offset ?? 0).map(frameRow)),
+  `).all(args.limit ?? 2000, args.offset ?? 0).map(frameRows())),
 
   // 会话栏：按 updated_at 倒序翻页（游标 beforeUpdatedAt + beforeId）。行带 pinned / source；软删除的不返回。
   // 第一页（没有游标、没有 query、没有 conversationId）另带 pinned：全部置顶的对话。
