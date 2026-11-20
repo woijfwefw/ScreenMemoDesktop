@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  createLoginItem, LOGIN_ITEM_NAME, loggingLoginItemPort, MAC_LOGIN_SERVICE,
+  createLoginItem, LOGIN_ITEM_NAME, LOGIN_ITEM_REASON, loggingLoginItemPort, MAC_LOGIN_PLIST, MAC_LOGIN_SERVICE, plainArgs,
   type LoginItemPort, type LoginItemQuery, type LoginItemWrite,
 } from "./login-item.js";
 
@@ -8,10 +8,14 @@ const EXE = "C:\\Users\\u\\AppData\\Local\\Programs\\ScreenMemoDesktop\\ScreenMe
 const OLD_EXE = "D:\\Apps\\ScreenMemoDesktop\\ScreenMemoDesktop.exe";
 const ARGS = ["--background"];
 
+/** Chromium 的 base::CommandLine::GetArgs()：以 --、-、/ 开头（且不只是前缀本身）的是开关，不算参数 */
+const chromiumGetArgs = (args: string[]): string[] => args.filter((arg) => !/^(--|-|\/)./.test(arg));
+
 /**
- * 假的 Windows 登录项，语义照 Electron 的 browser_win.cc：
- * - Run 键按值名存「程序 + 参数」，StartupApproved 按值名存「是否被用户在系统里关掉」；
- * - get 只返回程序路径（不分大小写）和查询的 path 相同的条目；
+ * 假的 Windows 登录项，语义照 Electron v44 的 browser_win.cc：
+ * - Run 键按值名存「程序 + 参数」（原始命令行），StartupApproved 按值名存「是否被用户在系统里关掉」；
+ * - get 只返回程序路径（不分大小写）和查询的 path 相同的条目，args 是 registry_launch_cmd.GetArgs()——不含开关，
+ *   所以写进去的 --background 读回来是 []；
  * - set 开：写 Run 值，enabled=true 删掉 StartupApproved 里的值（= 允许），false 写成关掉；set 关：两个值都删。
  */
 class FakeWindowsPort implements LoginItemPort {
@@ -24,7 +28,7 @@ class FakeWindowsPort implements LoginItemPort {
     this.gets.push(query);
     const launchItems = [...this.run]
       .filter(([, value]) => value.path.toLowerCase() === (query.path ?? "").toLowerCase())
-      .map(([name, value]) => ({ name, path: value.path, args: [...value.args], scope: "user", enabled: !this.disabled.has(name) }));
+      .map(([name, value]) => ({ name, path: value.path, args: chromiumGetArgs(value.args), scope: "user", enabled: !this.disabled.has(name) }));
     return { openAtLogin: false, launchItems };
   }
 
@@ -43,8 +47,8 @@ class FakeWindowsPort implements LoginItemPort {
 }
 
 function memoryOf(initial: string | null) {
-  const box = { value: initial };
-  return { box, memory: { read: () => box.value, write: (path: string | null) => { box.value = path; } } };
+  const box = { value: initial, writes: 0 };
+  return { box, memory: { read: () => box.value, write: (path: string | null) => { box.value = path; box.writes += 1; } } };
 }
 
 function windowsItem(port: LoginItemPort, previousPath: string | null = null, isPackaged = true) {
@@ -64,7 +68,8 @@ function arrange(registration: Registration, allowed: boolean) {
     previous = OLD_EXE;
   }
   if (registration === "wrong-args") {
-    port.run.set(LOGIN_ITEM_NAME, { path: EXE, args: [] });
+    // 多了一个普通参数（读得回来）；只差开关的读不回来、区分不出，见下面「只差开关」那条
+    port.run.set(LOGIN_ITEM_NAME, { path: EXE, args: ["D:\\stale\\app", "--background"] });
     previous = EXE;
   }
   if (registration !== "none" && !allowed) port.disabled.add(LOGIN_ITEM_NAME);
@@ -81,6 +86,46 @@ describe("Windows：对齐登录项（想要 × 是否已注册 × 路径对不�
     expect(port.sets).toEqual([{ openAtLogin: true, path: EXE, args: ARGS, name: LOGIN_ITEM_NAME, enabled: true }]);
     expect(state).toEqual({ supported: true, registered: true, approvedBySystem: true, status: "ok" });
     expect(box.value).toBe(EXE);
+    expect(box.writes).toBe(1);
+  });
+
+  it("注册之后再对齐（每次启动的 sync_login_item）：Electron 读回的 args 不含 --background，照样认成已注册，不再写", () => {
+    const { port } = arrange("none", true);
+    const { item, box } = windowsItem(port);
+    item.sync(true);
+    // 真实 API 读回来的是 GetArgs()：开关被去掉了
+    expect(port.get({ path: EXE }).launchItems?.[0].args).toEqual([]);
+    const sets = port.sets.length;
+    for (let launch = 0; launch < 3; launch += 1) {
+      expect(item.sync(true)).toEqual({ supported: true, registered: true, approvedBySystem: true, status: "ok" });
+      expect(item.state().status).toBe("ok");
+    }
+    expect(port.sets).toHaveLength(sets);
+    // config.json 里记的路径没变，不重写
+    expect(box.writes).toBe(1);
+  });
+
+  it("只差开关的条目（被人手改掉了 --background）：Electron 读不出开关，认成已注册，不写", () => {
+    const port = new FakeWindowsPort();
+    port.run.set(LOGIN_ITEM_NAME, { path: EXE, args: [] });
+    const { item } = windowsItem(port, EXE);
+    expect(item.sync(true).status).toBe("ok");
+    expect(port.sets).toEqual([]);
+  });
+
+  it("端口给的是原始参数（带 --background）也能对上", () => {
+    const port = new FakeWindowsPort();
+    port.run.set(LOGIN_ITEM_NAME, { path: EXE, args: ARGS });
+    port.get = (query) => ({ openAtLogin: false, launchItems: query.path === EXE ? [{ name: LOGIN_ITEM_NAME, path: EXE, args: ARGS, scope: "user", enabled: true }] : [] });
+    const { item } = windowsItem(port, EXE);
+    expect(item.sync(true).status).toBe("ok");
+    expect(port.sets).toEqual([]);
+  });
+
+  it("plainArgs 照 Chromium 去掉开关：--x、-x、/x；单独的 -- 之后都算普通参数", () => {
+    expect(plainArgs(["--background"])).toEqual([]);
+    expect(plainArgs(["-x", "/y", "file", "--", "--kept", "/kept"])).toEqual(["file", "--kept", "/kept"]);
+    expect(plainArgs(["-", "C:\\a"])).toEqual(["-", "C:\\a"]);
   });
 
   for (const registration of registered) {
@@ -168,7 +213,13 @@ describe("Windows：对齐登录项（想要 × 是否已注册 × 路径对不�
     const { item } = windowsItem(port);
     const state = item.sync(true);
     expect(state.status).toBe("error");
-    expect(state.reason).toBeTruthy();
+    // 自己生成的原因用稳定代码，界面按语言翻译
+    expect(state.reason).toBe(LOGIN_ITEM_REASON.notVisibleAfterRegister);
+  });
+
+  it("没有可打开的设置页：抛出稳定代码", async () => {
+    const item = createLoginItem({ platform: "win32", isPackaged: true, execPath: EXE, port: new FakeWindowsPort() });
+    await expect(item.openSystemSettings()).rejects.toThrow(LOGIN_ITEM_REASON.noSystemSettings);
   });
 
   it("打开系统设置：Windows 启动应用", async () => {
@@ -203,39 +254,68 @@ describe("dev 版", () => {
     expect(lines).toHaveLength(2);
     expect(lines[0]).toContain("--background");
   });
+
+  it("假实现在 macOS 上：从没注册过报 not-found（和真实系统一样），想要开会注册", () => {
+    const lines: string[] = [];
+    const port = loggingLoginItemPort("darwin", (line) => lines.push(line));
+    const item = createLoginItem({ platform: "darwin", isPackaged: false, execPath: "/x", port, fake: true });
+    expect(item.state().status).toBe("off");
+    expect(item.sync(true).status).toBe("ok");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(MAC_LOGIN_PLIST);
+  });
 });
 
 describe("macOS：SMAppService agent", () => {
+  /** 语义照 SMAppService：从没注册过的 agent 报 not-found；包里没有 plist 时注册了也还是 not-found */
   class FakeMacPort implements LoginItemPort {
     sets: LoginItemWrite[] = [];
-    constructor(public status: string) {}
+    constructor(public status: string, private plistInBundle = true) {}
     get(query: LoginItemQuery) {
-      expect(query).toEqual({ type: "agentService", serviceName: MAC_LOGIN_SERVICE });
+      expect(query).toEqual({ type: "agentService", serviceName: MAC_LOGIN_PLIST });
       return { openAtLogin: this.status === "enabled", status: this.status };
     }
     set(settings: LoginItemWrite) {
       this.sets.push(settings);
+      if (!this.plistInBundle) return;
       this.status = settings.openAtLogin ? "enabled" : "not-registered";
     }
   }
   const macItem = (port: LoginItemPort) => createLoginItem({ platform: "darwin", isPackaged: true, execPath: "/Applications/ScreenMemoDesktop.app/Contents/MacOS/ScreenMemoDesktop", port });
 
+  it("serviceName 是 LaunchAgents 下 plist 的文件名（带 .plist），Label 不带", () => {
+    expect(MAC_LOGIN_PLIST).toBe("com.fqyw.screenmemo.desktop.login.plist");
+    expect(MAC_LOGIN_SERVICE).toBe("com.fqyw.screenmemo.desktop.login");
+  });
+
   it.each([
     ["enabled", { registered: true, approvedBySystem: true, status: "ok" }],
     ["requires-approval", { registered: true, approvedBySystem: false, status: "requires-approval" }],
-    ["not-found", { registered: false, approvedBySystem: null, status: "not-found" }],
+    // 从没注册过：系统还不知道这个 agent，不是出错
+    ["not-found", { registered: false, approvedBySystem: null, status: "off" }],
     ["not-registered", { registered: false, approvedBySystem: null, status: "off" }],
   ])("状态 %s 映射到界面状态", (status, expected) => {
     expect(macItem(new FakeMacPort(status)).state()).toEqual({ supported: true, ...expected });
   });
 
-  it("想要开、没注册：用 agentService 注册", () => {
-    const port = new FakeMacPort("not-registered");
-    expect(macItem(port).sync(true).status).toBe("ok");
-    expect(port.sets).toEqual([{ openAtLogin: true, type: "agentService", serviceName: MAC_LOGIN_SERVICE }]);
+  it.each(["not-registered", "not-found"])("想要开、状态 %s（没注册 / 全新安装）：用 agentService 注册", (status) => {
+    const port = new FakeMacPort(status);
+    expect(macItem(port).sync(true)).toEqual({ supported: true, registered: true, approvedBySystem: true, status: "ok" });
+    expect(port.sets).toEqual([{ openAtLogin: true, type: "agentService", serviceName: MAC_LOGIN_PLIST }]);
   });
 
-  it.each(["enabled", "requires-approval", "not-found"])("想要开、状态 %s：不重复注册（要求批准的尊重用户）", (status) => {
+  it("注册之后还是 not-found（包里没有 plist）：报 not-found 带原因代码，之后读状态也一样；想要关后恢复成 off", () => {
+    const port = new FakeMacPort("not-found", false);
+    const item = macItem(port);
+    const expected = { supported: true, registered: false, approvedBySystem: null, status: "not-found", reason: LOGIN_ITEM_REASON.notFoundAfterRegister };
+    expect(item.sync(true)).toEqual(expected);
+    expect(port.sets).toHaveLength(1);
+    expect(item.state()).toEqual(expected);
+    expect(item.sync(false)).toEqual({ supported: true, registered: false, approvedBySystem: null, status: "off" });
+    expect(port.sets).toHaveLength(1);
+  });
+
+  it.each(["enabled", "requires-approval"])("想要开、状态 %s：不重复注册（要求批准的尊重用户）", (status) => {
     const port = new FakeMacPort(status);
     macItem(port).sync(true);
     expect(port.sets).toEqual([]);
@@ -244,7 +324,7 @@ describe("macOS：SMAppService agent", () => {
   it.each(["enabled", "requires-approval"])("想要关、状态 %s：注销", (status) => {
     const port = new FakeMacPort(status);
     expect(macItem(port).sync(false).status).toBe("off");
-    expect(port.sets).toEqual([{ openAtLogin: false, type: "agentService", serviceName: MAC_LOGIN_SERVICE }]);
+    expect(port.sets).toEqual([{ openAtLogin: false, type: "agentService", serviceName: MAC_LOGIN_PLIST }]);
   });
 
   it.each(["not-registered", "not-found"])("想要关、状态 %s：什么都不写", (status) => {

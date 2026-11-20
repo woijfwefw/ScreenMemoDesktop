@@ -7,7 +7,7 @@ import { readConfig, updateConfig, writeConfig } from "./shared/config.js";
 import { openDatabase } from "./shared/db.js";
 import { dataDir } from "./shared/paths.js";
 import { openAtLoginAcknowledged, openAtLoginWanted } from "./engine-runtime.js";
-import type { LoginItemState } from "./login-item.js";
+import { LOGIN_ITEM_REASON, type LoginItemState } from "./login-item.js";
 
 const unsigned = (value: any): number | null => typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 const integer = (value: any): number | null => typeof value === "number" && Number.isInteger(value) ? value : null;
@@ -498,7 +498,7 @@ export const settingsCommands: Record<string, (args: any) => any> = {
     return engineSettings(syncLoginItem(openAtLoginWanted(map)));
   },
   open_login_item_settings: async () => {
-    if (!loginItemProvider) throw new Error("这个系统没有登录项设置");
+    if (!loginItemProvider) throw new Error(LOGIN_ITEM_REASON.noSystemSettings);
     await loginItemProvider.openSystemSettings();
   },
   /** 界面语言：录制图标（由引擎的原生助手显示）读 config.ui_lang 决定菜单文案 */

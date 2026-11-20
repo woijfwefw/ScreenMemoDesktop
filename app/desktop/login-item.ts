@@ -17,8 +17,27 @@ import { posix, win32 } from "node:path";
 /** Windows Run 键的值名。固定写死（不用 AppUserModelId），卸载宏（build/installer.nsh）按这个名字删 */
 export const LOGIN_ITEM_NAME = "ScreenMemoDesktop";
 export const LOGIN_ITEM_ARGS: readonly string[] = ["--background"];
-/** macOS SMAppService 的 agent：plist 是 .app/Contents/Library/LaunchAgents/<serviceName>.plist */
+/** macOS SMAppService 的 agent 的 launchd Label（plist 里的 Label 键） */
 export const MAC_LOGIN_SERVICE = "com.fqyw.screenmemo.desktop.login";
+/**
+ * 传给 Electron 的 serviceName：.app/Contents/Library/LaunchAgents/ 下 plist 的文件名，要带 .plist。
+ * Electron 原样交给 [SMAppService agentServiceWithPlistName:]，不会自己补扩展名；不带的话找不到 plist，
+ * register 失败、status 一直是 not-found。打包时放进去的文件名必须和这个一致。
+ */
+export const MAC_LOGIN_PLIST = `${MAC_LOGIN_SERVICE}.plist`;
+
+/**
+ * 我们自己生成的失败原因（LoginItemState.reason / openSystemSettings 抛出的错误）用稳定的代码，
+ * 由渲染进程按界面语言翻译；系统抛出的原始错误信息照旧透传（不在这张表里的 reason 原样显示）。
+ */
+export const LOGIN_ITEM_REASON = {
+  /** Windows：写了 Run 键，再读却找不到我们的条目（多半被组策略 / 安全软件拦掉） */
+  notVisibleAfterRegister: "not-visible-after-register",
+  /** macOS：注册之后 SMAppService 仍报 notFound（包里没有对应的 LaunchAgents plist，或签名不对） */
+  notFoundAfterRegister: "not-found-after-register",
+  /** 这个系统没有可打开的登录项设置页 */
+  noSystemSettings: "no-system-settings",
+} as const;
 
 export type LoginItemStatus =
   | "ok"
@@ -39,6 +58,7 @@ export interface LoginItemState {
   /** 系统是否允许它在登录时运行：Windows 的启动应用开关、macOS 的登录项批准；没注册或不知道时为 null */
   approvedBySystem: boolean | null;
   status: LoginItemStatus;
+  /** 失败原因：LOGIN_ITEM_REASON 里的代码（界面翻译），或系统抛出的原始错误信息（原样显示） */
   reason?: string;
 }
 
@@ -52,6 +72,7 @@ export interface LoginItemQuery {
 export interface LoginItemLaunchEntry {
   name: string;
   path: string;
+  /** 真实 Electron 只给非开关参数（见 plainArgs） */
   args: string[];
   scope?: string;
   enabled: boolean;
@@ -126,6 +147,29 @@ function sameArgs(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
+const SWITCH_PREFIXES = ["--", "-", "/"];
+
+/**
+ * Windows 上 Electron 读回的 launchItems[].args 是 base::CommandLine::GetArgs()：只有「不是开关」的参数。
+ * Chromium 把 --x、-x、/x 都当开关（单独一个 "--" 之后的才全算普通参数），所以写进去的
+ * `"…\ScreenMemoDesktop.exe" --background` 读回来 args 是 []。比对前两边都按这个规则过滤，
+ * 不管端口给的是原始参数还是 GetArgs() 的结果都能对上。
+ * 代价：只差开关的两个条目（比如被人手改掉了 --background）区分不出来；我们总是按固定值名、带 --background 写，
+ * 为这种手改每次启动都起 reg.exe 读原始值不划算。
+ */
+export function plainArgs(args: readonly string[]): string[] {
+  const plain: string[] = [];
+  let parseSwitches = true;
+  for (const arg of args) {
+    if (parseSwitches && arg === "--") { parseSwitches = false; continue; }
+    if (parseSwitches && SWITCH_PREFIXES.some((prefix) => arg.startsWith(prefix) && arg.length > prefix.length)) continue;
+    plain.push(arg);
+  }
+  return plain;
+}
+
+const EXPECTED_PLAIN_ARGS = plainArgs(LOGIN_ITEM_ARGS);
+
 export function createLoginItem(options: LoginItemOptions): LoginItemController {
   const { platform, port } = options;
   const supported = platform === "win32" || platform === "darwin";
@@ -137,7 +181,7 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
 
   async function openSystemSettings(): Promise<void> {
     const url = loginItemSettingsUrl(platform);
-    if (!url || !options.openExternal) throw new Error("这个系统没有登录项设置");
+    if (!url || !options.openExternal) throw new Error(LOGIN_ITEM_REASON.noSystemSettings);
     await options.openExternal(url);
   }
 
@@ -150,10 +194,13 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
   const ours = (entry: LoginItemLaunchEntry): boolean =>
     entry.name.toLowerCase() === LOGIN_ITEM_NAME.toLowerCase() && entry.scope !== "machine";
 
-  /** exact：程序路径和参数都对；stale：值名是我们的，但路径或参数是旧的 */
+  /**
+   * exact：程序路径和（非开关的）参数都对；stale：值名是我们的，但路径或参数是旧的。
+   * 参数只能比非开关部分，见 plainArgs：Electron 读回来的 args 不含 --background。
+   */
   function inspectWindows(): { exact: LoginItemLaunchEntry | null; stale: LoginItemLaunchEntry | null } {
     const current = (port.get({ path: options.execPath, args: [...LOGIN_ITEM_ARGS] }).launchItems ?? []).filter(ours);
-    const exact = current.find((entry) => sameArgs(entry.args, LOGIN_ITEM_ARGS)) ?? null;
+    const exact = current.find((entry) => sameArgs(plainArgs(entry.args), EXPECTED_PLAIN_ARGS)) ?? null;
     if (exact) return { exact, stale: null };
     if (current.length) return { exact: null, stale: current[0] };
     const previous = options.memory?.read() ?? null;
@@ -182,23 +229,28 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
     });
   }
 
+  /** 记下的「上次注册的程序路径」只在变了时才写（写的是 config.json，每次启动都对齐一次，不能每次都重写） */
+  function remember(path: string | null): void {
+    if (options.memory && options.memory.read() !== path) options.memory.write(path);
+  }
+
   function syncWindows(desired: boolean): LoginItemState {
     const found = inspectWindows();
     if (desired) {
       if (found.exact) {
-        if (options.memory && options.memory.read() !== options.execPath) options.memory.write(options.execPath);
+        remember(options.execPath);
         return windowsState(found.exact);
       }
       // 新注册时允许；改写旧条目时沿用它在系统里的开关（用户在任务管理器里关掉的保持关掉）
       writeWindows(true, found.stale ? found.stale.enabled : true);
-      options.memory?.write(options.execPath);
+      remember(options.execPath);
       const after = inspectWindows();
-      if (!after.exact) return { ...fixed("error"), reason: "注册后在系统里找不到登录项" };
+      if (!after.exact) return { ...fixed("error"), reason: LOGIN_ITEM_REASON.notVisibleAfterRegister };
       return windowsState(after.exact);
     }
     if (found.exact || found.stale) {
       writeWindows(false);
-      options.memory?.write(null);
+      remember(null);
     }
     const after = inspectWindows();
     return windowsState(after.exact ?? after.stale);
@@ -206,13 +258,20 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
 
   /* ---------------- macOS：SMAppService agent ---------------- */
 
-  const macQuery = (): LoginItemQuery => ({ type: "agentService", serviceName: MAC_LOGIN_SERVICE });
+  const macQuery = (): LoginItemQuery => ({ type: "agentService", serviceName: MAC_LOGIN_PLIST });
+
+  /**
+   * 这个进程里注册过、注册之后 SMAppService 仍报 notFound。
+   * 从没注册过的 agent 的 status 本来就是 notFound（系统还不知道它，不是出错），只有注册之后还是 notFound 才算失败。
+   */
+  let macRegisterFailed = false;
 
   function macState(status: string | undefined): LoginItemState {
     switch (status) {
       case "enabled": return { supported, registered: true, approvedBySystem: true, status: "ok" };
       case "requires-approval": return { supported, registered: true, approvedBySystem: false, status: "requires-approval" };
-      case "not-found": return fixed("not-found");
+      case "not-found":
+        return macRegisterFailed ? fixed("not-found", LOGIN_ITEM_REASON.notFoundAfterRegister) : fixed("off");
       default: return fixed("off");
     }
   }
@@ -221,12 +280,18 @@ export function createLoginItem(options: LoginItemOptions): LoginItemController 
     const status = port.get(macQuery()).status;
     if (desired) {
       // requires-approval：用户在「登录项」里关掉了，或还没批准——不再重复注册（会反复弹「已添加后台项目」）
-      // not-found：包里没有 plist，注册也会失败，如实报告
-      if (status === "enabled" || status === "requires-approval" || status === "not-found") return macState(status);
+      if (status === "enabled" || status === "requires-approval") {
+        macRegisterFailed = false;
+        return macState(status);
+      }
+      // not-registered / not-found（从没注册过）：注册，再按注册之后的状态报告
       port.set({ openAtLogin: true, ...macQuery() });
-    } else if (status === "enabled" || status === "requires-approval") {
-      port.set({ openAtLogin: false, ...macQuery() });
+      const after = port.get(macQuery()).status;
+      macRegisterFailed = after === "not-found";
+      return macState(after);
     }
+    macRegisterFailed = false;
+    if (status === "enabled" || status === "requires-approval") port.set({ openAtLogin: false, ...macQuery() });
     return macState(port.get(macQuery()).status);
   }
 
@@ -266,12 +331,14 @@ export function loggingLoginItemPort(platform: NodeJS.Platform, log: (line: stri
   let entry: { path: string; args: string[]; enabled: boolean } | null = null;
   return {
     get(query) {
-      if (platform === "darwin") return { openAtLogin: !!entry, status: entry ? "enabled" : "not-registered", launchItems: [] };
+      // 从没注册过的 SMAppService agent 报 not-found，和真实系统一样
+      if (platform === "darwin") return { openAtLogin: !!entry, status: entry ? "enabled" : "not-found", launchItems: [] };
       const matches = entry && query.path && samePath(platform, entry.path, query.path);
+      // 和 Electron 一样只读回非开关参数（GetArgs()），--background 读不回来
       const launchItems = matches && entry
-        ? [{ name: LOGIN_ITEM_NAME, path: entry.path, args: [...entry.args], scope: "user", enabled: entry.enabled }]
+        ? [{ name: LOGIN_ITEM_NAME, path: entry.path, args: plainArgs(entry.args), scope: "user", enabled: entry.enabled }]
         : [];
-      return { openAtLogin: launchItems.some((item) => sameArgs(item.args, query.args ?? [])), launchItems };
+      return { openAtLogin: launchItems.length > 0, launchItems };
     },
     set(settings) {
       log(`[login-item 假实现] setLoginItemSettings ${JSON.stringify(settings)}`);
