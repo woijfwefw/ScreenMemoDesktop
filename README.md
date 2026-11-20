@@ -35,7 +35,7 @@ flowchart LR
     Preload --> Main[Electron main]
     Main --> Data[数据 Worker]
     Main --> Engine[独立 Node.js 采集引擎]
-    Engine --> Native[Windows C# / macOS Swift helper]
+    Engine --> Native[Windows Rust / macOS Swift helper]
     Engine --> OCR[OCR Worker · ONNX Runtime]
     Data --> DB[(SQLite + FTS5)]
     Engine --> DB
@@ -53,13 +53,13 @@ Electron 负责窗口和桌面接口。数据库查询与维护放在数据 Work
 | `app/desktop/data-worker.ts`、`app/desktop/data` | 数据查询、动态分段、媒体与存储维护 |
 | `app/desktop/shared` | SQLite、配置、路径、运行时与原生接口 |
 | `app/desktop/engine` | 独立采集、去重、编码、OCR 和入库 |
-| `app/native` | Windows C# 与 macOS Swift helper |
+| `app/native` | Windows Rust 与 macOS Swift helper |
 | `app/scripts` | 开发、编译、原生 helper 和发行运行时准备 |
 | `docs` | 技术选型与设计规范 |
 
 ## 开发与构建
 
-开发需要 Node.js 24.14.0 或更新版本、npm，以及目标平台的原生编译工具：Windows 使用 .NET Framework 4.x 的 C# 编译器；macOS 使用 Xcode Command Line Tools 的 `swiftc` 和 macOS SDK。请在目标操作系统及 CPU 架构上构建。
+开发需要 Node.js 24.14.0 或更新版本、npm，以及目标平台的原生编译工具：Windows 使用 Rust 工具链（`1.95.0-x86_64-pc-windows-msvc`）和 Visual Studio 2022 Build Tools 的 MSVC 链接器与 Windows SDK；macOS 使用 Xcode Command Line Tools 的 `swiftc` 和 macOS SDK。请在目标操作系统及 CPU 架构上构建。
 
 ```bash
 cd app
@@ -75,7 +75,7 @@ npm run dist
 
 `dev` 编译桌面代码和原生 helper，再启动 Vite 与 Electron；`build` 生成前端、桌面代码和原生 helper；`dist` 准备独立 Node.js 运行时后生成安装包，输出到 `app/release/`。
 
-发行包携带 Node.js、sharp 和 ONNX Runtime，用户无需单独安装 Node.js。Windows helper 使用系统 .NET Framework 4.x；当前 Electron 44 的 macOS 应用要求 [macOS 13 或更新版本](https://www.electronjs.org/blog/electron-44-0)。首次使用 OCR 时会下载所选模型并校验 SHA-256，保存在数据目录的 `models/`。
+发行包携带 Node.js、sharp 和 ONNX Runtime，用户无需单独安装 Node.js。Windows helper 是原生 exe，不依赖 .NET 或 VC++ 运行库；当前 Electron 44 的 macOS 应用要求 [macOS 13 或更新版本](https://www.electronjs.org/blog/electron-44-0)。首次使用 OCR 时会下载所选模型并校验 SHA-256，保存在数据目录的 `models/`。
 
 开发目录、命令和数据位置详见 [app/README.md](app/README.md)，架构与依赖详见 [技术选型](docs/技术选型.md)，视觉规范见 [设计规范](docs/设计规范.md)。
 

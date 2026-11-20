@@ -5,7 +5,7 @@ Electron + TypeScript + React 桌面应用，包含独立 Node.js 采集引擎�
 ## 环境
 
 - Node.js 24.14.0 或更新版本，以及 npm。
-- Windows：.NET Framework 4.x 的 C# 编译器，脚本从系统 `Microsoft.NET/Framework64` 或 `Framework` 目录查找 `csc.exe`。
+- Windows：Rust 工具链 `1.95.0-x86_64-pc-windows-msvc`（[rustup](https://rustup.rs) 安装后执行 `rustup toolchain install 1.95.0-x86_64-pc-windows-msvc`），以及 Visual Studio 2022 Build Tools（或 Community）的「使用 C++ 的桌面开发」工作负载（MSVC 链接器 `link.exe` 和 Windows 10/11 SDK 的 `rc.exe`）。首次构建需要访问 crates.io；详见 `native/windows/README.md`。
 - macOS：Xcode Command Line Tools，提供 `xcrun`、`swiftc` 和 macOS SDK。Electron 44 应用要求 [macOS 13+](https://www.electronjs.org/blog/electron-44-0)。
 - 发行准备需要可用的 `tar`，用于解压官方 Node.js 运行时。
 
@@ -50,7 +50,7 @@ npm run dev
 | `runtime-stage/engine/` | 发行用 Node.js、引擎代码与原生 npm 依赖 |
 | `release/` | 安装包输出 |
 
-发行包将 Node.js 24.14.0 和引擎放入 `resources/engine/`，将 helper 放入 `resources/native/`。Node.js 归档按官方下载的 SHA-256 清单校验；sharp、ONNX Runtime 及其生产依赖随包提供。Windows helper 使用系统 .NET Framework 4.x CLR，macOS helper 调用系统框架。
+发行包将 Node.js 24.14.0 和引擎放入 `resources/engine/`，将 helper 放入 `resources/native/`。Node.js 归档按官方下载的 SHA-256 清单校验；sharp、ONNX Runtime 及其生产依赖随包提供。Windows helper 是 Rust 编译的原生 exe（C 运行时静态链接，只依赖系统 DLL），macOS helper 调用系统框架。
 
 ## 数据与模型
 
