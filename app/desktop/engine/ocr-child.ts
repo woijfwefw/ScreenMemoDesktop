@@ -1,9 +1,10 @@
 /**
  * OCR 子进程：引擎主进程（OcrSupervisor）有待识别的帧时才 fork 它，它加载模型、跑识别循环，连续空闲
  * idleExitMs 后关库、释放模型会话、自己退出——onnxruntime 和识别时长大的堆只有进程退出才还给系统。
- * - 主进程发 stop：做完手上这帧就退出（主进程等它退出，超时 kill）；
- * - IPC 断了（引擎被强杀 / 崩溃）：手上这帧不做完、不写结果，关库后马上退出——这帧仍是待识别，留给重启后的引擎
- *   拉起的子进程。做完再退的话，新引擎这段时间里拉起的子进程多半会挑中同一帧（都挑最新的），识别两次；
+ * - 主进程发 stop（引擎要停了），或者 IPC 断了（引擎被强杀 / 崩溃）：手上这帧不做完、不写结果，关库后马上退出——
+ *   这帧仍是待识别，下次（或重启后的引擎拉起的子进程）再识别。一帧要 5 秒上下，做完再退的话「停止录制」、
+ *   带停止的退出、安装更新都要白等这么久，还常常等满 5 秒被 kill、这帧照样作废；IPC 断了时做完再退，
+ *   新引擎这段时间里拉起的子进程多半会挑中同一帧（都挑最新的），识别两次；
  * - 系统内存不足：把退避时长报给主进程，释放模型会话、关库、以 0 退出，主进程到点再拉起；
  * - 出任何错（模型下载 / 加载失败、开库失败、识别循环里读写库出错）：发一条 error、以 1 退出，主进程按退避重启。
  * 只在带着 OCR_CHILD_FLAG、有 IPC 通道时才跑；别处 import 它不做任何事。
@@ -70,16 +71,25 @@ async function work(config: OcrChildConfig): Promise<OcrLoopEnd> {
   let database: DatabaseSync | undefined;
   /** 正在识别的帧（onFrameStart 到 onFrameEnd 之间） */
   let busyFrame: number | undefined;
-  const onMessage = (message: Partial<OcrParentMessage> | null) => { if (message?.type === 'stop') stop('收到停止，做完手上这帧就'); };
+  /**
+   * 正在识别就放下这帧、马上退出（不写结果，仍是待识别）。这里是同步的事件回调：写库是同步的，不会正好在写库的
+   * 半中间；推理是一次次的原生调用，回调只会在两次调用之间跑。不调 ocr.close()——识别还在半路（解码可能还在线程池里），
+   * 这时释放会话不安全，进程退出时系统一并回收。不在识别中返回 false：识别循环会因为 stopped 自己返回、正常收尾
+   */
+  const abandonFrame = (): boolean => {
+    if (busyFrame === undefined) return false;
+    console.info(`OCR 子进程放下正在识别的帧 ${busyFrame}，直接退出`);
+    try { database?.close(); } catch (error) { console.warn('关闭数据库失败', error); }
+    process.exit(0);
+  };
+  const onMessage = (message: Partial<OcrParentMessage> | null) => {
+    if (message?.type !== 'stop') return;
+    stop('收到停止');
+    abandonFrame();
+  };
   const onDisconnect = () => {
     stop('和引擎的连接断了');
-    if (busyFrame !== undefined) {
-      // 引擎被强杀：这帧不做完、不写结果（仍是待识别），留给重启后的引擎的 OCR 子进程。这里是同步的事件回调，
-      // 不会正好在写库的半中间；不调 ocr.close()——推理还在线程池里跑，这时释放会话不安全，进程退出时系统一并回收
-      console.info(`OCR 子进程放下正在识别的帧 ${busyFrame}，直接退出`);
-      try { database?.close(); } catch (error) { console.warn('关闭数据库失败', error); }
-      process.exit(0);
-    }
+    if (abandonFrame()) return;
     // 不在识别中：识别循环马上会因为 stopped 返回，正常关会话、关库；万一卡住，过一会儿也直接退出
     setTimeout(() => process.exit(0), DISCONNECT_EXIT_MS).unref();
   };

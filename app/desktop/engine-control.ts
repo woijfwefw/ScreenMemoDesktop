@@ -3,7 +3,7 @@ import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { LOCK_FRESH_MS } from "./engine/instance.js";
+import { LOCK_FRESH_MS, parseWindowsProcess, windowsProcessQueryArgs } from "./engine/instance.js";
 import { spawnEngineDetached } from "./engine-spawn.js";
 import type { CommandMap } from "./shared/commands.js";
 import { dataDir } from "./shared/paths.js";
@@ -80,12 +80,11 @@ let pending: PendingLookup | undefined;
 
 async function defaultProcessQuery(pid: number): Promise<ProcessInfo | null> {
   if (process.platform === "win32") {
-    const result = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      `$engineProcess = Get-CimInstance Win32_Process -Filter 'ProcessId = ${Math.trunc(pid)}'; if ($null -ne $engineProcess) { $engineProcess | Select-Object Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress }`],
-    { windowsHide: true, timeout: 15_000 });
-    if (!result.stdout.trim()) return null;
-    const info = JSON.parse(result.stdout) as { Name?: string; ExecutablePath?: string; CommandLine?: string };
-    return { executable: info.ExecutablePath ?? info.Name ?? "", command: info.CommandLine ?? "" };
+    // 和引擎的实例锁同一条查询：输出编码设成了 UTF-8，安装路径里有中文用户名之类的非 ASCII 字符时命令行才不会变成乱码
+    // （乱码会让在录的引擎一直被认成「不是引擎」：状态显示没在录、停不掉、再点开始报「未能启动」）
+    const result = await execute("powershell.exe", windowsProcessQueryArgs(pid), { windowsHide: true, timeout: 15_000 });
+    const found = parseWindowsProcess(result.stdout);
+    return found && { executable: found.executable || found.name, command: found.command };
   }
   const [image, args] = await Promise.all([
     execute("ps", ["-p", String(Math.trunc(pid)), "-o", "comm="], { timeout: 5_000 }),

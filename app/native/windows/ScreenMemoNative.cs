@@ -107,6 +107,12 @@ internal static class ScreenMemoNative
             case "hideIndicator":
                 RecordingIndicator.Hide();
                 return true;
+            case "indicatorNotice":
+            {
+                var text = StringArg(args, "text");
+                if (String.IsNullOrEmpty(text)) throw new ArgumentException("A notice text is required.");
+                return RecordingIndicator.Notify(StringArg(args, "title") ?? "", text);
+            }
             default: throw new ArgumentException("Unknown native operation: " + operation);
         }
     }
@@ -138,6 +144,34 @@ internal static class ScreenMemoNative
             lock (Gate) current = dispatcher;
             if (current == null) return;
             current.Invoke((MethodInvoker)DisposeIcon);
+        }
+
+        /// <summary>
+        /// 在正在显示的图标上弹一条系统通知（Windows 10/11 上显示成通知中心的通知）。通知区域的新图标默认收在「^」隐藏的
+        /// 图标里，任务栏上看不到，程序也没法把它钉出来，只能这样告诉用户。图标没在显示时什么都不做，返回 false。
+        /// </summary>
+        public static bool Notify(string title, string text)
+        {
+            Control current;
+            lock (Gate) current = dispatcher;
+            if (current == null) return false;
+            var shown = false;
+            current.Invoke((MethodInvoker)(() =>
+            {
+                if (icon == null || !icon.Visible) return;
+                // 标题最多 63 个字符、正文最多 255 个（Shell_NotifyIcon 的上限），超过的截掉
+                icon.BalloonTipTitle = Clip(title, 63);
+                icon.BalloonTipText = Clip(text, 255);
+                icon.BalloonTipIcon = ToolTipIcon.None;
+                icon.ShowBalloonTip(10000);
+                shown = true;
+            }));
+            return shown;
+        }
+
+        private static string Clip(string value, int length)
+        {
+            return value.Length > length ? value.Substring(0, length) : value;
         }
 
         public static void Shutdown()
@@ -216,7 +250,7 @@ internal static class ScreenMemoNative
                 };
             }
             // NotifyIcon.Text 超过 63 个字符会抛异常
-            icon.Text = tooltip.Length > 63 ? tooltip.Substring(0, 63) : tooltip;
+            icon.Text = Clip(tooltip, 63);
             var menu = new ContextMenu();
             if (!String.IsNullOrEmpty(openLabel))
                 menu.MenuItems.Add(new MenuItem(MenuText(openLabel), (sender, e) =>

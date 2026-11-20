@@ -4,6 +4,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const tmp = vi.hoisted(() => ({ dir: "" }));
 vi.mock("./shared/paths.js", () => ({ dataDir: () => tmp.dir }));
 
+// 模拟没开「UTF-8 全球语言支持」的系统：codePage 不为 0 时，engine-control 起的 PowerShell 一上来输出编码就是那个
+// OEM 代码页（中文系统 936、西欧 850），和那种系统上 PowerShell 5.1 的缺省一样；查询自己设的编码要能盖过它。
+// 其余调用原样转给真的 child_process
+const oem = vi.hoisted(() => ({ codePage: 0 }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const { promisify } = await import("node:util");
+  const withOem = (file: string, args: readonly string[] = []) => {
+    if (!oem.codePage || !/powershell/i.test(file) || args.length === 0) return [...args];
+    const copy = [...args];
+    copy[copy.length - 1] = `[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(${oem.codePage}); ${copy.at(-1)}`;
+    return copy;
+  };
+  type Loose = (...values: unknown[]) => unknown;
+  const execFile = ((file: string, args: readonly string[], ...rest: unknown[]) =>
+    (actual.execFile as unknown as Loose)(file, withOem(file, args), ...rest)) as unknown as typeof actual.execFile;
+  const execFileAsync = promisify(actual.execFile) as unknown as Loose;
+  Object.assign(execFile, { [promisify.custom]: (file: string, args: readonly string[], options?: unknown) => execFileAsync(file, withOem(file, args), options) });
+  return { ...actual, execFile };
+});
+
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -405,4 +426,34 @@ describe("进程身份缓存（A1）与 start() 竞态", () => {
     await expect(Promise.resolve(control.engineCommands.start_engine({}))).rejects.toThrow(/未能启动/);
     expect(Date.now() - started).toBeLessThan(4000);
   }, 30_000);
+});
+
+describe.runIf(process.platform === "win32")("真实的身份查询：PowerShell 按 OEM 代码页输出的系统", () => {
+  beforeEach(() => {
+    tmp.dir = mkdtempSync(join(tmpdir(), "sm-oem-"));
+    // 打包版装在用户目录下（%LOCALAPPDATA%\Programs）：中文本地账户、José 这样的用户名原样出现在入口脚本的路径里
+    const folder = join(tmp.dir, "用户 张三 José", "resources");
+    mkdirSync(folder, { recursive: true });
+    entry = join(folder, "fake-engine.cjs");
+    writeFileSync(entry, FAKE_ENGINE);
+  });
+  afterEach(async () => {
+    oem.codePage = 0;
+    if (engine?.pid && alive(engine.pid)) process.kill(engine.pid);
+    engine = undefined;
+    await delay(100);
+    rmSync(tmp.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  for (const codePage of [936, 850]) {
+    it(`代码页 ${codePage}：入口路径带中文和 é 时照样认出在录的引擎（不会显示没在录、停不掉）`, async () => {
+      oem.codePage = codePage;
+      const control = await loadControl();
+      const pid = await startFakeEngine("honor");
+      await expect(Promise.resolve(control.engineCommands.engine_status({}))).resolves.toMatchObject({ running: true, pid });
+      // 认出来了才停得掉：「停止录制」写下停止请求、等它退出
+      await expect(Promise.resolve(control.engineCommands.stop_engine({}))).resolves.toMatchObject({ running: false });
+      expect(await waitFor(() => !alive(pid), 5000)).toBe(true);
+    }, 60_000);
+  }
 });
