@@ -25,6 +25,7 @@ import { useDaySegments } from "./timeline/useDaySegments";
 import { markIconMissing, setIconRequester, useAppPalette } from "./timeline/appColor";
 import { rankApps } from "./timeline/bins";
 import { AiTitlebarSlot, type AskAiContext } from "./pages/ai/index";
+import { liveDayCount, startVisiblePolling } from "./refreshPolicy";
 
 initTheme();
 initMediaProtection();
@@ -131,16 +132,17 @@ function MainApp() {
   const today = dayKey(new Date(now));
   const isToday = selectedDay === today;
 
-  // 统计，15 秒轻刷新（reloadStats：星标等本地改动后立刻对一次账）
+  // 统计，15 秒轻刷新（reloadStats：星标等本地改动后立刻对一次账）。窗口隐藏时不轮询，变回可见立刻刷新一次
   const reloadStats = useRef<() => void>(() => {});
   useEffect(() => {
-    const load = () => invoke<HomeStats>("home_stats").then(setStats).catch(() => {});
+    const load = () => {
+      invoke<HomeStats>("home_stats").then(setStats).catch(() => {});
+    };
     reloadStats.current = load;
-    load();
-    const t = setInterval(load, 15000);
+    const stop = startVisiblePolling(load, 15000);
     window.addEventListener("sm-storage-updated", load);
     return () => {
-      clearInterval(t);
+      stop();
       window.removeEventListener("sm-storage-updated", load);
     };
   }, []);
@@ -164,13 +166,14 @@ function MainApp() {
     return () => window.removeEventListener("sm-storage-updated", refresh);
   }, []);
 
-  // 引擎状态，5 秒轮询
-  useEffect(() => {
-    const load = () => invoke<EngineStatus>("engine_status").then(setEngine).catch(() => {});
-    load();
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
-  }, []);
+  // 引擎状态，5 秒轮询；窗口隐藏时不轮询，变回可见立刻刷新一次
+  useEffect(
+    () =>
+      startVisiblePolling(() => {
+        invoke<EngineStatus>("engine_status").then(setEngine).catch(() => {});
+      }, 5000),
+    [],
+  );
 
   // 启动时自动拉起引擎（设置里可关；未授权屏幕录制时不拉起）
   const autoStartFired = useRef(false);
@@ -201,6 +204,8 @@ function MainApp() {
 
   // 当天帧：整天全部拉下来（活动条、右栏、小时分组、「最早一帧」都按全天算），不带 OCR 区域坐标
   // （命中框只在搜索结果里画）。同一天的刷新沿用没变的帧对象，见 reuseFrames。
+  // 只有选中今天时才跟着 todayCount 重拉（liveDayCount）；过去某天只在换天、存储变化时拉
+  const dayCount = liveDayCount(selectedDay, today, stats?.todayCount);
   const framesDay = useRef("");
   useEffect(() => {
     const day = selectedDay;
@@ -220,7 +225,7 @@ function MainApp() {
     return () => {
       cancelled = true;
     };
-  }, [selectedDay, stats?.todayCount, storageRevision]);
+  }, [selectedDay, dayCount, storageRevision]);
 
   // 搜索（防抖；cancelled 防清空后迟到的响应把 UI 拽回搜索态）
   useEffect(() => {
