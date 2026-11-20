@@ -23,12 +23,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnEngineDetached } from "./engine-spawn.js";
-import { LOCK_FRESH_MS } from "./engine/instance.js";
+import { heartbeatStaleAfterMs } from "./shared/browser-policy.js";
 import {
   createLoginItem, LOGIN_ITEM_REGISTERING_FILE, LOGIN_ITEM_REGISTERING_MS, MAC_LOGIN_PLIST, markLoginItemRegistering,
   type LoginItemPort, type LoginItemWrite,
 } from "./login-item.js";
-import { runLoginLaunch, runningEngine, type LoginLaunchDeps, type SpawnedEngine } from "./login-launch.js";
+import { heartbeatAdvances, runLoginLaunch, runningEngine, type LoginLaunchDeps, type SpawnedEngine } from "./login-launch.js";
+
+/** 缺省采集间隔（5 s）下宿主判断「是否在录」的心跳过期时间：30 s */
+const STALE_MS = heartbeatStaleAfterMs(5_000);
 
 const RUNTIME = {
   resources: "C:\\Program Files\\ScreenMemo\\resources",
@@ -48,6 +51,8 @@ function setup(overrides: Partial<LoginLaunchDeps> = {}) {
   const logs: string[] = [];
   const spawnEngine = vi.fn((_options: Parameters<LoginLaunchDeps["spawnEngine"]>[0]) => child as SpawnedEngine);
   const screenAccess = vi.fn(() => "granted");
+  // 确认心跳在走时的等待：缺省立刻返回、心跳不动（真等会让测试慢上几十秒）
+  const sleep = vi.fn(async (_ms: number) => {});
   const deps: LoginLaunchDeps = {
     platform: "win32",
     readConfig: () => ({ open_at_login: true, open_at_login_ack: true }),
@@ -57,9 +62,10 @@ function setup(overrides: Partial<LoginLaunchDeps> = {}) {
     spawnEngine,
     exit: (code) => { exits.push(code); },
     log: (line) => { logs.push(line); },
+    sleep,
     ...overrides,
   };
-  return { deps, child, exits, logs, spawnEngine, screenAccess };
+  return { deps, child, exits, logs, spawnEngine, screenAccess, sleep };
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -205,42 +211,82 @@ describe("登录启动器", () => {
     const NOW = 1_800_000_000_000;
     /** 这次开机在一小时前 */
     const BOOT = NOW - 3_600_000;
+    const heartbeatFile = () => join(tmp.dir, "engine.heartbeat");
     const writeEngine = (pid: number, heartbeat: string | null) => {
       writeFileSync(join(tmp.dir, "engine.pid"), String(pid));
-      if (heartbeat !== null) writeFileSync(join(tmp.dir, "engine.heartbeat"), heartbeat);
+      if (heartbeat !== null) writeFileSync(heartbeatFile(), heartbeat);
     };
     const timing = { now: () => NOW, bootTime: () => BOOT };
+    /** 真在跑的引擎：每次等待之后心跳都往前走一步 */
+    const ticking = (start: number) => {
+      let beat = start;
+      return vi.fn(async (_ms: number) => { beat += 5_000; writeFileSync(heartbeatFile(), String(beat)); });
+    };
 
-    it("engine.pid 的进程活着（就是本进程，真的 process.kill(pid, 0)）+ 心跳新鲜：不拉起，记一行，退出码 0；不起 PowerShell", async () => {
+    it("engine.pid 的进程活着（就是本进程，真的 process.kill(pid, 0)）+ 心跳新鲜且还在走：不拉起，记一行，退出码 0；不起 PowerShell", async () => {
       writeEngine(process.pid, String(Date.now() - 2_000));
-      const { deps, exits, spawnEngine, logs } = setup();
+      const sleep = vi.fn(async () => { writeFileSync(heartbeatFile(), String(Date.now())); });
+      const { deps, exits, spawnEngine, logs } = setup({ sleep });
       await expect(runLoginLaunch(deps)).resolves.toBe(0);
       expect(spawnEngine).not.toHaveBeenCalled();
       expect(exits).toEqual([0]);
+      expect(sleep).toHaveBeenCalledOnce();
       expect(logs.join("\n")).toContain(`录制引擎已在运行（pid ${process.pid}）`);
       expect(proc.calls).toEqual([]);
     });
 
-    it("没有权限碰它（EPERM，提升权限运行的引擎）也算在跑", async () => {
-      writeEngine(777, String(NOW - 5_000));
-      const { deps, spawnEngine } = setup({ ...timing, processState: () => "denied" });
+    it("注销后马上重新登录：旧心跳还新鲜、旧 pid 被新进程复用，但心跳不再走——等到心跳过期后照常拉起", async () => {
+      writeEngine(777, String(NOW - 4_000));
+      const { deps, child, spawnEngine, sleep, logs } = setup({ ...timing, processState: () => "alive" });
+      const run = runLoginLaunch(deps);
+      await vi.waitFor(() => expect(spawnEngine).toHaveBeenCalledOnce());
+      child.emit("spawn");
+      await expect(run).resolves.toBe(0);
+      // 只等到这次看到的心跳过期为止：(30 s − 4 s) / 0.5 s
+      const waited = sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0);
+      expect(waited).toBe(STALE_MS - 4_000);
+      expect(logs.join("\n")).toContain("心跳没再更新");
+    });
+
+    it("等的时候心跳被删了（引擎正在停）：照常拉起", async () => {
+      writeEngine(777, String(NOW - 1_000));
+      const sleep = vi.fn(async () => { rmSync(heartbeatFile(), { force: true }); });
+      const { deps, child, spawnEngine } = setup({ ...timing, processState: () => "alive", sleep });
+      const run = runLoginLaunch(deps);
+      await vi.waitFor(() => expect(spawnEngine).toHaveBeenCalledOnce());
+      child.emit("spawn");
+      await expect(run).resolves.toBe(0);
+      expect(sleep).toHaveBeenCalledOnce();
+    });
+
+    it("采集间隔按配置算：间隔 20 s 时 40 s 前的心跳还算新鲜，心跳在走就不拉起", async () => {
+      writeEngine(777, String(NOW - 40_000));
+      const { deps, spawnEngine } = setup({
+        ...timing, processState: () => "alive", sleep: ticking(NOW - 40_000),
+        readConfig: () => ({ open_at_login: true, open_at_login_ack: true, capture_interval_ms: 20_000 }),
+      });
       await expect(runLoginLaunch(deps)).resolves.toBe(0);
       expect(spawnEngine).not.toHaveBeenCalled();
     });
 
     it.each([
       ["进程已经没了", "gone", String(NOW - 5_000)],
-      ["心跳超过 LOCK_FRESH_MS 没更新", "alive", String(NOW - LOCK_FRESH_MS - 1)],
+      ["没有权限碰它（EPERM）：登录时不会已有提升权限的引擎，多半是 pid 被系统进程复用", "denied", String(NOW - 5_000)],
+      ["缺省采集间隔下心跳 40 秒前（超过 max(30 s, 3 × 间隔)）", "alive", String(NOW - 40_000)],
+      ["心跳比现在还晚 10 分钟（墙钟被往回拨）", "alive", String(NOW + 10 * 60_000)],
       ["心跳是上一次开机写的（pid 被别的进程复用）", "alive", String(BOOT - 60_000)],
       ["心跳写着 0（引擎退出时没删掉）", "alive", "0"],
       ["没有心跳文件（引擎刚起来、或已经停下）", "alive", null],
-    ] as const)("%s：照常拉起", async (_label, state, heartbeat) => {
+    ] as const)("%s：不等，照常拉起", async (_label, state, heartbeat) => {
       writeEngine(777, heartbeat);
-      const { deps, child, spawnEngine } = setup({ ...timing, processState: () => state });
+      // 就算之后心跳会走，看第一眼就不像在跑的也不去等
+      const sleep = ticking(NOW);
+      const { deps, child, spawnEngine } = setup({ ...timing, processState: () => state, sleep });
       const run = runLoginLaunch(deps);
       child.emit("spawn");
       await expect(run).resolves.toBe(0);
       expect(spawnEngine).toHaveBeenCalledOnce();
+      expect(sleep).not.toHaveBeenCalled();
     });
 
     it("没有 engine.pid：照常拉起，不查进程", async () => {
@@ -255,8 +301,21 @@ describe("登录启动器", () => {
 
     it("心跳内容读不出数字（正好在写）：按文件修改时间算", () => {
       writeEngine(process.pid, "");
-      expect(runningEngine(tmp.dir)).toBe(process.pid);
-      expect(runningEngine(tmp.dir, { now: Date.now() + LOCK_FRESH_MS + 60_000 })).toBeNull();
+      expect(runningEngine(tmp.dir)?.pid).toBe(process.pid);
+      expect(runningEngine(tmp.dir, { now: Date.now() + STALE_MS + 60_000 })).toBeNull();
+    });
+
+    it("heartbeatAdvances 不看墙钟、只按次数等：最多等到看到的心跳过期", async () => {
+      writeEngine(777, String(NOW - 10_000));
+      const sleep = vi.fn(async (_ms: number) => {});
+      await expect(heartbeatAdvances(tmp.dir, { pid: 777, beat: NOW - 10_000 }, { now: NOW, staleAfterMs: 30_000, sleep, pollMs: 1_000 }))
+        .resolves.toBe(false);
+      expect(sleep).toHaveBeenCalledTimes(20);
+      // 心跳稍晚于现在（时钟误差之内）：最多等 staleAfterMs
+      sleep.mockClear();
+      await expect(heartbeatAdvances(tmp.dir, { pid: 777, beat: NOW + 3_000 }, { now: NOW, staleAfterMs: 30_000, sleep, pollMs: 1_000 }))
+        .resolves.toBe(false);
+      expect(sleep).toHaveBeenCalledTimes(30);
     });
   });
 

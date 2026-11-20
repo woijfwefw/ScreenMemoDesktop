@@ -153,8 +153,8 @@ const CORE_EN: Record<string, string> = {
   // —— 引导「权限」那一步（macOS）的说明
   "权限已生效。开发模式下它记在启动引擎的宿主应用名下，列表里暂时看不到 ScreenMemo 是正常的；正式安装版会以 ScreenMemo 自己的名字出现并申请授权。":
     "Permission granted. In development mode it's recorded under the host app that launched the recorder, so it's normal not to see ScreenMemo in the list yet; installed builds appear and ask under ScreenMemo's own name.",
-  "开发模式下请在列表中勾选启动它的宿主应用（如终端 / Claude）；正式安装版会以 ScreenMemo 自己的名字出现。另外 macOS 会定期（约每月）要求重新确认授权，这是系统行为；授权失效期间截不到屏幕、不会记下任何画面，菜单栏的录制图标仍会显示，可在「设置 › 屏幕录制权限」查看授权状态。":
-    "In development mode, tick the host app that launched it (such as Terminal or Claude); installed builds appear under ScreenMemo's own name. macOS also asks you to reconfirm this permission periodically (about once a month); that's system behavior. While the permission has lapsed, nothing on screen can be captured or recorded, even though the recording icon stays in the menu bar. Check its status in Settings › Screen recording permission.",
+  "开发模式下请在列表中勾选启动它的宿主应用（如终端 / Claude）；正式安装版会以 ScreenMemo 自己的名字出现。另外 macOS 会定期（约每月）要求重新确认授权，这是系统行为；授权失效期间截不到屏幕、不会记下任何画面，菜单栏的录制图标仍会显示，可在「设置 › 录制 › 屏幕录制权限」查看授权状态。":
+    "In development mode, tick the host app that launched it (such as Terminal or Claude); installed builds appear under ScreenMemo's own name. macOS also asks you to reconfirm this permission periodically (about once a month); that's system behavior. While the permission has lapsed, nothing on screen can be captured or recorded, even though the recording icon stays in the menu bar. Check its status in Settings › Recording › Screen recording permission.",
   "前往授权": "Grant access",
   "外观": "Appearance",
   "主题": "Theme",
