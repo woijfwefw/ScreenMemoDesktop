@@ -1,7 +1,10 @@
 // 采集循环（不含 OCR）的进程内存：模拟引擎主线程一轮轮地 回传解析 → FrameDeduper 去重 → Store.saveFrame 存帧，
 // 跑完看常驻内存和峰值。引擎主线程启动时会调 tuneSharp()（关 libvips 缓存、单线程），这里默认也调；--untuned 不调，用来对比。
-// 存帧落在临时数据目录里，跑完删掉。
-import { args, cpuSeconds, distDir, importDist, intArg, listFrames, machine, makeTemp, mb, peakRssMb, removeTemp, round } from "./lib.mjs";
+// 旧版本的编译产物没有 tuneSharp，结果里按实际情况标注（不会标成引擎设置）。存帧落在临时数据目录里，跑完删掉。
+import {
+  TUNE_SHARP_LABELS, applyTuneSharp, args, cpuSeconds, distDir, importDist, intArg, listFrames, machine, makeTemp, mb,
+  peakRssMb, removeTemp, round,
+} from "./lib.mjs";
 
 const usage = `
 用法：node scripts/perf/bench-loop.mjs --frames <样本帧目录> [选项]
@@ -25,7 +28,7 @@ const { FrameDeduper } = await importDist(dist, "engine/dedupe.js");
 const { Store } = await importDist(dist, "engine/store.js");
 const { CaptureRules } = await importDist(dist, "engine/config.js");
 const { nativeModule } = await importDist(dist, "shared/runtime.js");
-if (!values.untuned) tuneSharp?.(); // 旧版本的编译产物里没有 tuneSharp
+const tuning = applyTuneSharp(tuneSharp, { skip: values.untuned });
 const sharp = nativeModule("sharp");
 
 const temp = makeTemp("loop");
@@ -47,7 +50,7 @@ try {
   store.close();
   const memory = process.memoryUsage();
   console.log(JSON.stringify({
-    mode: values.untuned ? "untuned（sharp 默认缓存、多线程）" : "引擎设置（tuneSharp）",
+    mode: TUNE_SHARP_LABELS[tuning], tuneSharp: tuning,
     frames: files.length, passes, saved,
     rssStartMB: mb(rssStart), rssEndMB: mb(memory.rss), peakRssMB: peakRssMb(), heapUsedMB: mb(memory.heapUsed), externalMB: mb(memory.external),
     cpuSeconds: round(cpuSeconds() - cpu, 1), machine: machine(),
