@@ -69,6 +69,55 @@ private final class FirstFrameCapture: NSObject, SCStreamOutput, SCStreamDelegat
     }
 }
 
+/// 录制图标：菜单栏里一个红色的录制圆点，点开是「打开 ScreenMemo」「停止录制」；选了就往 stdout 写一行事件。
+/// 事件循环在主线程（NSApplication.run），stdin 在后台线程读，所以菜单随时能响应。
+@available(macOS 12.3, *)
+@MainActor
+private final class RecordingIndicator: NSObject {
+    static let shared = RecordingIndicator()
+    private var statusItem: NSStatusItem?
+
+    func show(tooltip: String, openLabel: String?, stopLabel: String) {
+        // 菜单栏图标要 accessory：仍不进 Dock、不抢焦点；prohibited 下菜单弹不出来
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = item
+        if let button = item.button {
+            let image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: tooltip)
+            image?.isTemplate = true
+            button.image = image
+            button.contentTintColor = .systemRed
+            button.toolTip = tooltip
+        }
+        // 左键、右键点图标都弹这个菜单
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        if let openLabel, !openLabel.isEmpty {
+            let open = NSMenuItem(title: openLabel, action: #selector(openApp), keyEquivalent: "")
+            open.target = self
+            menu.addItem(open)
+        }
+        let stop = NSMenuItem(title: stopLabel, action: #selector(stopRecording), keyEquivalent: "")
+        stop.target = self
+        menu.addItem(stop)
+        item.menu = menu
+    }
+
+    func hide() {
+        guard let item = statusItem else { return }
+        NSStatusBar.system.removeStatusItem(item)
+        statusItem = nil
+    }
+
+    @objc private func openApp() {
+        ScreenMemoNative.writeLine(["event": "indicator", "action": "open"])
+    }
+
+    @objc private func stopRecording() {
+        ScreenMemoNative.writeLine(["event": "indicator", "action": "stop"])
+    }
+}
+
 @available(macOS 12.3, *)
 @main
 private struct ScreenMemoNative {
@@ -106,8 +155,17 @@ private struct ScreenMemoNative {
         } catch {
             response = ["id": id, "error": error.localizedDescription]
         }
+        writeLine(response)
+    }
+
+    /// 响应行和录制图标的事件行都从这里写 stdout；加锁保证整行写出、互不交错。
+    private static let outputLock = NSLock()
+
+    static func writeLine(_ object: [String: Any]) {
+        outputLock.lock()
+        defer { outputLock.unlock() }
         do {
-            var bytes = try JSONSerialization.data(withJSONObject: response, options: [.fragmentsAllowed])
+            var bytes = try JSONSerialization.data(withJSONObject: object, options: [.fragmentsAllowed])
             bytes.append(0x0a)
             try FileHandle.standardOutput.write(contentsOf: bytes)
         } catch {
@@ -150,6 +208,19 @@ private struct ScreenMemoNative {
             request.usesLanguageCorrection = true
             try VNImageRequestHandler(url: URL(fileURLWithPath: path), options: [:]).perform([request])
             return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+        case "showIndicator":
+            guard let stopLabel = args["stopLabel"] as? String, !stopLabel.isEmpty else {
+                throw NativeError(message: "A stop label is required.")
+            }
+            RecordingIndicator.shared.show(
+                tooltip: args["tooltip"] as? String ?? "ScreenMemo",
+                openLabel: args["openLabel"] as? String,
+                stopLabel: stopLabel
+            )
+            return true
+        case "hideIndicator":
+            RecordingIndicator.shared.hide()
+            return true
         default:
             throw NativeError(message: "Unknown native operation: \(operation)")
         }

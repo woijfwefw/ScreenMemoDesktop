@@ -8,6 +8,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -27,11 +28,16 @@ internal static class ScreenMemoNative
     private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll")]
     private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr icon);
 
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer
     {
         MaxJsonLength = Int32.MaxValue
     };
+
+    // 响应行（主线程）和录制图标的事件行（图标线程）都写 stdout，必须整行互斥，不能交错
+    private static readonly object OutputLock = new object();
 
     [STAThread]
     private static void Main()
@@ -39,6 +45,8 @@ internal static class ScreenMemoNative
         Console.InputEncoding = new UTF8Encoding(false);
         Console.OutputEncoding = new UTF8Encoding(false);
         SetProcessDPIAware();
+        // 正常退出（stdin 关闭、Ctrl+C）时把托盘图标收掉，避免通知区域留下残影
+        AppDomain.CurrentDomain.ProcessExit += (sender, e) => RecordingIndicator.Shutdown();
         string line;
         while ((line = Console.ReadLine()) != null)
         {
@@ -52,12 +60,24 @@ internal static class ScreenMemoNative
                     ? argsValue as Dictionary<string, object>
                     : new Dictionary<string, object>();
                 var result = Handle((string)request["operation"], args ?? new Dictionary<string, object>());
-                Console.WriteLine(Json.Serialize(new { id = id, result = result }));
+                WriteLine(new { id = id, result = result });
             }
             catch (Exception error)
             {
-                Console.WriteLine(Json.Serialize(new { id = id, error = error.GetBaseException().Message }));
+                WriteLine(new { id = id, error = error.GetBaseException().Message });
             }
+        }
+        RecordingIndicator.Shutdown();
+    }
+
+    private static void WriteLine(object value)
+    {
+        var text = Json.Serialize(value);
+        lock (OutputLock)
+        {
+            Console.Out.Write(text);
+            Console.Out.Write('\n');
+            Console.Out.Flush();
         }
     }
 
@@ -72,7 +92,256 @@ internal static class ScreenMemoNative
             case "listInstalledApps": return ListInstalledApps();
             case "appIcon": return AppIcon(StringArg(args, "id"), StringArg(args, "path"));
             case "visionRecognize": throw new NotSupportedException("Vision OCR is only available on macOS.");
+            case "showIndicator":
+            {
+                var stopLabel = StringArg(args, "stopLabel");
+                if (String.IsNullOrEmpty(stopLabel)) throw new ArgumentException("A stop label is required.");
+                RecordingIndicator.Show(StringArg(args, "tooltip") ?? "ScreenMemo", StringArg(args, "openLabel"), stopLabel);
+                return true;
+            }
+            case "hideIndicator":
+                RecordingIndicator.Hide();
+                return true;
             default: throw new ArgumentException("Unknown native operation: " + operation);
+        }
+    }
+
+    /// <summary>
+    /// 录制图标：通知区域里一个带红点的 ScreenMemo 图标，菜单里「打开」「停止」两项，点了就往 stdout 写一行事件。
+    /// 图标跑在自己的 STA 线程上（Application.Run 消息循环），主线程照常阻塞读 stdin 处理请求。
+    /// </summary>
+    private static class RecordingIndicator
+    {
+        private static readonly object Gate = new object();
+        private static readonly MethodInfo ShowContextMenuMethod =
+            typeof(NotifyIcon).GetMethod("ShowContextMenu", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static Control dispatcher;
+        private static Thread thread;
+        // 以下字段只在图标线程上读写
+        private static NotifyIcon icon;
+        private static Icon iconImage;
+        private static IntPtr iconHandle = IntPtr.Zero;
+
+        public static void Show(string tooltip, string openLabel, string stopLabel)
+        {
+            EnsureThread().Invoke((MethodInvoker)(() => Apply(tooltip, openLabel, stopLabel)));
+        }
+
+        public static void Hide()
+        {
+            Control current;
+            lock (Gate) current = dispatcher;
+            if (current == null) return;
+            current.Invoke((MethodInvoker)DisposeIcon);
+        }
+
+        public static void Shutdown()
+        {
+            Control current;
+            Thread worker;
+            lock (Gate)
+            {
+                current = dispatcher;
+                worker = thread;
+                dispatcher = null;
+                thread = null;
+            }
+            if (current == null) return;
+            try
+            {
+                current.Invoke((MethodInvoker)(() =>
+                {
+                    DisposeIcon();
+                    current.Dispose();
+                    Application.ExitThread();
+                }));
+            }
+            catch (InvalidOperationException) { } // 也包括 ObjectDisposedException：图标线程已经结束
+            worker.Join(2000);
+        }
+
+        private static Control EnsureThread()
+        {
+            lock (Gate)
+            {
+                if (dispatcher != null) return dispatcher;
+                Control created = null;
+                Exception failure = null;
+                var ready = new ManualResetEvent(false);
+                var worker = new Thread(() =>
+                {
+                    try
+                    {
+                        created = new Control();
+                        // 取一次 Handle 才会真正建窗口，之后才能往这个线程 Invoke
+                        var handle = created.Handle;
+                    }
+                    catch (Exception error)
+                    {
+                        failure = error;
+                    }
+                    ready.Set();
+                    if (failure == null) Application.Run();
+                });
+                worker.SetApartmentState(ApartmentState.STA);
+                worker.IsBackground = true;
+                worker.Name = "ScreenMemo recording indicator";
+                worker.Start();
+                ready.WaitOne();
+                ready.Close();
+                if (failure != null) throw new InvalidOperationException("The recording indicator could not start.", failure);
+                dispatcher = created;
+                thread = worker;
+                return created;
+            }
+        }
+
+        private static void Apply(string tooltip, string openLabel, string stopLabel)
+        {
+            if (icon == null)
+            {
+                iconImage = CreateRecordingIcon();
+                icon = new NotifyIcon { Icon = iconImage };
+                // 右键由 NotifyIcon 自己弹菜单；左键单击也弹同一个菜单
+                icon.MouseUp += (sender, e) =>
+                {
+                    if (e.Button != MouseButtons.Left || ShowContextMenuMethod == null) return;
+                    try { ShowContextMenuMethod.Invoke(icon, null); }
+                    catch (TargetInvocationException) { }
+                };
+            }
+            // NotifyIcon.Text 超过 63 个字符会抛异常
+            icon.Text = tooltip.Length > 63 ? tooltip.Substring(0, 63) : tooltip;
+            var menu = new ContextMenu();
+            if (!String.IsNullOrEmpty(openLabel))
+                menu.MenuItems.Add(new MenuItem(MenuText(openLabel), (sender, e) => Emit("open")));
+            menu.MenuItems.Add(new MenuItem(MenuText(stopLabel), (sender, e) => Emit("stop")));
+            var previous = icon.ContextMenu;
+            icon.ContextMenu = menu;
+            if (previous != null) previous.Dispose();
+            icon.Visible = true;
+        }
+
+        private static string MenuText(string label)
+        {
+            return label.Replace("&", "&&");
+        }
+
+        private static void Emit(string action)
+        {
+            WriteLine(new Dictionary<string, object> { { "event", "indicator" }, { "action", action } });
+        }
+
+        private static void DisposeIcon()
+        {
+            if (icon != null)
+            {
+                var menu = icon.ContextMenu;
+                icon.Visible = false;
+                icon.Dispose();
+                if (menu != null) menu.Dispose();
+                icon = null;
+            }
+            if (iconImage != null)
+            {
+                iconImage.Dispose();
+                iconImage = null;
+            }
+            if (iconHandle != IntPtr.Zero)
+            {
+                DestroyIcon(iconHandle);
+                iconHandle = IntPtr.Zero;
+            }
+        }
+
+        /// <summary>应用图标右下角叠一个红色圆点；没有内嵌图标时就是一个红色圆点。运行时用 GDI+ 画，不依赖安装包里的其他文件。</summary>
+        private static Icon CreateRecordingIcon()
+        {
+            var size = SystemInformation.SmallIconSize;
+            using (var bitmap = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb))
+            {
+                using (var graphics = Graphics.FromImage(bitmap))
+                {
+                    graphics.Clear(Color.Transparent);
+                    graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    var drewApp = DrawAppIcon(graphics, size);
+                    float diameter = drewApp ? size.Width * 0.58f : size.Width * 0.8f;
+                    float x = drewApp ? size.Width - diameter : (size.Width - diameter) / 2f;
+                    float y = drewApp ? size.Height - diameter : (size.Height - diameter) / 2f;
+                    float ring = Math.Max(1f, size.Width / 16f);
+                    using (var border = new SolidBrush(Color.White))
+                        graphics.FillEllipse(border, x, y, diameter - 0.5f, diameter - 0.5f);
+                    using (var dot = new SolidBrush(Color.FromArgb(232, 17, 35)))
+                        graphics.FillEllipse(dot, x + ring, y + ring, diameter - 2 * ring - 0.5f, diameter - 2 * ring - 0.5f);
+                }
+                iconHandle = bitmap.GetHicon();
+                return Icon.FromHandle(iconHandle);
+            }
+        }
+
+        private static bool DrawAppIcon(Graphics graphics, Size size)
+        {
+            try
+            {
+                using (var image = LoadAppIcon(size))
+                {
+                    if (image == null) return false;
+                    graphics.DrawImage(image, new Rectangle(0, 0, size.Width, size.Height));
+                    return true;
+                }
+            }
+            catch (ArgumentException) { return false; }
+            catch (IOException) { return false; }
+            catch (ExternalException) { return false; }
+        }
+
+        /// <summary>
+        /// 从内嵌的 icon.ico 里挑最合适的一帧：不小于目标尺寸里最小的，没有就取最大的。
+        /// 应用图标的帧都是 PNG 压缩的，.NET Framework 的 Icon.ToBitmap 解不了，所以自己解目录、交给 GDI+ 解 PNG。
+        /// </summary>
+        private static Bitmap LoadAppIcon(Size size)
+        {
+            byte[] bytes;
+            using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("ScreenMemo.AppIcon.ico"))
+            {
+                if (stream == null) return null;
+                using (var copy = new MemoryStream())
+                {
+                    stream.CopyTo(copy);
+                    bytes = copy.ToArray();
+                }
+            }
+            if (bytes.Length < 6) return null;
+            int count = BitConverter.ToUInt16(bytes, 4);
+            int best = -1;
+            int bestWidth = 0;
+            for (var index = 0; index < count && 6 + index * 16 + 16 <= bytes.Length; index++)
+            {
+                int width = bytes[6 + index * 16] == 0 ? 256 : bytes[6 + index * 16];
+                bool better = best < 0
+                    || (width >= size.Width && (bestWidth < size.Width || width < bestWidth))
+                    || (bestWidth < size.Width && width > bestWidth);
+                if (!better) continue;
+                best = index;
+                bestWidth = width;
+            }
+            if (best < 0) return null;
+            int length = BitConverter.ToInt32(bytes, 6 + best * 16 + 8);
+            int offset = BitConverter.ToInt32(bytes, 6 + best * 16 + 12);
+            if (offset < 0 || length <= 0 || offset + length > bytes.Length) return null;
+            bool png = length > 8 && bytes[offset] == 0x89 && bytes[offset + 1] == 0x50
+                && bytes[offset + 2] == 0x4E && bytes[offset + 3] == 0x47;
+            if (png)
+            {
+                using (var frame = new MemoryStream(bytes, offset, length))
+                using (var image = Image.FromStream(frame))
+                    return new Bitmap(image);
+            }
+            using (var whole = new MemoryStream(bytes))
+            using (var icon = new Icon(whole, size))
+                return icon.ToBitmap();
         }
     }
 
