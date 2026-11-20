@@ -5,6 +5,10 @@
 //! - 范围：只截主显示器 `Screen.PrimaryScreen.Bounds`（WinForms：EnumDisplayMonitors 里第一个带 MONITORINFOF_PRIMARY 的
 //!   rcMonitor；一个显示器都枚举不到时退回虚拟屏；进程启动后第一次用到时 SM_CMONITORS 为 0 则一直用虚拟屏）。
 //!   坐标是本进程（SetProcessDPIAware，system-aware）看到的像素，和 C# 相同 → 像素逐位相同。
+//!   有意的偏差：WinForms 把 Screen.AllScreens 缓存在静态字段里，靠 SystemEvents 的 DisplaySettingsChanging 失效；
+//!   那个隐藏窗口建在第一次截图的主线程上，而主线程平时阻塞在读 stdin、不抽消息，要等下一次 showIndicator /
+//!   hideIndicator（Control.Invoke 的等待会抽消息）才失效——在那之前改了分辨率 / 主屏，C# 还按旧矩形截（裁掉或补黑）。
+//!   这里每次截图都重新枚举，显示设置一变就按新的主屏截。显示设置不变时两边完全相同。
 //! - 取像素：`Graphics.CopyFromScreen(SourceCopy)` 即 GetDC(NULL) → BitBlt(SRCCOPY)，不带 CAPTUREBLT、不画鼠标；
 //!   GDI+ 把 32 位 DIB 存成 Format32bppArgb 时 alpha 一律 255。这里 BitBlt 到自顶向下的 32 位 DIB section，原地换成 RGBA。
 //! - PNG：RGBA 8 位、不隔行，附加块和 GDI+ 一样且顺序相同：sRGB(Perceptual)、gAMA(45455)、pHYs(位图 DPI，即屏幕
