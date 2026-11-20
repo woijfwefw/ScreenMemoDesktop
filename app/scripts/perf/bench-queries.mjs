@@ -7,7 +7,10 @@ import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { serialize } from "node:v8";
-import { args, assertWritable, distDir, fail, importDist, intArg, machine, makeTemp, mb, realDatabasePath, removeTemp, round, snapshotDatabase } from "./lib.mjs";
+import {
+  args, assertWritable, distDir, fail, importDist, intArg, machine, makeTemp, mb, realDatabasePath, removeOnExit, round,
+  snapshotDatabase,
+} from "./lib.mjs";
 
 const usage = `
 用法：node scripts/perf/bench-queries.mjs [--data-dir <快照目录> | --source <screenmemo.db>] [选项]
@@ -29,15 +32,25 @@ const { values } = args({
 const dist = distDir(values.dist);
 const reps = Math.max(1, intArg(values.reps, 5, "reps"));
 let dir;
-let temporary = false;
+let enableSharedConnection = null;
 if (values["data-dir"]) {
   dir = resolve(values["data-dir"]);
   assertWritable(dir, "--data-dir");
   if (!existsSync(join(dir, "screenmemo.db"))) fail(`${dir} 里没有 screenmemo.db`);
 } else {
   dir = makeTemp("queries");
-  temporary = !values.keep;
+  // 临时快照里是你的全部 OCR 文字：拍到一半出错、跑的过程中出错或按 Ctrl+C，退出时都删掉；
+  // 只有快照拍完整了而且给了 --keep 才保留（退出时打印路径）。删之前先关常驻连接，Windows 上库文件才删得掉
+  let snapshotDone = false;
+  removeOnExit(dir, {
+    label: "快照",
+    keep: () => {
+      enableSharedConnection?.(false);
+      return snapshotDone && !!values.keep;
+    },
+  });
   const snap = snapshotDatabase(resolve(values.source ?? realDatabasePath()), dir);
+  snapshotDone = true;
   console.log(`快照 ${snap.mb} MB（${snap.seconds} s）→ ${snap.path}`);
 }
 process.env.SCREENMEMO_DATA_DIR = dir;
@@ -47,7 +60,7 @@ try {
   const { openDatabase } = await importDist(dist, "shared/db.js");
   const { queryCommands } = await importDist(dist, "data/queries.js");
   // 常驻连接是第一期加的（data/connection.js）；拿旧版本的编译产物对比时没有它，就只测「每次开库」
-  const enableSharedConnection = existsSync(join(dist, "data", "connection.js"))
+  enableSharedConnection = existsSync(join(dist, "data", "connection.js"))
     ? (await importDist(dist, "data/connection.js")).enableSharedConnection
     : null;
 
@@ -88,6 +101,9 @@ try {
   const days = [];
   for (const shared of enableSharedConnection ? [false, true] : [false]) {
     enableSharedConnection?.(shared);
+    // 常驻连接是第一条命令进 withDatabase 时才打开的（开库时还会跑迁移检查）：先空跑一条把它打开，
+    // 否则 home_stats 的计时和 --explain 记下的 SQL 里会混进 PRAGMA user_version、sqlite_master 这些迁移语句
+    if (shared) queryCommands.home_stats({});
     const mode = shared ? "常驻连接" : "每次开库";
     stats = time(`home_stats [${mode}]`, () => queryCommands.home_stats({}));
     if (days.length === 0) {
@@ -140,6 +156,6 @@ try {
     }
   }
 } finally {
-  if (temporary) removeTemp(dir);
-  else if (!values["data-dir"]) console.log(`快照保留在 ${dir}（含你的数据，用完删掉）`);
+  // 临时快照由 removeOnExit 在退出时处理（删掉，或 --keep 时打印路径）
+  enableSharedConnection?.(false);
 }

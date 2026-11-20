@@ -5,10 +5,13 @@
 
   powershell -File scripts/perf/sample-engine.ps1 [-EnginePid <pid>] [-Seconds 600] [-Step 5] [-Out <csv>]
 
--EnginePid 不给时自动找命令行里带 engine\main.js 的进程（只能有一个）。-Out 默认写到系统临时目录。
+-EnginePid 不给时自动找命令行里带 engine\main.js 的进程（只能有一个）。-Out 默认写到系统临时目录（给了的话不能在应用数据目录或仓库里）。
 #>
 param([int]$EnginePid = 0, [int]$Seconds = 600, [int]$Step = 5, [string]$Out = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'perf-guard.ps1')
+# -Out 不能落在应用数据目录或仓库里；开始采样前就查，免得采了 10 分钟才报错
+if ($Out) { $Out = Assert-PerfOutPath $Out }
 
 if ($EnginePid -eq 0) {
   $found = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'engine[\\/]main\.js' -and $_.Name -notmatch 'powershell|pwsh' })

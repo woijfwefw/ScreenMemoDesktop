@@ -4,7 +4,7 @@
 // 挑完的这组样本固定下来，改代码前后都用同一组跑。
 import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
-import { appDir, args, assertWritable, fail, intArg, isInside, openReadOnly, realDatabasePath } from "./lib.mjs";
+import { args, assertWritable, fail, intArg, openReadOnly, realDatabasePath } from "./lib.mjs";
 
 const usage = `
 用法：node scripts/perf/pick-frames.mjs --out <样本目录> [选项]
@@ -21,8 +21,7 @@ const { values } = args({
 }, usage);
 if (!values.out) fail("缺少 --out <样本目录>");
 const out = resolve(values.out);
-assertWritable(out, "--out");
-if (isInside(out, resolve(appDir, ".."))) fail("样本目录不能放在仓库里（截图是隐私数据）");
+assertWritable(out, "--out"); // 也拒绝仓库里的目录（截图是隐私数据）
 if (existsSync(out) && readdirSync(out).length > 0) fail(`${out} 不是空目录`);
 const dbPath = resolve(values.db ?? realDatabasePath());
 if (!existsSync(dbPath)) fail(`数据库不存在：${dbPath}`);

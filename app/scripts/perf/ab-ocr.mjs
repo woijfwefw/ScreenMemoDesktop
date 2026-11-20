@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { args, fail, intArg, outputDir } from "./lib.mjs";
+import { appDir, args, fail, intArg, outputDir } from "./lib.mjs";
 
 const usage = `
 用法：node scripts/perf/ab-ocr.mjs --frames <样本帧目录> --variant <json> [--variant <json> ...] [选项]
@@ -15,6 +15,7 @@ const usage = `
   --rounds <n>       每个变体跑几遍（默认 2，交替进行）
   --out-dir <dir>    每次运行的结果（含识别文字，属于隐私数据）写到这里；默认新建临时目录
   --frames / --models / --tier / --limit / --passes / --below-normal  原样转给 bench-ocr.mjs
+子进程不继承 SCREENMEMO_PERF_SESSION / _DIST / _OUT / _NAME：这几项按变体给，没写就是默认值。
 `;
 
 const { values } = args({
@@ -38,16 +39,23 @@ const forwarded = [];
 for (const key of ["frames", "models", "tier", "limit", "passes"]) if (values[key] !== undefined) forwarded.push(`--${key}`, values[key]);
 if (values["below-normal"]) forwarded.push("--below-normal");
 
+// 子进程的环境：去掉「按变体不同」的那几个 SCREENMEMO_PERF_*。否则 shell 里留着 SCREENMEMO_PERF_SESSION / _DIST 时，
+// 没写 session / dist 的变体（通常就是基线）会悄悄用上它们，A/B 就失真了。变体的 dist 一律显式传
+const childEnv = { ...process.env };
+for (const key of ["SCREENMEMO_PERF_SESSION", "SCREENMEMO_PERF_DIST", "SCREENMEMO_PERF_OUT", "SCREENMEMO_PERF_NAME"]) delete childEnv[key];
+
 const results = new Map(variants.map((v) => [v.name, []]));
 for (let round = 1; round <= rounds; round += 1) {
   for (const variant of variants) {
     const out = join(outDir, `${variant.name}-${round}.json`);
     const argv = [bench, ...forwarded, "--name", variant.name, "--out", out];
-    if (variant.dist) argv.push("--dist", resolve(variant.dist));
+    argv.push("--dist", resolve(variant.dist ?? join(appDir, "dist-desktop")));
     if (variant.session) argv.push("--session", JSON.stringify(variant.session));
     console.log(`== 第 ${round} 遍 ${variant.name}`);
-    const child = spawnSync(process.execPath, argv, { stdio: ["ignore", "ignore", "inherit"] });
-    if (child.status !== 0) fail(`${variant.name} 第 ${round} 遍失败（退出码 ${child.status}）`);
+    const child = spawnSync(process.execPath, argv, { stdio: ["ignore", "ignore", "inherit"], env: childEnv });
+    if (child.status !== 0) {
+      fail(`${variant.name} 第 ${round} 遍失败（退出码 ${child.status ?? child.error?.message}）。已跑完的结果在 ${outDir}，含识别文字，不用了就删掉`);
+    }
     const { summary } = JSON.parse(readFileSync(out, "utf8"));
     results.get(variant.name).push(summary);
     console.log(JSON.stringify({ cpu: summary.cpuPerFrame, wall: summary.wallPerFrame, peakMB: summary.peakRssMB, det: summary.stageCpuPerFrame.detInfer, rec: summary.stageCpuPerFrame.recInfer }));

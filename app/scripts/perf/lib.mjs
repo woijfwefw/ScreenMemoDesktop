@@ -10,6 +10,8 @@ import { createRequire } from "node:module";
 
 /** 仓库里的 app 目录（本文件在 app/scripts/perf/） */
 export const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+/** 仓库根目录（app 的上一级）：测量输出含截图、OCR 文字，不许写进来，免得一个 git add -A 就提交了 */
+export const repoDir = resolve(appDir, "..");
 
 /**
  * 解析命令行。options 同 node:util parseArgs；每个脚本都多一个 --help。
@@ -29,7 +31,8 @@ export function args(options, usage, { positionals = false } = {}) {
     if (parsed.values[name] !== undefined) continue;
     const env = process.env[`SCREENMEMO_PERF_${name.replace(/-/g, "_").toUpperCase()}`];
     if (env === undefined || env === "") continue;
-    parsed.values[name] = spec.type === "boolean" ? env !== "0" && env !== "false" : env;
+    const value = spec.type === "boolean" ? env !== "0" && env !== "false" : env;
+    parsed.values[name] = spec.multiple ? [value] : value;
   }
   return parsed;
 }
@@ -99,14 +102,44 @@ export function isInside(path, dir) {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-/** 要写的目录 / 文件不许落在应用真实数据目录里 */
+/**
+ * 要写的目录 / 文件不许落在应用真实数据目录里，也不许落在仓库里（输出含截图、OCR 文字等隐私数据，
+ * 仓库的 .gitignore 不覆盖这些路径）。所有写操作（--out、--out-dir、--data-dir、快照目录）都先过这一关。
+ */
 export function assertWritable(path, what) {
   if (isInside(path, realDataDir())) fail(`${what}（${path}）在应用的真实数据目录里，测量脚本不往那里写。换一个临时目录`);
+  if (isInside(path, repoDir)) fail(`${what}（${path}）在仓库里，不能写在仓库里（含隐私数据）。换一个仓库外的目录`);
 }
 
 /** 新建一个临时目录（系统临时目录下 screenmemo-perf-<tag>-xxxx） */
 export function makeTemp(tag) {
   return mkdtempSync(join(tmpdir(), `screenmemo-perf-${tag}-`));
+}
+
+/**
+ * 脚本退出时（正常结束、fail()、未捕获的异常、Ctrl+C）删掉一个含隐私数据的临时目录。
+ * keep() 返回 true 时改成打印路径、保留。返回 dispose：调用后不再管这个目录。
+ * fail() 直接 process.exit、Ctrl+C 默认不跑 finally，所以挂在 exit 事件上；SIGINT 转成 process.exit(130) 让它也触发。
+ */
+export function removeOnExit(dir, { keep = () => false, label = "临时目录" } = {}) {
+  let active = true;
+  const onExit = () => {
+    if (!active) return;
+    active = false;
+    if (keep()) console.log(`${label}保留在 ${dir}（含你的数据，用完删掉）`);
+    else removeTemp(dir);
+  };
+  const onInterrupt = () => {
+    console.error("已中断");
+    process.exit(130);
+  };
+  process.on("exit", onExit);
+  process.once("SIGINT", onInterrupt);
+  return () => {
+    active = false;
+    process.off("exit", onExit);
+    process.off("SIGINT", onInterrupt);
+  };
 }
 
 /** 删掉脚本自己建的临时目录（Windows 上 onnxruntime / sqlite 偶尔还占着文件，删不掉就留着并提示） */
@@ -174,19 +207,26 @@ export function machine() {
 /**
  * 只读打开数据库，用 VACUUM INTO 拷一份快照到 outDir/screenmemo.db（来源库只读，不迁移、不改）。
  * 返回快照路径。快照之后由调用方随便折腾（迁移、建索引都只动快照）。
+ * outDir 里已经有 screenmemo.db 时（可能是用户自己的备份）默认拒绝，force 才覆盖；覆盖时连同 -wal / -shm 一起删，
+ * 免得上次没关干净的 WAL 被回放进新快照。
  */
-export function snapshotDatabase(source, outDir) {
+export function snapshotDatabase(source, outDir, { force = false } = {}) {
   const from = resolve(source);
   if (!existsSync(from)) fail(`数据库不存在：${from}`);
   assertWritable(outDir, "快照目录");
   mkdirSync(outDir, { recursive: true });
   const out = join(outDir, "screenmemo.db");
   if (canonical(out) === canonical(from)) fail("快照不能覆盖来源库");
-  rmSync(out, { force: true });
+  if (existsSync(out) && !force) fail(`${out} 已经存在。换一个目录，或确认可以覆盖后加 --force`);
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) rmSync(out + suffix, { force: true });
   const started = performance.now();
   const db = openReadOnly(from);
   try {
     db.prepare("VACUUM INTO ?").run(out);
+  } catch (error) {
+    // 拍到一半（磁盘满、被锁）留下的半份快照里也有 OCR 文字：删掉再报错
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) rmSync(out + suffix, { force: true });
+    throw error;
   } finally {
     db.close();
   }

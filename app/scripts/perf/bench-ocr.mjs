@@ -1,8 +1,8 @@
 // 每帧 OCR 的 CPU / 墙钟 / 峰值内存：用引擎自己的 PpOcr（编译产物 engine/ocr.js）把一组样本帧识别一遍。
 // 会话参数、批大小、宽度上限都以当前 ocr.ts 为准；--session 可以临时覆盖会话参数做 A/B（只改本进程里的
 // OCR_SESSION_OPTIONS，不改代码）。识别文字写进 --out，供 compare-ocr.mjs 对比。
-import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
-import { join, resolve, basename } from "node:path";
+import { accessSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { constants as osConstants, setPriority } from "node:os";
 import {
   args, assertWritable, cpuSeconds, distDir, fail, importDist, intArg, listFrames, machine, makeTemp, mb,
@@ -21,7 +21,8 @@ const usage = `
   --session <json>   覆盖会话参数，例如 '{"intraOpNumThreads":4,"extra":{}}'（默认用 ocr.ts 的 OCR_SESSION_OPTIONS）
   --below-normal     本进程降到「低于正常」优先级（和引擎采集进程一样）
   --name <标签>      结果里的名字（默认 current）
-  --out <file.json>  写出汇总 + 每帧识别文字（给 compare-ocr.mjs 用）。不能写进应用数据目录
+  --out <file.json>  写出汇总 + 每帧识别文字（给 compare-ocr.mjs 用）。不能写进应用数据目录或仓库；
+                     目录不存在会先建好
   --dist <dir>       编译产物目录（默认 app/dist-desktop）
 `;
 
@@ -38,12 +39,27 @@ if (limit) files = files.slice(0, limit);
 const passes = Math.max(1, intArg(values.passes, 1, "passes"));
 const tier = values.tier ?? "best";
 const name = values.name ?? "current";
-if (values.out) assertWritable(resolve(values.out), "--out");
+if (values.out) {
+  // 开跑前就把目录建好、确认能写：整组识别要跑几分钟，别等到最后写文件时才 ENOENT、把识别文字全丢了
+  const out = resolve(values.out);
+  assertWritable(out, "--out");
+  if (existsSync(out) && statSync(out).isDirectory()) fail(`--out 要是一个文件路径，${out} 是目录`);
+  try {
+    mkdirSync(dirname(out), { recursive: true });
+    accessSync(dirname(out), fsConstants.W_OK);
+  } catch (error) {
+    fail(`--out 的目录 ${dirname(out)} 建不了或不能写（${error.code ?? error.message}）`);
+  }
+}
 if (values["below-normal"]) setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL);
 
 const ocrModule = await importDist(dist, "engine/ocr.js");
 const { PpOcr, OCR_SESSION_OPTIONS, tuneSharp } = ocrModule;
 if (values.session) {
+  // 第一期之前的 ocr.js（84968e3 以前）没有导出会话参数，没法在进程里覆盖
+  if (!OCR_SESSION_OPTIONS || typeof OCR_SESSION_OPTIONS !== "object") {
+    fail(`这份编译产物（${dist}）没有导出 OCR_SESSION_OPTIONS，不能用 --session`);
+  }
   let override;
   try { override = JSON.parse(values.session); } catch { fail(`--session 不是合法 JSON：${values.session}`); }
   Object.assign(OCR_SESSION_OPTIONS, override);
@@ -73,8 +89,9 @@ try {
   const rssAfterLoad = process.memoryUsage().rss;
 
   // 在两个模型的 run 上套一层计时（PpOcr 的 detector / recognizer 只是 TS 层面的 private），分出检测 / 识别推理的 CPU，
-  // 其余（解码、缩放、归一化、裁切、CTC）算「前后处理」。顺带记识别跑了几次（= 文字行数，一行一批时）和张量最大宽度
-  const stage = { detInfer: 0, recInfer: 0, recRuns: 0, maxRecWidth: 0 };
+  // 其余（解码、缩放、归一化、裁切、CTC）算「前后处理」。顺带记识别跑了几次、一共识别了几个文字框（各批的 N 相加，
+  // 和批大小无关）、张量最大宽度。旧代码 8 行一批，「跑了几次」就不等于行数了，所以两样分开记
+  const stage = { detInfer: 0, recInfer: 0, recRuns: 0, recBoxes: 0, maxRecWidth: 0 };
   const wrap = (session, key) => {
     const run = session.run.bind(session);
     session.run = async (feeds, ...rest) => {
@@ -86,7 +103,10 @@ try {
         if (key === "recInfer") {
           stage.recRuns += 1;
           const dims = Object.values(feeds)[0]?.dims;
-          if (dims) stage.maxRecWidth = Math.max(stage.maxRecWidth, dims[3]);
+          if (dims) {
+            stage.recBoxes += Number(dims[0]) || 0;
+            stage.maxRecWidth = Math.max(stage.maxRecWidth, dims[3]);
+          }
         }
       }
     };
@@ -95,7 +115,7 @@ try {
   wrap(ocr.recognizer, "recInfer");
 
   await ocr.recognize(files[0]); // 热身：第一次推理要建线程池、分配
-  for (const key of ["detInfer", "recInfer", "recRuns"]) stage[key] = 0;
+  for (const key of ["detInfer", "recInfer", "recRuns", "recBoxes"]) stage[key] = 0;
 
   const texts = [];
   const cpuStart = cpuSeconds();
@@ -125,7 +145,11 @@ try {
       detInfer: round(stage.detInfer / n), recInfer: round(stage.recInfer / n),
       other: round((totalCpu - stage.detInfer - stage.recInfer) / n),
     },
-    avgLines: round(stage.recRuns / n, 1), maxRecTensorWidth: stage.maxRecWidth,
+    // avgLines：输出文字的平均行数（第 1 遍各帧 lines 的平均）；recBoxesPerFrame：每帧送进识别模型的文字框数；
+    // recRunsPerFrame：每帧跑了几次识别推理（一行一批时等于文字框数）
+    avgLines: round(texts.reduce((sum, t) => sum + t.lines, 0) / Math.max(1, texts.length), 1),
+    recBoxesPerFrame: round(stage.recBoxes / n, 1), recRunsPerFrame: round(stage.recRuns / n, 1),
+    maxRecTensorWidth: stage.maxRecWidth,
     loadCpu: round(loadCpu, 2),
     rssBeforeLoadMB: mb(rssBeforeLoad), rssAfterLoadMB: mb(rssAfterLoad), rssEndMB: mb(memory.rss), peakRssMB: peakRssMb(),
     externalMB: mb(memory.external), arrayBuffersMB: mb(memory.arrayBuffers),

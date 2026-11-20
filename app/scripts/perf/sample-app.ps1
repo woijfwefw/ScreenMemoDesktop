@@ -4,10 +4,13 @@
   powershell -File scripts/perf/sample-app.ps1 [-MainPid <pid>] [-Seconds 120] [-Out <txt>]
 
 -MainPid 不给时自动找主进程：打包版 ScreenMemoDesktop.exe、开发版 electron.exe 里命令行不带 --type= 的那个（只能有一个）。
--Out 给了就把结果另存一份（不能是应用数据目录）。
+-Out 给了就把结果另存一份（不能在应用数据目录或仓库里）。
 #>
 param([int]$MainPid = 0, [int]$Seconds = 120, [string]$Out = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'perf-guard.ps1')
+# -Out 不能落在应用数据目录或仓库里（结果里有子进程命令行）；开始采样前就查
+if ($Out) { $Out = Assert-PerfOutPath $Out }
 
 if ($MainPid -eq 0) {
   $found = @(Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'ScreenMemoDesktop.exe' -or $_.Name -eq 'electron.exe') -and $_.CommandLine -notmatch '--type=' })
@@ -53,9 +56,5 @@ foreach ($p in $targets.Keys) {
 }
 $lines += "这段时间主进程起的短命子进程：$($spawns.Count) 个"
 foreach ($s in $spawns) { $lines += ("  t={0,6}s pid={1} {2} {3}" -f $s.t, $s.pid, $s.name, $s.cmd) }
-if ($Out) {
-  $appData = Join-Path $env:APPDATA 'ScreenMemoDesktop'
-  if ([IO.Path]::GetFullPath($Out).StartsWith([IO.Path]::GetFullPath($appData), [StringComparison]::OrdinalIgnoreCase)) { throw '-Out 不能写进应用数据目录' }
-  $lines | Out-File -Encoding utf8 $Out
-}
+if ($Out) { $lines | Out-File -Encoding utf8 $Out }
 $lines

@@ -8,9 +8,13 @@
 
 - **样本不进仓库。** 样本帧是你自己的截图，数据库快照里是你全部的 OCR 文字，都只放在仓库外的本地文件夹里，
   脚本通过参数读。`bench-ocr.mjs --out`、`ab-ocr.mjs` 的输出里也有识别出来的文字，用完删掉，不要提交。
-- **不往应用的真实数据目录里写。** 所有要写的位置（输出、快照、临时数据目录）都会检查，落在
-  `%APPDATA%\ScreenMemoDesktop`（macOS `~/Library/Application Support/ScreenMemoDesktop`）里就拒绝。
+- **不往应用的真实数据目录里写，也不往仓库里写。** 所有要写的位置（`--out`、`--out-dir`、`--data-dir`、快照目录、
+  `.ps1` 的 `-Out`）都会检查：落在 `%APPDATA%\ScreenMemoDesktop`（macOS `~/Library/Application Support/ScreenMemoDesktop`）
+  里、或者落在仓库目录里（仓库的 `.gitignore` 不覆盖这些路径，一个 `git add -A` 就提交了）都拒绝。
+  `.mjs` 走 `lib.mjs` 的 `assertWritable`，`.ps1` 走 `perf-guard.ps1` 的 `Assert-PerfOutPath`。
   真实数据库只会被**只读**打开，或者先用 `VACUUM INTO` 拷一份快照再折腾快照。真实的模型目录只读，先拷进临时目录再加载。
+- **脚本自己建的、含隐私数据的临时目录退出时删掉**（包括出错和 Ctrl+C）：`bench-queries.mjs` 的自动快照、
+  `snapshot-db.mjs` 没给 `--out-dir` 时拍了一半的快照。删不掉（文件还被占着）会打印路径，请手动删。
 - **跑引擎基准（OCR、截图编码）前先在应用里暂停录制**，不然录制引擎和基准抢 CPU，数字不可比。
   暂停不了就用 `ab-ocr.mjs` 让新旧两版交替各跑 2 遍（A B A B）抵消负载漂移，并记下当时的系统负载。
 - 结果里都带一份 `machine`（CPU 型号、核数、内存、node 版本），换机器的数字不要直接比。
@@ -25,9 +29,11 @@ node scripts/perf/pick-frames.mjs --out D:\perf-samples\frames   # 挑一组样�
 
 - 每个脚本都支持 `--help`。
 - 选项也可以用环境变量给：`--frames` 没给时读 `SCREENMEMO_PERF_FRAMES`，`--models` 读 `SCREENMEMO_PERF_MODELS`，
-  依此类推（`SCREENMEMO_PERF_` + 选项名大写、横线换下划线）。
+  依此类推（`SCREENMEMO_PERF_` + 选项名大写、横线换下划线）。例外：`ab-ocr.mjs` 起的子进程不继承
+  `SCREENMEMO_PERF_SESSION / _DIST / _OUT / _NAME`（这几项按变体给），免得 shell 里留着的值悄悄混进基线。
 - 要对比改动前的版本：把旧版本编译到另一个目录（例如另开一个 git worktree 编译），用 `--dist <那个目录>`
-  （或 `ab-ocr.mjs` 的变体里写 `"dist"`）。
+  （或 `ab-ocr.mjs` 的变体里写 `"dist"`）。第一期之前的编译产物（`84968e3` 以前）没有导出 `OCR_SESSION_OPTIONS`、
+  `REC_BATCH_SIZE`：对它不能用 `--session`（会直接报错），结果里的批大小、宽度上限记为 `null`。
 - `.mjs` 不在两个 tsconfig 的 include（`src`、`desktop/**/*.ts`）里，文件名也不是 `*.test.*`，tsc / vitest 都不会收进去。
 - `.ps1` 存成带 BOM 的 UTF-8，Windows PowerShell 5.1 才能正确读中文。
 
@@ -65,13 +71,16 @@ node scripts/perf/bench-ocr.mjs --frames D:\perf-samples\frames --out D:\perf-sa
 建 `PpOcr` 前和引擎的 OCR 工作线程一样调一次 `tuneSharp()`。
 
 - 输出：每帧 CPU 秒 `cpuPerFrame`、墙钟秒 `wallPerFrame`、检测 / 识别推理各占多少 CPU（`stageCpuPerFrame`，
-  `other` 是解码、缩放、裁切、CTC 这些前后处理）、平均文字行数、识别张量最大宽度、加载模型前后 / 结束 / 峰值 RSS，
-  以及实际用的会话参数和批大小。
+  `other` 是解码、缩放、裁切、CTC 这些前后处理）、识别张量最大宽度、加载模型前后 / 结束 / 峰值 RSS，
+  以及实际用的会话参数和批大小。行数有三个数，前后对比时看对的那个：
+  `avgLines` 是输出文字的平均行数；`recBoxesPerFrame` 是每帧送进识别模型的文字框数（各批的 N 相加，和批大小无关）；
+  `recRunsPerFrame` 是每帧跑了几次识别推理（现在一行一批，等于文字框数；旧代码 8 行一批时约为它的 1/8）。
 - `--models <dir>`：模型来源（只读），默认应用数据目录下的 `models`；会先拷进临时目录。
 - `--tier best|medium|mobile`、`--limit <n>`、`--passes <n>`、`--below-normal`（降优先级，和引擎一样）。
 - `--session '<json>'`：只在本进程里覆盖会话参数做实验，例如 `'{"intraOpNumThreads":4,"extra":{}}'`
   （`extra: {}` 就是去掉「线程池不自旋」）。
-- `--out`：汇总 + 每帧识别文字，给 `compare-ocr.mjs` 用。**含隐私文字。**
+- `--out`：汇总 + 每帧识别文字，给 `compare-ocr.mjs` 用。**含隐私文字。** 所在目录不存在时开跑前先建好
+  （建不了、不能写就直接报错，不会等识别跑完才失败）。
 
 ### ab-ocr.mjs — A/B 交替
 
@@ -82,7 +91,8 @@ node scripts/perf/ab-ocr.mjs --frames D:\perf-samples\frames --rounds 2 `
 ```
 
 每个变体每遍起一个新的 node 进程跑 `bench-ocr.mjs`，按 A B A B 交替，最后按变体取中位数列表。
-变体可以写 `dist`（另一份编译产物）和 `session`（覆盖会话参数）。每次的结果 JSON 在 `--out-dir`（默认新建临时目录）。
+变体可以写 `dist`（另一份编译产物，没写就显式用 `app/dist-desktop`）和 `session`（覆盖会话参数）。
+每次的结果 JSON 在 `--out-dir`（默认新建临时目录）；中途有一遍失败时，报错里会带上这个目录（已跑完的结果含识别文字，记得删）。
 `--frames/--models/--tier/--limit/--passes/--below-normal` 原样转给 `bench-ocr.mjs`。
 
 ### compare-ocr.mjs — 识别文字有没有变
@@ -116,7 +126,9 @@ node scripts/perf/compare-ocr.mjs --db $env:APPDATA\ScreenMemoDesktop\screenmemo
 ### snapshot-db.mjs — 数据库快照
 
 只读打开来源库（默认应用数据库，`--source` 可换），`VACUUM INTO` 到 `--out-dir`（默认新建临时目录）。
-快照可以给 `bench-queries.mjs --data-dir` 反复用。
+快照可以给 `bench-queries.mjs --data-dir` 反复用。`--out-dir` 里已经有 `screenmemo.db`（可能是你自己的备份）时默认拒绝，
+加 `--force` 才覆盖，覆盖时连同 `screenmemo.db-wal / -shm` 一起删（免得上次没关干净的 WAL 被回放进新快照）。
+拍到一半出错时半份快照会被删掉。
 
 ### bench-queries.mjs — 界面轮询的查询
 
@@ -128,8 +140,11 @@ node scripts/perf/bench-queries.mjs --data-dir D:\perf-samples\snap  # 复用已
 把 `SCREENMEMO_DATA_DIR` 指到快照目录，用数据层自己的 `queryCommands` 测：首次开库（含快照上的迁移）、
 `openDatabase()+close` 的单次开销、`home_stats`、今天和最大一天的整天 `day_frames`、`day_ocr_progress`，
 每项分「每次开库」和「常驻连接」（数据 worker 现在的用法）两种；再列整天帧的 JSON / 结构化克隆大小。
-`--explain` 记下每条命令实际执行的 SQL，打印 `EXPLAIN QUERY PLAN`（看有没有走索引）。
-快照会被迁移，所以 `--data-dir` 只能是副本（指到应用数据目录会被拒绝）。
+`--explain` 记下每条命令实际执行的 SQL，打印 `EXPLAIN QUERY PLAN`（看有没有走索引）；只在常驻连接下记，
+而且先空跑一条命令把常驻连接打开，迁移检查的语句不会混进来。
+快照会被迁移，所以 `--data-dir` 只能是副本（指到应用数据目录、仓库里都会被拒绝）。
+自动拍的临时快照在退出时删掉——包括拍到一半出错、跑的过程中出错、按 Ctrl+C（同步的 `VACUUM INTO` 要等它拍完才响应）；
+只有拍完整了又给了 `--keep` 才保留并打印路径。
 
 ### db-check.mjs — 在线采样的配套
 
@@ -144,7 +159,7 @@ node scripts/perf/db-check.mjs --since 600
 ```
 
 每 `-Step` 秒（默认 5）记一次录制引擎和它的子进程（原生助手）的 CPU 累计秒、工作集、私有内存、线程数，写 CSV
-（`-Out`，默认系统临时目录），结束时给每个进程的 CPU 秒、平均核数、内存平均 / 最大。合计 CPU 秒除以
+（`-Out`，默认系统临时目录；给了的话开始前就检查，不能在应用数据目录或仓库里），结束时给每个进程的 CPU 秒、平均核数、内存平均 / 最大。合计 CPU 秒除以
 `db-check.mjs` 的 `savedInWindow` 就是每帧 CPU 秒。`-EnginePid` 不给时自动找命令行带 `engine\main.js` 的进程。
 「屏幕不动 5 分钟」也用它（`-Seconds 300`，看平均核数和工作集）。
 
@@ -157,7 +172,7 @@ node scripts/perf/db-check.mjs --since 600
 ### sample-app.ps1 — Electron 各进程
 
 一段时间里主进程、渲染、GPU、utility 各进程的 CPU 秒、平均核%、工作集（当前 / 最大）、私有内存，
-以及这段时间主进程起的短命子进程（powershell / reg / conhost）和它们的命令行。
+以及这段时间主进程起的短命子进程（powershell / reg / conhost）和它们的命令行。`-Out` 另存一份结果（检查同上）。
 
 ### procs.ps1 — 进程快照
 
@@ -165,9 +180,20 @@ node scripts/perf/db-check.mjs --since 600
 
 ### launcher-probe.ps1 — 登录启动器
 
-用 `--background` 启动应用（登录项的启动方式），量启动器进程的存活毫秒数、峰值工作集、私有内存，以及有没有拉起新的引擎进程。
-**这会真的走登录启动流程**：设置里开了开机自启时会拉起录制引擎开始录屏。只想量启动器本身，就先把
-`SCREENMEMO_DATA_DIR` 设成一个空的临时目录。第一次是冷缓存，后面几次是热缓存。
+```powershell
+powershell -File scripts/perf/launcher-probe.ps1 -Exe "<安装目录>\ScreenMemoDesktop.exe" -Runs 3
+```
+
+用 `--background` 启动应用（登录项的启动方式），量启动器进程的存活毫秒数、峰值工作集、私有内存，以及拉起了几个引擎进程。
+第一次是冷缓存，后面几次是热缓存。
+
+- **默认不碰真实数据**：每次运行在系统临时目录下建一个新的数据目录，`SCREENMEMO_DATA_DIR` 指过去，
+  里面的 `config.json` 打开了「登录时后台录制」（`open_at_login`、`open_at_login_ack`），量到的是真实的拉引擎路径；
+  `engine.log`、`desktop-profile` 都只写在临时目录。
+- **每次量完立即结束这次拉起的引擎**（连同原生助手等子进程），启动器超时没退出也会被结束；全部跑完删掉临时目录、
+  恢复原来的 `SCREENMEMO_DATA_DIR`。引擎被结束前的一两秒里会在临时目录截几张屏。
+- `-UseRealDataDir`：改用当前环境的数据目录（没设 `SCREENMEMO_DATA_DIR` 就是应用的真实数据目录）。会往真实的
+  `engine.log` 追加记录，开了自启时引擎会往真实库里录；量完照样结束它，不会悄悄恢复录制。
 
 ## 没有收进来的
 
