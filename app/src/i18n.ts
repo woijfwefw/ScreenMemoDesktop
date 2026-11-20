@@ -150,6 +150,11 @@ const CORE_EN: Record<string, string> = {
   "记录范围": "Capture scope",
   "权限": "Permissions",
   "屏幕录制权限": "Screen recording permission",
+  // —— 引导「权限」那一步（macOS）的说明
+  "权限已生效。开发模式下它记在启动引擎的宿主应用名下，列表里暂时看不到 ScreenMemo 是正常的；正式安装版会以 ScreenMemo 自己的名字出现并申请授权。":
+    "Permission granted. In development mode it's recorded under the host app that launched the recorder, so it's normal not to see ScreenMemo in the list yet; installed builds appear and ask under ScreenMemo's own name.",
+  "开发模式下请在列表中勾选启动它的宿主应用（如终端 / Claude）；正式安装版会以 ScreenMemo 自己的名字出现。另外 macOS 会定期（约每月）要求重新确认授权，这是系统行为；授权失效期间截不到屏幕、不会记下任何画面，菜单栏的录制图标仍会显示，可在「设置 › 屏幕录制权限」查看授权状态。":
+    "In development mode, tick the host app that launched it (such as Terminal or Claude); installed builds appear under ScreenMemo's own name. macOS also asks you to reconfirm this permission periodically (about once a month); that's system behavior. While the permission has lapsed, nothing on screen can be captured or recorded, even though the recording icon stays in the menu bar. Check its status in Settings › Screen recording permission.",
   "前往授权": "Grant access",
   "外观": "Appearance",
   "主题": "Theme",
@@ -237,6 +242,12 @@ const CORE_EN: Record<string, string> = {
   "没能设置开机启动：{reason}": "Couldn't set up sign-in launch: {reason}",
   "未知错误": "unknown error",
   "找不到 ScreenMemo 的登录项，请重新安装 ScreenMemo。": "ScreenMemo's login item is missing. Reinstall ScreenMemo.",
+  // 主进程登录项失败原因代码（desktop/login-item.ts LOGIN_ITEM_REASON）的说明
+  "写入了开机启动，但系统里找不到它（可能被安全软件或策略拦截）":
+    "Sign-in launch was written but the system doesn't show it (it may have been blocked by security software or policy)",
+  "系统找不到 ScreenMemo 的登录项（安装包可能不完整），请重新安装 ScreenMemo。":
+    "macOS couldn't find ScreenMemo's login item (the app bundle may be incomplete). Reinstall ScreenMemo.",
+  "这个系统没有登录项设置": "This system has no login item settings",
   "开发版不会注册开机启动。": "Development builds don't register a sign-in item.",
   "这个系统不支持登录时启动。": "This system doesn't support starting at sign-in.",
   "登录电脑时在后台开始录制（不打开窗口，可随时在设置里关闭）":

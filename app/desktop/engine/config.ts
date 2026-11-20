@@ -36,6 +36,9 @@ const BUILTIN_EXCLUDED = new Set([
   "com.fqyw.screenmemo.desktop",
   "screenmemodesktop",
   "screenmemodesktop.exe",
+  // 原生助手：录制图标的菜单弹出时，前台可能是助手自己
+  "screenmemo-native",
+  "screenmemo-native.exe",
   "loginwindow",
   "com.apple.loginwindow",
 ]);

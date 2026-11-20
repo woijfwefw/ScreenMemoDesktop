@@ -964,7 +964,7 @@ describe("macOS / Linux：清单放进各浏览器的 NativeMessagingHosts 目�
 
 /* ---------------- 和设置页的命令约定 ---------------- */
 
-describe("和设置页的命令约定（main.ts 把设置命令和浏览器命令合在一张表里）", () => {
+describe("和设置页的命令约定（app-main.ts 把设置命令和浏览器命令合在一张表里）", () => {
   beforeEach(() => {
     tmp.dir = mkdtempSync(join(tmpdir(), "sm-browser-contract-"));
   });
@@ -992,7 +992,7 @@ describe("和设置页的命令约定（main.ts 把设置命令和浏览器命�
     expect(Object.keys(config()).sort()).toEqual(["browser_extension_enabled", "browser_record_downloads", "capture_interval_ms", "excluded_domains"]);
   });
 
-  it("浏览器命令和设置命令不重名（main.ts 里后展开的会盖掉先展开的）", () => {
+  it("浏览器命令和设置命令不重名（app-main.ts 里后展开的会盖掉先展开的）", () => {
     const { integration } = setup();
     expect(Object.keys(integration.commands).filter((name) => Object.hasOwn(settingsCommands, name))).toEqual([]);
   });
