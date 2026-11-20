@@ -1,23 +1,43 @@
 //! 录制图标（通知区域）：showIndicator / hideIndicator / 退出时收掉。归属 M-tray（连同 icon.rs、notice.rs）。
+//! 逐项复刻 C# 的 RecordingIndicator（ScreenMemoNative.cs）和它用到的 WinForms NotifyIcon / ContextMenu 的行为。
 //!
-//! 接口（main.rs 调用）：
+//! # 接口（main.rs 调用）
 //! - [`show`]：同步——图标真的应用（NIM_ADD / NIM_MODIFY）之后才返回，main 才回响应（C# 用 Control.Invoke）。
-//! - [`hide`]：只收掉图标（NIM_DELETE），线程和隐藏窗口留着；还没 show 过时什么也不做。
+//!   开机通知的第一次尝试也在返回前做完（C# 在同一个 Invoke 里），所以 notice-shown 可能比 showIndicator 的响应行先到。
+//! - [`hide`]：收掉图标（NIM_DELETE）、停掉开机通知的重试，线程和隐藏窗口留着；还没 show 过时什么也不做。
 //! - [`shutdown`]：stdin EOF 时调用，收掉图标、结束线程，最多等 2 秒（C# 的 Shutdown + Join(2000)）。
 //!
-//! 事件经 `crate::out::emit_event` 发：菜单「打开」/点通知 → "open"（之前 AllowSetForegroundWindow(ASFW_ANY)），「停止」→ "stop"。
-//! 每个进程最多一次：notice（notice_text 非空）→ 开机通知（notice.rs 的节奏，事件 notice-shown / notice-unavailable），
-//! promote 为 true → `crate::promote::start()`。
+//! # 和 WinForms NotifyIcon 一致的细节
+//! - 第一次 show 画图标、NIM_ADD；同一个图标再 show：tooltip 变了才 NIM_MODIFY（NotifyIcon.Text 的 setter），文案相同不发任何消息。
+//! - NOTIFYICONDATA 用 V2 长度（cbSize = 到 dwInfoFlags 为止，WinForms 和 C# 都是这样）；不调 NIM_SETVERSION，回调消息
+//!   WM_USER + 1024，lParam 就是鼠标消息。NIM_ADD 失败也记成已添加，等 TaskbarCreated 再补（WmTaskbarCreated）。
+//! - tooltip 截到 63 个 UTF-16 单元（C# 的 Clip，可能截断代理对，和 C# 一样）。
+//! - 菜单：左键抬起、右键抬起都弹（WinForms 右键自己弹，C# 给左键补了同一个）；弹之前 SetForegroundWindow，
+//!   TrackPopupMenuEx(TPM_VERTICAL | TPM_RIGHTALIGN)，之后 PostMessage(WM_NULL)。菜单项 openLabel（空或 null 不显示）/ stopLabel，
+//!   文案里的 & 写成 &&；文案正好是 "-" 时 WinForms 画成分隔线，这里也是。菜单像 WinForms 一样在弹出时才建，每次 show 换一批命令 id，
+//!   旧菜单的点击（show 换了文案之后才到的 WM_COMMAND）不算数。WM_COMMAND 只认 lParam 为 0 的（菜单发的）。
+//! - 「打开」/点开机通知：先 AllowSetForegroundWindow(ASFW_ANY) 再发 open；菜单里没有「打开」时点通知什么也不做。
+//! - Explorer 重启（TaskbarCreated 广播）：图标在就重新 NIM_ADD。
 //!
-//! 身份（最高风险）：Windows 11 的 NotifyIconSettings 按 (exe 路径, uID) 区分图标条目。uID 固定为 1（WinForms 第一个
-//! NotifyIcon 的 uID），不用 GUID（NIF_GUID）——否则升级后变成新条目、掉回「^」且不会再被提出来。
-//! 托盘窗口必须是隐藏的顶层窗口（HWND_MESSAGE 收不到 TaskbarCreated 广播），收到 TaskbarCreated 时重新 NIM_ADD。
-//! 托盘线程 panic → `crate::spawn_critical` 让整个进程退出（window_proc 里的 panic 本来就会 abort）。
+//! # 身份（最高风险）
+//! Windows 11 的 NotifyIconSettings 按 (exe 路径, uID) 区分图标条目。uID 固定为 1（WinForms 第一个 NotifyIcon 的 uID），
+//! 不用 GUID（NIF_GUID）——否则升级后变成新条目、掉回「^」且不会再被提出来。C# 在同一进程里 hide 再 show 会换成 uID 2、3…
+//! （新的 NotifyIcon），这里有意保持 1。托盘窗口必须是隐藏的顶层窗口（HWND_MESSAGE 收不到 TaskbarCreated 广播）。
 //!
-//! 现在是原型实现（S0 搬进来：显示 / 改文案 / 隐藏 / 菜单 / TaskbarCreated / 点通知）；开机通知的弹出和重试、
-//! 菜单焦点的边角、和 WinForms 行为的逐项对齐由 M-tray 完成。
-use crate::{icon, out, promote};
+//! # 每个进程最多一次
+//! - 开机通知（notice_text 非空）：图标在之后 NIM_MODIFY + NIF_INFO（标题 ≤63、正文 ≤255、超时 10000、NIIF_NONE），
+//!   以返回值为准；没成就每秒再试，节奏和「任务栏在却连续失败 3 次就重新添加图标」见 notice.rs；结果发 notice-shown / notice-unavailable。
+//!   hide 会停掉重试（之后不再弹，也不发事件）。
+//! - promote 为 true：图标添加之后调用 `crate::promote::start()`。
+//!
+//! # 线程
+//! 图标线程由 `crate::spawn_critical` 起，panic 让整个进程退出（window_proc 里的 panic 本来就会 abort）。
+//! Shell_NotifyIconW 内部向 Explorer 发 SendMessage，等回复期间别的线程 / 进程发来的消息会重入 window_proc：
+//! 重入时状态正被外层借用，这条消息先排队，外层处理完马上补（见 [`window_proc`]），不会 RefCell 二次借用而 abort。
+use crate::{icon, notice, out, promote};
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::mem::offset_of;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
@@ -26,14 +46,15 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
-    NOTIFY_ICON_MESSAGE,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    NOTIFYICONDATAW_0, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY, HICON, HMENU, MF_STRING, MSG, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-    WM_APP, WM_COMMAND, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TrackPopupMenuEx, TranslateMessage, ASFW_ANY, HICON, HMENU, MF_SEPARATOR, MF_STRING, MSG,
+    TPM_RIGHTALIGN, TPM_VERTICAL, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
+    WS_OVERLAPPED,
 };
 
 /// showIndicator 的参数（main.rs 照 C# 的 Handle 取好）。
@@ -52,14 +73,35 @@ pub struct ShowRequest {
     pub notice_text: Option<String>,
 }
 
-const WM_TRAY: u32 = WM_APP + 1;
-const WM_REQUEST: u32 = WM_APP + 2;
-const ID_OPEN: usize = 1;
-const ID_STOP: usize = 2;
-/// 托盘图标的 uID：固定 1（见模块说明）
+/// 托盘回调消息：WinForms NotifyIcon 的 WM_TRAYMOUSEMESSAGE（WM_USER + 1024）。
+const WM_TRAY: u32 = WM_USER + 1024;
+/// 主线程投来的请求（show / hide / quit）。
+const WM_REQUEST: u32 = WM_APP + 1;
+/// NIN_BALLOONUSERCLICK（WM_USER + 5）：点了开机通知。
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+/// 开机通知重试的定时器 id（1 秒，C# 的 System.Windows.Forms.Timer）。
+const NOTICE_TIMER: usize = 1;
+const NOTICE_INTERVAL_MS: u32 = 1000;
+/// 托盘图标的 uID：固定 1（见模块说明）。
 const ICON_ID: u32 = 1;
+/// NOTIFYICONDATAW_V2_SIZE：到 dwInfoFlags 为止（WinForms 的 NOTIFYICONDATA 和 C# 的 NotifyIconData 都是这个长度）。
+const NOTIFY_ICON_DATA_V2_SIZE: u32 = offset_of!(NOTIFYICONDATAW, guidItem) as u32;
+/// NotifyIcon.Text 最多 63 个字符；NOTIFYICONDATA 的通知标题最多 63、正文最多 255。
+const TIP_LENGTH: usize = 63;
+const NOTICE_TITLE_LENGTH: usize = 63;
+const NOTICE_TEXT_LENGTH: usize = 255;
+/// ShowBalloonTip / NIF_INFO 的超时（Windows 10/11 忽略，照 C# 填）。
+const NOTICE_TIMEOUT_MS: u32 = 10000;
+/// 菜单命令 id 的范围（WinForms 的 Command：0x100 起）。
+const FIRST_COMMAND: u16 = 0x0100;
+
+/// 图标窗口建不出来：C# 的 `created.Handle` 抛 Win32Exception("Error creating window handle.")，
+/// Show 包一层 InvalidOperationException 后回的是 GetBaseException（内层）的消息。
+const CREATE_WINDOW_FAILED: &str = "Error creating window handle.";
+/// 线程起不来：.NET 的 Thread.Start 抛 OutOfMemoryException（默认消息）。
+const THREAD_START_FAILED: &str = "Insufficient memory to continue the execution of the program.";
+/// 图标线程没了（只有它 panic 时才会，而那会让整个进程退出，这条消息实际到不了 Node）。
 const GONE: &str = "The recording indicator thread has exited.";
-const START_FAILED: &str = "The recording indicator could not start.";
 
 enum Request {
     Show(ShowRequest),
@@ -90,7 +132,7 @@ pub fn hide() -> Result<(), String> {
     worker.as_ref().map_or(Ok(()), |worker| send(worker, Request::Hide))
 }
 
-/// stdin 关了（正常退出）：收掉图标，最多等 2 秒。
+/// stdin 关了（正常退出）：收掉图标、结束图标线程，最多等 2 秒。
 pub fn shutdown() {
     let Some(worker) = WORKER.lock().ok().and_then(|mut worker| worker.take()) else { return };
     let (reply, done) = channel();
@@ -112,116 +154,189 @@ fn wake(window: isize) -> bool {
     unsafe { PostMessageW(Some(HWND(window as _)), WM_REQUEST, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
+/// C# 的 EnsureThread：起线程、建窗口，等窗口建好；失败时下一次 show 再试。
 fn start() -> Result<Worker, String> {
     let (requests, inbox) = channel::<Envelope>();
     let (ready, started) = channel::<Result<isize, String>>();
-    crate::spawn_critical("ScreenMemo recording indicator", move || run(inbox, ready)).map_err(|_| START_FAILED.to_string())?;
-    let window = started.recv().map_err(|_| START_FAILED.to_string())??;
+    crate::spawn_critical("ScreenMemo recording indicator", move || run(inbox, ready)).map_err(|_| THREAD_START_FAILED.to_string())?;
+    let window = started.recv().map_err(|_| GONE.to_string())??;
     Ok(Worker { window, requests })
+}
+
+// ───────────────────────────── 纯逻辑 ─────────────────────────────
+
+/// C# 的 Clip：超过 `length` 个 UTF-16 单元就截掉后面的（按单元截，可能把代理对截成一半，和 C# 的 Substring 一样）。
+fn clip(text: &str, length: usize) -> Vec<u16> {
+    text.encode_utf16().take(length).collect()
+}
+
+/// C# 的 MenuText：& 是菜单的助记符前缀，写成 && 才显示成 &。
+fn menu_text(label: &str) -> String {
+    label.replace('&', "&&")
+}
+
+/// WinForms MenuItem：文案正好是 "-"（弹出菜单里）画成分隔线。
+fn is_separator(text: &str) -> bool {
+    text == "-"
+}
+
+/// 把 UTF-16 单元放进 NOTIFYICONDATA 的定长数组（调用方保证比数组短，末尾留 0）。
+fn fill(buffer: &mut [u16], units: &[u16]) {
+    let length = units.len().min(buffer.len() - 1);
+    buffer[..length].copy_from_slice(&units[..length]);
+}
+
+/// 菜单命令 id：每次 show 换新的一批，在 [FIRST_COMMAND, 0xFFFF] 里循环。
+fn next_command(current: u16) -> u16 {
+    if current == u16::MAX {
+        FIRST_COMMAND
+    } else {
+        current + 1
+    }
+}
+
+// ───────────────────────────── 图标线程 ─────────────────────────────
+
+/// 菜单上的一项：命令 id + 已经转义过 & 的文案。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuItem {
+    command: u16,
+    text: String,
+}
+
+/// 当前图标的菜单（C# 的 icon.ContextMenu）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Menu {
+    open: Option<MenuItem>,
+    stop: MenuItem,
+}
+
+enum Command {
+    Open,
+    Stop,
+}
+
+/// 正在重试的开机通知。
+struct PendingNotice {
+    title: String,
+    text: String,
+    attempts: notice::Attempts,
 }
 
 /// 以下只在图标线程上用。
 struct State {
     window: HWND,
     inbox: Receiver<Envelope>,
+    /// 图标图像；Some 等于 C# 的 NotifyIcon 存在（第一次 show 之后、hide 之前）
     icon: Option<HICON>,
-    menu: Option<HMENU>,
-    /// 菜单弹着的时候换下来的旧菜单，菜单关了再销毁
-    retired: Vec<HMENU>,
-    tip: [u16; 128],
-    visible: bool,
+    /// NotifyIcon 的 added：发过 NIM_ADD（不论成败）、还没 NIM_DELETE
+    added: bool,
+    /// NotifyIcon.Text（已截到 63）
+    tip: Vec<u16>,
+    menu: Option<Menu>,
+    last_command: u16,
+    /// 菜单正弹着（TrackPopupMenuEx 的模态循环里）
     tracking: bool,
-    open_available: bool,
+    notice: Option<PendingNotice>,
+    notice_timer: bool,
     notice_shown: bool,
     promotion_started: bool,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// 重入时（状态正被外层借用）来的消息，外层处理完再补。
+    static DEFERRED: RefCell<VecDeque<(u32, WPARAM, LPARAM)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 fn run(inbox: Receiver<Envelope>, ready: Sender<Result<isize, String>>) {
+    let window = match create_window() {
+        Ok(window) => window,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    STATE.with(|state| *state.borrow_mut() = Some(State::new(window, inbox)));
+    let _ = ready.send(Ok(window.0 as isize));
     unsafe {
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let class = w!("ScreenMemoNativeIndicator");
-        let class_info =
-            WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
-        RegisterClassW(&class_info);
-        let window = match CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class,
-            w!("ScreenMemo"),
-            WS_OVERLAPPED,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        ) {
-            Ok(window) => window,
-            Err(error) => {
-                // C# 报的是内层异常（GetBaseException）的消息
-                let _ = ready.send(Err(error.message()));
-                return;
-            }
-        };
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        STATE.with(|state| {
-            *state.borrow_mut() = Some(State {
-                window,
-                inbox,
-                icon: None,
-                menu: None,
-                retired: Vec::new(),
-                tip: [0; 128],
-                visible: false,
-                tracking: false,
-                open_available: false,
-                notice_shown: false,
-                promotion_started: false,
-            })
-        });
-        let _ = ready.send(Ok(window.0 as isize));
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
+    STATE.with(|state| state.borrow_mut().take());
+}
+
+/// 隐藏的顶层窗口（WinForms 的 NotifyIconNativeWindow：`new CreateParams()`，样式 0、没有标题、0×0、不显示）。
+fn create_window() -> Result<HWND, String> {
+    unsafe {
+        let instance = GetModuleHandleW(None).map_err(|_| CREATE_WINDOW_FAILED.to_string())?;
+        let class = w!("ScreenMemoNativeIndicator");
+        let class_info =
+            WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
+        RegisterClassW(&class_info);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR::null(), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(instance.into()), None)
+            .map_err(|_| CREATE_WINDOW_FAILED.to_string())
+    }
+}
+
+/// 这个窗口自己处理的消息（其余交给 DefWindowProc）。
+fn is_ours(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    match message {
+        WM_REQUEST | WM_TRAY => true,
+        WM_TIMER => wparam.0 == NOTICE_TIMER,
+        // NotifyIcon：只有 lParam 为 0（菜单、加速键）的 WM_COMMAND 按命令 id 分发，其余交给 DefWndProc
+        WM_COMMAND => lparam.0 == 0,
+        _ => message != 0 && message == TASKBAR_CREATED.load(Ordering::Relaxed),
+    }
 }
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if !is_ours(message, wparam, lparam) {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    // 外层正借着状态（例如在 Shell_NotifyIconW 里等 Explorer 回复时被重入）：先排队
+    if STATE.with(|state| state.try_borrow_mut().is_err()) {
+        DEFERRED.with(|queue| queue.borrow_mut().push_back((message, wparam, lparam)));
+        return LRESULT(0);
+    }
+    handle(window, message, wparam, lparam);
+    while let Some((message, wparam, lparam)) = DEFERRED.with(|queue| queue.borrow_mut().pop_front()) {
+        handle(window, message, wparam, lparam);
+    }
+    LRESULT(0)
+}
+
+fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
     match message {
         WM_REQUEST => drain(window),
-        WM_TRAY => {
-            let event = (lparam.0 & 0xFFFF) as u32;
-            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                show_menu(window);
-            } else if event == NIN_BALLOONUSERCLICK {
-                // 点开机通知等同菜单里的「打开」（没有「打开」时什么也不做）
-                if with_state(|state| state.open_available).unwrap_or(false) {
+        WM_TRAY => match lparam.0 as u32 {
+            // 右键：NotifyIcon 自己弹菜单；左键：C# 在 MouseUp 里调同一个 ShowContextMenu
+            WM_LBUTTONUP | WM_RBUTTONUP => show_menu(window),
+            // 点开机通知等同菜单里的「打开」（菜单里没有「打开」时什么也不做）
+            NIN_BALLOONUSERCLICK => {
+                if with_state(|state| state.menu.as_ref().is_some_and(|menu| menu.open.is_some())).unwrap_or(false) {
                     open_app();
                 }
             }
-        }
-        WM_COMMAND => match wparam.0 & 0xFFFF {
-            ID_OPEN => open_app(),
-            ID_STOP => out::emit_event("stop"),
             _ => {}
         },
-        _ if message != 0 && message == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            with_state(|state| {
-                if state.visible {
-                    state.notify(NIM_ADD);
-                }
-            });
+        WM_COMMAND => match with_state(|state| state.command((wparam.0 & 0xFFFF) as u16)).flatten() {
+            Some(Command::Open) => open_app(),
+            Some(Command::Stop) => out::emit_event("stop"),
+            None => {}
+        },
+        WM_TIMER => {
+            with_state(State::notice_tick);
         }
-        _ => return DefWindowProcW(window, message, wparam, lparam),
+        _ => {
+            // TaskbarCreated
+            with_state(State::taskbar_created);
+        }
     }
-    LRESULT(0)
 }
 
 /// 应用由引擎（后台的 node）拉起，按前台锁规则拿不到前台：点菜单 / 通知这一刻前台权限在助手这边，放给接下来的应用窗口。
@@ -238,56 +353,74 @@ fn with_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
 
 fn drain(window: HWND) {
     while let Some((request, reply)) = with_state(|state| state.inbox.try_recv().ok()).flatten() {
-        let quit = matches!(request, Request::Quit);
-        let result = with_state(|state| match request {
-            Request::Show(request) => state.apply(&request),
-            Request::Hide | Request::Quit => {
-                state.remove();
-                Ok(())
+        match request {
+            Request::Show(request) => {
+                let result = with_state(|state| state.apply(&request)).unwrap_or_else(|| Err(GONE.into()));
+                let _ = reply.send(result);
             }
-        })
-        .unwrap_or_else(|| Err(GONE.into()));
-        if quit {
-            unsafe {
-                let _ = DestroyWindow(window);
-                PostQuitMessage(0);
+            Request::Hide => {
+                with_state(State::remove);
+                let _ = reply.send(Ok(()));
+            }
+            Request::Quit => {
+                with_state(State::remove);
+                unsafe {
+                    let _ = DestroyWindow(window);
+                    PostQuitMessage(0);
+                }
+                let _ = reply.send(Ok(()));
+                return;
             }
         }
-        let _ = reply.send(result);
     }
 }
 
 impl State {
-    fn apply(&mut self, request: &ShowRequest) -> Result<(), String> {
-        unsafe {
-            if self.icon.is_none() {
-                self.icon = Some(icon::recording_icon().ok_or("The recording icon could not be created.")?);
-            }
-            // NotifyIcon.Text 最多 63 个字符（UTF-16 单元）
-            self.tip = [0; 128];
-            for (slot, unit) in self.tip.iter_mut().zip(request.tooltip.encode_utf16().take(63)) {
-                *slot = unit;
-            }
-            let menu = CreatePopupMenu().map_err(|error| error.message())?;
-            let open = request.open_label.as_deref().filter(|label| !label.is_empty());
-            self.open_available = open.is_some();
-            if let Some(open) = open {
-                AppendMenuW(menu, MF_STRING, ID_OPEN, PCWSTR(wide(&open.replace('&', "&&")).as_ptr())).map_err(|error| error.message())?;
-            }
-            AppendMenuW(menu, MF_STRING, ID_STOP, PCWSTR(wide(&request.stop_label.replace('&', "&&")).as_ptr()))
-                .map_err(|error| error.message())?;
-            if let Some(previous) = self.menu.replace(menu) {
-                self.retire(previous);
-            }
-            // 任务栏还没好时 NIM_ADD 会失败：仍记成显示，等 TaskbarCreated 再补（WinForms 也是这样）
-            if !self.visible || !self.notify(NIM_MODIFY) {
-                self.notify(NIM_ADD);
-            }
-            self.visible = true;
+    fn new(window: HWND, inbox: Receiver<Envelope>) -> State {
+        State {
+            window,
+            inbox,
+            icon: None,
+            added: false,
+            tip: Vec::new(),
+            menu: None,
+            last_command: FIRST_COMMAND - 1,
+            tracking: false,
+            notice: None,
+            notice_timer: false,
+            notice_shown: false,
+            promotion_started: false,
         }
-        if request.notice_text.as_deref().is_some_and(|text| !text.is_empty()) && !self.notice_shown {
-            self.notice_shown = true;
-            // M-tray：任务栏就绪后弹一次通知（NIF_INFO），每秒重试，节奏见 notice::after_attempt
+    }
+
+    /// C# 的 Show（Apply + 一次性的 notice / promote），在图标线程上。
+    fn apply(&mut self, request: &ShowRequest) -> Result<(), String> {
+        if self.icon.is_none() {
+            // CreateRecordingIcon 失败时 C# 的 icon 还是 null，下一次 show 再画
+            self.icon = Some(icon::recording_icon()?);
+            self.added = false;
+            self.tip.clear();
+        }
+        // icon.Text = Clip(tooltip, 63)：变了、并且已经添加过才 NIM_MODIFY
+        let tip = clip(&request.tooltip, TIP_LENGTH);
+        if tip != self.tip {
+            self.tip = tip;
+            if self.added {
+                self.notify(NIM_MODIFY);
+            }
+        }
+        // icon.ContextMenu = 新菜单（弹出时才建；旧菜单的命令作废）
+        let open = request.open_label.as_deref().filter(|label| !label.is_empty()).map(|label| self.menu_item(label));
+        let stop = self.menu_item(&request.stop_label);
+        self.menu = Some(Menu { open, stop });
+        // icon.Visible = true
+        self.set_visible(true);
+        // 每个助手进程只弹一次：语言切换后再 show 只是换文案
+        if let Some(text) = request.notice_text.as_deref().filter(|text| !text.is_empty()) {
+            if !self.notice_shown {
+                self.notice_shown = true;
+                self.start_notice(request.notice_title.as_deref().unwrap_or(""), text);
+            }
         }
         if request.promote && !self.promotion_started {
             self.promotion_started = true;
@@ -296,74 +429,308 @@ impl State {
         Ok(())
     }
 
+    fn menu_item(&mut self, label: &str) -> MenuItem {
+        self.last_command = next_command(self.last_command);
+        MenuItem { command: self.last_command, text: menu_text(label) }
+    }
+
+    /// WM_COMMAND 的命令 id → 当前菜单里的哪一项（不是当前菜单的 id 不算数，和 WinForms 释放掉的旧 MenuItem 一样）。
+    fn command(&self, id: u16) -> Option<Command> {
+        let menu = self.menu.as_ref()?;
+        if menu.open.as_ref().is_some_and(|item| item.command == id && !is_separator(&item.text)) {
+            Some(Command::Open)
+        } else if menu.stop.command == id && !is_separator(&menu.stop.text) {
+            Some(Command::Stop)
+        } else {
+            None
+        }
+    }
+
+    /// NotifyIcon.Visible 的 setter（UpdateIcon）：显示时没添加过就 NIM_ADD（不论成败都记成已添加），隐藏时添加过就 NIM_DELETE。
+    fn set_visible(&mut self, visible: bool) {
+        if visible && self.icon.is_some() {
+            if !self.added {
+                self.notify(NIM_ADD);
+                self.added = true;
+            }
+        } else if self.added {
+            self.notify(NIM_DELETE);
+            self.added = false;
+        }
+    }
+
+    /// WmTaskbarCreated：added = false，再按 Visible 重新添加。
+    fn taskbar_created(&mut self) {
+        self.added = false;
+        if self.icon.is_some() {
+            self.set_visible(true);
+        }
+    }
+
+    /// NIM_ADD / NIM_MODIFY / NIM_DELETE，带图标、tooltip 和回调消息（UpdateIcon 每次都发这三样）。
     fn notify(&self, message: NOTIFY_ICON_MESSAGE) -> bool {
-        let data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.window,
-            uID: ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_TRAY,
-            hIcon: self.icon.unwrap_or_default(),
-            szTip: self.tip,
-            ..Default::default()
-        };
+        let mut data = self.identity();
+        data.uFlags = NIF_MESSAGE | NIF_TIP;
+        data.uCallbackMessage = WM_TRAY;
+        if let Some(icon) = self.icon {
+            data.uFlags |= NIF_ICON;
+            data.hIcon = icon;
+        }
+        fill(&mut data.szTip, &self.tip);
         unsafe { Shell_NotifyIconW(message, &data).as_bool() }
     }
 
+    fn identity(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: NOTIFY_ICON_DATA_V2_SIZE,
+            hWnd: self.window,
+            uID: ICON_ID,
+            uFlags: NOTIFY_ICON_DATA_FLAGS(0),
+            ..Default::default()
+        }
+    }
+
+    /// C# 的 DisposeIcon：停掉通知重试、NIM_DELETE、扔掉菜单和图标。
     fn remove(&mut self) {
-        if self.visible {
-            self.notify(NIM_DELETE);
-            self.visible = false;
+        self.stop_notice();
+        if self.icon.is_some() {
+            self.set_visible(false);
+            self.menu = None;
+            self.tip.clear();
         }
         if let Some(icon) = self.icon.take() {
             unsafe {
                 let _ = DestroyIcon(icon);
             }
         }
-        if let Some(menu) = self.menu.take() {
-            self.retire(menu);
+    }
+
+    // ── 开机通知（C# 的 ShowNoticeWhenTrayReady / AttemptNotice / TryShowNotice）──
+
+    fn start_notice(&mut self, title: &str, text: &str) {
+        self.stop_notice();
+        let mut pending = PendingNotice { title: title.to_string(), text: text.to_string(), attempts: notice::Attempts::default() };
+        if self.attempt_notice(&mut pending) {
+            return;
+        }
+        self.notice = Some(pending);
+        unsafe {
+            SetTimer(Some(self.window), NOTICE_TIMER, NOTICE_INTERVAL_MS, None);
+        }
+        self.notice_timer = true;
+    }
+
+    fn notice_tick(&mut self) {
+        let Some(mut pending) = self.notice.take() else { return };
+        pending.attempts.tick();
+        if self.attempt_notice(&mut pending) {
+            self.stop_notice();
+        } else {
+            self.notice = Some(pending);
         }
     }
 
-    fn retire(&mut self, menu: HMENU) {
-        if self.tracking {
-            self.retired.push(menu);
-        } else {
+    fn stop_notice(&mut self) {
+        self.notice = None;
+        if self.notice_timer {
+            self.notice_timer = false;
             unsafe {
-                let _ = DestroyMenu(menu);
+                let _ = KillTimer(Some(self.window), NOTICE_TIMER);
             }
         }
     }
+
+    /// 试弹一次；弹成了或者等满了（放弃）返回 true。
+    fn attempt_notice(&mut self, pending: &mut PendingNotice) -> bool {
+        let ready = notice::tray_ready();
+        let shown = ready && self.try_show_notice(&pending.title, &pending.text);
+        match pending.attempts.record(ready, shown) {
+            notice::Step::Done => {
+                out::emit_event("notice-shown");
+                true
+            }
+            notice::Step::GiveUp => {
+                out::emit_event("notice-unavailable");
+                true
+            }
+            notice::Step::Readd => {
+                // 任务栏早就在了、图标却一直不在（没等到 TaskbarCreated，例如广播被挡掉）：隐藏再显示，重新 NIM_ADD
+                if self.icon.is_some() {
+                    self.set_visible(false);
+                    self.set_visible(true);
+                }
+                false
+            }
+            notice::Step::Wait => false,
+        }
+    }
+
+    /// NIM_MODIFY + NIF_INFO，返回系统收没收下（图标还不在通知区域时返回 FALSE）。
+    fn try_show_notice(&self, title: &str, text: &str) -> bool {
+        if self.icon.is_none() {
+            return false;
+        }
+        let mut data = self.identity();
+        data.uFlags = NIF_INFO;
+        fill(&mut data.szInfo, &clip(text, NOTICE_TEXT_LENGTH));
+        fill(&mut data.szInfoTitle, &clip(title, NOTICE_TITLE_LENGTH));
+        data.Anonymous = NOTIFYICONDATAW_0 { uTimeout: NOTICE_TIMEOUT_MS };
+        data.dwInfoFlags = NIIF_NONE;
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
+    }
 }
 
+/// NotifyIcon.ShowContextMenu：SetForegroundWindow → TrackPopupMenuEx(TPM_VERTICAL | TPM_RIGHTALIGN) → PostMessage(WM_NULL)。
+/// 菜单在这里建、弹完就销毁（模态循环里 show 换了文案也不影响正弹着的这一份）。不借着状态进模态循环。
 fn show_menu(window: HWND) {
-    let Some(Some(menu)) = with_state(|state| {
-        if state.tracking || state.menu.is_none() {
+    let Some(Some(items)) = with_state(|state| {
+        if state.tracking {
             return None;
         }
+        let menu = state.menu.clone()?;
         state.tracking = true;
-        state.menu
+        Some(menu)
     }) else {
         return;
     };
     unsafe {
-        let mut point = POINT::default();
-        let _ = GetCursorPos(&mut point);
-        // 不先把自己设成前台，点菜单外面时菜单不会消失
-        let _ = SetForegroundWindow(window);
-        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, None, window, None);
-        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+        if let Some(menu) = build_menu(&items) {
+            let mut point = POINT::default();
+            let _ = GetCursorPos(&mut point);
+            // 不先把自己设成前台，点菜单外面时菜单不会消失（MSDN Q135788）
+            let _ = SetForegroundWindow(window);
+            let _ = TrackPopupMenuEx(menu, (TPM_VERTICAL | TPM_RIGHTALIGN).0, point.x, point.y, window, None);
+            let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+        }
     }
-    with_state(|state| {
-        state.tracking = false;
-        for menu in state.retired.drain(..) {
+    with_state(|state| state.tracking = false);
+}
+
+/// ContextMenu 的句柄：「打开」（有的话）、「停止」两项。
+unsafe fn build_menu(items: &Menu) -> Option<HMENU> {
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    for item in items.open.iter().chain(std::iter::once(&items.stop)) {
+        let appended = if is_separator(&item.text) {
+            unsafe { AppendMenuW(menu, MF_SEPARATOR, item.command as usize, PCWSTR::null()) }
+        } else {
+            let text: Vec<u16> = item.text.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { AppendMenuW(menu, MF_STRING, item.command as usize, PCWSTR(text.as_ptr())) }
+        };
+        if appended.is_err() {
             unsafe {
                 let _ = DestroyMenu(menu);
             }
+            return None;
         }
-    });
+    }
+    Some(menu)
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_counts_utf16_units_like_csharp() {
+        assert_eq!(clip("", 63), Vec::<u16>::new());
+        assert_eq!(clip("ScreenMemo", 63), "ScreenMemo".encode_utf16().collect::<Vec<_>>());
+        let long = "x".repeat(80);
+        assert_eq!(clip(&long, 63).len(), 63);
+        assert_eq!(clip(&"中".repeat(70), 63), "中".repeat(63).encode_utf16().collect::<Vec<_>>());
+        // 代理对按两个单元算，正好截在中间时留下半个（C# 的 Substring 也是）
+        let emoji = format!("{}😀", "a".repeat(62));
+        let clipped = clip(&emoji, 63);
+        assert_eq!(clipped.len(), 63);
+        assert_eq!(clipped[62], 0xD83D);
+        assert_eq!(clip(&"a".repeat(255 + 10), NOTICE_TEXT_LENGTH).len(), 255);
+    }
+
+    #[test]
+    fn menu_text_escapes_ampersands() {
+        assert_eq!(menu_text("打开 & 测试"), "打开 && 测试");
+        assert_eq!(menu_text("&&"), "&&&&");
+        assert_eq!(menu_text("Stop"), "Stop");
+        assert!(is_separator(&menu_text("-")));
+        assert!(!is_separator(&menu_text("--")));
+    }
+
+    #[test]
+    fn fill_leaves_a_terminator() {
+        let mut buffer = [0u16; 4];
+        fill(&mut buffer, &[1, 2, 3, 4, 5]);
+        assert_eq!(buffer, [1, 2, 3, 0]);
+        let mut tip = [0u16; 128];
+        fill(&mut tip, &clip(&"y".repeat(100), TIP_LENGTH));
+        assert_eq!(tip.iter().position(|&unit| unit == 0), Some(63));
+    }
+
+    #[test]
+    fn notify_icon_data_is_the_v2_layout() {
+        // x64：cbSize 4 + 对齐 4 + hWnd 8 + uID/uFlags/uCallbackMessage 12 + 对齐 4 + hIcon 8 + szTip 256 + dwState/Mask 8
+        // + szInfo 512 + uTimeout 4 + szInfoTitle 128 + dwInfoFlags 4 = 952（C# Marshal.SizeOf(NotifyIconData) 一样）
+        assert_eq!(NOTIFY_ICON_DATA_V2_SIZE, 952);
+    }
+
+    /// 真的建一份菜单（不弹出），读回每一项的 id、文案、是否分隔线。
+    fn read_menu(menu: &Menu) -> Vec<(u32, String, bool)> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYPOSITION};
+        unsafe {
+            let handle = build_menu(menu).expect("menu");
+            let count = GetMenuItemCount(Some(handle));
+            let items = (0..count as u32)
+                .map(|position| {
+                    let mut text = [0u16; 64];
+                    let length = GetMenuStringW(handle, position, Some(&mut text), MF_BYPOSITION);
+                    let separator = GetMenuState(handle, position, MF_BYPOSITION) & MF_SEPARATOR.0 != 0;
+                    (GetMenuItemID(handle, position as i32), String::from_utf16_lossy(&text[..length.max(0) as usize]), separator)
+                })
+                .collect();
+            let _ = DestroyMenu(handle);
+            items
+        }
+    }
+
+    #[test]
+    fn builds_the_context_menu_like_winforms() {
+        let item = |command: u16, label: &str| MenuItem { command, text: menu_text(label) };
+        assert_eq!(
+            read_menu(&Menu { open: Some(item(0x100, "打开 & 测试")), stop: item(0x101, "停止录制") }),
+            [(0x100, "打开 && 测试".to_string(), false), (0x101, "停止录制".to_string(), false)]
+        );
+        assert_eq!(read_menu(&Menu { open: None, stop: item(0x102, "Stop") }), [(0x102, "Stop".to_string(), false)]);
+        // 文案正好是 "-"：WinForms 的 MenuItem 画成分隔线
+        let separator = read_menu(&Menu { open: Some(item(0x103, "-")), stop: item(0x104, "Stop") });
+        assert!(separator[0].2, "{separator:?}");
+        assert_eq!(separator[1], (0x104, "Stop".to_string(), false));
+    }
+
+    #[test]
+    fn command_ids_cycle_from_0x100() {
+        assert_eq!(next_command(FIRST_COMMAND - 1), 0x100);
+        assert_eq!(next_command(0x100), 0x101);
+        assert_eq!(next_command(u16::MAX), FIRST_COMMAND);
+    }
+
+    #[test]
+    fn only_the_current_menu_commands_count() {
+        let (_sender, inbox) = channel();
+        let mut state = State::new(HWND::default(), inbox);
+        assert!(state.command(0x100).is_none(), "还没有菜单");
+        let open = Some(state.menu_item("打开"));
+        let stop = state.menu_item("停止");
+        state.menu = Some(Menu { open, stop });
+        assert!(matches!(state.command(0x100), Some(Command::Open)));
+        assert!(matches!(state.command(0x101), Some(Command::Stop)));
+        // 换了文案（没有「打开」）：旧 id 作废
+        let stop = state.menu_item("Stop");
+        state.menu = Some(Menu { open: None, stop });
+        assert!(state.command(0x100).is_none());
+        assert!(state.command(0x101).is_none());
+        assert!(matches!(state.command(0x102), Some(Command::Stop)));
+        // 分隔线点不了
+        let stop = state.menu_item("-");
+        state.menu = Some(Menu { open: None, stop });
+        assert!(state.command(0x103).is_none());
+    }
 }
