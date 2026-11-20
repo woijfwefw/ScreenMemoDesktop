@@ -1,14 +1,16 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EventEmitter } from "node:events";
 import type { DatabaseSync } from "node:sqlite";
-import { MessageChannel, type Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../shared/db.js";
 import type { OcrResult } from "./ocr.js";
 import {
-  BETWEEN_FRAMES_MS, ERROR_RETRY_MS, IDLE_POLL_MS, LOGIN_OCR_DELAY_MS, MAX_OCR_FAILURES, OCR_FAILED, OUT_OF_MEMORY_BACKOFF_MS,
-  OcrQueue, Waker, attachWake, isOutOfMemory, ocrStartDelayMs, runOcrLoop, scheduleOcrStart, wakeOcrWorker,
+  BETWEEN_FRAMES_MS, ERROR_RETRY_MS, IDLE_POLL_MS, LOGIN_OCR_DELAY_MS, MAX_OCR_FAILURES, OCR_BACKLOG_POLL_MS, OCR_CHILD_FLAG,
+  OCR_FAILED, OCR_IDLE_EXIT_MS, OCR_RESTART_BACKOFF_MS, OCR_STOP_TIMEOUT_MS, OUT_OF_MEMORY_BACKOFF_MS,
+  OcrQueue, OcrSupervisor, Waker, attachWake, isOutOfMemory, ocrStartDelayMs, runOcrLoop, scheduleOcrStart,
+  type OcrChildHandle, type OcrChildMessage, type OcrLoopEnd, type OcrParentMessage, type OcrSupervisorOptions,
 } from "./ocr-worker.js";
 
 // ocr.js 只取类型和 tuneSharp；不加载 onnxruntime / sharp
@@ -237,31 +239,76 @@ describe("识别循环", () => {
     await loop;
   });
 
-  it("主线程 wakeOcrWorker 发的消息经 port 叫醒工作线程这边 attachWake 挂的 waker；解除后 port 不再挂监听", async () => {
-    const { port1, port2 } = new MessageChannel();
+  it("子进程这边 attachWake：主进程发来的 wake 叫醒 waker，别的消息不叫醒；解除后不再挂监听", async () => {
+    const emitter = new EventEmitter();
+    const waker = new Waker();
+    waker.arm();
+    const detach = attachWake(emitter, waker);
+    expect(emitter.listenerCount("message")).toBe(1);
+    let woke = false;
+    const waiting = waker.wait(IDLE_POLL_MS).then(() => { woke = true; });
+    emitter.emit("message", { type: "stop" });
+    emitter.emit("message", null);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(woke).toBe(false);
+    emitter.emit("message", { type: "wake" } satisfies OcrParentMessage);
+    await waiting;
+    expect(woke).toBe(true);
+    detach();
+    expect(emitter.listenerCount("message")).toBe(0);
+    expect(() => attachWake(undefined, waker)()).not.toThrow();
+  });
+
+  it("空闲 idleExitMs 后返回 idle；期间叫醒、取到帧都会把空闲计时清零", async () => {
+    vi.useFakeTimers();
+    const queue = new OcrQueue(db, ENGINE);
+    const waker = new Waker();
+    const events: string[] = [];
+    let ended: OcrLoopEnd | undefined;
+    const idleExitMs = 5_000;
+    void runOcrLoop({
+      queue, waker, dataDir: directory, idleExitMs,
+      recognize: async () => text("x"),
+      sleep: async () => {},
+      onFrameStart: (id) => events.push(`start ${id}`),
+      onFrameEnd: (id) => events.push(`end ${id}`),
+    }).then((end) => { ended = end; });
+    await vi.advanceTimersByTimeAsync(3_000);
+    // 只是叫醒、没有新帧：空闲照算
+    waker.wake();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ended).toBeUndefined();
+    // 第 4 秒来了一帧：识别完后从头算 5 秒
+    frame(1, 1000, null);
+    waker.wake();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(["start 1", "end 1"]);
+    await vi.advanceTimersByTimeAsync(idleExitMs - 10);
+    expect(ended).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(ended).toEqual({ reason: "idle" });
+    // 默认的空闲退出是 2 分钟，长于兜底轮询（空闲时还会再查几次库）
+    expect(OCR_IDLE_EXIT_MS).toBe(120_000);
+    expect(OCR_IDLE_EXIT_MS).toBeGreaterThan(IDLE_POLL_MS);
+  });
+
+  it("识别失败也会先写库再报 onFrameEnd；stopped 结束时返回 stopped", async () => {
+    frame(1, 1000, null);
+    const queue = new OcrQueue(db, ENGINE);
+    const events: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const waker = new Waker();
-      waker.arm();
-      const detach = attachWake(port2, waker);
-      expect(port2.listenerCount("message")).toBe(1);
-      let woke = false;
-      const waiting = waker.wait(IDLE_POLL_MS).then(() => { woke = true; });
-      // 不认识的消息不叫醒
-      port1.postMessage({ type: "something-else" });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(woke).toBe(false);
-      wakeOcrWorker(port1 as unknown as Worker);
-      await waiting;
-      expect(woke).toBe(true);
-      detach();
-      // 不挂监听了 port 才会 unref，工作线程才能在识别循环出错后自己退出
-      expect(port2.listenerCount("message")).toBe(0);
-      // 工作线程还没起（登录后推迟中）时什么都不做
-      expect(() => wakeOcrWorker(undefined)).not.toThrow();
-    } finally {
-      port1.close();
-      port2.close();
-    }
+      const end = await runOcrLoop({
+        queue, waker: new Waker(), dataDir: directory,
+        recognize: async () => { throw new Error("broken"); },
+        sleep: async () => {},
+        onFrameStart: (id) => events.push(`start ${id} failures=${row(id).ocr_failures}`),
+        onFrameEnd: (id) => events.push(`end ${id} failures=${row(id).ocr_failures}`),
+        stopped: () => events.length >= 2,
+      });
+      expect(end).toEqual({ reason: "stopped" });
+    } finally { warn.mockRestore(); }
+    expect(events).toEqual(["start 1 failures=0", "end 1 failures=1"]);
   });
 
   it("取帧之后、开始等待之前到的叫醒不会丢", async () => {
@@ -279,41 +326,53 @@ describe("识别循环", () => {
     expect(done).toBe(true);
   });
 
-  it("内存不足退避 1–2 分钟后重试同一帧；别的错误 5 秒后重试、第 3 次标 failed 后接着做下一帧；没文字的帧只记引擎", async () => {
+  it("内存不足：不原地等，返回 1–2 分钟的退避（帧仍待识别）；别的错误 5 秒后重试、第 3 次标 failed 后接着做下一帧；没文字的帧只记引擎", async () => {
     frame(1, 1000, null);
     frame(2, 2000, null);
     frame(3, 3000, null);
     const queue = new OcrQueue(db, ENGINE);
     const sleeps: number[] = [];
     const calls: number[] = [];
+    const ends: string[] = [];
     const outcomes = new Map<number, Array<Error | OcrResult>>([
       [3, [new Error("bad allocation"), text("three")]],
       [2, [new Error("broken"), new Error("broken"), new Error("broken")]],
       [1, [text("")]],
     ]);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const options = {
+      queue, waker: new Waker(), dataDir: directory,
+      recognize: async (path: string) => {
+        const id = Number(/(\d+)\.webp$/.exec(path)![1]);
+        calls.push(id);
+        const next = outcomes.get(id)!.shift()!;
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      sleep: async (ms: number) => { sleeps.push(ms); },
+      random: () => 0.5,
+      onFrameEnd: (id: number) => ends.push(`end ${id}`),
+      stopped: () => calls.length >= 6 && queue.next() === undefined,
+    };
+    let first: OcrLoopEnd;
     try {
-      await runOcrLoop({
-        queue, waker: new Waker(), dataDir: directory,
-        recognize: async (path) => {
-          const id = Number(/(\d+)\.webp$/.exec(path)![1]);
-          calls.push(id);
-          const next = outcomes.get(id)!.shift()!;
-          if (next instanceof Error) throw next;
-          return next;
-        },
-        sleep: async (ms) => { sleeps.push(ms); },
-        random: () => 0.5,
-        stopped: () => calls.length >= 6 && queue.next() === undefined,
-      });
+      first = await runOcrLoop(options);
+      // 内存不足：这帧还是待识别，只记了一次（不会因此标失败）；结果先写库、报 onFrameEnd，再返回
+      expect(calls).toEqual([3]);
+      expect(sleeps).toEqual([]);
+      expect(ends).toEqual(["end 3"]);
+      expect(row(3)).toMatchObject({ ocr_engine: null, ocr_failures: 1 });
+      // （OCR 子进程这时退出；主进程到点再拉起一个新的，接着做）
+      await runOcrLoop(options);
     } finally {
       warn.mockRestore();
     }
-    expect(calls).toEqual([3, 3, 2, 2, 2, 1]);
     const backoff = OUT_OF_MEMORY_BACKOFF_MS.min + (OUT_OF_MEMORY_BACKOFF_MS.max - OUT_OF_MEMORY_BACKOFF_MS.min) / 2;
-    expect(sleeps).toEqual([backoff, BETWEEN_FRAMES_MS, ERROR_RETRY_MS, ERROR_RETRY_MS, BETWEEN_FRAMES_MS, BETWEEN_FRAMES_MS]);
+    expect(first).toEqual({ reason: "out-of-memory", backoffMs: backoff });
     expect(backoff).toBeGreaterThanOrEqual(60_000);
     expect(backoff).toBeLessThanOrEqual(120_000);
+    expect(calls).toEqual([3, 3, 2, 2, 2, 1]);
+    expect(sleeps).toEqual([BETWEEN_FRAMES_MS, ERROR_RETRY_MS, ERROR_RETRY_MS, BETWEEN_FRAMES_MS, BETWEEN_FRAMES_MS]);
     expect(row(3)).toMatchObject({ ocr_engine: ENGINE, ocr_text: "three", ocr_failures: 1 });
     expect(row(2)).toMatchObject({ ocr_engine: OCR_FAILED, ocr_failures: 3 });
     expect(row(1)).toMatchObject({ ocr_engine: ENGINE, ocr_text: null, ocr_failures: 0 });
@@ -355,5 +414,277 @@ describe("由登录拉起时推迟 OCR", () => {
     expect(start).toHaveBeenCalledTimes(1);
     expect(log).not.toHaveBeenCalled();
     expect(schedule.deferred()).toBe(false);
+  });
+});
+
+/** 假的 OCR 子进程：记下收到的消息；测试里手动让它发消息、退出 */
+class FakeChild extends EventEmitter {
+  static nextPid = 1000;
+  pid: number | undefined = FakeChild.nextPid++;
+  connected = true;
+  received: OcrParentMessage[] = [];
+  killed = false;
+  constructor(readonly args: string[]) { super(); }
+  send(message: OcrParentMessage, callback?: (error: Error | null) => void): boolean {
+    this.received.push(message);
+    callback?.(null);
+    return true;
+  }
+  kill(): boolean { this.killed = true; this.exit(null, "SIGTERM"); return true; }
+  say(message: OcrChildMessage): void { this.emit("message", message); }
+  exit(code: number | null, signal: NodeJS.Signals | null = null): void {
+    if (!this.connected) return;
+    this.connected = false;
+    this.emit("exit", code, signal);
+    this.emit("close", code, signal);
+  }
+}
+
+interface Harness {
+  supervisor: OcrSupervisor;
+  children: FakeChild[];
+  pending: { value: boolean };
+  ready: Array<[boolean, string | undefined]>;
+  crashed: number[];
+  alive(): FakeChild[];
+}
+
+function harness(extra: Partial<OcrSupervisorOptions> = {}): Harness {
+  const children: FakeChild[] = [];
+  const pending = { value: true };
+  const ready: Harness["ready"] = [];
+  const crashed: number[] = [];
+  const supervisor = new OcrSupervisor({
+    childPath: "ocr-child.js",
+    config: { dataDir: directory, tier: "best", idleExitMs: OCR_IDLE_EXIT_MS },
+    hasPending: () => pending.value,
+    frameCrashed: (id) => crashed.push(id),
+    onReady: (value, engine) => ready.push([value, engine]),
+    fork: (_path, args) => {
+      // 同一时刻最多一个子进程
+      expect(children.filter((child) => child.connected)).toHaveLength(0);
+      const child = new FakeChild(args);
+      children.push(child);
+      return child as unknown as OcrChildHandle;
+    },
+    log: { info: () => {}, warn: () => {} },
+    ...extra,
+  });
+  return { supervisor, children, pending, ready, crashed, alive: () => children.filter((child) => child.connected) };
+}
+
+describe("OCR 子进程的管理（假子进程、假时钟）", () => {
+  it("没有待识别的帧就不拉起；存帧后有了才拉起，参数里带配置", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.pending.value = false;
+    h.supervisor.start();
+    h.supervisor.frameSaved();
+    expect(h.children).toHaveLength(0);
+    h.pending.value = true;
+    h.supervisor.frameSaved();
+    expect(h.children).toHaveLength(1);
+    expect(h.children[0].args[0]).toBe(OCR_CHILD_FLAG);
+    expect(JSON.parse(h.children[0].args[1])).toEqual({ dataDir: directory, tier: "best", idleExitMs: OCR_IDLE_EXIT_MS });
+    // 子进程活着：存帧只发 wake，不再拉起
+    h.supervisor.frameSaved();
+    h.supervisor.frameSaved();
+    expect(h.children).toHaveLength(1);
+    expect(h.children[0].received).toEqual([{ type: "wake" }, { type: "wake" }]);
+  });
+
+  it("start 之前（登录后推迟 90 秒内）存的帧不拉起；到点才拉起", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const log = vi.fn();
+    scheduleOcrStart(() => h.supervisor.start(), { env: { SCREENMEMO_LAUNCH: "login" }, log });
+    for (let second = 0; second < 89; second += 1) {
+      vi.advanceTimersByTime(1_000);
+      h.supervisor.frameSaved();
+    }
+    expect(h.children).toHaveLength(0);
+    vi.advanceTimersByTime(1_000);
+    expect(h.children).toHaveLength(1);
+  });
+
+  it("干净退出后：新帧到了再拉起；退出时已经有积压（退出和存帧赛跑）就马上拉起", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.supervisor.start();
+    expect(h.children).toHaveLength(1);
+    h.pending.value = false;
+    h.children[0].exit(0);
+    expect(h.supervisor.running()).toBe(false);
+    expect(h.children).toHaveLength(1);
+    h.pending.value = true;
+    h.supervisor.frameSaved();
+    expect(h.children).toHaveLength(2);
+    // 子进程决定空闲退出的同时又存了一帧：那条 wake 没人理，close 之后马上再拉起
+    h.supervisor.frameSaved();
+    expect(h.children[1].received).toEqual([{ type: "wake" }]);
+    h.children[1].exit(0);
+    expect(h.children).toHaveLength(3);
+    expect(h.ready).toEqual([]);
+  });
+
+  it("兜底轮询：每 60 秒查一次积压（不来自新帧的待办）", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.pending.value = false;
+    h.supervisor.start();
+    vi.advanceTimersByTime(OCR_BACKLOG_POLL_MS * 3);
+    expect(h.children).toHaveLength(0);
+    h.pending.value = true;
+    vi.advanceTimersByTime(OCR_BACKLOG_POLL_MS - 1);
+    expect(h.children).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(h.children).toHaveLength(1);
+    expect(OCR_BACKLOG_POLL_MS).toBe(60_000);
+  });
+
+  it("模型加载失败：5 秒起翻倍退避、最多 5 分钟，不会每秒狂拉；干净退出后退避清零", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.supervisor.start();
+    const spawnTimes: number[] = [];
+    const started = Date.now();
+    // 30 分钟里一直失败（每秒都有新帧想拉起它）
+    while (Date.now() - started < 30 * 60_000) {
+      const child = h.alive()[0];
+      if (child) {
+        spawnTimes.push(Date.now() - started);
+        child.say({ type: "error", message: "下载 OCR 模型失败" });
+        child.exit(1);
+      }
+      h.supervisor.frameSaved();
+      vi.advanceTimersByTime(1_000);
+    }
+    const gaps = spawnTimes.slice(1).map((at, index) => Math.round((at - spawnTimes[index]) / 1000));
+    expect(gaps.slice(0, 8)).toEqual([5, 10, 20, 40, 80, 160, 300, 300]);
+    expect(OCR_RESTART_BACKOFF_MS).toEqual({ min: 5_000, max: 300_000 });
+    expect(h.ready.every(([value]) => value === false)).toBe(true);
+    // 自己报的错不算到帧头上
+    expect(h.crashed).toEqual([]);
+    // 终于加载成功、后来空闲退出：下次失败又从 5 秒起
+    vi.advanceTimersByTime(300_000);
+    const good = h.alive()[0];
+    good.say({ type: "ready", engine: "ppocr-v6-small" });
+    expect(h.ready.at(-1)).toEqual([true, "ppocr-v6-small"]);
+    good.exit(0);
+    const next = h.alive()[0];
+    next.exit(1);
+    vi.advanceTimersByTime(4_999);
+    expect(h.alive()).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(h.alive()).toHaveLength(1);
+  });
+
+  it("识别中途崩溃：给那帧记一次失败、状态改回未就绪；写完库之后崩溃不记", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.supervisor.start();
+    const first = h.children[0];
+    first.say({ type: "ready", engine: "ppocr-v6-small" });
+    first.say({ type: "frame", id: 7 });
+    first.exit(null, "SIGKILL");
+    expect(h.crashed).toEqual([7]);
+    expect(h.ready).toEqual([[true, "ppocr-v6-small"], [false, undefined]]);
+    vi.advanceTimersByTime(OCR_RESTART_BACKOFF_MS.min);
+    const second = h.children[1];
+    second.say({ type: "frame", id: 8 });
+    second.say({ type: "frame", id: null });
+    second.exit(3);
+    expect(h.crashed).toEqual([7]);
+  });
+
+  it("内存不足：子进程报了退避后干净退出——到点才再拉起，期间存帧、兜底轮询都不拉；不算崩溃退避、不改就绪状态", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.supervisor.start();
+    const first = h.children[0];
+    first.say({ type: "ready", engine: "ppocr-v6-small" });
+    first.say({ type: "frame", id: 7 });
+    first.say({ type: "frame", id: null });
+    first.say({ type: "backoff", ms: 90_000 });
+    first.exit(0);
+    expect(h.supervisor.running()).toBe(false);
+    for (let second = 0; second < 89; second += 1) {
+      vi.advanceTimersByTime(1_000);
+      h.supervisor.frameSaved();
+    }
+    expect(h.children).toHaveLength(1);
+    vi.advanceTimersByTime(1_000);
+    expect(h.children).toHaveLength(2);
+    expect(h.ready).toEqual([[true, "ppocr-v6-small"]]);
+    expect(h.crashed).toEqual([]);
+    // 之后的崩溃退避仍从 5 秒起（内存不足那次没算进去）；退避只管那一次，下一个子进程干净退出就照常
+    h.children[1].exit(1);
+    vi.advanceTimersByTime(OCR_RESTART_BACKOFF_MS.min - 1);
+    expect(h.children).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(h.children).toHaveLength(3);
+    h.children[2].exit(0);
+    expect(h.children).toHaveLength(4);
+    // 报的时长不合理（超过 OUT_OF_MEMORY_BACKOFF_MS.max）就按上限算
+    h.children[3].say({ type: "backoff", ms: 10 * 3_600_000 });
+    h.children[3].exit(0);
+    vi.advanceTimersByTime(OUT_OF_MEMORY_BACKOFF_MS.max - 1);
+    expect(h.children).toHaveLength(4);
+    vi.advanceTimersByTime(1);
+    expect(h.children).toHaveLength(5);
+  });
+
+  it("引擎停止：发 stop、等子进程自己退出；超时就 kill；之后不再拉起", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.supervisor.start();
+    const child = h.children[0];
+    const stopped = h.supervisor.stop();
+    expect(child.received).toEqual([{ type: "stop" }]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    child.exit(0);
+    await stopped;
+    expect(child.killed).toBe(false);
+    h.supervisor.frameSaved();
+    vi.advanceTimersByTime(OCR_BACKLOG_POLL_MS * 2);
+    expect(h.children).toHaveLength(1);
+
+    const stuck = harness();
+    stuck.supervisor.start();
+    const stopping = stuck.supervisor.stop();
+    await vi.advanceTimersByTimeAsync(OCR_STOP_TIMEOUT_MS - 1);
+    expect(stuck.children[0].killed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await stopping;
+    expect(stuck.children[0].killed).toBe(true);
+  });
+
+  it("拉起失败（fork 抛错）按退避重试；查询积压出错不拉起也不抛", () => {
+    vi.useFakeTimers();
+    let throws = true;
+    const h = harness();
+    const forked: number[] = [];
+    const failing = new OcrSupervisor({
+      childPath: "ocr-child.js",
+      config: { dataDir: directory, tier: "best", idleExitMs: OCR_IDLE_EXIT_MS },
+      hasPending: () => true,
+      fork: () => { forked.push(Date.now()); if (throws) throw new Error("spawn EPERM"); return new FakeChild([]) as unknown as OcrChildHandle; },
+      log: { info: () => {}, warn: () => {} },
+    });
+    failing.start();
+    expect(forked).toHaveLength(1);
+    throws = false;
+    vi.advanceTimersByTime(OCR_RESTART_BACKOFF_MS.min);
+    expect(forked).toHaveLength(2);
+    expect(failing.running()).toBe(true);
+
+    h.supervisor = new OcrSupervisor({
+      childPath: "ocr-child.js",
+      config: { dataDir: directory, tier: "best", idleExitMs: OCR_IDLE_EXIT_MS },
+      hasPending: () => { throw new Error("database is locked"); },
+      fork: () => { throw new Error("不该拉起"); },
+      log: { info: () => {}, warn: () => {} },
+    });
+    expect(() => { h.supervisor.start(); h.supervisor.frameSaved(); }).not.toThrow();
   });
 });

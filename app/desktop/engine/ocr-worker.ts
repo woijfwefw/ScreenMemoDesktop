@@ -1,10 +1,10 @@
+import { fork as forkProcess, type ChildProcess, type ForkOptions, type StdioOptions } from 'node:child_process';
+import type { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isMainThread, parentPort, workerData, type MessagePort, type Worker } from 'node:worker_threads';
 import { ENGINE_ENV } from '../engine-spawn.js';
-import { openDatabase } from '../shared/db.js';
-import { PpOcr, tuneSharp, type OcrResult } from './ocr.js';
+import type { OcrResult } from './ocr.js';
 
 /** 识别失败、不再重试的帧在 ocr_engine 里的标记（数据层也按它认「识别失败」） */
 export const OCR_FAILED = 'failed';
@@ -16,15 +16,50 @@ export const IDLE_POLL_MS = 30_000;
 export const BETWEEN_FRAMES_MS = 300;
 /** 非内存类错误后隔一会儿再试同一帧 */
 export const ERROR_RETRY_MS = 5_000;
-/** 系统内存吃紧（isOutOfMemory）后的退避：1–2 分钟之间随机，等系统缓过来 */
+/**
+ * 系统内存吃紧（isOutOfMemory）后的退避：1–2 分钟之间随机，等系统缓过来。OCR 子进程不原地等：报给主进程后
+ * 释放模型会话、关库退出（最需要还内存的时候不占着 200–550 MB），主进程到点再拉起。
+ */
 export const OUT_OF_MEMORY_BACKOFF_MS = { min: 60_000, max: 120_000 } as const;
 /** 由登录拉起时推迟多久再加载 OCR 模型、开始识别（开机最忙的那段时间只截图） */
 export const LOGIN_OCR_DELAY_MS = 90_000;
+/**
+ * OCR 子进程连续这么久没有待识别的帧就自己退出。onnxruntime 的会话和识别时长大的堆在进程里释放了也不还给系统，
+ * 只有进程退出才能把 200–550 MB 还回去；再有新帧时重新拉起，重新加载模型约 0.25 s、0.7 CPU-s。
+ */
+export const OCR_IDLE_EXIT_MS = 120_000;
+/** 主进程兜底查一次积压的间隔：换了模型要重识别全库、内存不足退避到点之类不是由新帧带来的待办 */
+export const OCR_BACKLOG_POLL_MS = 60_000;
+/** OCR 子进程异常退出（模型加载失败、崩溃）后的重启退避：从 min 起每次翻倍，最多 max */
+export const OCR_RESTART_BACKOFF_MS = { min: 5_000, max: 300_000 } as const;
+/** 子进程活过这么久再异常退出，退避从头算（不是连续失败） */
+export const OCR_STABLE_MS = 600_000;
+/** 引擎停止时等 OCR 子进程自己退出的上限，超时就 kill */
+export const OCR_STOP_TIMEOUT_MS = 5_000;
+/** 子进程 exit 之后最多等这么久的 close（IPC 里剩下的消息），过了就当它已经收完 */
+const EXIT_WITHOUT_CLOSE_MS = 1_000;
+/** 拉起 OCR 子进程时带的参数：子进程入口据此认出自己（再跟一个 JSON 的 OcrChildConfig） */
+export const OCR_CHILD_FLAG = '--screenmemo-ocr-child';
 
-/** 主线程发给 OCR 工作线程的消息：刚存了一帧，空闲等待中就马上去取 */
-export interface OcrWakeMessage { type: 'wake' }
-/** 主线程创建 OCR 工作线程时带的 workerData */
-export interface OcrWorkerData { role: 'ocr'; dataDir: string; tier: string }
+/** 主进程发给 OCR 子进程的消息：wake = 刚存了一帧，空闲等待中就马上去取；stop = 引擎要停了，做完手上这帧就退出 */
+export type OcrParentMessage = { type: 'wake' } | { type: 'stop' };
+/** 兼容旧名：刚存了一帧 */
+export type OcrWakeMessage = Extract<OcrParentMessage, { type: 'wake' }>;
+/**
+ * OCR 子进程发给主进程的消息：
+ * - ready：模型加载成功（engine 是识别结果里记的引擎名）；
+ * - error：模型加载失败或识别循环出错（子进程随后以非 0 退出）；
+ * - frame：开始识别 id 这帧 / id 为 null 表示这帧的结果（或失败次数）已经写进库。子进程在识别中途崩溃时，
+ *   主进程据此给这帧记一次失败，同一帧把 OCR 进程弄崩 MAX_OCR_FAILURES 次就标失败，不会无限重启；
+ * - backoff：系统内存不足，ms 毫秒内别再拉起（子进程随后释放模型、关库、以 0 退出；不算崩溃，不改就绪状态）。
+ */
+export type OcrChildMessage =
+  | { type: 'ready'; engine: string }
+  | { type: 'error'; message: string }
+  | { type: 'frame'; id: number | null }
+  | { type: 'backoff'; ms: number };
+/** 主进程拉起 OCR 子进程时传的配置；oomBackoffMs 只给测试用（默认 OUT_OF_MEMORY_BACKOFF_MS） */
+export interface OcrChildConfig { dataDir: string; tier: string; idleExitMs: number; oomBackoffMs?: { min: number; max: number } }
 
 export interface PendingFrame { id: number; file_path: string; captured_at: number }
 const PICK_COLUMNS = 'id, file_path, captured_at';
@@ -143,7 +178,7 @@ export class OcrQueue {
 }
 
 /**
- * 空闲等待，可以被提前叫醒。主线程每存一帧就叫醒一次（wake），工作线程不用再每 2 秒查一次库。
+ * 空闲等待，可以被提前叫醒。主进程每存一帧就叫醒一次（wake），OCR 子进程不用再每 2 秒查一次库。
  * 取帧前先 arm：清掉之前的叫醒；取帧之后、开始等待之前到的叫醒不会丢，wait 会立刻返回。
  */
 export class Waker {
@@ -168,24 +203,17 @@ export class Waker {
   }
 }
 
-/** 主线程这边：存完一帧（行已经写进库）后叫醒 OCR 工作线程；工作线程还没起（登录后推迟中）时什么都不做 */
-export function wakeOcrWorker(worker: Pick<Worker, 'postMessage'> | undefined): void {
-  const message: OcrWakeMessage = { type: 'wake' };
-  try { worker?.postMessage(message); } catch (error) { console.warn('通知 OCR 工作线程失败', error); }
-}
-
 /**
- * 工作线程这边：主线程发来 wake 就叫醒 waker。返回解除监听的函数。
- * 识别循环结束（包括出错）时一定要解除：port 上还挂着 message 监听，工作线程就不会自己退出——主线程收不到 exit，
- * OCR 状态一直显示就绪（macOS 上 Vision 也不会顶上），模型会话也一直占着内存。
+ * OCR 子进程这边：主进程发来 wake 就叫醒 waker（emitter 就是子进程里的 process）。返回解除监听的函数，
+ * 识别循环结束时解除，不留监听。
  */
-export function attachWake(port: Pick<MessagePort, 'on' | 'off'> | null | undefined, waker: Waker): () => void {
-  if (!port) return () => {};
-  const onMessage = (message: Partial<OcrWakeMessage> | null) => {
+export function attachWake(emitter: Pick<EventEmitter, 'on' | 'off'> | null | undefined, waker: Waker): () => void {
+  if (!emitter) return () => {};
+  const onMessage = (message: Partial<OcrParentMessage> | null) => {
     if (message?.type === 'wake') waker.wake();
   };
-  port.on('message', onMessage);
-  return () => { port.off('message', onMessage); };
+  emitter.on('message', onMessage);
+  return () => { emitter.off('message', onMessage); };
 }
 
 export interface OcrLoopOptions {
@@ -196,33 +224,71 @@ export interface OcrLoopOptions {
   /** 不可被叫醒的等待（两帧之间、出错后的退避）；测试里换成假的 */
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
-  /** 返回 true 就退出循环（测试用；真实的工作线程由主线程 terminate） */
+  /** 内存不足时的退避区间，默认 OUT_OF_MEMORY_BACKOFF_MS */
+  outOfMemoryBackoffMs?: { min: number; max: number };
+  /** 返回 true 就退出循环（引擎停止、和主进程的 IPC 断了） */
   stopped?: () => boolean;
+  /** 连续这么久取不到待识别的帧就返回 'idle'（OCR 子进程据此退出、把内存还给系统）；不给就一直等 */
+  idleExitMs?: number;
+  /** 量空闲时长用的时钟；测试里换成假的 */
+  now?: () => number;
+  /** 开始识别某帧之前调 */
+  onFrameStart?: (id: number) => void;
+  /** 这帧的结果（或失败次数）写进库之后调 */
+  onFrameEnd?: (id: number) => void;
 }
 
-/** 识别循环：取最新的待识别帧、识别、存结果；没有待识别的帧就等主线程叫醒（最多 IDLE_POLL_MS） */
-export async function runOcrLoop(options: OcrLoopOptions): Promise<void> {
+/**
+ * 识别循环怎么结束的：idle = 空闲到 idleExitMs；stopped = stopped() 返回了 true；
+ * out-of-memory = 系统内存不足，backoffMs 之后再试（这帧仍是待识别，失败次数记了一次但不会因此标失败）。
+ */
+export type OcrLoopEnd =
+  | { reason: 'idle' }
+  | { reason: 'stopped' }
+  | { reason: 'out-of-memory'; backoffMs: number };
+
+/**
+ * 识别循环：取最新的待识别帧、识别、存结果；没有待识别的帧就等主进程叫醒（最多 IDLE_POLL_MS），
+ * 给了 idleExitMs 时连续空闲这么久就返回。系统内存不足时不原地等，直接返回退避时长：调用方（OCR 子进程）
+ * 据此释放模型会话、退出，把内存还给系统。
+ */
+export async function runOcrLoop(options: OcrLoopOptions): Promise<OcrLoopEnd> {
   const sleep = options.sleep ?? ((ms: number) => delay(ms));
   const random = options.random ?? Math.random;
+  const now = options.now ?? Date.now;
+  const oom = options.outOfMemoryBackoffMs ?? OUT_OF_MEMORY_BACKOFF_MS;
   const { queue, waker } = options;
+  /** 从什么时候起一直取不到帧（取到一帧就清掉） */
+  let idleSince: number | undefined;
   while (!options.stopped?.()) {
     waker.arm();
     const frame = queue.next();
     if (!frame) {
-      await waker.wait(IDLE_POLL_MS);
+      const at = now();
+      idleSince ??= at;
+      let wait = IDLE_POLL_MS;
+      if (options.idleExitMs !== undefined) {
+        const left = idleSince + options.idleExitMs - at;
+        if (left <= 0) return { reason: 'idle' };
+        wait = Math.min(wait, left);
+      }
+      await waker.wait(wait);
       continue;
     }
+    idleSince = undefined;
+    options.onFrameStart?.(frame.id);
     let result: OcrResult;
     try {
       result = await options.recognize(join(options.dataDir, frame.file_path));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const outcome = queue.fail(frame.id, error);
+      options.onFrameEnd?.(frame.id);
       if (outcome.transient) {
-        // 退避期间不理会叫醒：内存吃紧时新帧也一样会失败
-        const backoff = OUT_OF_MEMORY_BACKOFF_MS.min + Math.floor(random() * (OUT_OF_MEMORY_BACKOFF_MS.max - OUT_OF_MEMORY_BACKOFF_MS.min));
+        // 内存吃紧时新帧也一样会失败：整段退避都不识别。不在这里干等——那样一直占着模型会话和识别时长大的堆
+        const backoff = oom.min + Math.floor(random() * (oom.max - oom.min));
         console.warn(`OCR 识别失败 (${frame.id})：系统内存不足，${Math.round(backoff / 1000)} 秒后重试（第 ${outcome.failures} 次）: ${message}`);
-        await sleep(backoff);
+        return { reason: 'out-of-memory', backoffMs: backoff };
       } else if (outcome.gaveUp) {
         console.warn(`OCR 识别失败 (${frame.id})，已失败 ${outcome.failures} 次，不再重试: ${message}`);
         await sleep(BETWEEN_FRAMES_MS);
@@ -233,8 +299,10 @@ export async function runOcrLoop(options: OcrLoopOptions): Promise<void> {
       continue;
     }
     queue.complete(frame.id, result);
+    options.onFrameEnd?.(frame.id);
     await sleep(BETWEEN_FRAMES_MS);
   }
+  return { reason: 'stopped' };
 }
 
 /** 引擎启动后多久再起 OCR：由登录拉起（SCREENMEMO_LAUNCH=login）时推迟 LOGIN_OCR_DELAY_MS，别的情况马上起 */
@@ -267,41 +335,229 @@ export function scheduleOcrStart(start: () => void, options: { env?: NodeJS.Proc
   };
 }
 
-function isOcrWorkerData(value: unknown): value is OcrWorkerData {
-  const data = value as Partial<OcrWorkerData> | null;
-  return typeof data === 'object' && data !== null && data.role === 'ocr' && typeof data.dataDir === 'string' && typeof data.tier === 'string';
+/** OcrSupervisor 用到的那部分 ChildProcess（测试里换成假的） */
+export type OcrChildHandle = Pick<ChildProcess, 'pid' | 'connected' | 'send' | 'kill' | 'once' | 'on'>;
+
+export interface OcrSupervisorOptions {
+  /** OCR 子进程入口（编译后的 ocr-child.js） */
+  childPath: string;
+  config: OcrChildConfig;
+  /** 主进程这边查有没有待识别的帧（Store 的库连接上走 OcrQueue.next，亚毫秒级） */
+  hasPending(): boolean;
+  /** 子进程在识别某帧的中途崩溃了（没来得及写结果、也没报错）：给这帧记一次失败 */
+  frameCrashed?(id: number): void;
+  /** 子进程加载模型成功（true，带引擎名）/ 加载失败、出错、崩溃（false） */
+  onReady?(ready: boolean, engine?: string): void;
+  backlogPollMs?: number;
+  backoffMs?: { min: number; max: number };
+  stableMs?: number;
+  stopTimeoutMs?: number;
+  /** 默认继承引擎的 stdout / stderr（打包后就是 engine.log），再加一条 IPC */
+  stdio?: StdioOptions;
+  env?: NodeJS.ProcessEnv;
+  fork?: (modulePath: string, args: string[], options: ForkOptions) => OcrChildHandle;
+  log?: Pick<Console, 'info' | 'warn'>;
 }
 
 /**
- * 工作线程的全部工作。出任何错（模型下载 / 加载失败、开库失败、识别循环里读写库出错）都把已经打开的东西关掉、
- * 解除 wake 监听后返回 reject：顶层发一条 error 消息，工作线程随即自己退出，主线程的 exit 回调把 OCR 状态改回未就绪。
+ * 主进程这边管 OCR 子进程：有待识别的帧才拉起，空闲 idleExitMs 后子进程自己退出，内存随进程一起还给系统。
+ * - 任何时刻最多一个子进程：只有上一个的 close 事件（进程已经没了、IPC 里的消息也都收完了）之后才会拉起下一个，
+ *   所以不会有两个进程同时挑同一帧；子进程决定空闲退出的同时又存了新帧，那条 wake 没人理，close 之后马上再查一次
+ *   积压、有就重新拉起，帧不会丢。
+ * - 存完一帧（frameSaved）：子进程活着就发 wake，不在就查一次有没有待识别的帧。另外每 backlogPollMs 兜底查一次。
+ * - 子进程以非 0 退出（模型加载失败、崩溃、被杀）：从 backoffMs.min 起翻倍退避，最多 backoffMs.max，不会每秒狂拉。
+ * - 子进程报了内存不足（backoff）后干净退出：按它给的时长推迟下次拉起，不算崩溃、不改就绪状态。
+ * - stop：通知子进程做完手上这帧就退出，等它退出（最多 stopTimeoutMs，超时 kill）。
  */
-async function work({ dataDir, tier }: OcrWorkerData): Promise<void> {
-  tuneSharp();
-  const database = openDatabase(join(dataDir, 'screenmemo.db'));
-  try {
-    const ocr = await PpOcr.create(dataDir, tier);
-    try {
-      const queue = new OcrQueue(database, ocr.engine);
-      const waker = new Waker();
-      const detach = attachWake(parentPort, waker);
-      try {
-        parentPort?.postMessage({ type: 'ready', engine: ocr.engine });
-        await runOcrLoop({ queue, recognize: (path) => ocr.recognize(path), dataDir, waker });
-      } finally {
-        detach();
-      }
-    } finally {
-      await ocr.close();
-    }
-  } finally {
-    database.close();
-  }
-}
+export class OcrSupervisor {
+  private child: OcrChildHandle | undefined;
+  private gone: Promise<void> | undefined;
+  private enabled = false;
+  private stopping = false;
+  /** 连续异常退出的次数（干净退出清零） */
+  private failures = 0;
+  /** 退避中：这个时间之前不拉起 */
+  private retryAt = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private pollTimer: ReturnType<typeof setInterval> | undefined;
+  /** 子进程正在识别的帧（开始时收到 frame id，写完库收到 frame null） */
+  private busyFrame: number | null = null;
+  /** 子进程自己报过错（不是崩溃，不算到正在识别的那帧头上） */
+  private reportedError = false;
+  /** 子进程报了内存不足：这个时间之前别再拉起（不算崩溃退避） */
+  private requestedRetryAt: number | undefined;
+  private spawnedAt = 0;
+  /** 拉起过几次（日志和测试用） */
+  spawnCount = 0;
 
-// 只在引擎主线程拉起的 OCR 工作线程里跑（workerData.role === 'ocr'）；主线程、测试 import 时只用上面导出的东西
-if (!isMainThread && isOcrWorkerData(workerData)) {
-  work(workerData).catch(error => {
-    parentPort?.postMessage({ type: 'error', message: error instanceof Error ? error.message : String(error) });
-  });
+  constructor(private readonly options: OcrSupervisorOptions) {}
+
+  private get log(): Pick<Console, 'info' | 'warn'> { return this.options.log ?? console; }
+
+  /** 子进程还在（含正在加载模型、正在退出） */
+  running(): boolean { return this.child !== undefined; }
+
+  /** 开始工作（登录拉起时由 scheduleOcrStart 推迟到点再调）：查一次积压，之后定时兜底 */
+  start(): void {
+    if (this.stopping || this.enabled) return;
+    this.enabled = true;
+    const every = this.options.backlogPollMs ?? OCR_BACKLOG_POLL_MS;
+    this.pollTimer = setInterval(() => { if (!this.child) this.check(); }, every);
+    this.pollTimer.unref?.();
+    this.check();
+  }
+
+  /** 主进程存完一帧（行已经写进库）后调 */
+  frameSaved(): void {
+    if (!this.enabled || this.stopping) return;
+    const child = this.child;
+    if (child) this.send(child, { type: 'wake' });
+    else this.check();
+  }
+
+  /** 没有子进程、不在退避中、有待识别的帧，就拉起一个 */
+  private check(): void {
+    if (!this.enabled || this.stopping || this.child) return;
+    const wait = this.retryAt - Date.now();
+    if (wait > 0) {
+      if (!this.retryTimer) {
+        this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.check(); }, wait);
+        this.retryTimer.unref?.();
+      }
+      return;
+    }
+    let pending: boolean;
+    try { pending = this.options.hasPending(); } catch (error) {
+      this.log.warn('查询待识别的帧失败', error);
+      return;
+    }
+    if (pending) this.spawn();
+  }
+
+  private spawn(): void {
+    const { childPath, config } = this.options;
+    const fork = this.options.fork ?? forkProcess;
+    this.busyFrame = null;
+    this.reportedError = false;
+    this.requestedRetryAt = undefined;
+    this.spawnedAt = Date.now();
+    this.spawnCount += 1;
+    let child: OcrChildHandle;
+    try {
+      child = fork(childPath, [OCR_CHILD_FLAG, JSON.stringify(config)], {
+        // 引擎是用 node 直接跑的（打包后是 resources/engine/node.exe），子进程用同一个 node、不带调试参数
+        execArgv: [],
+        env: this.options.env ?? process.env,
+        stdio: this.options.stdio ?? ['ignore', 'inherit', 'inherit', 'ipc'],
+        windowsHide: true,
+      });
+    } catch (error) {
+      this.log.warn('拉起 OCR 子进程失败', error);
+      this.exited(null, null, false);
+      return;
+    }
+    this.child = child;
+    let resolveGone!: () => void;
+    this.gone = new Promise<void>((resolve) => { resolveGone = resolve; });
+    let finished = false;
+    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (finished) return;
+      finished = true;
+      this.child = undefined;
+      this.gone = undefined;
+      resolveGone();
+      this.exited(code, signal, true);
+    };
+    child.on('message', (message: Partial<OcrChildMessage> | null) => {
+      if (this.child !== child || !message) return;
+      if (message.type === 'ready') {
+        this.options.onReady?.(true, typeof message.engine === 'string' ? message.engine : undefined);
+      } else if (message.type === 'error') {
+        this.reportedError = true;
+        this.log.warn('OCR 子进程出错', message.message);
+        this.options.onReady?.(false);
+      } else if (message.type === 'frame') {
+        this.busyFrame = typeof message.id === 'number' ? message.id : null;
+      } else if (message.type === 'backoff') {
+        const ms = Number(message.ms);
+        if (Number.isFinite(ms) && ms > 0) this.requestedRetryAt = Date.now() + Math.min(ms, OUT_OF_MEMORY_BACKOFF_MS.max);
+      }
+    });
+    // close 在进程退出、而且 IPC 通道读完之后才来：之前发来的 frame / error 消息都已经处理过了。
+    // 万一只有 exit 没有 close（IPC 通道已经从这边断开时就是这样），等一会儿也照样收尾
+    child.once('close', finish);
+    child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      setTimeout(() => finish(code, signal), EXIT_WITHOUT_CLOSE_MS).unref?.();
+    });
+    child.on('error', (error) => {
+      this.log.warn('OCR 子进程错误', error);
+      // 根本没起来（找不到可执行文件之类）：不会有 close
+      if (child.pid === undefined) finish(null, null);
+    });
+    this.log.info('已拉起 OCR 子进程', { pid: child.pid, spawns: this.spawnCount });
+  }
+
+  private exited(code: number | null, signal: NodeJS.Signals | null, started: boolean): void {
+    const crashedFrame = this.busyFrame;
+    this.busyFrame = null;
+    const requestedRetryAt = this.requestedRetryAt;
+    this.requestedRetryAt = undefined;
+    if (this.stopping) return;
+    if (code === 0) {
+      this.failures = 0;
+      if (requestedRetryAt !== undefined) {
+        // 内存不足：子进程已经把模型和堆还给系统了，到点再拉起（retryTimer / 兜底轮询）；不算崩溃，不改就绪状态
+        this.retryAt = requestedRetryAt;
+        this.log.info(`OCR 子进程因系统内存不足退出，${Math.max(0, Math.round((requestedRetryAt - Date.now()) / 1000))} 秒后再试`);
+      } else {
+        this.log.info('OCR 子进程空闲退出');
+      }
+      // 子进程决定退出的同时可能又存了帧（那条 wake 没人理）：马上再查一次
+      this.check();
+      return;
+    }
+    const now = Date.now();
+    if (started && now - this.spawnedAt >= (this.options.stableMs ?? OCR_STABLE_MS)) this.failures = 0;
+    this.failures += 1;
+    const backoff = this.options.backoffMs ?? OCR_RESTART_BACKOFF_MS;
+    const wait = Math.min(backoff.max, backoff.min * 2 ** (this.failures - 1));
+    this.retryAt = Math.max(now + wait, requestedRetryAt ?? 0);
+    if (!this.reportedError) {
+      this.options.onReady?.(false);
+      if (crashedFrame !== null) {
+        try { this.options.frameCrashed?.(crashedFrame); } catch (error) { this.log.warn('记录崩溃帧失败', error); }
+      }
+    }
+    this.log.warn(`OCR 子进程异常退出，${Math.round(wait / 1000)} 秒后再试`, { code, signal, failures: this.failures, frame: crashedFrame });
+    this.check();
+  }
+
+  private send(child: OcrChildHandle, message: OcrParentMessage): void {
+    if (!child.connected) return;
+    try {
+      child.send(message, (error: Error | null) => { if (error) this.log.warn('通知 OCR 子进程失败', error); });
+    } catch (error) { this.log.warn('通知 OCR 子进程失败', error); }
+  }
+
+  /** 引擎停止：不再拉起；子进程做完手上这帧就退出，等它退出，超时就 kill */
+  async stop(): Promise<void> {
+    this.stopping = true;
+    this.enabled = false;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.retryTimer = undefined;
+    this.pollTimer = undefined;
+    const child = this.child;
+    const gone = this.gone;
+    if (!child || !gone) return;
+    this.send(child, { type: 'stop' });
+    const within = (ms: number) => Promise.race([
+      gone.then(() => true),
+      new Promise<boolean>((resolve) => { setTimeout(() => resolve(false), ms).unref?.(); }),
+    ]);
+    if (await within(this.options.stopTimeoutMs ?? OCR_STOP_TIMEOUT_MS)) return;
+    this.log.warn('OCR 子进程没有按时退出，结束它', { pid: child.pid });
+    try { child.kill(); } catch (error) { this.log.warn('结束 OCR 子进程失败', error); }
+    await within(2_000);
+  }
 }
