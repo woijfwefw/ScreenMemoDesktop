@@ -34,7 +34,7 @@ import { useDaySegments } from "./timeline/useDaySegments";
 import { markIconMissing, setIconRequester, useAppPalette } from "./timeline/appColor";
 import { rankApps } from "./timeline/bins";
 import { AiTitlebarSlot, type AskAiContext } from "./pages/ai/index";
-import { liveDayCount, startVisiblePolling, syncOcrText, watchDayOcr } from "./refreshPolicy";
+import { engineRecording, startVisiblePolling, syncOcrText, watchDayOcr, type EngineSnapshot } from "./refreshPolicy";
 
 initTheme();
 initMediaProtection();
@@ -205,7 +205,10 @@ function MainApp() {
     setPageNow("timeline");
   }, []);
   const [stats, setStats] = useState<HomeStats | null>(null);
-  const [engine, setEngine] = useState<EngineStatus | null>(null);
+  // 引擎状态连同取到它的时间：「录制中」按取到时的心跳新旧判断（engineRecording），不按渲染时的现在
+  const [engineSnap, setEngineSnap] = useState<EngineSnapshot<EngineStatus> | null>(null);
+  const engine = engineSnap?.status ?? null;
+  const setEngine = useCallback((status: EngineStatus) => setEngineSnap(status ? { status, at: Date.now() } : null), []);
   const [selectedDay, setSelectedDay] = useState(todayStr());
   const [frames, setFrames] = useState<FrameRow[]>([]);
   const [query, setQuery] = useState("");
@@ -308,25 +311,24 @@ function MainApp() {
     if (stats?.starredCount != null) setFavCount(stats.starredCount);
   }, [stats]);
 
-  // 选中过去某天时，那天的帧 OCR 文字会晚到（OCR worker 先做新帧，积压的旧帧、放回队列重做的失败帧晚些才写），
-  // 查看器里的文字直接取自 day_frames 的帧。15 秒问一次那天的 OCR 进度签名（只读索引，便宜），变了才让下面重拉。
+  // 选中的那天（今天也一样）帧的 OCR 文字会晚到，查看器里的文字直接取自 day_frames 的帧。15 秒问一次那天的 OCR 进度签名
+  // （只读索引，便宜），变了才让下面重拉；新帧进来签名也会变，所以今天不再另外跟 todayCount 重拉（为什么见 watchDayOcr）。
   // 这个 effect 要排在 day_frames 那个前面：签名先于帧取到，中间写进来的 OCR 顶多让下一轮多拉一次，不会漏。
   // 换天、存储变化时 day_frames 本来就会重拉，这里也跟着重取基线，不会再多拉一次。
   const [ocrRevision, setOcrRevision] = useState(0);
-  useEffect(() => {
-    if (isToday) return;
-    return watchDayOcr(
-      () => invoke<string>("day_ocr_progress", { day: selectedDay }),
-      () => setOcrRevision((value) => value + 1),
-      15000,
-    );
-  }, [selectedDay, isToday, storageRevision]);
+  useEffect(
+    () =>
+      watchDayOcr(
+        () => invoke<string>("day_ocr_progress", { day: selectedDay }),
+        () => setOcrRevision((value) => value + 1),
+        15000,
+      ),
+    [selectedDay, storageRevision],
+  );
 
   // 当天帧：整天全部拉下来（活动条、右栏、小时分组、「最早一帧」都按全天算），不带 OCR 区域坐标
   // （命中框只在搜索结果里画）。同一天的刷新沿用没变的帧对象，见 reuseFrames。
-  // 选中今天时跟着 todayCount 重拉（liveDayCount，录制中每 15 秒会变，OCR 先做新帧，跟得上）；
-  // 过去某天在换天、存储变化、那天的 OCR 进度变了（ocrRevision）时重拉
-  const dayCount = liveDayCount(selectedDay, today, stats?.todayCount);
+  // 换天、存储变化、那天的帧或 OCR 进度变了（ocrRevision）时重拉
   const framesDay = useRef("");
   useEffect(() => {
     const day = selectedDay;
@@ -348,7 +350,7 @@ function MainApp() {
     return () => {
       cancelled = true;
     };
-  }, [selectedDay, dayCount, storageRevision, ocrRevision]);
+  }, [selectedDay, storageRevision, ocrRevision]);
 
   // 搜索（防抖；cancelled 防清空后迟到的响应把 UI 拽回搜索态）
   useEffect(() => {
@@ -780,12 +782,8 @@ function MainApp() {
     }
   }, [engineBusy, engine?.running]);
 
-  // 心跳超过 90 秒（最大间隔 60s 的 1.5 倍）视为无响应，不再声称"录制中"
-  const hbStale =
-    engine?.running === true &&
-    engine.lastHeartbeatMs != null &&
-    Date.now() - engine.lastHeartbeatMs > 90000;
-  const recording = (engine?.running ?? false) && !hbStale;
+  // 心跳超过 90 秒（最大间隔 60s 的 1.5 倍）视为无响应，不再声称"录制中"；按取到状态的时间比（窗口隐藏时状态不轮询）
+  const recording = engineRecording(engineSnap);
   const devices = stats?.devices ?? [];
   // 每次渲染现取：加载失败后 rebuildPage 换上的新 lazy 才会被用到
   const { ai: Ai, dynamics: Dynamics, settings: Settings, storage: StoragePage, favorites: Favorites, apps: Apps } = lazyPages;

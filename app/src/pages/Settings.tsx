@@ -31,6 +31,7 @@ import { Group, Row, Status, ThemePicker } from "../settings/parts";
 import { AiAssistantIcon } from "../shell/AiIcon";
 import { loginItemActionLabel, loginItemProblemText } from "../shell/LoginItemSync";
 import { errorText } from "../settings/browserModel";
+import { startVisiblePolling, watchScreenPermission } from "../refreshPolicy";
 import {
   CATEGORIES,
   SECTION_EVENT,
@@ -200,21 +201,21 @@ export default function Settings({
     invoke("save_quality_settings", { settings: next }).catch(() => {});
   };
 
-  // OCR 引擎状态（PP-OCRv5 就绪进度 + 旧帧重识别余量）
-  // 值没变就保留旧对象：每 5 秒的轮询不该让整页（含上百行的应用列表）重渲染
-  useEffect(() => {
-    const load = () =>
-      invoke<OcrStatus>("ocr_status")
-        .then((s) =>
-          setOcr((prev) =>
-            prev && prev.backend === s.backend && prev.ready === s.ready && prev.pendingReocr === s.pendingReocr ? prev : s,
-          ),
-        )
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
-  }, []);
+  // OCR 引擎状态（PP-OCRv5 就绪进度 + 旧帧重识别余量），5 秒一次；窗口隐藏 / 最小化时不轮询（每次都要在主进程开库数一遍），
+  // 变回可见立刻刷新一次。值没变就保留旧对象：每 5 秒的轮询不该让整页（含上百行的应用列表）重渲染
+  useEffect(
+    () =>
+      startVisiblePolling(() => {
+        invoke<OcrStatus>("ocr_status")
+          .then((s) =>
+            setOcr((prev) =>
+              prev && prev.backend === s.backend && prev.ready === s.ready && prev.pendingReocr === s.pendingReocr ? prev : s,
+            ),
+          )
+          .catch(() => {});
+      }, 5000),
+    [],
+  );
 
   // 排除集合的最新值：让 saveExcluded / toggleApp 保持引用稳定（AppScope 是 memo 组件）
   const excludedRef = useRef<Set<string>>(excluded);
@@ -255,13 +256,13 @@ export default function Settings({
     };
   }, []);
 
-  // 权限实时探测（打开设置页期间轮询）
-  useEffect(() => {
-    const check = () => invoke<boolean>("screen_permission_granted").then(setPerm).catch(() => {});
-    check();
-    const t = setInterval(check, 3000);
-    return () => clearInterval(t);
-  }, []);
+  // 屏幕录制权限：每问一次都经主进程的原生助手，问个不停助手就永远释放不了。打开时、窗口重新获得焦点 / 变回可见时各问一次；
+  // 只有 macOS 在还没授权时每 3 秒再问（用户可能正开着系统设置去授权），授权了就停；窗口隐藏时不问（见 watchScreenPermission）
+  useEffect(
+    () =>
+      watchScreenPermission(() => invoke<boolean>("screen_permission_granted"), setPerm, { poll: IS_MAC, intervalMs: 3000 }),
+    [],
+  );
 
   const saveSettings = useCallback((next: EngineSettings) => {
     setSettings(next);

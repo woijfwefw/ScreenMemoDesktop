@@ -2,7 +2,9 @@
  * LoginItemSync（主界面挂载后对齐登录项 + 告诉主进程界面语言；react-dom/client + testing/miniDom）：
  * - 老用户升级（ack 为 false、openAtLogin 缺省为 true）：调 set_open_at_login({ enabled: true })，右下角提示一次；
  *   「知道了」后本次运行重挂不再出现；下次启动（ack 已是 true）走 sync_login_item，不提示；
- * - 升级时登录项没生效（注册失败 / 被系统拦下）：不说「已开启」，换成对应说明；dev / 不支持：不提示；
+ * - 升级时登录项没生效（注册失败 / 被系统拦下）：不说「已开启」，换成对应说明；
+ * - 开发版 / 不支持的系统（engine_settings 的 loginItem 是 dev / unsupported）：不调 set_open_at_login——不写 ack、
+ *   不把「关闭时停止录制」改成关，也不提示；之后同一份数据换成打包版，照样提示一次；
  * - 已 ack：只调 sync_login_item，不改设置、不提示；
  * - 〔设置〕跳到设置 › 录制的那一行；
  * - 引导里的选择没写进去（调用失败）：记在 localStorage，挂载后按那个值再写一次，不提示；补写也失败就留到下次启动，
@@ -35,10 +37,12 @@ vi.mock("../platform", () => ({
       case "engine_settings":
         return backend.settings;
       case "set_open_at_login":
+        // 同主进程 desktop/settings.ts：打开时一起把「关闭时停止录制」写成关
         backend.settings = {
           ...backend.settings,
           openAtLogin: !!args?.enabled,
           openAtLoginAck: true,
+          ...(args?.enabled ? { stopOnQuit: false } : {}),
           loginItem: args?.enabled ? backend.loginItem : { ...backend.loginItem, registered: false, status: "off" },
         };
         return backend.settings;
@@ -185,18 +189,39 @@ describe("LoginItemSync", () => {
     expect(c.textContent).toContain("已在 Windows「启动应用」中关闭，要恢复请在那里重新打开。");
   });
 
-  it("升级时是开发版 / 系统不支持：不提示", async () => {
+  it("开发版 / 系统不支持：不替用户确认（不写 ack、不把「关闭时停止录制」改成关），也不提示", async () => {
     for (const status of ["dev", "unsupported"]) {
       resetLoginItemSyncForTests();
       backend.calls.length = 0;
-      backend.settings = upgraded();
       backend.loginItem = { supported: status !== "unsupported", registered: false, approvedBySystem: null, status };
+      // 主进程的 engine_settings 带着登录项的当前状态
+      backend.settings = { ...upgraded(), loginItem: backend.loginItem };
       const { container, unmount } = await mount();
-      expect(cmds("set_open_at_login"), status).toHaveLength(1);
+      expect(cmds("set_open_at_login"), status).toHaveLength(0);
+      expect(backend.settings.openAtLoginAck, status).toBe(false);
+      expect(backend.settings.stopOnQuit, `${status}：关掉窗口仍会停止录制`).toBe(true);
       expect(card(container), status).toBeNull();
       unmount();
       mounts.pop();
     }
+  });
+
+  it("dev 版跑过之后，同一份数据换成打包版：照样按升级提示一次", async () => {
+    backend.loginItem = { supported: true, registered: false, approvedBySystem: null, status: "dev" };
+    backend.settings = { ...upgraded(), loginItem: backend.loginItem };
+    const dev = await mount();
+    expect(card(dev.container)).toBeNull();
+    dev.unmount();
+    mounts.pop();
+
+    // 打包版（dev 版和打包版共用数据目录）：ack 还是 false
+    resetLoginItemSyncForTests();
+    backend.calls.length = 0;
+    backend.loginItem = { supported: true, registered: true, approvedBySystem: true, status: "ok" };
+    backend.settings = { ...backend.settings, loginItem: { supported: true, registered: false, approvedBySystem: null, status: "off" } };
+    const packaged = await mount();
+    expect(cmds("set_open_at_login")).toEqual([{ cmd: "set_open_at_login", args: { enabled: true } }]);
+    expect(card(packaged.container)?.textContent).toContain("关掉窗口也会继续录制");
   });
 
   it("引导里的选择没写进去：挂载后按那个值再写一次，不提示", async () => {
