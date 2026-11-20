@@ -10,8 +10,9 @@ vi.mock("../shared/paths.js", () => ({ dataDir: () => tmp.dir, resourcesDir: () 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "../shared/db.js";
-import { USAGE_GAP_CAP_MS, queryCommands } from "./queries.js";
+import { USAGE_GAP_CAP_MS, dayFramesSql, homeUsage, queryCommands } from "./queries.js";
 
 const T = (d: number, h: number, m: number, s = 0) => new Date(2026, 10, d, h, m, s).getTime();
 const NOW = T(14, 18, 0);
@@ -119,5 +120,128 @@ describe("按窗口筛选", () => {
     });
     expect(frames.map((f: { id: number }) => f.id)).toEqual([1, 2, 5]);
     expect(queryCommands.app_days({ appId: "chrome.exe" }).length).toBe(4);
+  });
+});
+
+/* ---------------- home_stats 的 usage 改写（覆盖索引 + 部分索引）、按天拉帧走 captured_at 索引 ---------------- */
+
+/** 改写前的 usage 子查询（原样保留在这里做对照） */
+const OLD_USAGE_SQL = `
+  SELECT count(DISTINCT app_id) AS apps, coalesce(sum(file_size),0) AS bytes,
+         coalesce(sum(starred <> 0),0) AS starred
+  FROM screenshots
+`;
+
+function oldUsage(db: DatabaseSync) {
+  const row = db.prepare(OLD_USAGE_SQL).get()!;
+  return { apps: Number(row.apps), bytes: Number(row.bytes), starred: Number(row.starred) };
+}
+
+/** 查询计划里的每一步（EXPLAIN QUERY PLAN 的 detail） */
+function plan(db: DatabaseSync, sql: string, ...params: (number | string)[]): string[] {
+  return db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map((row) => String(row.detail));
+}
+
+/** 内存库夹具：几台设备、有 / 没有应用、大小不一、星标零散，外加一批带长 OCR 文字的帧（让整表比索引大得多） */
+function usageFixture(): DatabaseSync {
+  const db = openDatabase(":memory:");
+  db.exec("INSERT INTO devices (id, name, platform) VALUES ('d1', 'pc', 'windows'), ('d2', 'mac', 'macos'), ('d3', 'empty', 'linux')");
+  const shot = db.prepare(`
+    INSERT INTO screenshots (device_id, captured_at, file_path, content_hash, app_id, ocr_text, starred, file_size)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const apps = ["chrome.exe", "code.exe", "Telegram", "", null, "explorer.exe"];
+  const base = new Date(2026, 10, 1, 8, 0).getTime();
+  for (let i = 0; i < 600; i += 1) {
+    shot.run(
+      i % 3 === 0 ? "d2" : "d1",
+      base + i * 37_000,
+      `f/${i}.webp`,
+      `h${i}`,
+      apps[i % apps.length],
+      i % 4 === 0 ? "x".repeat(3000 + i) : null,
+      i % 7 === 0 ? 1 : 0,
+      (i * 7919) % 450_000,
+    );
+  }
+  return db;
+}
+
+describe("home_stats：usage 改写前后结果完全一致", () => {
+  it("夹具库：新旧 SQL 数出来一样（应用数含空串、不含 NULL；总大小；星标数）", () => {
+    const db = usageFixture();
+    try {
+      const before = oldUsage(db);
+      expect(before.starred).toBeGreaterThan(0);
+      expect(homeUsage(db)).toEqual(before);
+      // 改星标、删帧以后照样一致
+      db.exec("UPDATE screenshots SET starred = 1 WHERE id % 5 = 0");
+      db.exec("UPDATE screenshots SET starred = 0 WHERE id % 35 = 0");
+      db.exec("DELETE FROM screenshots WHERE id % 11 = 0");
+      expect(homeUsage(db)).toEqual(oldUsage(db));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("空库：全是 0", () => {
+    const db = openDatabase(":memory:");
+    try {
+      expect(oldUsage(db)).toEqual({ apps: 0, bytes: 0, starred: 0 });
+      expect(homeUsage(db)).toEqual(oldUsage(db));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("set_star 只写 0 / 1：经命令星标、取消星标后，home_stats 的计数和旧 SQL 一样", () => {
+    queryCommands.set_star({ id: 1, starred: true });
+    queryCommands.set_star({ id: 2, starred: 5 });
+    queryCommands.set_star({ id: 3, starred: true });
+    queryCommands.set_star({ id: 3, starred: false });
+    const stats = queryCommands.home_stats();
+    const db = openDatabase();
+    try {
+      expect({ apps: stats.appCount, bytes: stats.totalSize, starred: stats.starredCount }).toEqual(oldUsage(db));
+      expect(stats.starredCount).toBe(2);
+    } finally {
+      db.exec("UPDATE screenshots SET starred = 0");
+      db.close();
+    }
+  });
+
+  it("新写法不扫全表：apps / bytes 走覆盖索引，星标走部分索引", () => {
+    const db = usageFixture();
+    try {
+      expect(plan(db, OLD_USAGE_SQL).join(" | ")).not.toContain("COVERING INDEX");
+      const usage = plan(db, "SELECT count(DISTINCT app_id) AS apps, coalesce(sum(file_size),0) AS bytes FROM screenshots");
+      expect(usage.join(" | ")).toContain("COVERING INDEX idx_screenshots_app_time");
+      const starred = plan(db, "SELECT count(*) AS n FROM screenshots WHERE starred = 1");
+      expect(starred.join(" | ")).toContain("idx_screenshots_starred");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("day_frames：按 captured_at 范围取，能走 captured_at 索引", () => {
+  it("有 idx_screenshots_captured（schema 19 建）时按索引范围查找，不全表扫、不另外排序", () => {
+    const db = usageFixture();
+    try {
+      // schema 19 由 db.ts 建；这里补上同样的索引，库里已经有了就是空操作
+      db.exec("CREATE INDEX IF NOT EXISTS idx_screenshots_captured ON screenshots(captured_at)");
+      const steps = plan(db, dayFramesSql("id, captured_at, file_path"), 0, 1, -1, 0).join(" | ");
+      expect(steps).toMatch(/SEARCH screenshots USING INDEX idx_screenshots_captured \(captured_at>\? AND captured_at<\?\)/);
+      expect(steps).not.toContain("TEMP B-TREE");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("按本地日取整天：倒序，absPath 拼在数据目录下，不带 OCR 区域", () => {
+    const rows = queryCommands.day_frames({ day: "2026-11-14", all: true, regions: false });
+    expect(rows.map((f: { id: number }) => f.id)).toEqual([6, 5, 4, 3, 2, 7, 1]);
+    expect(rows[0].absPath).toBe(join(tmp.dir, "f/6.webp"));
+    expect(rows.every((f: { ocrRegions: unknown }) => f.ocrRegions === null)).toBe(true);
   });
 });
