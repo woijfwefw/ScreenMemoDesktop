@@ -1,0 +1,9 @@
+# 只在以本目录为工作目录运行 cargo 时生效（cargo 按工作目录向上找配置，不按 --manifest-path）。
+[build]
+# target 目录放在 native/windows 之外：build-desktop.mjs 的引擎构建标识会递归哈希 native/windows 下的所有文件，
+# 编译产物落在这里会让标识每次都变、引擎每次都被换掉。相对路径相对于 .cargo 的上一级（即本目录）
+target-dir = "../target"
+
+[target.x86_64-pc-windows-msvc]
+# 静态链接 C 运行时：产物除系统 DLL 外不依赖 VCRUNTIME140.dll（用户机器上不一定装了 VC++ 运行库）
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,3 @@
+# 提交前在本目录运行 cargo fmt（并行开发的几个模块统一格式，避免无谓的冲突）
+max_width = 140
+use_small_heuristics = "Max"

@@ -1,0 +1,39 @@
+// screenmemo-native.exe 的 Win32 资源（build.rs 用 embed-resource 编进 exe；路径相对于本目录，build.rs 的工作目录就是这里）。
+// 版本资源和以前 C# 版（csc 按 AssemblyTitle / AssemblyDescription / AssemblyProduct 生成）逐项相同：
+// 通知区域设置、系统通知的来源都显示 FileDescription，必须是 ScreenMemo，否则用户认不出、Windows 也当成别的程序。
+
+// exe 图标（资源管理器、通知区域设置里看到的图标）；录制图标的红点底图用 src/icon.rs 里 include_bytes! 的同一个文件
+1 ICON "../../build/icon.ico"
+
+// 和 csc 默认嵌入的清单相同（asInvoker，不声明 DPI 感知：助手运行时自己调 SetProcessDPIAware）
+1 24 "screenmemo-native.manifest"
+
+1 VERSIONINFO
+FILEVERSION 0,0,0,0
+PRODUCTVERSION 0,0,0,0
+FILEFLAGSMASK 0x3FL
+FILEFLAGS 0x0L
+FILEOS 0x4L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "000004b0"
+        BEGIN
+            VALUE "Comments", "ScreenMemo"
+            VALUE "FileDescription", "ScreenMemo"
+            VALUE "FileVersion", "0.0.0.0"
+            VALUE "InternalName", "screenmemo-native.exe"
+            VALUE "LegalCopyright", " "
+            VALUE "OriginalFilename", "screenmemo-native.exe"
+            VALUE "ProductName", "ScreenMemo"
+            VALUE "ProductVersion", "0.0.0.0"
+            VALUE "Assembly Version", "0.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0, 1200
+    END
+END

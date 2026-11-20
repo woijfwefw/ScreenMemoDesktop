@@ -8,6 +8,8 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
+# Windows 原生助手（Rust）的编译产物：native/windows/.cargo/config.toml 把 target 目录指到这里
+native/target/
 dist
 dist-ssr
 runtime-cache/
