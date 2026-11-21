@@ -18,13 +18,20 @@
 //!   旧菜单的点击（show 换了文案之后才到的 WM_COMMAND）不算数。WM_COMMAND 只认 lParam 为 0 的（菜单发的）。
 //! - 「打开」/点开机通知：先 AllowSetForegroundWindow(ASFW_ANY) 再发 open；菜单里没有「打开」时点通知什么也不做。
 //! - Explorer 重启（TaskbarCreated 广播）：图标在就重新 NIM_ADD。
+//! - WM_DESTROY：图标还在就 NIM_DELETE（NotifyIcon.WndProc 的 UpdateIcon(false)），不留残影。
+//!
+//! # 和 C# 不同的一处：WM_CLOSE
+//! 外面发来的 WM_CLOSE（不带 /F 的 `taskkill`，Alt+F4 走到的 SC_CLOSE）不理：隐藏窗口只由 stdin EOF（[`shutdown`]）销毁。
+//! C# 的 NotifyIcon 窗口这时会被 DefWindowProc 销毁、图标消失，之后的 show 照样回 true 却不再显示图标（Visible 已经是 true），
+//! 直到 hide 再 show；这里图标一直在。万一窗口还是没了（线程随之结束），下一次 show 会换一个新的图标线程再送一次（[`show`]），
+//! 仍是本 exe + uID 1，同一个 NotifyIconSettings 条目。
 //!
 //! # 身份（最高风险）
 //! Windows 11 的 NotifyIconSettings 按 (exe 路径, uID) 区分图标条目。uID 固定为 1（WinForms 第一个 NotifyIcon 的 uID），
 //! 不用 GUID（NIF_GUID）——否则升级后变成新条目、掉回「^」且不会再被提出来。C# 在同一进程里 hide 再 show 会换成 uID 2、3…
 //! （新的 NotifyIcon），这里有意保持 1。托盘窗口必须是隐藏的顶层窗口（HWND_MESSAGE 收不到 TaskbarCreated 广播）。
 //!
-//! # 每个进程最多一次
+//! # 每个进程最多一次（换了图标线程也不重来，见 [`NOTICE_STARTED`] / [`PROMOTION_STARTED`]）
 //! - 开机通知（notice_text 非空）：图标在之后 NIM_MODIFY + NIF_INFO（标题 ≤63、正文 ≤255、超时 10000、NIIF_NONE），
 //!   以返回值为准；没成就每秒再试，节奏和「任务栏在却连续失败 3 次就重新添加图标」见 notice.rs；结果发 notice-shown / notice-unavailable。
 //!   hide 会停掉重试（之后不再弹，也不发事件）。
@@ -32,13 +39,15 @@
 //!
 //! # 线程
 //! 图标线程由 `crate::spawn_critical` 起，panic 让整个进程退出（window_proc 里的 panic 本来就会 abort）。
+//! 处理 show / hide 请求时 panic：趁回复通道还活着就 [`crate::fatal`]（见 [`answer`]），Node 只看到进程崩溃，不会先收到一行错误。
 //! Shell_NotifyIconW 内部向 Explorer 发 SendMessage，等回复期间别的线程 / 进程发来的消息会重入 window_proc：
 //! 重入时状态正被外层借用，这条消息先排队，外层处理完马上补（见 [`window_proc`]），不会 RefCell 二次借用而 abort。
 use crate::{icon, notice, out, promote};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -53,8 +62,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, TrackPopupMenuEx, TranslateMessage, ASFW_ANY, HICON, HMENU, MF_SEPARATOR, MF_STRING, MSG,
-    TPM_RIGHTALIGN, TPM_VERTICAL, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
-    WS_OVERLAPPED,
+    TPM_RIGHTALIGN, TPM_VERTICAL, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WM_USER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 /// showIndicator 的参数（main.rs 照 C# 的 Handle 取好）。
@@ -100,7 +109,8 @@ const FIRST_COMMAND: u16 = 0x0100;
 const CREATE_WINDOW_FAILED: &str = "Error creating window handle.";
 /// 线程起不来：.NET 的 Thread.Start 抛 OutOfMemoryException（默认消息）。
 const THREAD_START_FAILED: &str = "Insufficient memory to continue the execution of the program.";
-/// 图标线程没了（只有它 panic 时才会，而那会让整个进程退出，这条消息实际到不了 Node）。
+/// 图标线程收不到请求：它的窗口被销毁、线程随之结束了，而且 [`show`] 换的新线程也送不到（或者 WORKER 的锁中毒了）。
+/// 图标线程处理请求时 panic 不会走到这里：那时进程直接结束（[`answer`]），Node 只看到崩溃。
 const GONE: &str = "The recording indicator thread has exited.";
 
 enum Request {
@@ -115,21 +125,42 @@ struct Worker {
     requests: Sender<Envelope>,
 }
 
+/// 请求没送到图标线程，或者没等到回复：线程已经结束（窗口被销毁之后，见 WM_DESTROY）。
+struct Gone;
+
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 /// Explorer 重启（任务栏重建）时广播的消息号：收到就重新添加图标。
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// 开机通知、提到可见区已经开始过（C# 里是 RecordingIndicator 的字段，整个进程一份）：图标线程换过也不重来。
+static NOTICE_STARTED: AtomicBool = AtomicBool::new(false);
+static PROMOTION_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub fn show(request: ShowRequest) -> Result<(), String> {
     let mut worker = WORKER.lock().map_err(|_| GONE.to_string())?;
-    if worker.is_none() {
-        *worker = Some(start()?);
+    // 第二轮：图标线程已经结束（窗口没了）时换一个新的再送一次——仍是本 exe + uID 1，同一个托盘条目
+    for _ in 0..2 {
+        if worker.is_none() {
+            *worker = Some(start()?);
+        }
+        match send(worker.as_ref().expect("started above"), Request::Show(request.clone())) {
+            Ok(result) => return result,
+            Err(Gone) => *worker = None,
+        }
     }
-    send(worker.as_ref().expect("started above"), Request::Show(request))
+    Err(GONE.into())
 }
 
 pub fn hide() -> Result<(), String> {
-    let worker = WORKER.lock().map_err(|_| GONE.to_string())?;
-    worker.as_ref().map_or(Ok(()), |worker| send(worker, Request::Hide))
+    let mut worker = WORKER.lock().map_err(|_| GONE.to_string())?;
+    let Some(current) = worker.as_ref() else { return Ok(()) };
+    match send(current, Request::Hide) {
+        Ok(result) => result,
+        // 线程已经结束：图标在它的 WM_DESTROY 里删掉了。下一次 show 换新线程
+        Err(Gone) => {
+            *worker = None;
+            Ok(())
+        }
+    }
 }
 
 /// stdin 关了（正常退出）：收掉图标、结束图标线程，最多等 2 秒。
@@ -141,13 +172,13 @@ pub fn shutdown() {
     }
 }
 
-fn send(worker: &Worker, request: Request) -> Result<(), String> {
+fn send(worker: &Worker, request: Request) -> Result<Result<(), String>, Gone> {
     let (reply, done) = channel();
-    worker.requests.send((request, reply)).map_err(|_| GONE.to_string())?;
+    worker.requests.send((request, reply)).map_err(|_| Gone)?;
     if !wake(worker.window) {
-        return Err(GONE.into());
+        return Err(Gone);
     }
-    done.recv().map_err(|_| GONE.to_string())?
+    done.recv().map_err(|_| Gone)
 }
 
 fn wake(window: isize) -> bool {
@@ -239,8 +270,9 @@ struct State {
     tracking: bool,
     notice: Option<PendingNotice>,
     notice_timer: bool,
-    notice_shown: bool,
-    promotion_started: bool,
+    /// 收到过 WM_DESTROY：线程正在结束，不再处理请求。队列里剩下的请求随 inbox 一起扔掉，主线程等到的是「断开」（[`Gone`]），
+    /// 由 [`show`] 换新线程重送——不能在一个马上就没了的窗口上回 true
+    closing: bool,
 }
 
 thread_local! {
@@ -250,12 +282,14 @@ thread_local! {
 }
 
 fn run(inbox: Receiver<Envelope>, ready: Sender<Result<isize, String>>) {
-    let window = match create_window() {
-        Ok(window) => window,
-        Err(error) => {
+    // 建窗口时 panic：趁 ready 还活着就结束进程（让 panic 展开出去的话 ready 先被扔掉，主线程会先回一行 GONE）
+    let window = match catch_unwind(create_window) {
+        Ok(Ok(window)) => window,
+        Ok(Err(error)) => {
             let _ = ready.send(Err(error));
             return;
         }
+        Err(_) => crate::fatal("录制图标线程建窗口时 panic"),
     };
     STATE.with(|state| *state.borrow_mut() = Some(State::new(window, inbox)));
     let _ = ready.send(Ok(window.0 as isize));
@@ -265,6 +299,8 @@ fn run(inbox: Receiver<Envelope>, ready: Sender<Result<isize, String>>) {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        // 正常退出（Quit）时窗口已经销毁，这里什么也不做；因为一条伪造的 WM_DESTROY 退出时窗口还在，趁线程局部状态还在销毁它
+        let _ = DestroyWindow(window);
     }
     STATE.with(|state| state.borrow_mut().take());
 }
@@ -286,7 +322,7 @@ fn create_window() -> Result<HWND, String> {
 /// 这个窗口自己处理的消息（其余交给 DefWindowProc）。
 fn is_ours(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     match message {
-        WM_REQUEST | WM_TRAY => true,
+        WM_REQUEST | WM_TRAY | WM_CLOSE | WM_DESTROY => true,
         WM_TIMER => wparam.0 == NOTICE_TIMER,
         // NotifyIcon：只有 lParam 为 0（菜单、加速键）的 WM_COMMAND 按命令 id 分发，其余交给 DefWndProc
         WM_COMMAND => lparam.0 == 0,
@@ -332,6 +368,17 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
         WM_TIMER => {
             with_state(State::notice_tick);
         }
+        // 不交给 DefWindowProc：它会销毁窗口，图标留成残影；已经投给这个窗口、还在队列里的请求（WM_REQUEST）随窗口一起被丢掉，
+        // 主线程就永远等在回复上（连 stdin EOF 都不再处理）。窗口只由 Quit 销毁，见模块说明
+        WM_CLOSE => {}
+        // NotifyIcon.WndProc：WM_DESTROY 时 UpdateIcon(false)。窗口没了，这个线程再也收不到请求，结束它（tray::show 会换新的）
+        WM_DESTROY => {
+            with_state(|state| {
+                state.closing = true;
+                state.set_visible(false);
+            });
+            unsafe { PostQuitMessage(0) };
+        }
         _ => {
             // TaskbarCreated
             with_state(State::taskbar_created);
@@ -352,27 +399,41 @@ fn with_state<T>(action: impl FnOnce(&mut State) -> T) -> Option<T> {
 }
 
 fn drain(window: HWND) {
-    while let Some((request, reply)) = with_state(|state| state.inbox.try_recv().ok()).flatten() {
+    while let Some((request, reply)) = with_state(|state| if state.closing { None } else { state.inbox.try_recv().ok() }).flatten() {
         match request {
             Request::Show(request) => {
-                let result = with_state(|state| state.apply(&request)).unwrap_or_else(|| Err(GONE.into()));
-                let _ = reply.send(result);
+                answer(reply, || with_state(|state| state.apply(&request)).unwrap_or_else(|| Err(GONE.into())));
             }
-            Request::Hide => {
+            Request::Hide => answer(reply, || {
                 with_state(State::remove);
-                let _ = reply.send(Ok(()));
-            }
+                Ok(())
+            }),
             Request::Quit => {
-                with_state(State::remove);
-                unsafe {
-                    let _ = DestroyWindow(window);
-                    PostQuitMessage(0);
-                }
-                let _ = reply.send(Ok(()));
+                answer(reply, || {
+                    with_state(State::remove);
+                    unsafe {
+                        let _ = DestroyWindow(window);
+                        PostQuitMessage(0);
+                    }
+                    Ok(())
+                });
                 return;
             }
         }
     }
+}
+
+/// 处理一个请求并回复。处理时 panic：趁回复通道还活着就结束进程（[`crate::fatal`]）。让 panic 先展开出去的话，
+/// 回复通道在展开途中被扔掉，主线程立刻回一行 GONE（Node 先当「显示失败」排一次重试），约 100 ms 后进程才在
+/// window_proc 的边界 abort——Node 应该只看到崩溃。
+fn answer(reply: Sender<Result<(), String>>, action: impl FnOnce() -> Result<(), String>) {
+    answer_with(reply, action, || crate::fatal("录制图标线程处理请求时 panic"));
+}
+
+/// [`answer`] 的本体；`die` 在 action panic 时调用（产品里是不返回的 fatal，测试里换成能返回的）。
+fn answer_with(reply: Sender<Result<(), String>>, action: impl FnOnce() -> Result<(), String>, die: impl FnOnce() -> Result<(), String>) {
+    let result = catch_unwind(AssertUnwindSafe(action)).unwrap_or_else(|_| die());
+    let _ = reply.send(result);
 }
 
 impl State {
@@ -388,8 +449,7 @@ impl State {
             tracking: false,
             notice: None,
             notice_timer: false,
-            notice_shown: false,
-            promotion_started: false,
+            closing: false,
         }
     }
 
@@ -417,13 +477,11 @@ impl State {
         self.set_visible(true);
         // 每个助手进程只弹一次：语言切换后再 show 只是换文案
         if let Some(text) = request.notice_text.as_deref().filter(|text| !text.is_empty()) {
-            if !self.notice_shown {
-                self.notice_shown = true;
+            if !NOTICE_STARTED.swap(true, Ordering::Relaxed) {
                 self.start_notice(request.notice_title.as_deref().unwrap_or(""), text);
             }
         }
-        if request.promote && !self.promotion_started {
-            self.promotion_started = true;
+        if request.promote && !PROMOTION_STARTED.swap(true, Ordering::Relaxed) {
             promote::start();
         }
         Ok(())
@@ -703,6 +761,37 @@ mod tests {
         let separator = read_menu(&Menu { open: Some(item(0x103, "-")), stop: item(0x104, "Stop") });
         assert!(separator[0].2, "{separator:?}");
         assert_eq!(separator[1], (0x104, "Stop".to_string(), false));
+    }
+
+    #[test]
+    fn a_panicking_request_ends_the_process_while_its_reply_is_still_open() {
+        use std::sync::mpsc::TryRecvError;
+        let (reply, done) = channel::<Result<(), String>>();
+        let mut seen = None;
+        answer_with(
+            reply,
+            || panic!("injected"),
+            || {
+                // 结束进程的这一刻主线程还等在 recv 上（回复通道没断），不会先回一行 GONE
+                seen = Some(done.try_recv());
+                Err("died".into())
+            },
+        );
+        assert_eq!(seen, Some(Err(TryRecvError::Empty)));
+        assert_eq!(done.recv(), Ok(Err("died".to_string())));
+
+        let (reply, done) = channel::<Result<(), String>>();
+        answer_with(reply, || Ok(()), || unreachable!("没有 panic"));
+        assert_eq!(done.recv(), Ok(Ok(())));
+    }
+
+    #[test]
+    fn close_and_destroy_are_handled_here() {
+        // WM_CLOSE 不交给 DefWindowProc（不销毁窗口），WM_DESTROY 删图标并结束线程
+        assert!(is_ours(WM_CLOSE, WPARAM(0), LPARAM(0)));
+        assert!(is_ours(WM_DESTROY, WPARAM(0), LPARAM(0)));
+        assert!(!is_ours(WM_COMMAND, WPARAM(0x100), LPARAM(1)));
+        assert!(!is_ours(WM_TIMER, WPARAM(2), LPARAM(0)));
     }
 
     #[test]

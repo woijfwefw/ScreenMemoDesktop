@@ -23,6 +23,8 @@ pub struct ProcessEntry {
 
 /// `Process.GetProcesses()`：快照 + .NET 的顺序。快照失败时 .NET 抛异常（极少见），这里返回空表。
 pub fn get_processes() -> Vec<ProcessEntry> {
+    // .NET 的 GetProcesses 用到 ProcessManager，静态构造函数打开 SeDebugPrivilege（见 appid::ensure_debug_privilege）
+    crate::appid::ensure_debug_privilege();
     let snapshot = snapshot();
     let pids: Vec<u32> = snapshot.iter().map(|entry| entry.pid).collect();
     let order = dotnet_order(&pids);

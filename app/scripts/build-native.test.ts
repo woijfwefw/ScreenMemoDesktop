@@ -7,23 +7,129 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { buildNative, runCargo, WINDOWS_TARGET } from "./build-native.mjs";
+import {
+  buildNative,
+  CARGO_TARGET_DIR,
+  cargoEnvironment,
+  cargoFailureHint,
+  LOCK_HINT,
+  runCargo,
+  RUST_SETUP,
+  WINDOWS_TARGET,
+} from "./build-native.mjs";
+
+const appDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** PE32+ 导入表里的 DLL 名。 */
+function importedDlls(image: Buffer): string[] {
+  const pe = image.readUInt32LE(0x3c);
+  const sections = image.readUInt16LE(pe + 6);
+  const optional = pe + 24;
+  const sectionTable = optional + image.readUInt16LE(pe + 20);
+  const offsetOf = (rva: number) => {
+    for (let index = 0; index < sections; index++) {
+      const header = sectionTable + index * 40;
+      const size = Math.max(image.readUInt32LE(header + 8), image.readUInt32LE(header + 16));
+      const address = image.readUInt32LE(header + 12);
+      if (rva >= address && rva < address + size) return rva - address + image.readUInt32LE(header + 20);
+    }
+    throw new Error(`RVA ${rva} is outside every section`);
+  };
+  const names: string[] = [];
+  // 数据目录 1（导入表）：PE32+ 的数据目录从可选头 112 字节处开始，每项 8 字节
+  for (let descriptor = offsetOf(image.readUInt32LE(optional + 112 + 8)); image.readUInt32LE(descriptor + 12) !== 0; descriptor += 20) {
+    const name = offsetOf(image.readUInt32LE(descriptor + 12));
+    names.push(image.toString("latin1", name, image.indexOf(0, name)));
+  }
+  return names;
+}
+
+describe("调 cargo 的环境与失败提示", () => {
+  it("不把 RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS 传给 cargo（不分大小写）：它们会整个顶掉 config 里的 crt-static", () => {
+    const { env, dropped } = cargoEnvironment({
+      PATH: "C:\\bin",
+      RustFlags: "-C target-cpu=native",
+      CARGO_ENCODED_RUSTFLAGS: "-Dwarnings",
+      Cargo_Target_Dir: "D:\\elsewhere",
+      CARGO_BUILD_JOBS: "4",
+    });
+    expect(dropped.sort()).toEqual(["CARGO_ENCODED_RUSTFLAGS", "RustFlags"]);
+    expect(env).toEqual({ PATH: "C:\\bin", CARGO_BUILD_JOBS: "4", CARGO_TARGET_DIR });
+    expect(cargoEnvironment({ PATH: "x" }).dropped).toEqual([]);
+  });
+
+  it("终端能上色时让 cargo 照样上色（stderr 经管道转发），开发者自己设了就不动", () => {
+    expect(cargoEnvironment({}, { color: true }).env.CARGO_TERM_COLOR).toBe("always");
+    expect(cargoEnvironment({}, { color: false }).env.CARGO_TERM_COLOR).toBeUndefined();
+    expect(cargoEnvironment({ cargo_term_color: "never" }, { color: true }).env).toEqual({ cargo_term_color: "never", CARGO_TARGET_DIR });
+  });
+
+  it("只有缺工具链 / 链接器 / rc.exe 时才附安装说明；Cargo.lock 过期说怎么更新；编译错误、测试失败不加", () => {
+    expect(cargoFailureHint("error: toolchain '1.95.0-x86_64-pc-windows-msvc' is not installed\n")).toBe(RUST_SETUP);
+    expect(cargoFailureHint("error: linker `link.exe` not found\n  |\n  = note: program not found\n")).toBe(RUST_SETUP);
+    expect(cargoFailureHint("note: the msvc targets depend on the msvc linker but `link.exe` was not found\n")).toBe(RUST_SETUP);
+    expect(
+      cargoFailureHint("error[E0463]: can't find crate for `std`\n  = note: the `x86_64-pc-windows-msvc` target may not be installed"),
+    ).toBe(RUST_SETUP);
+    expect(
+      cargoFailureHint(
+        "thread 'main' panicked at build.rs:10:10:\ncompiling the Win32 resources (screenmemo-native.rc) failed: is the Windows SDK (rc.exe) installed?",
+      ),
+    ).toBe(RUST_SETUP);
+    expect(
+      cargoFailureHint(
+        "error: the lock file D:\\x\\Cargo.lock needs to be updated but --locked was passed to prevent this\n" +
+          "If you want to try to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.",
+      ),
+    ).toBe(LOCK_HINT);
+    expect(cargoFailureHint("error: cannot update the lock file D:\\x\\Cargo.lock because --locked was passed to prevent this")).toBe(
+      LOCK_HINT,
+    );
+    expect(cargoFailureHint("error[E0308]: mismatched types\n --> src/main.rs:3:5\nerror: could not compile `screenmemo-native`")).toBe("");
+    expect(cargoFailureHint("test tray::tests::clip ... FAILED\nerror: test failed, to rerun pass `--bin screenmemo-native`")).toBe("");
+    expect(cargoFailureHint("")).toBe("");
+  });
+
+  it("crate 自己的 target/（不在 crate 目录里跑 cargo --manifest-path 时产物落在这里）被 git 忽略", () => {
+    const result = spawnSync("git", ["-C", appDir, "check-ignore", "-q", "--no-index", "native/windows/target/release/x.exe"], {
+      windowsHide: true,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    // 源码本身当然不能被忽略
+    const source = spawnSync("git", ["-C", appDir, "check-ignore", "-q", "--no-index", "native/windows/src/main.rs"], { windowsHide: true });
+    expect(source.status).toBe(1);
+  });
+});
 
 describe.skipIf(process.platform !== "win32")("Windows 原生助手（Rust 构建产物）", () => {
   let dir = "";
   let helper = "";
+  const savedRustflags = process.env.RUSTFLAGS;
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "sm-native-build-"));
+    // 开发机 / CI 上常见的 RUSTFLAGS（-C target-cpu=native、-D warnings……）会整个顶掉 .cargo/config.toml 里的 crt-static：
+    // 这里故意设一个，构建和下面的 cargo test 都必须不受影响（产物不导入 C 运行时，见下面的用例和 tests/identity.rs）
+    process.env.RUSTFLAGS = "-Cdebuginfo=0";
     // 冷构建（第一次编 windows crate）要一两分钟
     await buildNative({ force: true, outputDir: dir });
     helper = join(dir, "screenmemo-native.exe");
   }, 600_000);
 
   afterAll(() => {
+    if (savedRustflags === undefined) delete process.env.RUSTFLAGS;
+    else process.env.RUSTFLAGS = savedRustflags;
     if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("C 运行时静态链接：只导入系统 DLL，没有 VCRUNTIME140.dll / api-ms-win-crt-*（环境里有 RUSTFLAGS 也一样）", () => {
+    const dlls = importedDlls(readFileSync(helper)).map((name) => name.toLowerCase());
+    expect(dlls).toContain("kernel32.dll");
+    expect(dlls.filter((name) => /^(vcruntime|msvcp|msvcr|ucrtbase|concrt|api-ms-win-crt-)/.test(name))).toEqual([]);
   });
 
   it("cargo test 全部通过（Rust 单元测试和产物的集成测试；会弹托盘图标的真机测试默认忽略）", async () => {

@@ -46,6 +46,7 @@ npm run dev
 | `electron-builder.json` | 安装包配置 |
 | `dist/`、`dist-desktop/` | 渲染层和桌面层编译产物 |
 | `native/bin/` | 当前平台的 `screenmemo-native[.exe]` |
+| `native/target/` | Windows helper 的 cargo 编译目录（`native/windows` 的 `.cargo/config.toml` 指过来，不进 git） |
 | `runtime-cache/` | 官方 Node.js 归档及校验文件缓存 |
 | `runtime-stage/engine/` | 发行用 Node.js、引擎代码与原生 npm 依赖 |
 | `release/` | 安装包输出 |

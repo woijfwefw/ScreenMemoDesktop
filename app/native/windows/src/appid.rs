@@ -17,9 +17,16 @@
 //! .NET 里两个极少见的竞态会让 C# 的 frontmost 报错（NullReferenceException：主模块读到一半进程退出；
 //! InvalidOperationException：取进程名时进程已退出），这里照样报错（[`process_app_id`] 返回 Err，文案是 .NET 的英文原文）；
 //! listInstalledApps 遇到 [`MainModule::Missing`] 也照 C# 整个失败（见 apps.rs）。
+//!
+//! 继承自 .NET 的一个副作用也照抄：第一次用到 Process 类时打开 SeDebugPrivilege（[`ensure_debug_privilege`]）。
 use crate::protocol::NULL_REFERENCE;
 use crate::text;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_HANDLE, ERROR_PARTIAL_COPY, HANDLE, HMODULE};
+use std::sync::Once;
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_HANDLE, ERROR_PARTIAL_COPY, HANDLE, HMODULE, LUID};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -27,8 +34,36 @@ use windows::Win32::System::ProcessStatus::{
     EnumProcessModules, EnumProcesses, GetModuleBaseNameW, GetModuleFileNameExW, GetModuleInformation, MODULEINFO,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, IsWow64Process, OpenProcess, Sleep, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    GetCurrentProcess, IsWow64Process, OpenProcess, OpenProcessToken, Sleep, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
 };
+
+static DEBUG_PRIVILEGE: Once = Once::new();
+
+/// .NET Framework 4.x 的 `System.Diagnostics.ProcessManager` 静态构造函数：第一次用到 Process 类（GetProcessById、
+/// GetProcesses、MainModule……）时给本进程的令牌打开 SeDebugPrivilege——LookupPrivilegeValue → OpenProcessToken
+/// (TOKEN_ADJUST_PRIVILEGES) → AdjustTokenPrivileges → CloseHandle，每一步失败都忽略。整个进程只做一次。
+///
+/// 令牌里只有提权运行（以管理员身份运行、兼容性里总是以管理员运行、关了 UAC、内置 Administrator）时才有这个特权；
+/// 那时 C# 能打开别的账户（含 SYSTEM，受保护进程除外）的进程、读到 MainModule，不照抄的话这些窗口进程会退回进程名
+/// （扩展名不是 .exe 的映像 appId 不同；listInstalledApps 的 name / path 不同）。普通运行时 AdjustTokenPrivileges 什么也不改。
+/// 调用点照 C# 的触发时机放在 [`process_exists`]（GetProcessById）、[`main_module`]、`apps::processes::get_processes`。
+pub fn ensure_debug_privilege() {
+    DEBUG_PRIVILEGE.call_once(|| unsafe {
+        let mut luid = LUID::default();
+        if LookupPrivilegeValueW(None, w!("SeDebugPrivilege"), &mut luid).is_err() {
+            return;
+        }
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token).is_err() {
+            return;
+        }
+        let privileges =
+            TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
+        // 成功也可能只是 ERROR_NOT_ALL_ASSIGNED（令牌里没有这个特权）：.NET 不看，这里也不看
+        let _ = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None);
+        let _ = CloseHandle(token);
+    });
+}
 
 /// `process.MainModule.FileName` 的三种结局。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +175,8 @@ fn process_short_name(name: &str) -> String {
 
 /// `Process.GetProcessById` 的存在检查：EnumProcesses 的列表里有没有这个 pid（EnumProcesses 失败 = Win32Exception，也算没有）。
 pub fn process_exists(pid: u32) -> bool {
+    // GetProcessById 先调 ProcessManager.IsProcessRunning：pid 不存在时也已经触发了
+    ensure_debug_privilege();
     let mut ids = vec![0u32; 256];
     loop {
         let mut size = 0u32;
@@ -169,6 +206,7 @@ impl Drop for Process {
 
 /// `process.MainModule.FileName`：照 .NET Framework 的 NtProcessManager.GetModuleInfos(pid, firstModuleOnly: true)。
 pub fn main_module(pid: u32) -> MainModule {
+    ensure_debug_privilege();
     // System（4）和 Idle（0）没有模块：Win32Exception
     if pid == 4 || pid == 0 {
         return MainModule::Unavailable;
@@ -354,6 +392,39 @@ mod tests {
         assert_eq!(process_app_id(0), Ok(Some("idle.exe".to_string())));
         assert!(!process_exists(u32::MAX - 2));
         assert_eq!(process_app_id(u32::MAX - 2), Ok(None));
+    }
+
+    /// 本进程令牌里的 SeDebugPrivilege：None = 令牌里没有（普通运行），Some(是否已打开)。
+    fn debug_privilege_state() -> Option<bool> {
+        use windows::Win32::Security::{GetTokenInformation, TokenPrivileges, TOKEN_QUERY};
+        unsafe {
+            let mut luid = LUID::default();
+            LookupPrivilegeValueW(None, w!("SeDebugPrivilege"), &mut luid).unwrap();
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenPrivileges, None, 0, &mut needed);
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+            GetTokenInformation(token, TokenPrivileges, Some(buffer.as_mut_ptr().cast()), needed, &mut needed).unwrap();
+            let _ = CloseHandle(token);
+            let header = &*(buffer.as_ptr() as *const TOKEN_PRIVILEGES);
+            let entries = std::slice::from_raw_parts(header.Privileges.as_ptr(), header.PrivilegeCount as usize);
+            entries
+                .iter()
+                .find(|entry| entry.Luid.LowPart == luid.LowPart && entry.Luid.HighPart == luid.HighPart)
+                .map(|entry| entry.Attributes.0 & SE_PRIVILEGE_ENABLED.0 != 0)
+        }
+    }
+
+    #[test]
+    fn process_lookups_enable_se_debug_like_dotnet() {
+        // pid 不存在也要触发（.NET 的 GetProcessById 先进 ProcessManager）
+        assert!(!process_exists(u32::MAX - 2));
+        assert!(DEBUG_PRIVILEGE.is_completed(), "第一次用到进程查询时就调整了令牌");
+        // 提权运行（令牌里有 SeDebugPrivilege）时它现在是打开的；普通运行时令牌里没有，什么也不变
+        if let Some(enabled) = debug_privilege_state() {
+            assert!(enabled, "提权运行时 SeDebugPrivilege 应已打开（C# 的 ProcessManager 静态构造函数）");
+        }
     }
 
     /// 全量对照：对本机所有进程比 C# 的 ProcessAppId / ProcessPath（appid-parity.cs 生成，路径放 SCREENMEMO_APPID_PARITY）。

@@ -112,6 +112,25 @@ unsafe fn string_of(variant: &VARIANT) -> Option<String> {
     }
 }
 
+/// Invoke 失败（DISP_E_EXCEPTION，例如 WScript 的 CreateShortcut 遇到扩展名不是 .lnk / .url 的文件）时，对象填进 EXCEPINFO 的
+/// 几个字符串归调用方释放。windows crate 里它们是 `ManuallyDrop<BSTR>`，EXCEPINFO 析构时不会释放；C# 的 InvokeMember
+/// （CLR 的 COM 异常）会释放。这里析构时先补上延迟填写的部分（pfnDeferredFillIn 非空时，按约定先调它），再释放三个字符串。
+/// Invoke 成功时这些字段都是空的，释放空 BSTR 什么也不做。
+struct ExceptionInfo(EXCEPINFO);
+
+impl Drop for ExceptionInfo {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(fill) = self.0.pfnDeferredFillIn.take() {
+                let _ = fill(&mut self.0);
+            }
+            ManuallyDrop::drop(&mut self.0.bstrSource);
+            ManuallyDrop::drop(&mut self.0.bstrDescription);
+            ManuallyDrop::drop(&mut self.0.bstrHelpFile);
+        }
+    }
+}
+
 /// `Type.InvokeMember` 对 COM 对象：GetIDsOfNames + Invoke。参数按 IDispatch 的约定逆序放（这里最多一个）。
 unsafe fn invoke(target: &IDispatch, name: &str, flags: DISPATCH_FLAGS, arguments: &mut [VARIANT]) -> Option<VARIANT> {
     let wide = text::to_wide(name);
@@ -126,7 +145,7 @@ unsafe fn invoke(target: &IDispatch, name: &str, flags: DISPATCH_FLAGS, argument
             cNamedArgs: 0,
         };
         let mut result = VARIANT::default();
-        let mut exception = EXCEPINFO::default();
+        let mut exception = ExceptionInfo(EXCEPINFO::default());
         let mut argument_error = 0u32;
         match target.Invoke(
             dispid,
@@ -135,7 +154,7 @@ unsafe fn invoke(target: &IDispatch, name: &str, flags: DISPATCH_FLAGS, argument
             flags,
             &parameters,
             Some(&mut result),
-            Some(&mut exception),
+            Some(&mut exception.0),
             Some(&mut argument_error),
         ) {
             Ok(()) => Some(result),
@@ -203,5 +222,73 @@ mod tests {
         // 扩展名不对：CreateShortcut 报错 → None（C# 接住 TargetInvocationException，跳过）
         assert_eq!(shell.target_path(dir.join("x.txt").to_str().unwrap()), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 子进程里跑 [`exception_strings_probe`] 时设的环境变量。
+    const PROBE: &str = "SCREENMEMO_NATIVE_EXCEPINFO_PROBE";
+    const PROBE_CALLS: usize = 20_000;
+
+    /// 本进程的私有内存（PROCESS_MEMORY_COUNTERS_EX.PrivateUsage）。
+    fn private_bytes() -> usize {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        unsafe {
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+                counters.cb,
+            )
+            .unwrap();
+        }
+        counters.PrivateUsage
+    }
+
+    /// 真正量内存的部分：只在 [`failed_invokes_release_the_exception_strings`] 拉起的子进程里跑（单独一个进程、单线程，
+    /// 别的测试并行分配内存不会干扰读数）。CreateShortcut 遇到扩展名不是 .lnk 的文件（开始菜单里按 8.3 短名匹配上 *.lnk 的
+    /// x.lnk2 就是这样）返回 DISP_E_EXCEPTION，EXCEPINFO 里带着 source / description 两个 BSTR。
+    #[test]
+    #[ignore = "由 failed_invokes_release_the_exception_strings 在子进程里运行"]
+    fn exception_strings_probe() {
+        if std::env::var_os(PROBE).is_none() {
+            return;
+        }
+        ensure_sta();
+        let shell = WshShell::create().unwrap().expect("WScript.Shell 已注册");
+        let file = std::env::temp_dir().join("screenmemo-native-probe.lnk2");
+        let file = file.to_str().unwrap();
+        // 先热身：COM、BSTR 缓存、堆都稳定下来
+        for _ in 0..500 {
+            assert_eq!(shell.target_path(file), None);
+        }
+        let before = private_bytes();
+        for _ in 0..PROBE_CALLS {
+            assert_eq!(shell.target_path(file), None);
+        }
+        let after = private_bytes();
+        println!("growth={}", after.saturating_sub(before));
+    }
+
+    #[test]
+    fn failed_invokes_release_the_exception_strings() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["apps::start_menu::tests::exception_strings_probe", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(PROBE, "1")
+            .output()
+            .expect("run the probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        // libtest 把 --nocapture 的输出接在 "test … ... " 后面，不一定在行首
+        let growth: usize = stdout
+            .split("growth=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("probe printed no result: {stdout}"))
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        // 不释放时每次约 170 字节（2 万次约 3.4 MB）；释放后基本不涨
+        assert!(growth < PROBE_CALLS * 16, "{PROBE_CALLS} 次失败的 Invoke 后私有内存涨了 {growth} 字节");
     }
 }

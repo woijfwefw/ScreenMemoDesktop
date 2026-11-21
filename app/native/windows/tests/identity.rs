@@ -40,6 +40,55 @@ fn version_resource_matches_the_csharp_helper() {
     }
 }
 
+/// PE 导入表里的 DLL 名（PE32+）。
+fn imported_dlls(bytes: &[u8]) -> Vec<String> {
+    let u16_at = |offset: usize| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) as usize;
+    let u32_at = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    let pe = u32_at(0x3C);
+    let sections = u16_at(pe + 6);
+    let optional = pe + 24;
+    assert_eq!(u16_at(optional), 0x20B, "PE32+");
+    let section_table = optional + u16_at(pe + 20);
+    // RVA → 文件偏移
+    let offset_of = |rva: usize| {
+        (0..sections)
+            .map(|index| section_table + index * 40)
+            .find_map(|header| {
+                let (virtual_size, address, raw) = (u32_at(header + 8), u32_at(header + 12), u32_at(header + 20));
+                (rva >= address && rva < address + virtual_size.max(u32_at(header + 16))).then(|| rva - address + raw)
+            })
+            .expect("RVA inside a section")
+    };
+    // 数据目录 1 = 导入表（PE32+ 的数据目录从可选头 112 字节处开始）
+    let imports = u32_at(optional + 112 + 8);
+    assert!(imports != 0, "the exe has an import table");
+    let mut names = Vec::new();
+    let mut descriptor = offset_of(imports);
+    while u32_at(descriptor + 12) != 0 {
+        let name = offset_of(u32_at(descriptor + 12));
+        let end = bytes[name..].iter().position(|&byte| byte == 0).unwrap();
+        names.push(String::from_utf8_lossy(&bytes[name..name + end]).into_owned());
+        descriptor += 20;
+    }
+    names
+}
+
+#[test]
+fn exe_links_the_c_runtime_statically() {
+    // .cargo/config.toml 的 +crt-static：只依赖系统 DLL，不要 VCRUNTIME140.dll / UCRT 的 api-ms-win-crt-*
+    // （没装 VC++ 运行库的机器上，缺了它们助手根本起不来）。环境里的 RUSTFLAGS 会悄悄顶掉 config 里的设置。
+    let dlls = imported_dlls(&std::fs::read(EXE).expect("read exe"));
+    assert!(dlls.iter().any(|dll| dll.eq_ignore_ascii_case("kernel32.dll")), "{dlls:?}");
+    let runtime: Vec<&String> = dlls
+        .iter()
+        .filter(|dll| {
+            let dll = dll.to_ascii_lowercase();
+            ["vcruntime", "msvcp", "msvcr", "ucrtbase", "concrt", "api-ms-win-crt-"].iter().any(|prefix| dll.starts_with(prefix))
+        })
+        .collect();
+    assert!(runtime.is_empty(), "imports the C runtime: {runtime:?} (all imports: {dlls:?})");
+}
+
 #[test]
 fn exe_is_named_and_built_as_a_gui_program() {
     assert!(EXE.ends_with("screenmemo-native.exe"), "{EXE}");

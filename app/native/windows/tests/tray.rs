@@ -2,7 +2,8 @@
 //! 手动跑：在 app/native/windows 下 `cargo test --locked --target x86_64-pc-windows-msvc --test tray -- --ignored`
 //!
 //! 守的是最高风险的几项：图标身份 (窗口, uID) 里 uID 固定为 1——hide 再 show 也是 1（C# 会变成 2，Explorer 当成新图标）；
-//! 菜单命令 / 点通知的事件行；hideIndicator 和 stdin EOF 都把图标从通知区域删掉。
+//! 菜单命令 / 点通知的事件行；hideIndicator 和 stdin EOF 都把图标从通知区域删掉；外面发来的 WM_CLOSE 不销毁窗口
+//! （以前会：图标留成残影，排在后面的请求随窗口丢掉、助手卡死），窗口没了时换新窗口、图标仍是 uID 1。
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -10,7 +11,9 @@ use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_COMMAND, WM_USER};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetWindowThreadProcessId, IsWindow, PostMessageW, SC_CLOSE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SYSCOMMAND, WM_USER,
+};
 
 const EXE: &str = env!("CARGO_BIN_EXE_screenmemo-native");
 /// 托盘回调消息（WinForms 的 WM_TRAYMOUSEMESSAGE）和点通知（NIN_BALLOONUSERCLICK）。
@@ -70,6 +73,14 @@ impl Helper {
     }
 }
 
+impl Drop for Helper {
+    /// 测试失败（断言 panic）时别留下助手进程：它可能正卡在某个请求上、不理 stdin EOF。
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// 通知区域里有没有 (window, uid) 这个图标。
 fn icon_exists(window: HWND, uid: u32) -> bool {
     let identifier =
@@ -121,4 +132,41 @@ fn indicator_keeps_uid_1_and_reports_menu_events() {
     let status = helper.child.wait().expect("wait");
     assert_eq!(status.code(), Some(0));
     assert!(!icon_exists(window, 1), "退出前删掉了图标");
+}
+
+#[test]
+#[ignore = "会在通知区域真的显示图标；手动跑"]
+fn close_messages_keep_the_icon_and_a_lost_window_is_replaced() {
+    let mut helper = Helper::start();
+    let show = |id: u32| format!(r#"{{"id":{id},"operation":"showIndicator","args":{{"stopLabel":"Stop"}}}}"#);
+    assert_eq!(helper.send(&show(1)), r#"{"id":1,"result":true}"#);
+    let window = helper.window();
+    assert!(icon_exists(window, 1));
+
+    // 不带 /F 的 taskkill 发 WM_CLOSE，Alt+F4 走到 SC_CLOSE：窗口和图标都留着，之后的请求照常
+    helper.post(window, WM_CLOSE, 0, 0);
+    helper.post(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
+    assert_eq!(helper.send(&show(2)), r#"{"id":2,"result":true}"#);
+    assert!(unsafe { IsWindow(Some(window)) }.as_bool(), "WM_CLOSE 没有销毁窗口");
+    assert!(icon_exists(window, 1), "WM_CLOSE 之后图标还在");
+
+    // WM_DESTROY（NotifyIcon 的 UpdateIcon(false)）：图标删掉、线程结束；紧接着的 show（请求可能排在 WM_DESTROY 后面、
+    // 落在正在结束的线程上）换一个新窗口，图标仍是 uID 1——不能在旧窗口上回 true、随后图标跟着窗口消失
+    helper.post(window, WM_DESTROY, 0, 0);
+    assert_eq!(helper.send(&show(3)), r#"{"id":3,"result":true}"#);
+    assert!(!icon_exists(window, 1), "WM_DESTROY 删掉了旧窗口的图标");
+    assert!(!unsafe { IsWindow(Some(window)) }.as_bool(), "线程结束时销毁了窗口");
+    let replacement = helper.window();
+    assert_ne!(replacement, window);
+    assert!(icon_exists(replacement, 1), "换了窗口，图标还是 uID 1");
+    assert!(!icon_exists(replacement, 2));
+    assert_eq!(helper.send(r#"{"id":4,"operation":"hideIndicator"}"#), r#"{"id":4,"result":true}"#);
+    assert!(!icon_exists(replacement, 1));
+    assert_eq!(helper.send(&show(5)), r#"{"id":5,"result":true}"#);
+    assert!(icon_exists(replacement, 1));
+
+    drop(helper.stdin.take());
+    let status = helper.child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0));
+    assert!(!icon_exists(replacement, 1), "退出前删掉了图标");
 }

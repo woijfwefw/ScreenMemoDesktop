@@ -23,12 +23,65 @@ export const WINDOWS_CRATE = join(appDir, "native", "windows");
 export const CARGO_TARGET_DIR = join(appDir, "native", "target");
 
 /** 没装 Rust 时告诉开发者装什么（和 native/windows/README.md 一致）。 */
-const RUST_SETUP =
+export const RUST_SETUP =
   "Building the Windows native helper (app/native/windows) needs Rust and the MSVC build tools:\n" +
   "  1. rustup (https://rustup.rs), then: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc\n" +
   "  2. Visual Studio 2022 Build Tools (or Community) with the \"Desktop development with C++\" workload " +
   "(MSVC linker and the Windows 10/11 SDK, which provides rc.exe)\n" +
   "Open a new terminal afterwards so cargo is on PATH (or set CARGO to the full path of cargo.exe).";
+
+/** --locked 拦下了过期的 Cargo.lock（改了 Cargo.toml 的依赖或版本、没更新锁文件）。 */
+export const LOCK_HINT =
+  "Cargo.lock in app/native/windows is out of date (Cargo.toml changed). In that directory run " +
+  "`cargo update --workspace` (or one `cargo build` without --locked), then commit the updated Cargo.lock.";
+
+/** cargo 的输出里表明「工具没装」的几种说法：rustup 没装钉住的工具链、没装这个目标的标准库、找不到 MSVC 链接器、rc.exe 编资源失败（build.rs）。 */
+const MISSING_TOOLS = [
+  /toolchain '[^']+' is not installed/i,
+  /target may not be installed/i,
+  /linker `[^`]+` not found/i,
+  /`link\.exe` was not found/i,
+  /screenmemo-native\.rc\) failed/i,
+];
+const STALE_LOCK = /--locked was passed/i;
+
+/**
+ * cargo 失败时附在错误后面的提示（按 stderr 的内容判断）：缺工具链 / 链接器 / rc.exe → 安装说明；Cargo.lock 过期 → 怎么更新；
+ * 其余（编译错误、测试失败……）不加——真正的原因就在上面 cargo 的输出里，安装说明只会误导。
+ */
+export function cargoFailureHint(output) {
+  if (MISSING_TOOLS.some((pattern) => pattern.test(output))) return RUST_SETUP;
+  if (STALE_LOCK.test(output)) return LOCK_HINT;
+  return "";
+}
+
+/**
+ * 不能透传给 cargo 的环境变量：有任何一个时 cargo 整个不用 .cargo/config.toml 里的 rustflags（优先级
+ * CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > target.<triple>.rustflags，互斥），crt-static 就没了，产物悄悄依赖 VCRUNTIME140.dll，
+ * 没装 VC++ 运行库的机器上助手起不来（build.rs 也会拦下这种构建）。
+ */
+const OVERRIDING_FLAGS = new Set(["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]);
+
+/**
+ * 给 cargo 的环境：去掉 OVERRIDING_FLAGS（Windows 的环境变量名不分大小写，展开后的对象保留原来的大小写，所以按大写比），
+ * target 目录指到 CARGO_TARGET_DIR。dropped 是去掉的变量名。
+ */
+export function cargoEnvironment(source = process.env, { color = false } = {}) {
+  const env = {};
+  const dropped = [];
+  for (const [name, value] of Object.entries(source)) {
+    const upper = name.toUpperCase();
+    if (OVERRIDING_FLAGS.has(upper)) dropped.push(name);
+    else if (upper !== "CARGO_TARGET_DIR") env[name] = value;
+  }
+  env.CARGO_TARGET_DIR = CARGO_TARGET_DIR;
+  // stderr 经管道转给终端，cargo 看不到终端就不上色：终端本来能上色时照样上色（开发者自己设了就不动）
+  if (color && !Object.keys(env).some((name) => name.toUpperCase() === "CARGO_TERM_COLOR")) env.CARGO_TERM_COLOR = "always";
+  return { env, dropped };
+}
+
+/** 失败时用来判断原因的 stderr 末尾长度（字符）。 */
+const STDERR_TAIL = 64 * 1024;
 
 /**
  * 找 cargo：CARGO 环境变量、PATH，最后是 rustup 的默认安装位置（刚装完 rustup、终端还没重开时 PATH 里还没有它）。
@@ -52,20 +105,42 @@ export async function findCargo() {
   throw new Error(`cargo was not found.\n${RUST_SETUP}`);
 }
 
-/** 以 crate 目录为工作目录跑 cargo（输出直接给终端）；target 目录显式指到 CARGO_TARGET_DIR。 */
+/**
+ * 以 crate 目录为工作目录跑 cargo（输出给终端：stdout 直通，stderr 经这里转过去、同时留一份末尾，失败时据此给提示）；
+ * target 目录显式指到 CARGO_TARGET_DIR，环境里的 RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS 不传（见 cargoEnvironment）。
+ * stdio 为 "ignore" 时不往终端打任何输出。
+ */
 export async function runCargo(args, { stdio = "inherit" } = {}) {
   const cargo = await findCargo();
+  const forward = stdio !== "ignore";
+  const { env, dropped } = cargoEnvironment(process.env, { color: forward && Boolean(process.stderr.isTTY) });
+  if (dropped.length > 0) {
+    console.warn(
+      `[native] not passing ${dropped.join(", ")} to cargo: it would replace the helper's flags from ` +
+        "native/windows/.cargo/config.toml (static C runtime)",
+    );
+  }
   await new Promise((accept, reject) => {
     const child = spawn(cargo, args, {
       cwd: WINDOWS_CRATE,
-      stdio,
-      env: { ...process.env, CARGO_TARGET_DIR },
+      stdio: [stdio, stdio, "pipe"],
+      env,
       windowsHide: true,
     });
+    let tail = "";
+    child.stderr.on("data", (chunk) => {
+      if (forward) process.stderr.write(chunk);
+      tail = (tail + chunk.toString("utf8")).slice(-STDERR_TAIL);
+    });
     child.once("error", (error) => reject(new Error(`Could not run ${cargo} (${error.code ?? error.message}).\n${RUST_SETUP}`)));
-    child.once("exit", (code, signal) => {
-      if (code === 0) accept();
-      else reject(new Error(`cargo ${args[0]} failed (${signal ?? `exit code ${code}`}); see its output above.\n${RUST_SETUP}`));
+    child.once("close", (code, signal) => {
+      if (code === 0) {
+        accept();
+        return;
+      }
+      const hint = cargoFailureHint(tail);
+      const where = forward ? "; see its output above." : ".";
+      reject(new Error(`cargo ${args[0]} failed (${signal ?? `exit code ${code}`})${where}${hint ? `\n${hint}` : ""}`));
     });
   });
 }

@@ -284,6 +284,8 @@ fn known_folder_path(id: &GUID) -> Option<Vec<u16>> {
 /// - Application.ExecutablePath：入口程序集的 CodeBase 转回本地路径，就是 exe 本身（GetModuleFileNameW）。
 /// - Process.MainModule.FileName：GetModuleFileNameEx 的结果，.NET 会去掉开头的 \\?\。
 fn own_executable_paths() -> Vec<Vec<u16>> {
+    // Process.GetCurrentProcess().MainModule 同样会触发 ProcessManager 的静态构造函数（见 appid::ensure_debug_privilege）
+    crate::appid::ensure_debug_privilege();
     let Some(module) = module_file_name() else {
         return Vec::new();
     };

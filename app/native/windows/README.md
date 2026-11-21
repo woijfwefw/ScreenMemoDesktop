@@ -23,6 +23,10 @@ cargo test --release --locked --target x86_64-pc-windows-msvc
 ```
 
 - 必须以本目录为工作目录：`rust-toolchain.toml`（工具链）和 `.cargo/config.toml`（crt-static、target 目录）都按工作目录查找。
+  从别处用 `--manifest-path` 跑时两者都不生效：用的是机器的默认工具链，产物落到本目录的 `target/`（已在 `.gitignore` 里），
+  而且没有 crt-static（MSVC 目标下 `build.rs` 会报错拦下）。`cargo -C <目录>` 目前还要 nightly，也不能让 rustup 换工具链，别用。
+- 环境里有 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` 时 cargo 整个不用 `.cargo/config.toml` 的 rustflags（crt-static 就没了），
+  `build.rs` 同样报错拦下；`build-native.mjs` 调 cargo 时不传这两个变量（会打一行提示）。
 - 产物：`app/native/target/x86_64-pc-windows-msvc/release/screenmemo-native.exe`。target 目录在 `native/windows` 之外，
   因为 `build-desktop.mjs` 的引擎构建标识会哈希 `native/windows` 下决定产物的文件（Cargo.toml / Cargo.lock / build.rs /
   .rc / .manifest / rust-toolchain.toml / .cargo/config.toml / src/**）。

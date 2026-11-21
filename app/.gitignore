@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 # Windows 原生助手（Rust）的编译产物：native/windows/.cargo/config.toml 把 target 目录指到这里
 native/target/
+# 不在 crate 目录里跑 cargo（--manifest-path）时 config 不生效，产物落回 crate 自己的 target/
+native/windows/target/
 dist
 dist-ssr
 runtime-cache/
