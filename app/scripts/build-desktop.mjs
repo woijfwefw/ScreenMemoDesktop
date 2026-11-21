@@ -36,20 +36,47 @@ function slashed(path) {
 }
 
 /**
+ * Windows 助手（Rust crate，app/native/windows）里决定产物的文件：清单与锁文件、build.rs、资源脚本（.rc）和它引用的清单
+ * （.manifest）、工具链与 cargo 配置（rust-toolchain.toml、.cargo/config.toml），以及 src/ 下全部源码。
+ * 不含 target/（编译产物；本来就放在 native/target，这里再排除一次以防有人在 crate 里直接 cargo build）、tests/、README、rustfmt.toml。
+ */
+async function windowsHelperSources(crateDir) {
+  const top = new Set(["Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml"]);
+  let entries;
+  try { entries = await readdir(crateDir, { withFileTypes: true }); }
+  catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    if (top.has(entry.name) || /\.(?:rc|manifest)$/i.test(entry.name)) files.push(join(crateDir, entry.name));
+  }
+  files.push(...await listFiles(join(crateDir, ".cargo"), (name) => name === "config.toml" || name === "config"));
+  files.push(...await listFiles(join(crateDir, "src")));
+  return files;
+}
+
+/**
  * 编译产物之外、也进了引擎进程的东西，按 { key, path } 或 { key, content } 列出（key 已排好序）：
  * - 应用版本号：每次发版都换引擎。随包的 node、sharp / onnxruntime 之类运行时依赖跟着版本走，只升了它们也照样换。
- * - 原生助手（截图、OCR、录制图标都靠它，录制时常驻在引擎底下）的源码，以及 build-native.mjs 用来判断要不要重编的
- *   另外几样输入（它自己、Windows 的应用图标）。只改了 C# / Swift 的版本，光看 JS 哈希是一样的，
- *   macOS 拖拽覆盖后旧引擎和它带着的旧助手就会一直跑下去。
+ * - 原生助手（截图、OCR、录制图标都靠它，录制时常驻在引擎底下）的源码，以及 build-native.mjs 本身和 Windows 的应用图标
+ *   （exe 图标和录制图标的底图都编进 exe）。只改了 Rust / Swift 的版本，光看 JS 哈希是一样的，
+ *   macOS 拖拽覆盖后旧引擎和它带着的旧助手就会一直跑下去。Windows 只取决定产物的文件（见 windowsHelperSources），
+ *   cargo 的 target 目录绝不能算进来：否则每编一次标识就变、引擎每次都被换掉。
  * 用源码而不是编出来的 screenmemo-native：npm run build 和 dev.mjs 都是先 build-desktop 再 build-native，
  * 这时 native/bin 里还是上一次编的；而那个可执行文件只由这几样输入决定。只取本平台的源码（打包在哪个平台就是给哪个平台）。
  */
 export async function engineBuildInputs(appDir, platform = process.platform) {
   const manifest = JSON.parse(await readFile(join(appDir, "package.json"), "utf8"));
   const files = [join(appDir, "scripts", "build-native.mjs")];
-  if (platform === "win32") files.push(join(appDir, "build", "icon.ico"));
-  const native = platform === "win32" ? "windows" : platform === "darwin" ? "macos" : null;
-  if (native) files.push(...await listFiles(join(appDir, "native", native)));
+  if (platform === "win32") {
+    files.push(join(appDir, "build", "icon.ico"));
+    files.push(...await windowsHelperSources(join(appDir, "native", "windows")));
+  } else if (platform === "darwin") {
+    files.push(...await listFiles(join(appDir, "native", "macos")));
+  }
   const inputs = files.map((path) => ({ key: slashed(relative(appDir, path)), path }));
   inputs.push({ key: "package.json#version", content: String(manifest.version ?? "") });
   return inputs.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));

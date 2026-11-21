@@ -81,11 +81,34 @@ describe("构建标识：编译产物之外的输入（版本号、原生助手�
     for (const root of roots) rmSync(root, { recursive: true, force: true });
   });
 
-  /** 假的 app 目录：package.json、两个平台的原生助手源码、build-native.mjs、应用图标，外加 dist-desktop */
+  /** Windows 助手（Rust crate）里决定产物的文件 */
+  const WINDOWS_SOURCES = [
+    "native/windows/.cargo/config.toml",
+    "native/windows/Cargo.lock",
+    "native/windows/Cargo.toml",
+    "native/windows/build.rs",
+    "native/windows/rust-toolchain.toml",
+    "native/windows/screenmemo-native.manifest",
+    "native/windows/screenmemo-native.rc",
+    "native/windows/src/apps.rs",
+    "native/windows/src/apps/dotnet.rs",
+    "native/windows/src/main.rs",
+  ];
+
+  /**
+   * 假的 app 目录：package.json、两个平台的原生助手源码、build-native.mjs、应用图标，外加 dist-desktop。
+   * Windows 的 crate 里还放了不该算进来的东西：target/ 下的编译产物、tests/、README、rustfmt.toml
+   */
   function fakeApp(version = "0.1.0") {
     const app = fakeDist({
       "package.json": JSON.stringify({ name: "screenmemo-desktop", version }),
-      "native/windows/ScreenMemoNative.cs": "class A {}\n",
+      ...Object.fromEntries(WINDOWS_SOURCES.map((name) => [name, `// ${name}\n`])),
+      "native/windows/target/release/screenmemo-native.exe": "MZ",
+      "native/windows/target/release/.fingerprint/x": "1",
+      "native/windows/tests/stdio.rs": "#[test] fn a() {}\n",
+      "native/windows/README.md": "# helper\n",
+      "native/windows/rustfmt.toml": "max_width = 140\n",
+      "native/target/x86_64-pc-windows-msvc/release/screenmemo-native.exe": "MZ",
       "native/macos/ScreenMemoNative.swift": "struct A {}\n",
       "scripts/build-native.mjs": "export {};\n",
       "build/icon.ico": "ico",
@@ -101,7 +124,7 @@ describe("构建标识：编译产物之外的输入（版本号、原生助手�
     const { app } = fakeApp();
     const keys = async (platform: string) => (await engineBuildInputs(app, platform)).map((input: { key: string }) => input.key);
     expect(await keys("win32")).toEqual([
-      "build/icon.ico", "native/windows/ScreenMemoNative.cs", "package.json#version", "scripts/build-native.mjs",
+      "build/icon.ico", ...WINDOWS_SOURCES, "package.json#version", "scripts/build-native.mjs",
     ]);
     expect(await keys("darwin")).toEqual([
       "native/macos/ScreenMemoNative.swift", "package.json#version", "scripts/build-native.mjs",
@@ -120,11 +143,32 @@ describe("构建标识：编译产物之外的输入（版本号、原生助手�
     const { app, dist } = fakeApp();
     const windows = await hashOf(app, dist, "win32");
     const mac = await hashOf(app, dist, "darwin");
-    writeFileSync(join(app, "native", "windows", "ScreenMemoNative.cs"), "class A { int b; }\n");
-    expect(await hashOf(app, dist, "win32")).not.toBe(windows);
+    writeFileSync(join(app, "native", "windows", "src", "apps", "dotnet.rs"), "// changed\n");
+    const source = await hashOf(app, dist, "win32");
+    expect(source).not.toBe(windows);
     expect(await hashOf(app, dist, "darwin")).toBe(mac);
+    // 只升了依赖（Cargo.lock）、换了工具链或 crt 设置：也换引擎
+    writeFileSync(join(app, "native", "windows", "Cargo.lock"), "# bumped\n");
+    const lock = await hashOf(app, dist, "win32");
+    expect(lock).not.toBe(source);
+    writeFileSync(join(app, "native", "windows", ".cargo", "config.toml"), "# no crt-static\n");
+    expect(await hashOf(app, dist, "win32")).not.toBe(lock);
     writeFileSync(join(app, "native", "macos", "ScreenMemoNative.swift"), "struct A { let b = 1 }\n");
     expect(await hashOf(app, dist, "darwin")).not.toBe(mac);
+  });
+
+  it("Windows：cargo 的编译产物（target/）、测试、README 变了：哈希不变（每编一次就换引擎会打断录制）", async () => {
+    const { app, dist } = fakeApp();
+    const before = await hashOf(app, dist, "win32");
+    const crate = join(app, "native", "windows");
+    writeFileSync(join(crate, "target", "release", "screenmemo-native.exe"), "MZ v2");
+    mkdirSync(join(crate, "target", "debug"), { recursive: true });
+    writeFileSync(join(crate, "target", "debug", "new.d"), "deps");
+    writeFileSync(join(app, "native", "target", "x86_64-pc-windows-msvc", "release", "screenmemo-native.exe"), "MZ v2");
+    writeFileSync(join(crate, "tests", "stdio.rs"), "#[test] fn b() {}\n");
+    writeFileSync(join(crate, "README.md"), "# helper v2\n");
+    writeFileSync(join(crate, "rustfmt.toml"), "max_width = 100\n");
+    expect(await hashOf(app, dist, "win32")).toBe(before);
   });
 
   it("编译参数（build-native.mjs）或 Windows 图标变了：哈希变", async () => {

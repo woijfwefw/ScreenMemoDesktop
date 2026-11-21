@@ -1,0 +1,7 @@
+# 钉住编译助手用的 Rust 工具链：MSVC 主机工具链（链接用 VS Build Tools 的 link.exe，版本资源用 Windows SDK 的 rc.exe）。
+# 写全主机三元组：rustup 的默认主机可能是 gnu（例如装过 MinGW 版），只写 "1.95.0" 会去找 1.95.0-x86_64-pc-windows-gnu。
+# 开发者要装：rustup toolchain install 1.95.0-x86_64-pc-windows-msvc，以及 VS 2022 Build Tools（「使用 C++ 的桌面开发」，
+# 含 MSVC 和 Windows 10/11 SDK）。
+[toolchain]
+channel = "1.95.0-x86_64-pc-windows-msvc"
+profile = "minimal"

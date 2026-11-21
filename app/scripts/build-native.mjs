@@ -1,59 +1,195 @@
 import { spawn } from "node:child_process";
-import { access, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { access, copyFile, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const appDir = resolve(dirname(scriptPath), "..");
 
 // 原生助手由后台录制进程常驻使用（关窗后录制照常继续），Windows 不允许覆盖正在运行的 exe。
-// 所以：源码没变就不编译；要编译时先编到暂存目录，再换上去——目标被占用就把旧文件改名挪开
-// （运行中的 exe 可以改名，进程不受影响），挪开的旧文件等下次编译时再删。
+// 所以：产物没变就不动；要换时先写到同目录的临时名，再换上去——目标被占用就把旧文件改名挪开
+// （运行中的 exe 可以改名，进程不受影响），挪开的旧文件等下次构建时再删。
 const LOCKED = new Set(["EPERM", "EACCES", "EBUSY"]);
-// 暂存目录，里面用最终的文件名编译：C# 的程序集名和版本资源里的原始文件名（OriginalFilename / InternalName）
-// 都取自 /out 的文件名，编成 screenmemo-native.new.exe 再改名的话它们就一直带着 .new。
-// 以前的暂存是同名的文件（screenmemo-native.new[.exe]），清理时一起删。
+// 暂存的前缀：Windows 是同目录下的临时文件（screenmemo-native.new-<pid>.exe），macOS 是同名目录（里面用最终的文件名编译）。
+// 清理时凡是这个前缀的都删。
 const STAGING = "screenmemo-native.new";
 
-/** .NET Framework 4 自带的 C# 编译器（Windows 都有）；找不到就抛错。测试编译小程序时也用它。 */
-export async function windowsCompiler() {
-  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows";
-  const candidates = ["Framework64", "Framework"].map((framework) =>
-    join(systemRoot, "Microsoft.NET", framework, "v4.0.30319", "csc.exe"),
-  );
+/** 编 Windows 助手的 Rust 目标（native/windows/rust-toolchain.toml 钉住的就是这个主机三元组的工具链）。 */
+export const WINDOWS_TARGET = "x86_64-pc-windows-msvc";
+/** Windows 助手的 crate。cargo 必须以它为工作目录：rust-toolchain.toml（工具链）和 .cargo/config.toml（crt-static）都按工作目录找。 */
+export const WINDOWS_CRATE = join(appDir, "native", "windows");
+/** cargo 的 target 目录：在 native/windows 之外（build-desktop.mjs 的引擎构建标识会哈希 native/windows 下的源码）。 */
+export const CARGO_TARGET_DIR = join(appDir, "native", "target");
+
+/** 没装 Rust 时告诉开发者装什么（和 native/windows/README.md 一致）。 */
+export const RUST_SETUP =
+  "Building the Windows native helper (app/native/windows) needs Rust and the MSVC build tools:\n" +
+  "  1. rustup (https://rustup.rs), then: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc\n" +
+  "  2. Visual Studio 2022 Build Tools (or Community) with the \"Desktop development with C++\" workload " +
+  "(MSVC linker and the Windows 10/11 SDK, which provides rc.exe)\n" +
+  "Open a new terminal afterwards so cargo is on PATH (or set CARGO to the full path of cargo.exe).";
+
+/** --locked 拦下了过期的 Cargo.lock（改了 Cargo.toml 的依赖或版本、没更新锁文件）。 */
+export const LOCK_HINT =
+  "Cargo.lock in app/native/windows is out of date (Cargo.toml changed). In that directory run " +
+  "`cargo update --workspace` (or one `cargo build` without --locked), then commit the updated Cargo.lock.";
+
+/** cargo 的输出里表明「工具没装」的几种说法：rustup 没装钉住的工具链、没装这个目标的标准库、找不到 MSVC 链接器、rc.exe 编资源失败（build.rs）。 */
+const MISSING_TOOLS = [
+  /toolchain '[^']+' is not installed/i,
+  /target may not be installed/i,
+  /linker `[^`]+` not found/i,
+  /`link\.exe` was not found/i,
+  /screenmemo-native\.rc\) failed/i,
+];
+const STALE_LOCK = /--locked was passed/i;
+
+/**
+ * cargo 失败时附在错误后面的提示（按 stderr 的内容判断）：缺工具链 / 链接器 / rc.exe → 安装说明；Cargo.lock 过期 → 怎么更新；
+ * 其余（编译错误、测试失败……）不加——真正的原因就在上面 cargo 的输出里，安装说明只会误导。
+ */
+export function cargoFailureHint(output) {
+  if (MISSING_TOOLS.some((pattern) => pattern.test(output))) return RUST_SETUP;
+  if (STALE_LOCK.test(output)) return LOCK_HINT;
+  return "";
+}
+
+/**
+ * 不能透传给 cargo 的环境变量：有任何一个时 cargo 整个不用 .cargo/config.toml 里的 rustflags（优先级
+ * CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > target.<triple>.rustflags，互斥），crt-static 就没了，产物悄悄依赖 VCRUNTIME140.dll，
+ * 没装 VC++ 运行库的机器上助手起不来（build.rs 也会拦下这种构建）。
+ */
+const OVERRIDING_FLAGS = new Set(["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]);
+
+/**
+ * 给 cargo 的环境：去掉 OVERRIDING_FLAGS（Windows 的环境变量名不分大小写，展开后的对象保留原来的大小写，所以按大写比），
+ * target 目录指到 CARGO_TARGET_DIR。dropped 是去掉的变量名。
+ */
+export function cargoEnvironment(source = process.env, { color = false } = {}) {
+  const env = {};
+  const dropped = [];
+  for (const [name, value] of Object.entries(source)) {
+    const upper = name.toUpperCase();
+    if (OVERRIDING_FLAGS.has(upper)) dropped.push(name);
+    else if (upper !== "CARGO_TARGET_DIR") env[name] = value;
+  }
+  env.CARGO_TARGET_DIR = CARGO_TARGET_DIR;
+  // stderr 经管道转给终端，cargo 看不到终端就不上色：终端本来能上色时照样上色（开发者自己设了就不动）
+  if (color && !Object.keys(env).some((name) => name.toUpperCase() === "CARGO_TERM_COLOR")) env.CARGO_TERM_COLOR = "always";
+  return { env, dropped };
+}
+
+/** 失败时用来判断原因的 stderr 末尾长度（字符）。 */
+const STDERR_TAIL = 64 * 1024;
+
+/**
+ * 找 cargo：CARGO 环境变量、PATH，最后是 rustup 的默认安装位置（刚装完 rustup、终端还没重开时 PATH 里还没有它）。
+ * 都找不到就抛错，说明要装什么。测试也用它跑 cargo test。
+ */
+export async function findCargo() {
+  const candidates = [];
+  if (process.env.CARGO) candidates.push(process.env.CARGO);
+  for (const directory of (process.env.PATH ?? process.env.Path ?? "").split(delimiter)) {
+    if (directory) candidates.push(join(directory.replace(/^"|"$/g, ""), "cargo.exe"));
+  }
+  candidates.push(join(process.env.CARGO_HOME ?? join(homedir(), ".cargo"), "bin", "cargo.exe"));
   for (const candidate of candidates) {
     try {
       await access(candidate);
       return candidate;
     } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR" && error.code !== "EACCES") throw error;
     }
   }
-  throw new Error("The .NET Framework C# compiler was not found");
+  throw new Error(`cargo was not found.\n${RUST_SETUP}`);
+}
+
+/**
+ * 以 crate 目录为工作目录跑 cargo（输出给终端：stdout 直通，stderr 经这里转过去、同时留一份末尾，失败时据此给提示）；
+ * target 目录显式指到 CARGO_TARGET_DIR，环境里的 RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS 不传（见 cargoEnvironment）。
+ * stdio 为 "ignore" 时不往终端打任何输出。
+ */
+export async function runCargo(args, { stdio = "inherit" } = {}) {
+  const cargo = await findCargo();
+  const forward = stdio !== "ignore";
+  const { env, dropped } = cargoEnvironment(process.env, { color: forward && Boolean(process.stderr.isTTY) });
+  if (dropped.length > 0) {
+    console.warn(
+      `[native] not passing ${dropped.join(", ")} to cargo: it would replace the helper's flags from ` +
+        "native/windows/.cargo/config.toml (static C runtime)",
+    );
+  }
+  await new Promise((accept, reject) => {
+    const child = spawn(cargo, args, {
+      cwd: WINDOWS_CRATE,
+      stdio: [stdio, stdio, "pipe"],
+      env,
+      windowsHide: true,
+    });
+    let tail = "";
+    child.stderr.on("data", (chunk) => {
+      if (forward) process.stderr.write(chunk);
+      tail = (tail + chunk.toString("utf8")).slice(-STDERR_TAIL);
+    });
+    child.once("error", (error) => reject(new Error(`Could not run ${cargo} (${error.code ?? error.message}).\n${RUST_SETUP}`)));
+    child.once("close", (code, signal) => {
+      if (code === 0) {
+        accept();
+        return;
+      }
+      const hint = cargoFailureHint(tail);
+      const where = forward ? "; see its output above." : ".";
+      reject(new Error(`cargo ${args[0]} failed (${signal ?? `exit code ${code}`})${where}${hint ? `\n${hint}` : ""}`));
+    });
+  });
 }
 
 /**
  * @param {{ force?: boolean; outputDir?: string }} [options]
- *   force：不管是否最新都重新编译（打包用）。outputDir：编到哪个目录，默认 native/bin（测试编到临时目录，不碰正在用的助手）。
+ *   force：不管是否最新都重新放一份（打包用）。outputDir：放到哪个目录，默认 native/bin（测试放到临时目录，不碰正在用的助手）。
  */
 export async function buildNative({ force = false, outputDir = join(appDir, "native", "bin") } = {}) {
-  const windows = process.platform === "win32";
-  if (!windows && process.platform !== "darwin") {
-    throw new Error("Native desktop builds require Windows or macOS");
+  if (process.platform === "win32") return buildWindows({ force, outputDir });
+  if (process.platform === "darwin") return buildMac({ force, outputDir });
+  throw new Error("Native desktop builds require Windows or macOS");
+}
+
+/**
+ * Windows：cargo build --release（要不要重编由 cargo 判断，没改动时只做一次新鲜度检查），
+ * 产物和 native/bin 里的不同（或 force）才换上去：dev.mjs 每次启动都会调到这里，不能每次都把运行中的助手挪开。
+ */
+async function buildWindows({ force, outputDir }) {
+  const name = "screenmemo-native.exe";
+  const output = join(outputDir, name);
+  const built = join(CARGO_TARGET_DIR, WINDOWS_TARGET, "release", name);
+
+  await runCargo(["build", "--release", "--locked", "--target", WINDOWS_TARGET]);
+  await mkdir(outputDir, { recursive: true });
+  await removeLeftovers(outputDir);
+  if (!force && (await sameContent(built, output))) {
+    console.log(`[native] ${name} is up to date`);
+    return;
   }
+  const staged = join(outputDir, `${STAGING}-${process.pid}.exe`);
+  await copyFile(built, staged);
+  try {
+    await replaceBinary(staged, output, ".exe");
+  } finally {
+    await rm(staged, { force: true });
+  }
+}
+
+/** macOS：swiftc，源码和本脚本都没变就不编。 */
+async function buildMac({ force, outputDir }) {
   await mkdir(outputDir, { recursive: true });
 
-  const name = windows ? "screenmemo-native.exe" : "screenmemo-native";
-  const ext = windows ? ".exe" : "";
+  const name = "screenmemo-native";
   const output = join(outputDir, name);
   const stagingDir = join(outputDir, STAGING);
   const staged = join(stagingDir, name);
-  const source = windows
-    ? join(appDir, "native", "windows", "ScreenMemoNative.cs")
-    : join(appDir, "native", "macos", "ScreenMemoNative.swift");
-  // Windows：应用图标既作 exe 图标，也作内嵌资源，录制图标运行时在它上面叠红点
-  const icon = join(appDir, "build", "icon.ico");
-  const inputs = windows ? [source, scriptPath, icon] : [source, scriptPath];
+  const source = join(appDir, "native", "macos", "ScreenMemoNative.swift");
+  const inputs = [source, scriptPath];
 
   await removeLeftovers(outputDir);
   if (!force && (await isUpToDate(output, inputs))) {
@@ -62,47 +198,38 @@ export async function buildNative({ force = false, outputDir = join(appDir, "nat
   }
   await mkdir(stagingDir, { recursive: true });
 
-  let command;
-  let args;
-  if (windows) {
-    command = await windowsCompiler();
-    args = [
-      "/nologo",
-      // GUI 子系统：助手只走管道（stdin / stdout）和托盘图标，用不着控制台。按控制台程序编译的话，父进程（Electron、
-      // 以 DETACHED_PROCESS 拉起的录制引擎）都没有控制台，Windows 就给每个助手新建一个隐藏的控制台和 conhost.exe
-      "/target:winexe",
-      "/optimize+",
-      `/out:${staged}`,
-      "/r:System.Drawing.dll",
-      "/r:System.Windows.Forms.dll",
-      "/r:System.Web.Extensions.dll",
-      `/win32icon:${icon}`,
-      `/resource:${icon},ScreenMemo.AppIcon.ico`,
-      source,
-    ];
-  } else {
-    command = "xcrun";
-    args = [
-      "--sdk", "macosx", "swiftc", "-O", "-parse-as-library",
-      "-target", `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-macosx12.3`,
-      source,
-      "-o", staged,
-    ];
-    for (const framework of ["AppKit", "CoreGraphics", "ScreenCaptureKit", "Vision", "CoreImage", "CoreMedia", "CoreVideo"]) {
-      args.push("-framework", framework);
-    }
+  const args = [
+    "--sdk", "macosx", "swiftc", "-O", "-parse-as-library",
+    "-target", `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-macosx12.3`,
+    source,
+    "-o", staged,
+  ];
+  for (const framework of ["AppKit", "CoreGraphics", "ScreenCaptureKit", "Vision", "CoreImage", "CoreMedia", "CoreVideo"]) {
+    args.push("-framework", framework);
   }
 
   await new Promise((accept, reject) => {
-    const child = spawn(command, args, { cwd: appDir, stdio: "inherit" });
+    const child = spawn("xcrun", args, { cwd: appDir, stdio: "inherit" });
     child.once("error", reject);
     child.once("exit", (code, signal) => {
       if (code === 0) accept();
       else reject(new Error(`Native compilation failed (${signal ?? code})`));
     });
   });
-  await replaceBinary(staged, output, ext);
+  await replaceBinary(staged, output, "");
   await rm(stagingDir, { recursive: true, force: true });
+}
+
+/** 两个文件内容相同（目标不存在算不同）。助手不到 1 MB，直接整个读出来比。 */
+async function sameContent(source, target) {
+  let existing;
+  try {
+    existing = await readFile(target);
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+  return existing.equals(await readFile(source));
 }
 
 async function isUpToDate(output, inputs) {
@@ -143,7 +270,10 @@ async function replaceBinary(staged, output, ext) {
   try {
     await rename(output, retired);
   } catch (error) {
-    throw new Error(`Cannot replace ${output}: it is in use and could not be moved aside (${error.code})`);
+    throw new Error(
+      `Cannot replace ${output}: the file is in use (probably by a running ScreenMemo or its background recording) ` +
+        `and could not be moved aside (${error.code}). Quit ScreenMemo, stop the recording engine, and build again.`,
+    );
   }
   try {
     await rename(staged, output);
@@ -155,6 +285,6 @@ async function replaceBinary(staged, output, ext) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
-  // 直接运行（npm run build / 打包）时总是重新编译
+  // 直接运行（npm run build / 打包）时总是放一份新的（cargo 照样只编改动过的部分）
   await buildNative({ force: true });
 }

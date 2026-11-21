@@ -1,0 +1,75 @@
+# ScreenMemo 的 Windows 原生助手（screenmemo-native.exe）：截屏、前台应用、已装应用与图标、录制图标（托盘）。
+# 协议见 src/main.rs 顶部；构建、要装的工具见本目录 README.md：
+#   在本目录下执行 cargo build --release --locked --target x86_64-pc-windows-msvc
+# 工具链由 rust-toolchain.toml 钉住，crt-static 与 target 目录（../target，不在本目录里）由 .cargo/config.toml 设定，
+# 所以 cargo 必须以本目录为工作目录运行（rustup 和 cargo 都按工作目录找这两个文件，不按 --manifest-path）。
+[package]
+name = "screenmemo-native"
+version = "0.0.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+# 产物文件名必须是 screenmemo-native.exe：托盘图标在系统里的身份（NotifyIconSettings 按 exe 路径 + uID 区分条目）、
+# 引擎的内置排除名单（config.ts 的 BUILTIN_EXCLUDED）和 native.ts 的查找路径都认这个名字
+[[bin]]
+name = "screenmemo-native"
+path = "src/main.rs"
+test = true
+
+[dependencies]
+serde_json = { version = "1.0.150", features = ["preserve_order"] }
+base64 = "0.22.1"
+png = "0.18.1"
+
+# 各模块可能用到的 Win32 API 一次性开全，后续任务不再改这一行（只在真缺时追加）
+[dependencies.windows]
+version = "0.62.2"
+features = [
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_GdiPlus",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Environment",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Registry",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-resource = "3.0.11"
+
+[profile.release]
+# opt-level 不能用 s / z：PNG 编码会慢 5-6 倍（原型实测每张 142-182 ms，比 C# 还慢），只省约 100 KB
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+# 保留 unwind：每个请求外面包了 catch_unwind，panic 变成 error 响应（C# 里请求内的异常也是变成 error 响应）。
+# 托盘线程（和 window_proc 里）的 panic 必须让整个进程退出，由 main.rs 的 fatal() 和线程入口的 catch_unwind 负责
+# （extern "system" 回调里的 panic 本来就会 abort）；Node 侧（native.ts）按崩溃重启助手
+panic = "unwind"
+strip = "symbols"
+debug = false
+
+[profile.dev]
+panic = "unwind"
