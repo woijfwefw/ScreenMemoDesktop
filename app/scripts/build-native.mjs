@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { access, copyFile, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
@@ -80,6 +80,36 @@ export function cargoEnvironment(source = process.env, { color = false } = {}) {
   return { env, dropped };
 }
 
+/**
+ * 发行包里不该带构建机的路径：panic 的位置信息会把依赖源码（CARGO_HOME\registry\src\…）和标准库（rustup 工具链）的
+ * 绝对路径编进 exe，默认装法下是 C:\Users\<用户名>\.cargo、C:\Users\<用户名>\.rustup。按这台机器的实际位置把它们
+ * 映射成固定的 /cargo、/rust-sysroot（也让不同机器编出的产物一致）。返回给 cargo 的 --config 参数；位置查不到就少映射一项。
+ */
+export function remapPathConfig({ cargoHome, sysroot }) {
+  const flags = [];
+  if (cargoHome) flags.push(`--remap-path-prefix=${cargoHome}=/cargo`);
+  if (sysroot) flags.push(`--remap-path-prefix=${sysroot}=/rust-sysroot`);
+  if (flags.length === 0) return [];
+  // --config 的值是 TOML：用 JSON 字符串写数组元素（反斜杠、引号的转义规则和 TOML 基本字符串一致）
+  return ["--config", `target.${WINDOWS_TARGET}.rustflags=[${flags.map((flag) => JSON.stringify(flag)).join(",")}]`];
+}
+
+/** cargo 的家目录（registry 源码所在）：CARGO_HOME，否则 rustup / cargo 的默认位置 ~/.cargo。 */
+function cargoHome(cargo) {
+  if (process.env.CARGO_HOME) return process.env.CARGO_HOME;
+  // cargo.exe 通常在 <CARGO_HOME>\bin 里
+  const fromBinary = dirname(dirname(cargo));
+  return basename(dirname(cargo)).toLowerCase() === "bin" ? fromBinary : join(homedir(), ".cargo");
+}
+
+/** 钉住的工具链的 sysroot（标准库源码所在）。在 crate 目录里问 rustc，rust-toolchain.toml 才生效；问不到返回 null。 */
+function toolchainSysroot(cargo) {
+  const rustc = join(dirname(cargo), "rustc.exe");
+  const result = spawnSync(rustc, ["--print", "sysroot"], { cwd: WINDOWS_CRATE, encoding: "utf8", windowsHide: true });
+  const sysroot = result.status === 0 ? result.stdout.trim() : "";
+  return sysroot || null;
+}
+
 /** 失败时用来判断原因的 stderr 末尾长度（字符）。 */
 const STDERR_TAIL = 64 * 1024;
 
@@ -112,6 +142,11 @@ export async function findCargo() {
  */
 export async function runCargo(args, { stdio = "inherit" } = {}) {
   const cargo = await findCargo();
+  const command = args[0];
+  // build / test 都加：两者共用依赖的编译结果，参数不一致会让 cargo test 把依赖全部重编一遍
+  if (command === "build" || command === "test") {
+    args = [...remapPathConfig({ cargoHome: cargoHome(cargo), sysroot: toolchainSysroot(cargo) }), ...args];
+  }
   const forward = stdio !== "ignore";
   const { env, dropped } = cargoEnvironment(process.env, { color: forward && Boolean(process.stderr.isTTY) });
   if (dropped.length > 0) {
@@ -140,7 +175,7 @@ export async function runCargo(args, { stdio = "inherit" } = {}) {
       }
       const hint = cargoFailureHint(tail);
       const where = forward ? "; see its output above." : ".";
-      reject(new Error(`cargo ${args[0]} failed (${signal ?? `exit code ${code}`})${where}${hint ? `\n${hint}` : ""}`));
+      reject(new Error(`cargo ${command} failed (${signal ?? `exit code ${code}`})${where}${hint ? `\n${hint}` : ""}`));
     });
   });
 }

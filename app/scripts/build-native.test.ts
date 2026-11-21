@@ -16,6 +16,7 @@ import {
   cargoEnvironment,
   cargoFailureHint,
   LOCK_HINT,
+  remapPathConfig,
   runCargo,
   RUST_SETUP,
   WINDOWS_TARGET,
@@ -93,6 +94,20 @@ describe("调 cargo 的环境与失败提示", () => {
     expect(cargoFailureHint("")).toBe("");
   });
 
+  it("构建机路径映射成固定前缀：--config 的值是合法的 TOML 数组（反斜杠、引号都转义）；位置查不到就少一项", () => {
+    const args = remapPathConfig({ cargoHome: "C:\\Users\\Zoë \"x\"\\.cargo", sysroot: "C:\\Users\\a\\.rustup\\toolchains\\1.95.0-x86_64-pc-windows-msvc" });
+    expect(args[0]).toBe("--config");
+    const [key, value] = args[1].split(/=(.*)/s);
+    expect(key).toBe(`target.${WINDOWS_TARGET}.rustflags`);
+    // TOML 基本字符串和 JSON 字符串的转义规则在这里一致，所以能用 JSON 解析回来核对
+    expect(JSON.parse(value)).toEqual([
+      "--remap-path-prefix=C:\\Users\\Zoë \"x\"\\.cargo=/cargo",
+      "--remap-path-prefix=C:\\Users\\a\\.rustup\\toolchains\\1.95.0-x86_64-pc-windows-msvc=/rust-sysroot",
+    ]);
+    expect(remapPathConfig({ cargoHome: "D:\\c", sysroot: null })[1]).toBe(`target.${WINDOWS_TARGET}.rustflags=["--remap-path-prefix=D:\\\\c=/cargo"]`);
+    expect(remapPathConfig({ cargoHome: null, sysroot: null })).toEqual([]);
+  });
+
   it("crate 自己的 target/（不在 crate 目录里跑 cargo --manifest-path 时产物落在这里）被 git 忽略", () => {
     const result = spawnSync("git", ["-C", appDir, "check-ignore", "-q", "--no-index", "native/windows/target/release/x.exe"], {
       windowsHide: true,
@@ -130,6 +145,27 @@ describe.skipIf(process.platform !== "win32")("Windows 原生助手（Rust 构�
     const dlls = importedDlls(readFileSync(helper)).map((name) => name.toLowerCase());
     expect(dlls).toContain("kernel32.dll");
     expect(dlls.filter((name) => /^(vcruntime|msvcp|msvcr|ucrtbase|concrt|api-ms-win-crt-)/.test(name))).toEqual([]);
+  });
+
+  it("发行包里不带构建机的路径：依赖源码、标准库的位置都映射成 /cargo、/rust-sysroot（默认装法下这些路径含用户名）", () => {
+    const text = readFileSync(helper).toString("latin1");
+    const home = process.env.USERPROFILE ?? "";
+    const leaks = [process.env.CARGO_HOME, process.env.RUSTUP_HOME, home && join(home, ".cargo"), home && join(home, ".rustup")]
+      .filter((needle): needle is string => Boolean(needle))
+      .filter((needle) => text.toLowerCase().includes(needle.toLowerCase()));
+    expect(leaks).toEqual([]);
+    // 依赖源码和工具链的路径都只剩映射后的相对前缀，前面不再有盘符
+    expect(text).not.toMatch(/[A-Za-z]:\\[^\0]{0,200}?\\registry\\src\\/);
+    expect(text).not.toMatch(/[A-Za-z]:\\[^\0]{0,200}?\\toolchains\\/);
+    expect(text).toContain("/cargo\\registry\\src\\");
+  });
+
+  it("产物可复现：/Brepro 下 PE 里没有链接时间戳（源码没变时重编逐字节相同，切分支不会触发换助手）", () => {
+    const image = readFileSync(helper);
+    const header = image.readUInt32LE(0x3c);
+    // COFF 文件头的 TimeDateStamp：/Brepro 时是内容哈希，不再是当前时间（落在构建前后的这几分钟里）
+    const stamp = image.readUInt32LE(header + 8) * 1000;
+    expect(Math.abs(stamp - Date.now())).toBeGreaterThan(3_600_000);
   });
 
   it("cargo test 全部通过（Rust 单元测试和产物的集成测试；会弹托盘图标的真机测试默认忽略）", async () => {

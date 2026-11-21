@@ -5,5 +5,9 @@
 target-dir = "../target"
 
 [target.x86_64-pc-windows-msvc]
-# 静态链接 C 运行时：产物除系统 DLL 外不依赖 VCRUNTIME140.dll（用户机器上不一定装了 VC++ 运行库）
-rustflags = ["-C", "target-feature=+crt-static"]
+# 静态链接 C 运行时：产物除系统 DLL 外不依赖 VCRUNTIME140.dll（用户机器上不一定装了 VC++ 运行库）。
+# /Brepro：链接器不往 PE 里写时间戳、PDB 用内容哈希当 GUID，源码没变时重编出来的 exe 逐字节相同——
+# 否则只要切了分支（文件 mtime 变了），build-native.mjs 就会认成新产物，把正被后台录制使用的助手挪开再换上。
+# 本机路径（CARGO_HOME、rustup 工具链）的 --remap-path-prefix 不写在这里：它们每台机器不同，
+# 由 build-native.mjs 按实际位置用 --config 追加（rustflags 数组会和这里的合并）。
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]
