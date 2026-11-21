@@ -7,6 +7,13 @@
 托盘图标在系统里按 (exe 路径, uID) 认条目。源码注释里引用的 `ScreenMemoNative.cs`（以及其中的方法名）指 C# 版，
 在 git 历史里（提交 d1efc52 及之前的 `app/native/windows/ScreenMemoNative.cs`）。
 
+## capture 的 raw 模式
+
+录制引擎截图时带 `args.raw = {"path": <数据目录>\tmp\capture\frame.raw}`：助手不编 PNG，把像素（RGBA、自顶向下、alpha 255、
+行间无填充）覆盖写进这个文件，只回 `{"format":"rgba","path","width","height","stride","ppmX","ppmY"}`。不带 raw 时行为与 C# 完全相同
+（PNG base64）。路径校验、写文件的方式（FILE_ATTRIBUTE_TEMPORARY、不跟随重解析点）和取舍见 `src/capture.rs` 顶部；
+引擎这边见 `app/desktop/engine/raw-capture.ts`、`frame.ts`。
+
 ## 构建
 
 平时不用手动跑：`npm run dev` / `npm run build` 经 `app/scripts/build-native.mjs` 调

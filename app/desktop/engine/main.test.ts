@@ -2,12 +2,12 @@
  * 引擎主循环（main.ts）的接线：采集、编码、原生助手、OCR 子进程的管理者都换成假的，数据目录用临时目录，
  * 不截图、不起子进程、不碰真实数据。只看 main.ts 自己的时序：停止请求正赶上一帧在编码时，这帧存完后不再去拉起 OCR。
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const h = vi.hoisted(() => ({ dir: "", events: [] as string[] }));
+const h = vi.hoisted(() => ({ dir: "", events: [] as string[], captures: [] as Array<{ rawPath: string } | undefined> }));
 
 async function until(condition: () => boolean, ms: number): Promise<boolean> {
   const deadline = Date.now() + ms;
@@ -23,7 +23,12 @@ vi.mock("node:os", async (importOriginal) => ({ ...(await importOriginal<typeof 
 vi.mock("../shared/paths.js", () => ({ dataDir: () => h.dir }));
 vi.mock("../shared/native.js", () => ({
   frontmost: async () => ({ appId: "notepad.exe", windowTitle: "notes" }),
-  capture: async () => ({ bytes: Buffer.from("frame"), width: 1, height: 1 }),
+  // 引擎截图走 raw 模式（带 rawPath）；这里回旧格式（PNG），也就是混版的旧助手的样子，引擎照样能用
+  capture: async (options?: { rawPath: string }) => {
+    h.captures.push(options);
+    return { bytes: Buffer.from("frame"), width: 1, height: 1 };
+  },
+  releaseRawBuffer: () => {},
   disposeNative: () => { h.events.push("disposeNative"); },
 }));
 vi.mock("./config.js", () => ({
@@ -91,6 +96,7 @@ describe("引擎主循环", () => {
   beforeEach(() => {
     h.dir = mkdtempSync(join(tmpdir(), "sm-engine-main-"));
     h.events.length = 0;
+    h.captures.length = 0;
     vi.spyOn(console, "info").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
   });
@@ -112,5 +118,8 @@ describe("引擎主循环", () => {
     // 收尾顺序：先等 OCR 停下，再关库、放锁
     const tail = h.events.filter((event) => ["ocr.stop", "store.close", "release"].includes(event));
     expect(tail).toEqual(["ocr.stop", "store.close", "release"]);
+    // 截图带着数据目录下 tmp/capture 里的 raw 文件路径；退出后临时目录（连同空的 tmp/）删掉了
+    expect(h.captures).toEqual([{ rawPath: join(h.dir, "tmp", "capture", "frame.raw") }]);
+    expect(existsSync(join(h.dir, "tmp"))).toBe(false);
   }, 30_000);
 });

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { inflateSync } from "node:zlib";
 import { createInterface, type Interface } from "node:readline";
 import { resourcesDir } from "./paths.js";
 
@@ -348,9 +349,158 @@ export async function frontmost(): Promise<FrontmostApp> {
   return normalizeFrontmost(await client.call<FrontmostApp>("frontmost"));
 }
 
-export async function capture(): Promise<{ bytes: Buffer; width: number; height: number }> {
-  const result = await client.call<{ bytes: string; width: number; height: number }>("capture");
-  return { ...result, bytes: Buffer.from(result.bytes, "base64") };
+/** PNG 模式的截图（不带 rawPath，或者助手是不认 raw 的旧版本）。 */
+export interface PngCapture {
+  bytes: Buffer;
+  width: number;
+  height: number;
+}
+
+/**
+ * raw 模式的截图：助手把原始像素写进引擎给的文件，这里读回来。行间无填充（stride = width × 4，助手给的 stride 不同时这里重排）。
+ * 像素与 PNG 模式里助手编码前的那一份逐位相同；ppm / icc 是 PNG 模式会带上的元数据，引擎存帧时用它们让结果与 PNG 模式逐字节相同。
+ */
+export interface RawCapture {
+  pixels: Buffer;
+  width: number;
+  height: number;
+  channels: 4;
+  format: "rgba" | "bgra";
+  /** PNG 模式写进 pHYs 的每米像素数（Windows：系统 DPI 换算的；macOS：NSBitmapImageRep 写的）。没有 = PNG 里没有 pHYs */
+  ppm?: { x: number; y: number };
+  /** PNG 模式那张 PNG 里会嵌的 ICC（macOS 助手的 iccp 解压出来的；sharp 解 PNG 时据此转到 sRGB，raw 也要做同样的转换）。Windows 没有 */
+  icc?: Buffer;
+}
+
+export type CaptureResult = PngCapture | RawCapture;
+
+function positiveInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * raw 模式读文件用的缓冲：整个进程一块（引擎只有一个串行的采集循环），大小不变就复用。
+ * 不每帧 readFileSync 一块新的 8 MB：Buffer 的内存在 V8 堆外，V8 要等堆外内存涨到几十 MB 才回收，死掉的帧会攒一堆
+ * （实测峰值内存比复用高，见提交说明）。复用的代价是常驻一块（1080p 约 8 MB）。
+ */
+let rawBuffer: Buffer | undefined;
+
+/** 把文件整个读进 reuse（长度相同就复用，否则新分配），返回装着文件内容的缓冲。 */
+export function readRawFile(path: string, reuse: Buffer | undefined): Buffer {
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const buffer = reuse !== undefined && reuse.length === size ? reuse : Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      const count = readSync(fd, buffer, offset, size - offset, offset);
+      if (count === 0) throw new Error("the file shrank while reading");
+      offset += count;
+    }
+    return buffer;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * 把助手的 raw 响应读成 RawCapture；响应不是 raw 格式（旧助手不认 raw，照样回 PNG）返回 undefined。
+ * 返回的 pixels 是复用的缓冲：下一次 raw capture 会覆盖它（引擎的采集循环一帧处理完才截下一帧）。
+ */
+export function readRawCapture(result: Record<string, unknown>, rawPath: string,
+  read: (path: string, reuse: Buffer | undefined) => Buffer = readRawFile): RawCapture | undefined {
+  const format = result.format;
+  if (format !== "rgba" && format !== "bgra") return undefined;
+  const width = positiveInteger(result.width);
+  const height = positiveInteger(result.height);
+  const row = width === undefined ? undefined : width * 4;
+  const stride = positiveInteger(result.stride) ?? row;
+  if (width === undefined || height === undefined || row === undefined || stride === undefined || stride < row) {
+    throw new Error("Native helper returned an invalid raw capture.");
+  }
+  // 助手只会写我们给的那个文件：回的 path 不一样就是协议出错了，不去读别的文件
+  if (result.path !== undefined && result.path !== rawPath) throw new Error("Native helper wrote the raw capture to an unexpected path.");
+  let data: Buffer;
+  try {
+    data = read(rawPath, rawBuffer);
+  } catch (error) {
+    throw new Error(`Unable to read the raw capture: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  rawBuffer = data;
+  // 最后一行可以不带行尾填充
+  if (data.length !== stride * height && data.length !== stride * (height - 1) + row) {
+    throw new Error("Native helper wrote a raw capture of an unexpected size.");
+  }
+  if (stride !== row) {
+    // 行尾有填充（macOS 的 CGImage 每行可能按 16 / 64 字节对齐）：原地挤掉填充（往前搬，copy 允许重叠），sharp 的 raw 输入要求紧密排列
+    for (let y = 1; y < height; y += 1) data.copy(data, y * row, y * stride, y * stride + row);
+  }
+  const pixels = data.subarray(0, row * height);
+  const ppmX = positiveInteger(result.ppmX);
+  const ppmY = positiveInteger(result.ppmY);
+  return {
+    pixels,
+    width,
+    height,
+    channels: 4,
+    format,
+    ...(ppmX !== undefined && ppmY !== undefined ? { ppm: { x: ppmX, y: ppmY } } : {}),
+    ...(typeof result.iccp === "string" && result.iccp.length > 0 ? { icc: inflateIccp(result.iccp) } : {}),
+  };
+}
+
+/** macOS 助手报的 iCCP（PNG 的 iCCP 块里那段 zlib 流的 base64）→ ICC 字节。 */
+function inflateIccp(base64: string): Buffer {
+  try {
+    return inflateSync(Buffer.from(base64, "base64"));
+  } catch (error) {
+    throw new Error("Native helper returned an invalid raw capture (bad ICC profile).", { cause: error });
+  }
+}
+
+/** 引擎停用 raw（回退 PNG）或退出时放掉复用的缓冲。 */
+export function releaseRawBuffer(): void {
+  rawBuffer = undefined;
+}
+
+/**
+ * 截主屏。
+ * - 不带参数：PNG 模式（助手编 PNG、base64 走管道），主进程等其他用途和以前完全一样。
+ * - 带 rawPath（录制引擎）：请求 `{"raw":{"path":rawPath}}`，助手把原始像素写进这个文件、只回尺寸和格式，省掉助手的 PNG 编码、
+ *   base64、几 MB 的 JSON 行，以及引擎这边的 PNG 解码。助手是不认 raw 的旧版本（打包混版）时它照样回 PNG，这里原样返回 PngCapture。
+ *   alsoPng 只给测试 / 性能脚本用：助手对同一份像素另外编一张 PNG 放进 bytes。
+ */
+export function capture(): Promise<PngCapture>;
+export function capture(options: CaptureOptions): Promise<CaptureResult>;
+export function capture(options?: CaptureOptions): Promise<CaptureResult> {
+  return captureWith(client, options);
+}
+
+export interface CaptureOptions {
+  rawPath: string;
+  alsoPng?: boolean;
+}
+
+/** capture 的实现，客户端可换（测试里用假助手）。 */
+export async function captureWith(native: Pick<NativeClient, "call">, options?: CaptureOptions): Promise<CaptureResult> {
+  if (!options) {
+    const result = await native.call<{ bytes: string; width: number; height: number }>("capture");
+    return { ...result, bytes: Buffer.from(result.bytes, "base64") };
+  }
+  if (!isAbsolute(options.rawPath)) throw new Error("The raw capture path must be absolute.");
+  const raw: Record<string, unknown> = { path: options.rawPath };
+  if (options.alsoPng) raw.alsoPng = true;
+  const result = await native.call<Record<string, unknown>>("capture", { raw });
+  return captureResult(result, options.rawPath);
+}
+
+/** 助手对带 raw 的 capture 的响应 → CaptureResult（raw 格式读文件；旧格式解 base64）。单独导出给测试。 */
+export function captureResult(result: Record<string, unknown>, rawPath: string,
+  read?: (path: string, reuse: Buffer | undefined) => Buffer): CaptureResult {
+  const raw = readRawCapture(result, rawPath, read);
+  if (raw) return raw;
+  if (typeof result.bytes !== "string") throw new Error("Native helper returned an invalid capture.");
+  return { bytes: Buffer.from(result.bytes, "base64"), width: Number(result.width), height: Number(result.height) };
 }
 
 export function screenPermissionGranted(): Promise<boolean> {

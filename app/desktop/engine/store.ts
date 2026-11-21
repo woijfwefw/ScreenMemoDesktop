@@ -2,9 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
+import { crc32 } from "node:zlib";
 import { openDatabase } from "../shared/db.js";
 import { nativeModule } from "../shared/runtime.js";
 import type { EffectiveEncode } from "./config.js";
+import { frameSharp, isRawFrame, patchPngDensity, PNG_DEFAULT_PPM, type FrameImage } from "./frame.js";
 
 const sharp = nativeModule<typeof import("sharp").default>("sharp");
 
@@ -36,7 +38,8 @@ export class Store {
       ON CONFLICT(id) DO UPDATE SET name = excluded.name`).run(this.deviceId, hostname(), platform);
   }
 
-  async saveFrame(image: Buffer, capturedAt: number, appId: string | null,
+  /** image：PNG 字节或 raw 像素（shared/native.ts 的 capture 两种结果都行）；同一帧两种输入存下的文件逐字节相同。 */
+  async saveFrame(image: FrameImage, capturedAt: number, appId: string | null,
     windowTitle: string | null, settings: EffectiveEncode): Promise<number | null> {
     const { bytes, extension } = await encodeFrame(image, settings);
     const contentHash = createHash("sha256").update(bytes).digest("hex");
@@ -78,8 +81,9 @@ export class Store {
   close(): void { this.db.close(); }
 }
 
-async function encodeFrame(image: Buffer, settings: EffectiveEncode): Promise<{bytes: Buffer; extension: string}> {
-  const source = sharp(image).removeAlpha().toColourspace("srgb");
+/** 按编码设置把一帧编成要存的文件。导出给测试：PNG 和 raw 两种输入编出来的字节必须相同。 */
+export async function encodeFrame(image: FrameImage, settings: EffectiveEncode): Promise<{bytes: Buffer; extension: string}> {
+  const source = frameSharp(sharp, image).removeAlpha().toColourspace("srgb");
   if (settings.useTargetSize) {
     const rgb = await source.raw().toBuffer({ resolveWithObject: true });
     const encode = (quality: number) => sharp(rgb.data, { raw: rgb.info }).webp({ quality }).toBuffer();
@@ -102,7 +106,14 @@ async function encodeFrame(image: Buffer, settings: EffectiveEncode): Promise<{b
     if (!bytes) throw new Error("目标大小压缩未产出图片");
     return { bytes, extension: "webp" };
   }
-  if (settings.format === "png") return { bytes: await source.png().toBuffer(), extension: "png" };
+  if (settings.format === "png") {
+    const bytes = await source.png().toBuffer();
+    // PNG 编码器总会写 pHYs：PNG 输入时是助手 PNG 里的 DPI（PNG 里没有 pHYs 时 libvips 按 72 dpi），raw 输入时是 libvips 给
+    // 内存图的 1 像素/毫米。按助手报的每米像素数改回去（没报 = PNG 模式里也不会有 pHYs，改成 72 dpi）
+    if (isRawFrame(image)) patchPngDensity(bytes, image.ppm ?? PNG_DEFAULT_PPM, (data) => crc32(data));
+    return { bytes, extension: "png" };
+  }
+  // webp / jpeg 不写 DPI、ICC 等元数据：两种输入编出来本来就逐字节相同
   if (settings.format === "jpeg") return { bytes: await source.jpeg({ quality: settings.quality }).toBuffer(), extension: "jpg" };
   return { bytes: await source.webp({ lossless: true }).toBuffer(), extension: "webp" };
 }
