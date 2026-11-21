@@ -54,7 +54,7 @@ try {
     const { data, info } = await sharp(png).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
     raws.push({ data, response: { format: "rgba", path: rawPath, width: info.width, height: info.height, stride: info.width * 4, ppmX: 3779, ppmY: 3779 } });
   }
-  // 每帧先替助手把像素写进文件（真实场景里这是助手进程的开销，这里一并算在引擎上，偏保守），再按引擎的读法读回来
+  // 每帧先替助手把像素写进文件（真实场景里这是助手进程的开销，这里一并算在引擎上，偏保守），再按引擎的读法读回来（读完即删）
   const readRaw = (i) => {
     writeFileSync(rawPath, raws[i].data);
     return native.readRawCapture({ ...raws[i].response }, rawPath);
@@ -80,9 +80,9 @@ try {
   const deduper = new FrameDeduper(threshold);
   rows.push(await measure("去重：FrameDeduper.changed（PNG 解码 + 17x16 缩放）", async (i) => { await deduper.changed(pngs[i]); }));
   if (native.readRawCapture) {
-    rows.push(await measure("raw：写 + 读 raw 文件（readRawCapture）", (i) => { readRaw(i); }));
+    rows.push(await measure("raw：写 + 读 + 删 raw 文件（readRawCapture）", (i) => { readRaw(i); }));
     const rawDeduper = new FrameDeduper(threshold);
-    rows.push(await measure("raw：写 + 读 + FrameDeduper.changed（raw 输入 + 17x16 缩放）", async (i) => { await rawDeduper.changed(readRaw(i)); }));
+    rows.push(await measure("raw：写 + 读 + 删 + FrameDeduper.changed（raw 输入 + 17x16 缩放）", async (i) => { await rawDeduper.changed(readRaw(i)); }));
   }
   // 存帧：每次换一个时间戳；同一张图第二遍会按 content_hash 判重不再写，但编码照样做（和引擎一样）
   let clock = Date.now();
@@ -90,7 +90,7 @@ try {
     await store.saveFrame(pngs[i], clock++, "perf.bench", null, settings);
   }));
   if (native.readRawCapture) {
-    rows.push(await measure(`raw：写 + 读 + Store.saveFrame（${settings.useTargetSize ? `目标 ${settings.targetSizeKb} KB` : settings.format}）`, async (i) => {
+    rows.push(await measure(`raw：写 + 读 + 删 + Store.saveFrame（${settings.useTargetSize ? `目标 ${settings.targetSizeKb} KB` : settings.format}）`, async (i) => {
       await store.saveFrame(readRaw(i), clock++, "perf.bench", null, settings);
     }));
   }

@@ -72,16 +72,19 @@ private final class FirstFrameCapture: NSObject, SCStreamOutput, SCStreamDelegat
 /// capture 的 raw 模式（录制引擎用，协议同 Windows 助手，见 app/native/windows/src/capture.rs 顶部）：
 /// 请求带 `args.raw = {"path": 绝对路径}` 时不编 PNG，把 CGImage 的像素原样写进这个文件，回
 /// `{"format":"bgra"|"rgba","path","width","height","stride","iccp"?,"ppmX"?,"ppmY"?}`（没有 bytes）。iccp / ppmX / ppmY 见 pngTraits。
-/// - 像素：CGImage 本来就是 8 位、32 位每像素的 BGRA（小端 + alpha 在前，ScreenCaptureKit 的 32BGRA 经 CIContext 出来通常是这种）
-///   或 RGBA（大端 / 默认字节序 + alpha 在后）时原样写，不再拷一遍换顺序（format 告诉引擎是哪种，引擎负责换）；
-///   其他布局（16 位、浮点、ARGB、ABGR……）画进一个 RGBA 8 位的 CGContext（同一个颜色空间）再写。
+/// - 像素：CGImage 本来就是 8 位、32 位每像素、带 alpha 的 BGRA（小端 + alpha 在前）或 RGBA（大端 / 默认字节序 + alpha 在后，
+///   ScreenCaptureKit 的 32BGRA 经 CIContext 出来通常是 premultipliedLast 的 RGBA）时原样写，不再拷一遍换顺序（format 告诉引擎是哪种，
+///   引擎负责换）；其他布局（noneSkip* 的 BGRX / RGBX——第 4 字节是没有定义的填充，不能当 alpha 交出去——以及 16 位、浮点、
+///   ARGB、ABGR……）画进一个 RGBA 8 位的 CGContext（同一个颜色空间，alpha 255）再写。
 ///   stride 是每行字节数（CGImage 的行可能有对齐填充，引擎按 stride 挤掉）。
 /// - iccp / ppmX / ppmY：PNG 模式那张 PNG 里会有的 iCCP（压缩的 ICC，原样 base64）和 pHYs。引擎解 PNG 时按 iCCP 把像素转到 sRGB、
 ///   存 PNG 格式时写回 pHYs；raw 模式把同样的东西交给引擎，引擎做同样的转换、补同样的 pHYs（desktop/engine/frame.ts），
 ///   结果才与 PNG 模式逐字节相同。PNG 模式写不写 iCCP（sRGB 可能只写 sRGB 块）、DPI 怎么换算都由 ImageIO 决定，所以不自己推断，
 ///   而是用同一个颜色空间的 1×1 图编一次 PNG、读出它的块（见 pngTraits，按颜色空间缓存）。
 /// - 路径校验：必须是绝对路径、文件名以 .raw 结尾、没有 "." / ".." 段和 NUL；O_NOFOLLOW 打开，目标是符号链接就失败，
-///   打开后不是普通文件也拒绝。覆盖写（写完再截断到新长度），写完才回响应，引擎收到响应时文件已经完整。
+///   打开后不是普通文件也拒绝。新建或覆盖写（写完再截断到新长度），写完才回响应，引擎收到响应时文件已经完整。
+///   引擎读完立即删掉文件（desktop/shared/native.ts 的 readRawCapture），所以平时每帧都是新建：文件不会一直留着被延迟写回到磁盘，
+///   被引擎丢掉的帧也不会留在数据目录里。
 /// - alsoPng（只给测试用）：同一个 CGImage 再编一张 PNG 放进 bytes，用来对照两条路径。
 /// 本文件在 Windows 上编不了：这段没有在 macOS 上编译、跑过，改动时请在 Mac 上验证。
 @available(macOS 12.3, *)
@@ -194,7 +197,8 @@ private struct RawCaptureTarget {
         let colorSpace: CGColorSpace?
     }
 
-    /// CGImage 的像素：已经是 8 位 BGRA / RGBA 就直接拿 dataProvider 的字节，否则画进 RGBA 8 位的位图。
+    /// CGImage 的像素：已经是带 alpha 的 8 位 BGRA / RGBA 就直接拿 dataProvider 的字节，否则（含 noneSkip* 的 BGRX / RGBX）
+    /// 画进 RGBA 8 位、alpha 255 的位图。
     private static func pixels(of image: CGImage) throws -> Pixels {
         let length = image.bytesPerRow * image.height
         if image.bitsPerComponent == 8, image.bitsPerPixel == 32,
@@ -215,10 +219,13 @@ private struct RawCaptureTarget {
     }
 
     /// 内存里的字节顺序：小端 + alpha 在前（A R G B 按 32 位小端存）= B G R A；默认 / 大端 + alpha 在后 = R G B A。
+    /// 只认真正带 alpha 的布局：noneSkipFirst / noneSkipLast 的第 4 字节只是填充、值没有定义（不一定是 0xFF），引擎却会把它当
+    /// alpha 交给 sharp——填充为 0 时 dHash 全为 0（sharp 缩放前按 alpha 预乘），去重会把之后每一帧都判成「没变」。
+    /// 所以 skip 布局返回 nil，走 pixels(of:) 的重画（画进 premultipliedLast 的上下文，alpha 一律 255）。
     private static func layout(of image: CGImage) -> String? {
         let order = CGBitmapInfo(rawValue: image.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue)
-        let alphaFirst: Set<CGImageAlphaInfo> = [.premultipliedFirst, .first, .noneSkipFirst]
-        let alphaLast: Set<CGImageAlphaInfo> = [.premultipliedLast, .last, .noneSkipLast]
+        let alphaFirst: Set<CGImageAlphaInfo> = [.premultipliedFirst, .first]
+        let alphaLast: Set<CGImageAlphaInfo> = [.premultipliedLast, .last]
         if order == .byteOrder32Little && alphaFirst.contains(image.alphaInfo) { return "bgra" }
         if (order == .byteOrder32Big || order.rawValue == 0) && alphaLast.contains(image.alphaInfo) { return "rgba" }
         return nil

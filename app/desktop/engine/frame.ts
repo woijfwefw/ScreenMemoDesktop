@@ -46,15 +46,43 @@ export function frameSharp(sharp: SharpFactory, frame: FrameImage): SharpInstanc
   const { pixels, width, height, icc } = ensureRgba(frame);
   // 带 ICC（macOS：PNG 模式会把 CGImage 的颜色空间嵌进 PNG，sharp 解码时按它转到 sRGB）：sharp 的 raw 输入挂不上 ICC，
   // 包成不压缩的 TIFF（ICC 放进 ICCProfile 标签）交给 sharp，走的就是和带 iCCP 的 PNG 同一个颜色变换
-  if (icc) return sharp(rgbaTiff(pixels, width, height, icc));
+  if (icc) return sharp(frameTiff(frame, pixels, width, height, icc));
   return sharp(pixels, { raw: { width, height, channels: 4 } });
+}
+
+/**
+ * 带 ICC 的帧包成的 TIFF：整个进程一块缓冲，大小不变就复用（和 native.ts 读 raw 文件的缓冲同理：每帧新分配一整帧，
+ * 死掉的 TIFF 在 V8 堆外攒着，峰值内存高几十 MB；只缓存在帧对象上也没用，每帧还是新分配）。
+ * 同一帧去重和存帧各要一次：缓冲里已经是这一帧就直接用，不再拷一遍像素。
+ * 前提和 raw 的读缓冲一样：引擎的采集循环是串行的，一帧的去重、存帧都做完（sharp 不再读这块缓冲）才截下一帧。
+ */
+let tiffBuffer: { buffer: Buffer; frame: RawCapture | undefined } | undefined;
+
+export function frameTiff(frame: RawCapture, pixels: Buffer, width: number, height: number, icc: Buffer): Buffer {
+  if (tiffBuffer?.frame === frame) return tiffBuffer.buffer;
+  const length = tiffHeaderLength(icc) + width * height * 4;
+  const reuse = tiffBuffer !== undefined && tiffBuffer.buffer.length === length ? tiffBuffer.buffer : undefined;
+  const buffer = rgbaTiff(pixels, width, height, icc, reuse);
+  tiffBuffer = { buffer, frame };
+  return buffer;
+}
+
+/** 放掉复用的 TIFF 缓冲（引擎停用 raw、退出时）。 */
+export function releaseFrameBuffers(): void {
+  tiffBuffer = undefined;
+}
+
+function tiffHeaderLength(icc: Buffer): number {
+  const iccOffset = 8 + 2 + 12 * 12 + 4 + 8;
+  return iccOffset + icc.length + (icc.length % 2);
 }
 
 /**
  * 不压缩的小端 TIFF：8 位 RGBA（不预乘的 alpha）、单条带、带 ICCProfile 标签。libvips 读它几乎就是一次拷贝。
  * 布局：头 8 字节 → IFD（12 个条目）→ BitsPerSample 的 4 个值 → ICC → 像素。
+ * into：长度正好的缓冲就写进它（复用），否则新分配。
  */
-export function rgbaTiff(pixels: Buffer, width: number, height: number, icc: Buffer): Buffer {
+export function rgbaTiff(pixels: Buffer, width: number, height: number, icc: Buffer, into?: Buffer): Buffer {
   const entries: Array<[tag: number, type: number, count: number, value: number]> = [];
   const SHORT = 3;
   const LONG = 4;
@@ -63,7 +91,8 @@ export function rgbaTiff(pixels: Buffer, width: number, height: number, icc: Buf
   const ifdOffset = 8;
   const bitsOffset = ifdOffset + 2 + ENTRY_COUNT * 12 + 4;
   const iccOffset = bitsOffset + 8;
-  const pixelOffset = iccOffset + icc.length + (icc.length % 2); // TIFF 的值偏移要求字对齐
+  const pixelOffset = iccOffset + icc.length + (icc.length % 2); // TIFF 的值偏移要求字对齐（= tiffHeaderLength）
+  const pixelBytes = width * height * 4;
   entries.push(
     [256, LONG, 1, width], // ImageWidth
     [257, LONG, 1, height], // ImageLength
@@ -73,12 +102,13 @@ export function rgbaTiff(pixels: Buffer, width: number, height: number, icc: Buf
     [273, LONG, 1, pixelOffset], // StripOffsets
     [277, SHORT, 1, 4], // SamplesPerPixel
     [278, LONG, 1, height], // RowsPerStrip
-    [279, LONG, 1, width * height * 4], // StripByteCounts
+    [279, LONG, 1, pixelBytes], // StripByteCounts
     [284, SHORT, 1, 1], // PlanarConfiguration：交错
     [338, SHORT, 1, 2], // ExtraSamples：不预乘的 alpha
     [34675, UNDEFINED, icc.length, iccOffset], // ICCProfile
   );
-  const header = Buffer.alloc(pixelOffset);
+  const header = into !== undefined && into.length === pixelOffset + pixelBytes ? into : Buffer.allocUnsafe(pixelOffset + pixelBytes);
+  header.fill(0, 0, pixelOffset);
   header.write("II", 0, "latin1");
   header.writeUInt16LE(42, 2);
   header.writeUInt32LE(ifdOffset, 4);
@@ -94,7 +124,8 @@ export function rgbaTiff(pixels: Buffer, width: number, height: number, icc: Buf
   });
   for (let index = 0; index < 4; index += 1) header.writeUInt16LE(8, bitsOffset + index * 2);
   icc.copy(header, iccOffset);
-  return Buffer.concat([header, pixels.subarray(0, width * height * 4)]);
+  pixels.copy(header, pixelOffset, 0, pixelBytes);
+  return header;
 }
 
 /** libvips 读一张没有 pHYs 的 PNG 时给的分辨率（72 dpi）再存成 PNG 写出的每米像素数。 */

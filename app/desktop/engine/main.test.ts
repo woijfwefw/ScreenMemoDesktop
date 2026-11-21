@@ -29,6 +29,7 @@ vi.mock("../shared/native.js", () => ({
     return { bytes: Buffer.from("frame"), width: 1, height: 1 };
   },
   releaseRawBuffer: () => {},
+  removeRawFile: () => {},
   disposeNative: () => { h.events.push("disposeNative"); },
 }));
 vi.mock("./config.js", () => ({

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, unlinkSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { createInterface, type Interface } from "node:readline";
@@ -404,13 +404,40 @@ export function readRawFile(path: string, reuse: Buffer | undefined): Buffer {
 }
 
 /**
+ * 删掉 raw 文件（不存在就算了；删不掉也不报错：下一帧助手照样覆盖写，引擎退出 / 下次启动时整个目录会清掉）。
+ *
+ * 为什么每帧读完就删：文件一直留着、每帧原地覆盖的话，缓存管理器的延迟写回会在 1–5 s 内把脏页写回物理盘——
+ * FILE_ATTRIBUTE_TEMPORARY 挡不住（实测 1080p 几乎每帧整帧 7–8 MB 落盘，按默认 5 s 一帧约 6 GB/小时，PNG 模式这一步是 0）。
+ * 写回之前就删掉，脏页随文件一起丢弃，物理写入降到噪声水平（每帧只多约 0.5–0.9 ms）。
+ * 顺带保证隐私：被丢掉的帧（截图期间切到了被排除的应用 / 网站、无痕窗口，见 recheck.ts）不会以明文像素留在数据目录里。
+ */
+export function removeRawFile(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    // ENOENT（助手没写成 / 已经删了）、EBUSY / EPERM（别的进程占着）：都不影响这一帧
+  }
+}
+
+/**
  * 把助手的 raw 响应读成 RawCapture；响应不是 raw 格式（旧助手不认 raw，照样回 PNG）返回 undefined。
+ * 读完（不管成功与否）立即删掉文件，见 removeRawFile。
  * 返回的 pixels 是复用的缓冲：下一次 raw capture 会覆盖它（引擎的采集循环一帧处理完才截下一帧）。
  */
 export function readRawCapture(result: Record<string, unknown>, rawPath: string,
-  read: (path: string, reuse: Buffer | undefined) => Buffer = readRawFile): RawCapture | undefined {
+  read: (path: string, reuse: Buffer | undefined) => Buffer = readRawFile,
+  remove: (path: string) => void = removeRawFile): RawCapture | undefined {
   const format = result.format;
   if (format !== "rgba" && format !== "bgra") return undefined;
+  try {
+    return parseRawCapture(result, format, rawPath, read);
+  } finally {
+    remove(rawPath);
+  }
+}
+
+function parseRawCapture(result: Record<string, unknown>, format: RawCapture["format"], rawPath: string,
+  read: (path: string, reuse: Buffer | undefined) => Buffer): RawCapture {
   const width = positiveInteger(result.width);
   const height = positiveInteger(result.height);
   const row = width === undefined ? undefined : width * 4;
@@ -496,8 +523,8 @@ export async function captureWith(native: Pick<NativeClient, "call">, options?: 
 
 /** 助手对带 raw 的 capture 的响应 → CaptureResult（raw 格式读文件；旧格式解 base64）。单独导出给测试。 */
 export function captureResult(result: Record<string, unknown>, rawPath: string,
-  read?: (path: string, reuse: Buffer | undefined) => Buffer): CaptureResult {
-  const raw = readRawCapture(result, rawPath, read);
+  read?: (path: string, reuse: Buffer | undefined) => Buffer, remove?: (path: string) => void): CaptureResult {
+  const raw = readRawCapture(result, rawPath, read, remove);
   if (raw) return raw;
   if (typeof result.bytes !== "string") throw new Error("Native helper returned an invalid capture.");
   return { bytes: Buffer.from(result.bytes, "base64"), width: Number(result.width), height: Number(result.height) };

@@ -10,9 +10,10 @@
 ## capture 的 raw 模式
 
 录制引擎截图时带 `args.raw = {"path": <数据目录>\tmp\capture\frame.raw}`：助手不编 PNG，把像素（RGBA、自顶向下、alpha 255、
-行间无填充）覆盖写进这个文件，只回 `{"format":"rgba","path","width","height","stride","ppmX","ppmY"}`。不带 raw 时行为与 C# 完全相同
-（PNG base64）。路径校验、写文件的方式（FILE_ATTRIBUTE_TEMPORARY、不跟随重解析点）和取舍见 `src/capture.rs` 顶部；
-引擎这边见 `app/desktop/engine/raw-capture.ts`、`frame.ts`。
+行间无填充）写进这个文件（新建或覆盖），只回 `{"format":"rgba","path","width","height","stride","ppmX","ppmY"}`。不带 raw 时行为与
+C# 完全相同（PNG base64）。引擎读完立即删掉文件：文件一直留着每帧覆盖的话，延迟写回会把几乎每一帧写到物理盘上
+（FILE_ATTRIBUTE_TEMPORARY 挡不住）。路径校验、写文件的方式（FILE_ATTRIBUTE_TEMPORARY、不跟随重解析点）和临时文件 vs 共享内存的
+取舍见 `src/capture.rs` 顶部；引擎这边见 `app/desktop/engine/raw-capture.ts`、`frame.ts`。
 
 ## 构建
 

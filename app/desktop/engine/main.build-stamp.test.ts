@@ -32,6 +32,7 @@ vi.mock("../shared/native.js", () => ({
   frontmost: async () => ({ appId: "notepad.exe", windowTitle: "notes" }),
   capture: async () => ({ bytes: Buffer.from("frame"), width: 1, height: 1 }),
   releaseRawBuffer: () => {},
+  removeRawFile: () => {},
   disposeNative: () => {},
 }));
 vi.mock("./config.js", () => ({

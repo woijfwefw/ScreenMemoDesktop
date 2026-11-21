@@ -23,7 +23,13 @@
 //!   要么 sharp 用 recomb 换通道（实测每次多约 22 ms，去重和存帧各一次）。所以由助手换，引擎原样用。
 //!   ppmX / ppmY 是 PNG 模式写进 pHYs 的每米像素数（位图 DPI 按 GDI+ 的规则换算好的）：引擎存 PNG 格式时要用它补 pHYs，存出来的文件才和 PNG 模式逐字节相同
 //!   （webp / jpeg 不写 DPI，raw 与 PNG 输入编出来本来就逐字节相同）。
-//!   写文件的细节见 [`write_raw_file`]：覆盖写、写完才回响应，引擎收到响应时文件已经完整。
+//!   写文件的细节见 [`write_raw_file`]：新建或覆盖写、写完才回响应，引擎收到响应时文件已经完整。引擎读完立即删掉文件
+//!   （desktop/shared/native.ts 的 readRawCapture），所以平时每帧都是新建。
+//!   为什么用临时文件而不是共享内存（CreateFileMapping）：文件这条路 Windows / macOS 一样做、出错好查，开销是助手写约 2.5–3 ms、
+//!   引擎读加删约 1.5–2.5 ms（1080p）。但文件不能一直留着每帧覆盖：缓存管理器的延迟写回 1–5 s 内就会把脏页写回物理盘，
+//!   FILE_ATTRIBUTE_TEMPORARY 挡不住（实测几乎每帧整帧 7–8 MB 落盘，默认 5 s 一帧约 6 GB/小时）；读完就删，脏页随文件丢弃，
+//!   物理写入降到噪声水平，代价每帧约 0.5–0.9 ms。这样文件方案的 CPU 和磁盘写入都已经可以忽略（相对省下的 PNG 编解码），
+//!   共享内存再省的那 1–3 ms 不值得多一套映射的生命周期管理和 macOS 的另一套实现。
 //! - 错误文案（C# 回的是 GetBaseException().Message）：
 //!   - 不能截屏："The input desktop is not accessible for screen capture."；没有主屏："No primary display is available."
 //!   - 宽或高 ≤ 0（new Bitmap 抛 ArgumentException）："Parameter is not valid."
@@ -184,10 +190,11 @@ fn validate_raw_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 覆盖写 raw 文件；写完（返回）后引擎才收到响应，所以引擎读到的一定是完整的一帧。
+/// 写 raw 文件（不存在就新建，存在就覆盖）；写完（返回）后引擎才收到响应，所以引擎读到的一定是完整的一帧。
 ///
-/// - FILE_ATTRIBUTE_TEMPORARY：提示缓存管理器尽量别把脏页写回磁盘（文件很快会被下一帧覆盖、引擎退出时删掉），
-///   8 MB 留在系统缓存里，引擎读的时候也直接命中缓存。属性在新建文件时设上，之后每帧打开已有文件覆盖写，属性留着。
+/// - 不落盘靠的是引擎读完立即删文件（见模块顶部），不是这里的属性：文件一直留着、每帧覆盖时，FILE_ATTRIBUTE_TEMPORARY
+///   挡不住延迟写回（实测几乎每帧整帧落盘）。TEMPORARY 仍然设上：它让缓存管理器尽量晚写回，几毫秒后文件就被删掉，脏页直接丢弃；
+///   引擎读的时候也直接命中缓存。
 ///   不用 FILE_FLAG_DELETE_ON_CLOSE：助手关掉句柄文件就没了，引擎读不到。
 /// - FILE_FLAG_OPEN_REPARSE_POINT：目标是符号链接 / 联接时打开的是链接本身而不是它指向的文件；之后发现是重解析点就拒绝
 ///   （不跟随链接去覆盖别处的文件）。
@@ -211,7 +218,8 @@ fn write_raw_file(path: &str, pixels: &[u8]) -> std::io::Result<()> {
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || !metadata.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the target is not a regular file"));
     }
-    // 先写再截断（而不是打开时就截断）：大小不变时（同一分辨率的下一帧）文件不用先缩成 0 再长回 8 MB，缓存页原地覆盖
+    // 先写再截断（而不是打开时就截断）：平时文件是新建的，截断不起作用；文件还在（引擎没来得及删、旧引擎不删）时
+    // 同一分辨率原地覆盖，不用先缩成 0 再长回 8 MB
     file.write_all(pixels)?;
     file.set_len(pixels.len() as u64)?;
     Ok(())
@@ -630,6 +638,24 @@ mod tests {
         write_raw_file(path, &[5u8; 128]).unwrap();
         drop(reader);
         assert_eq!(std::fs::read(path).unwrap(), [5u8; 128]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn raw_file_is_recreated_as_temporary_after_the_engine_deletes_it() {
+        // 引擎每帧读完就删（不让文件一直留着被延迟写回到磁盘）：下一帧助手重新建，照样带 TEMPORARY、内容完整
+        use std::os::windows::fs::MetadataExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+        let dir = scratch_dir("recreate");
+        let path = dir.join("frame.raw");
+        let path = path.to_str().unwrap();
+        for frame in 0..4u8 {
+            write_raw_file(path, &[frame; 256]).unwrap();
+            assert_ne!(std::fs::metadata(path).unwrap().file_attributes() & FILE_ATTRIBUTE_TEMPORARY.0, 0);
+            assert_eq!(std::fs::read(path).unwrap(), [frame; 256]);
+            std::fs::remove_file(path).unwrap();
+            assert!(!std::path::Path::new(path).exists());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

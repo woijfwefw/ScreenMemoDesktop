@@ -1,6 +1,6 @@
 /**
  * storage_footprint：数据目录里截图以外的东西各占多少 + 磁盘容量（主进程）。临时目录，不碰真实数据目录。
- * 核对：分类规则（数据库 / WAL / 备份 / 缩略图 / 模型 / 应用缓存 / 其他，screenshots/ 不扫）、深层子目录、
+ * 核对：分类规则（数据库 / WAL / 备份 / 缩略图 / 模型 / 应用缓存 / 其他，screenshots/ 和 tmp/ 不扫）、深层子目录、
  * 并发 stat 合计不丢（以前写成 total += await … 会互相覆盖）、缓存 10 分钟 / refresh 重扫 / 同时只扫一遍、目录不存在。
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -31,12 +31,13 @@ beforeAll(() => {
   put("GPUPersistentCache/data", 5);
   put("engine.log", 30);
   put("skills/x/SKILL.md", 9);
+  put("tmp/capture/frame.raw", 3840 * 2160 * 4); // 不扫：录制引擎截图的临时文件，读完即删，只在截图的一瞬间存在
 });
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe("storage_footprint", () => {
-  it("按数据目录顶层的名字分类；screenshots/ 不扫", async () => {
+  it("按数据目录顶层的名字分类；screenshots/、tmp/（引擎截图的临时文件）不扫", async () => {
     expect(await scanFootprint(root)).toEqual({
       database: 4096,
       databaseWal: 332,

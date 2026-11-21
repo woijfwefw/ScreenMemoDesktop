@@ -4,7 +4,7 @@
  */
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -23,6 +23,7 @@ import {
   normalizeFrontmost,
   readRawCapture,
   releaseRawBuffer,
+  removeRawFile,
   screenMemoAppId,
   type NativeEvent,
   type RawCapture,
@@ -561,6 +562,8 @@ describe("frontmost：前台是原生助手自己（录制图标的菜单）时�
   });
 });
 
+const ABSENT_RAW = join(tmpdir(), "sm-native-raw-absent", "frame.raw");
+
 describe("capture：raw 模式和 PNG 模式", () => {
   /** 假助手：capture 请求交给 handle 决定回什么 */
   function helperFor(handle: (args: Record<string, unknown>) => Record<string, unknown> | Error) {
@@ -606,6 +609,8 @@ describe("capture：raw 模式和 PNG 模式", () => {
       const result = await captureWith(client, { rawPath }) as RawCapture;
       expect(requests).toEqual([{ raw: { path: rawPath } }]);
       expect(result).toEqual({ pixels, width: 2, height: 2, channels: 4, format: "rgba", ppm: { x: 4724, y: 4724 } });
+      // 读完立即删掉：文件不留着被延迟写回到磁盘，也不把像素留在数据目录里
+      expect(existsSync(rawPath)).toBe(false);
       // 只给测试用的 alsoPng 原样带上
       await captureWith(client, { rawPath, alsoPng: true });
       expect(requests[1]).toEqual({ raw: { path: rawPath, alsoPng: true } });
@@ -636,7 +641,7 @@ describe("capture：raw 模式和 PNG 模式", () => {
   });
 
   it("raw 响应校验：尺寸不对、文件大小不对、路径不是我们给的、读不到都报 raw capture 错误", () => {
-    const path = "C:/t/frame.raw";
+    const path = ABSENT_RAW; // 不存在的路径：readRawCapture 读完会去删它
     const read = (length: number) => () => Buffer.alloc(length);
     expect(() => readRawCapture({ format: "rgba", path, width: 0, height: 2 }, path, read(0))).toThrow(/invalid raw capture/);
     expect(() => readRawCapture({ format: "rgba", path, width: 2, height: 2, stride: 4 }, path, read(16))).toThrow(/invalid raw capture/);
@@ -652,8 +657,45 @@ describe("capture：raw 模式和 PNG 模式", () => {
       .toThrow(/invalid raw capture \(bad ICC profile\)/);
   });
 
+  it("读完就删 raw 文件：成功、大小不对、路径不对、读不到、ICC 坏了都删；不是 raw 响应（旧助手回 PNG）时不碰", () => {
+    const path = ABSENT_RAW; // 不存在的路径：readRawCapture 读完会去删它
+    const read = (length: number) => () => Buffer.alloc(length);
+    const removed: string[] = [];
+    const remove = (target: string) => { removed.push(target); };
+    readRawCapture({ format: "rgba", path, width: 2, height: 2 }, path, read(16), remove);
+    expect(removed).toEqual([path]);
+    for (const [response, reader] of [
+      [{ format: "rgba", path, width: 2, height: 2 }, read(15)],
+      [{ format: "rgba", path, width: 0, height: 2 }, read(0)],
+      [{ format: "rgba", path: "C:/other.raw", width: 2, height: 2 }, read(16)],
+      [{ format: "rgba", path, width: 2, height: 2 }, () => { throw new Error("EBUSY"); }],
+      [{ format: "rgba", path, width: 2, height: 2, iccp: "bm90IHpsaWI=" }, read(16)],
+    ] as const) {
+      removed.length = 0;
+      expect(() => readRawCapture(response, path, reader, remove)).toThrow(/raw capture/);
+      expect(removed).toEqual([path]);
+    }
+    removed.length = 0;
+    expect(readRawCapture({ bytes: "", width: 2, height: 2 }, path, read(16), remove)).toBeUndefined();
+    expect(removed).toEqual([]);
+    releaseRawBuffer();
+  });
+
+  it("removeRawFile 删掉文件；文件不存在时不报错", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sm-native-raw-"));
+    const path = join(dir, "frame.raw");
+    try {
+      writeFileSync(path, Buffer.alloc(8));
+      removeRawFile(path);
+      expect(existsSync(path)).toBe(false);
+      expect(() => removeRawFile(path)).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("stride 带填充时挤掉每行的填充；最后一行可以不带填充；ppm 缺一个就不给；iccp 解压成 ICC；bgra 原样交给引擎", () => {
-    const path = "C:/t/frame.raw";
+    const path = ABSENT_RAW; // 不存在的路径：readRawCapture 读完会去删它
     const stride = 12; // 宽 2 像素 = 8 字节 + 4 字节填充
     const full = Buffer.from([1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 3, 3, 3, 3, 4, 4, 4, 4, 0, 0, 0, 0]);
     const expected = Buffer.from([1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]);
