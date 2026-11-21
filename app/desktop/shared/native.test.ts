@@ -4,22 +4,29 @@
  */
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
+import { deflateSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { CaptureRules } from "../engine/config.js";
 import {
+  captureResult,
+  captureWith,
   createNativeClient,
   indicatorTextOnly,
   INDICATOR_RESTART_DELAYS_MS,
   NATIVE_EXIT_GRACE_MS,
   NATIVE_IDLE_RELEASE_MS,
   normalizeFrontmost,
+  readRawCapture,
+  releaseRawBuffer,
+  removeRawFile,
   screenMemoAppId,
   type NativeEvent,
+  type RawCapture,
 } from "./native.js";
 
 interface Request {
@@ -550,6 +557,179 @@ describe("frontmost：前台是原生助手自己（录制图标的菜单）时�
     } finally {
       info.mockRestore();
       warn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+const ABSENT_RAW = join(tmpdir(), "sm-native-raw-absent", "frame.raw");
+
+describe("capture：raw 模式和 PNG 模式", () => {
+  /** 假助手：capture 请求交给 handle 决定回什么 */
+  function helperFor(handle: (args: Record<string, unknown>) => Record<string, unknown> | Error) {
+    const requests: Array<Record<string, unknown>> = [];
+    const client = createNativeClient({
+      spawnHelper: () => {
+        const helper = new FakeHelper();
+        helper.autoRespond = false;
+        createInterface({ input: helper.stdin }).on("line", (line) => {
+          const request = JSON.parse(line) as Request;
+          requests.push(request.args);
+          const result = handle(request.args);
+          if (result instanceof Error) helper.fail(request.id, result.message);
+          else helper.respond(request.id, result);
+        });
+        return helper as unknown as ChildProcess;
+      },
+      warn: () => {},
+    });
+    return { client, requests };
+  }
+
+  const PNG = Buffer.from("fake png bytes");
+
+  it("不带 rawPath：照旧发 capture（不带 raw），回的 PNG base64 解成 Buffer", async () => {
+    const { client, requests } = helperFor(() => ({ bytes: PNG.toString("base64"), width: 2, height: 1 }));
+    try {
+      expect(await captureWith(client)).toEqual({ bytes: PNG, width: 2, height: 1 });
+      expect(requests).toEqual([{}]);
+    } finally { client.dispose(); }
+  });
+
+  it("带 rawPath：请求带 raw.path，助手写文件、回 format 等，读回像素和 ppm", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sm-native-raw-"));
+    const rawPath = join(dir, "frame.raw");
+    const pixels = Buffer.from([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
+    const { client, requests } = helperFor((args) => {
+      const raw = args.raw as { path: string };
+      writeFileSync(raw.path, pixels);
+      return { format: "rgba", path: raw.path, width: 2, height: 2, stride: 8, ppmX: 4724, ppmY: 4724 };
+    });
+    try {
+      const result = await captureWith(client, { rawPath }) as RawCapture;
+      expect(requests).toEqual([{ raw: { path: rawPath } }]);
+      expect(result).toEqual({ pixels, width: 2, height: 2, channels: 4, format: "rgba", ppm: { x: 4724, y: 4724 } });
+      // 读完立即删掉：文件不留着被延迟写回到磁盘，也不把像素留在数据目录里
+      expect(existsSync(rawPath)).toBe(false);
+      // 只给测试用的 alsoPng 原样带上
+      await captureWith(client, { rawPath, alsoPng: true });
+      expect(requests[1]).toEqual({ raw: { path: rawPath, alsoPng: true } });
+    } finally {
+      client.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("旧助手不认 raw（照样回 PNG、没有 format）：自动退回 PNG 结果，不读文件", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sm-native-raw-"));
+    const { client } = helperFor(() => ({ bytes: PNG.toString("base64"), width: 2, height: 1 }));
+    try {
+      expect(await captureWith(client, { rawPath: join(dir, "missing.raw") })).toEqual({ bytes: PNG, width: 2, height: 1 });
+    } finally {
+      client.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("助手拒绝路径时的错误原样抛出；rawPath 不是绝对路径时不发请求", async () => {
+    const { client, requests } = helperFor(() => new Error("Invalid raw capture path (not an absolute local path)."));
+    try {
+      await expect(captureWith(client, { rawPath: join(tmpdir(), "x.raw") })).rejects.toThrow(/raw capture path/);
+      await expect(captureWith(client, { rawPath: "relative/frame.raw" })).rejects.toThrow(/must be absolute/);
+      expect(requests).toHaveLength(1);
+    } finally { client.dispose(); }
+  });
+
+  it("raw 响应校验：尺寸不对、文件大小不对、路径不是我们给的、读不到都报 raw capture 错误", () => {
+    const path = ABSENT_RAW; // 不存在的路径：readRawCapture 读完会去删它
+    const read = (length: number) => () => Buffer.alloc(length);
+    expect(() => readRawCapture({ format: "rgba", path, width: 0, height: 2 }, path, read(0))).toThrow(/invalid raw capture/);
+    expect(() => readRawCapture({ format: "rgba", path, width: 2, height: 2, stride: 4 }, path, read(16))).toThrow(/invalid raw capture/);
+    expect(() => readRawCapture({ format: "rgba", path, width: 2, height: 2 }, path, read(15))).toThrow(/raw capture of an unexpected size/);
+    expect(() => readRawCapture({ format: "rgba", path, width: 2, height: 2 }, path, read(17))).toThrow(/raw capture of an unexpected size/);
+    expect(() => readRawCapture({ format: "rgba", path: "C:/other.raw", width: 2, height: 2 }, path, read(16))).toThrow(/unexpected path/);
+    expect(() => readRawCapture({ format: "rgba", path, width: 2, height: 2 }, path, () => { throw new Error("ENOENT"); }))
+      .toThrow(/Unable to read the raw capture: ENOENT/);
+    // 不认识的 format（不是 raw 响应）：交给 PNG 分支；PNG 分支也没有 bytes 就报错
+    expect(readRawCapture({ format: "argb", path, width: 2, height: 2 }, path, read(16))).toBeUndefined();
+    expect(() => captureResult({ width: 2, height: 2 }, path, read(16))).toThrow(/invalid capture/);
+    expect(() => readRawCapture({ format: "rgba", path, width: 2, height: 2, iccp: "bm90IHpsaWI=" }, path, read(16)))
+      .toThrow(/invalid raw capture \(bad ICC profile\)/);
+  });
+
+  it("读完就删 raw 文件：成功、大小不对、路径不对、读不到、ICC 坏了都删；不是 raw 响应（旧助手回 PNG）时不碰", () => {
+    const path = ABSENT_RAW; // 不存在的路径：readRawCapture 读完会去删它
+    const read = (length: number) => () => Buffer.alloc(length);
+    const removed: string[] = [];
+    const remove = (target: string) => { removed.push(target); };
+    readRawCapture({ format: "rgba", path, width: 2, height: 2 }, path, read(16), remove);
+    expect(removed).toEqual([path]);
+    for (const [response, reader] of [
+      [{ format: "rgba", path, width: 2, height: 2 }, read(15)],
+      [{ format: "rgba", path, width: 0, height: 2 }, read(0)],
+      [{ format: "rgba", path: "C:/other.raw", width: 2, height: 2 }, read(16)],
+      [{ format: "rgba", path, width: 2, height: 2 }, () => { throw new Error("EBUSY"); }],
+      [{ format: "rgba", path, width: 2, height: 2, iccp: "bm90IHpsaWI=" }, read(16)],
+    ] as const) {
+      removed.length = 0;
+      expect(() => readRawCapture(response, path, reader, remove)).toThrow(/raw capture/);
+      expect(removed).toEqual([path]);
+    }
+    removed.length = 0;
+    expect(readRawCapture({ bytes: "", width: 2, height: 2 }, path, read(16), remove)).toBeUndefined();
+    expect(removed).toEqual([]);
+    releaseRawBuffer();
+  });
+
+  it("removeRawFile 删掉文件；文件不存在时不报错", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sm-native-raw-"));
+    const path = join(dir, "frame.raw");
+    try {
+      writeFileSync(path, Buffer.alloc(8));
+      removeRawFile(path);
+      expect(existsSync(path)).toBe(false);
+      expect(() => removeRawFile(path)).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stride 带填充时挤掉每行的填充；最后一行可以不带填充；ppm 缺一个就不给；iccp 解压成 ICC；bgra 原样交给引擎", () => {
+    const path = ABSENT_RAW; // 不存在的路径：readRawCapture 读完会去删它
+    const stride = 12; // 宽 2 像素 = 8 字节 + 4 字节填充
+    const full = Buffer.from([1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 3, 3, 3, 3, 4, 4, 4, 4, 0, 0, 0, 0]);
+    const expected = Buffer.from([1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]);
+    const icc = Buffer.from("icc profile");
+    const iccp = deflateSync(icc).toString("base64");
+    const result = readRawCapture({ format: "bgra", path, width: 2, height: 2, stride, ppmX: 10, iccp }, path,
+      () => Buffer.from(full))!;
+    expect(result).toEqual({ pixels: expected, width: 2, height: 2, channels: 4, format: "bgra", icc });
+    expect(readRawCapture({ format: "rgba", path, width: 2, height: 2, stride }, path, () => Buffer.from(full.subarray(0, 20)))!.pixels)
+      .toEqual(expected);
+  });
+
+  it("读文件复用上一帧的缓冲（大小相同时），大小变了换一块；释放后重新分配", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sm-native-raw-"));
+    const path = join(dir, "frame.raw");
+    // 比 Node 的小块池（4 KB）大：每块缓冲有自己的 ArrayBuffer，才能按 .buffer 判断是不是同一块
+    const response = (width: number) => ({ format: "rgba", path, width, height: 2 });
+    try {
+      writeFileSync(path, Buffer.alloc(8000, 1));
+      const first = readRawCapture(response(1000), path)!.pixels;
+      writeFileSync(path, Buffer.alloc(8000, 2));
+      const second = readRawCapture(response(1000), path)!.pixels;
+      expect(second.buffer).toBe(first.buffer);
+      expect(second.every((value) => value === 2)).toBe(true);
+      writeFileSync(path, Buffer.alloc(12000, 3));
+      const third = readRawCapture(response(1500), path)!.pixels;
+      expect(third.buffer).not.toBe(first.buffer);
+      expect(third.length).toBe(12000);
+      expect(third.every((value) => value === 3)).toBe(true);
+      releaseRawBuffer();
+      writeFileSync(path, Buffer.alloc(12000, 4));
+      expect(readRawCapture(response(1500), path)!.pixels.buffer).not.toBe(third.buffer);
+    } finally {
+      releaseRawBuffer();
       rmSync(dir, { recursive: true, force: true });
     }
   });

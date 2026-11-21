@@ -17,7 +17,7 @@
 //! | 模块 | 归属 | 对外接口 |
 //! |---|---|---|
 //! | main.rs / protocol.rs / out.rs | S0 | `out::write_line`、`out::emit_event`、`protocol::{Args, Reply, string_arg, bool_arg, object_arg, write_string, write_json}`、`fatal`、`spawn_critical` |
-//! | capture.rs | M-capture | `screen_permission_granted() -> bool`、`capture() -> Result<Reply, String>` |
+//! | capture.rs | M-capture | `screen_permission_granted() -> bool`、`capture(args) -> Result<Reply, String>`（args.raw 见 capture.rs 顶部） |
 //! | frontmost.rs | M-capture | `frontmost() -> Result<serde_json::Value, String>`（只在进程恰好退出的竞态里报错，同 C#） |
 //! | appid.rs | M-capture | `main_module(pid)`、`process_name(pid)`、`process_app_id(pid)`、`app_id_from_path(path)`、`try_app_id_from_path(path)`、`fallback_app_id(name)` |
 //! | text.rs | M-capture | `to_lower_invariant`、`compare_current_culture_ignore_case`、`equals_ordinal_ignore_case`、`file_name`、`extension`、`file_name_without_extension`、`to_wide`、`from_wide` |
@@ -73,7 +73,7 @@ fn main() {
 fn dispatch(operation: Option<&str>, args: &Args) -> Result<Reply, String> {
     match operation {
         Some("frontmost") => frontmost::frontmost().map(Reply::Value),
-        Some("capture") => capture::capture(),
+        Some("capture") => capture::capture(args),
         Some("screenPermissionGranted") | Some("requestPermission") => Ok(Reply::Value(Value::Bool(capture::screen_permission_granted()))),
         Some("listInstalledApps") => apps::list_installed_apps().map(Reply::Value),
         Some("appIcon") => apps::app_icon(string_arg(args, "id"), string_arg(args, "path")).map(Reply::Value),

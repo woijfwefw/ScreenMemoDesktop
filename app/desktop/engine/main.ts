@@ -3,9 +3,10 @@ import { constants as osConstants, setPriority } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dataDir } from "../shared/paths.js";
-import { capture, disposeNative, frontmost, type FrontmostApp } from "../shared/native.js";
+import { disposeNative, frontmost, type FrontmostApp } from "../shared/native.js";
 import { CaptureRules } from "./config.js";
 import { FrameDeduper } from "./dedupe.js";
+import { FrameCapturer } from "./raw-capture.js";
 import { recognizeVision, tuneSharp } from "./ocr.js";
 import type { OcrTier } from "./ocr-models.js";
 import { OCR_IDLE_EXIT_MS, OcrQueue, OcrSupervisor, scheduleOcrStart, type OcrStartSchedule } from "./ocr-worker.js";
@@ -83,6 +84,8 @@ async function main(): Promise<void> {
   let ppReady = false;
   /** 录制图标（通知区域 / 菜单栏）：后台录屏必须看得见，引擎在录就一直显示 */
   let indicator: RecordingIndicator | undefined;
+  /** 截图：raw 模式（像素走 <数据目录>/tmp/capture 下的临时文件），助手不认时回退 PNG */
+  const capturer = new FrameCapturer(directory);
   const stopPath = join(directory, "engine.stop");
   const stop = () => {
     if (stopping) return;
@@ -137,6 +140,7 @@ async function main(): Promise<void> {
     // 显示失败不抛错（只记日志）；停止时先收图标再关原生助手
     if (!stopping) indicator = await startRecordingIndicator({ dataDir: directory, enginePid: process.pid });
 
+    capturer.prepare();
     const fallbackInterval = envInteger("SM_CAPTURE_INTERVAL_MS", 5000);
     const fallbackThreshold = envInteger("SM_PHASH_THRESHOLD", 12);
     const deduper = new FrameDeduper(rules.phashThreshold ?? fallbackThreshold);
@@ -186,9 +190,9 @@ async function main(): Promise<void> {
             const customInterval = rules.appIntervalMs(app.appId);
             const last = app.appId === null ? undefined : lastPerApp.get(app.appId);
             if (customInterval === undefined || last === undefined || capturedAt - last >= customInterval) {
-              const image = await capture();
-              if (!stopping && await stillAllowed(app) && await deduper.changed(image.bytes)) {
-                const id = await store.saveFrame(image.bytes, capturedAt, app.appId, app.windowTitle, rules.encodeFor(app.appId));
+              const image = await capturer.capture();
+              if (!stopping && await stillAllowed(app) && await deduper.changed(image)) {
+                const id = await store.saveFrame(image, capturedAt, app.appId, app.windowTitle, rules.encodeFor(app.appId));
                 if (id !== null) {
                   saved += 1;
                   if (app.appId !== null) lastPerApp.set(app.appId, capturedAt);
@@ -227,6 +231,7 @@ async function main(): Promise<void> {
     process.removeListener("SIGTERM", stop);
     indicator?.dispose();
     disposeNative();
+    capturer.dispose();
     ocrStart?.cancel();
     // 通知 OCR 子进程马上退出（正在识别的帧放下，仍是待识别），等它退出（超时就结束它），不留孤儿进程；之后才关库
     try { await ocr?.stop(); }

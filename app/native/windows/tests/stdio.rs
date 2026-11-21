@@ -94,3 +94,36 @@ fn empty_input_exits_immediately() {
     let (stdout, stderr, code) = run(b"");
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", Some(0)));
 }
+
+#[test]
+fn capture_rejects_bad_raw_targets_before_touching_the_screen() {
+    // 坏的 raw 参数一律回错（不截屏、不写文件）；文案带 "raw capture"，引擎据此回退 PNG
+    let input = concat!(
+        r#"{"id":1,"operation":"capture","args":{"raw":true}}"#,
+        "\n",
+        r#"{"id":2,"operation":"capture","args":{"raw":{}}}"#,
+        "\n",
+        r#"{"id":3,"operation":"capture","args":{"raw":{"path":"relative\\frame.raw"}}}"#,
+        "\n",
+        r#"{"id":4,"operation":"capture","args":{"raw":{"path":"C:\\Windows\\notepad.exe"}}}"#,
+        "\n",
+        r#"{"id":5,"operation":"capture","args":{"raw":{"path":"C:\\tmp\\..\\frame.raw"}}}"#,
+        "\n",
+        r#"{"id":6,"operation":"capture","args":{"raw":{"path":"\\\\server\\share\\frame.raw"}}}"#,
+        "\n",
+    );
+    let (stdout, stderr, code) = run(input.as_bytes());
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            r#"{"id":1,"error":"The raw capture target must be an object with an absolute path."}"#,
+            r#"{"id":2,"error":"The raw capture target must be an object with an absolute path."}"#,
+            r#"{"id":3,"error":"Invalid raw capture path (not an absolute local path)."}"#,
+            r#"{"id":4,"error":"Invalid raw capture path (file name must end with .raw)."}"#,
+            r#"{"id":5,"error":"Invalid raw capture path (empty, \u0027.\u0027 or \u0027..\u0027 segment)."}"#,
+            r#"{"id":6,"error":"Invalid raw capture path (not an absolute local path)."}"#,
+        ]
+    );
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+}

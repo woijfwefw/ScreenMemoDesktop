@@ -10,6 +10,8 @@
  *   screenmemo.db → database（含 OCR 全文和全文索引）；screenmemo.db-wal / -shm → databaseWal；
  *   screenmemo.db.*.bak → backups（升级前的数据库备份）；thumb-cache/ → thumbnails；models/ → models；
  *   desktop-profile/ 和老版本留在顶层的 GPU / 着色器缓存 → appCache；其他文件和目录（日志、状态文件、配置、技能……）→ other。
+ *   tmp/ 不算：录制引擎截图的临时文件（tmp/capture/frame.raw，一帧原始像素，引擎读完即删、退出时整个目录删掉，见
+ *   engine/raw-capture.ts），只在截图的一瞬间存在，算进 other 会让数字随录制开停、扫的时机来回跳。
  */
 import { readdir, rm, stat, statfs } from "node:fs/promises";
 import { join } from "node:path";
@@ -34,7 +36,8 @@ export type StorageFootprintResult = {
 };
 
 const DB_FILE = "screenmemo.db";
-const SKIP_DIRS = new Set(["screenshots"]);
+/** screenshots/ 以库为准（见上）；tmp/ 是录制引擎截图的临时文件 */
+const SKIP_DIRS = new Set(["screenshots", "tmp"]);
 const APP_CACHE_DIRS = new Set(["desktop-profile", "GPUPersistentCache", "GrShaderCache", "ShaderCache", "Code Cache", "Cache", "DawnCache"]);
 const DIR_KIND: Record<string, keyof StorageFootprint> = { "thumb-cache": "thumbnails", models: "models" };
 const isBackup = (name: string) => name.startsWith(`${DB_FILE}.`) && /\.(bak|backup)$/i.test(name);
