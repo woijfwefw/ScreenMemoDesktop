@@ -34,78 +34,106 @@ ScreenMemo 桌面版是一款在本地运行的智能截屏备忘与检索工具
 
 ## 应用截图
 
-下面按功能展示截图，每张图对应一个功能，包含它的两个画面。
+下面按功能展示截图：左边是完整界面，右边是对应的局部。
 
 <table>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/timeline.jpg" alt="时间线：按小时回看任意一天" width="420" loading="lazy" />
-      <div align="center"><sub>时间线：按小时回看任意一天</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/search.jpg" alt="全文搜索：搜一个词，回到看见它的那一刻" width="420" loading="lazy" />
-      <div align="center"><sub>全文搜索：搜一个词，回到看见它的那一刻</sub></div>
-    </td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/timeline.jpg" alt="时间线：按小时回看任意一天" width="421" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/timeline-detail.jpg" alt="时间线：按小时回看任意一天" width="339" loading="lazy" /></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/moments.jpg" alt="动态：AI 把屏幕活动整理成事件卡片" width="420" loading="lazy" />
-      <div align="center"><sub>动态：AI 把屏幕活动整理成事件卡片</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/ai-answer.jpg" alt="AI 助手：用一句话提问，回答附带出处截图" width="420" loading="lazy" />
-      <div align="center"><sub>AI 助手：用一句话提问，回答附带出处截图</sub></div>
-    </td>
+    <td colspan="2" align="center"><sub>时间线：按小时回看任意一天</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/ai-chart.jpg" alt="AI 图表、表格与来源面板" width="420" loading="lazy" />
-      <div align="center"><sub>AI 图表、表格与来源面板</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/apps.jpg" alt="应用：每个应用用了多久、看过什么" width="420" loading="lazy" />
-      <div align="center"><sub>应用：每个应用用了多久、看过什么</sub></div>
-    </td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/search.jpg" alt="全文搜索：搜一个词，回到看见它的那一刻" width="397" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/search-detail.jpg" alt="全文搜索：搜一个词，回到看见它的那一刻" width="363" loading="lazy" /></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/favorites.jpg" alt="收藏与备注" width="420" loading="lazy" />
-      <div align="center"><sub>收藏与备注</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/storage.jpg" alt="存储：占用、可记录时长与旧图压缩" width="420" loading="lazy" />
-      <div align="center"><sub>存储：占用、可记录时长与旧图压缩</sub></div>
-    </td>
+    <td colspan="2" align="center"><sub>全文搜索：搜一个词，回到看见它的那一刻</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/capture-settings.jpg" alt="录制与文字识别设置" width="420" loading="lazy" />
-      <div align="center"><sub>录制与文字识别设置</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/privacy.jpg" alt="隐私：记录范围、隐私模式与一键遮挡" width="420" loading="lazy" />
-      <div align="center"><sub>隐私：记录范围、隐私模式与一键遮挡</sub></div>
-    </td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/moments.jpg" alt="动态：AI 把屏幕活动整理成事件卡片" width="462" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/moments-detail.jpg" alt="动态：AI 把屏幕活动整理成事件卡片" width="298" loading="lazy" /></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/ai-services.jpg" alt="AI 服务商与模型" width="420" loading="lazy" />
-      <div align="center"><sub>AI 服务商与模型</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/mcp-skills.jpg" alt="MCP 工具与 Skills" width="420" loading="lazy" />
-      <div align="center"><sub>MCP 工具与 Skills</sub></div>
-    </td>
+    <td colspan="2" align="center"><sub>动态：AI 把屏幕活动整理成事件卡片</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/onboarding.jpg" alt="首次启动引导" width="420" loading="lazy" />
-      <div align="center"><sub>首次启动引导</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/zh/themes.jpg" alt="浅色与深色主题" width="420" loading="lazy" />
-      <div align="center"><sub>浅色与深色主题</sub></div>
-    </td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/ai-answer.jpg" alt="AI 助手：用一句话提问，回答附带出处截图" width="407" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/ai-answer-detail.jpg" alt="AI 助手：用一句话提问，回答附带出处截图" width="353" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>AI 助手：用一句话提问，回答附带出处截图</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/ai-chart.jpg" alt="AI 图表、表格与来源" width="371" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/ai-chart-detail.jpg" alt="AI 图表、表格与来源" width="389" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>AI 图表、表格与来源</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/apps.jpg" alt="应用：每个应用用了多久、看过什么" width="516" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/apps-detail.jpg" alt="应用：每个应用用了多久、看过什么" width="244" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>应用：每个应用用了多久、看过什么</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/favorites.jpg" alt="收藏与备注" width="514" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/favorites-detail.jpg" alt="收藏与备注" width="246" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>收藏与备注</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/storage.jpg" alt="存储：占用、可记录时长与旧图压缩" width="524" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/storage-detail.jpg" alt="存储：占用、可记录时长与旧图压缩" width="236" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>存储：占用、可记录时长与旧图压缩</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/capture-settings.jpg" alt="录制与文字识别设置" width="426" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/capture-settings-detail.jpg" alt="录制与文字识别设置" width="334" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>录制与文字识别设置</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/privacy.jpg" alt="隐私：一键遮挡与隐私模式" width="411" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/privacy-detail.jpg" alt="隐私：一键遮挡与隐私模式" width="349" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>隐私：一键遮挡与隐私模式</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/ai-services.jpg" alt="AI 服务商与模型" width="393" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/ai-services-detail.jpg" alt="AI 服务商与模型" width="367" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>AI 服务商与模型</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/mcp-skills.jpg" alt="MCP 工具与 Skills" width="436" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/mcp-skills-detail.jpg" alt="MCP 工具与 Skills" width="324" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>MCP 工具与 Skills</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/onboarding.jpg" alt="首次启动引导" width="473" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/onboarding-detail.jpg" alt="首次启动引导" width="287" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>首次启动引导</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/themes.jpg" alt="浅色与深色主题" width="454" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/zh/themes-detail.jpg" alt="浅色与深色主题" width="306" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>浅色与深色主题</sub></td>
   </tr>
 </table>
 

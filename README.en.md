@@ -34,78 +34,106 @@ ScreenMemo Desktop is a local-first smart screenshot memo and retrieval tool. It
 
 ## Screenshots
 
-The screenshots below are grouped by feature. Each image shows one feature in two views.
+The screenshots below are grouped by feature: the full window on the left, a close-up of the same feature on the right.
 
 <table>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/timeline.jpg" alt="Timeline: go back to any day, hour by hour" width="420" loading="lazy" />
-      <div align="center"><sub>Timeline: go back to any day, hour by hour</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/search.jpg" alt="Search: type a word, return to the moment you saw it" width="420" loading="lazy" />
-      <div align="center"><sub>Search: type a word, return to the moment you saw it</sub></div>
-    </td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/timeline.jpg" alt="Timeline: go back to any day, hour by hour" width="421" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/timeline-detail.jpg" alt="Timeline: go back to any day, hour by hour" width="339" loading="lazy" /></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/moments.jpg" alt="Moments: AI turns screen activity into event cards" width="420" loading="lazy" />
-      <div align="center"><sub>Moments: AI turns screen activity into event cards</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/ai-answer.jpg" alt="AI Assistant: ask in plain words, answers cite screenshots" width="420" loading="lazy" />
-      <div align="center"><sub>AI Assistant: ask in plain words, answers cite screenshots</sub></div>
-    </td>
+    <td colspan="2" align="center"><sub>Timeline: go back to any day, hour by hour</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/ai-chart.jpg" alt="Charts, tables and the Sources panel" width="420" loading="lazy" />
-      <div align="center"><sub>Charts, tables and the Sources panel</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/apps.jpg" alt="Apps: time spent and what you saw in each app" width="420" loading="lazy" />
-      <div align="center"><sub>Apps: time spent and what you saw in each app</sub></div>
-    </td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/search.jpg" alt="Search: type a word, return to the moment you saw it" width="397" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/search-detail.jpg" alt="Search: type a word, return to the moment you saw it" width="363" loading="lazy" /></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/favorites.jpg" alt="Favorites and notes" width="420" loading="lazy" />
-      <div align="center"><sub>Favorites and notes</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/storage.jpg" alt="Storage: space used, time left and compression of old shots" width="420" loading="lazy" />
-      <div align="center"><sub>Storage: space used, time left and compression of old shots</sub></div>
-    </td>
+    <td colspan="2" align="center"><sub>Search: type a word, return to the moment you saw it</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/capture-settings.jpg" alt="Recording and text recognition settings" width="420" loading="lazy" />
-      <div align="center"><sub>Recording and text recognition settings</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/privacy.jpg" alt="Privacy: capture scope, privacy mode and one-click blur" width="420" loading="lazy" />
-      <div align="center"><sub>Privacy: capture scope, privacy mode and one-click blur</sub></div>
-    </td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/moments.jpg" alt="Moments: AI turns screen activity into event cards" width="462" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/moments-detail.jpg" alt="Moments: AI turns screen activity into event cards" width="298" loading="lazy" /></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/ai-services.jpg" alt="AI providers and models" width="420" loading="lazy" />
-      <div align="center"><sub>AI providers and models</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/mcp-skills.jpg" alt="MCP tools and Skills" width="420" loading="lazy" />
-      <div align="center"><sub>MCP tools and Skills</sub></div>
-    </td>
+    <td colspan="2" align="center"><sub>Moments: AI turns screen activity into event cards</sub></td>
   </tr>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/onboarding.jpg" alt="First-run guide" width="420" loading="lazy" />
-      <div align="center"><sub>First-run guide</sub></div>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/en/themes.jpg" alt="Light and dark themes" width="420" loading="lazy" />
-      <div align="center"><sub>Light and dark themes</sub></div>
-    </td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/ai-answer.jpg" alt="AI Assistant: ask in plain words, answers cite screenshots" width="407" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/ai-answer-detail.jpg" alt="AI Assistant: ask in plain words, answers cite screenshots" width="353" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>AI Assistant: ask in plain words, answers cite screenshots</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/ai-chart.jpg" alt="Charts, tables and sources" width="371" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/ai-chart-detail.jpg" alt="Charts, tables and sources" width="389" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>Charts, tables and sources</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/apps.jpg" alt="Apps: time spent and what you saw in each app" width="516" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/apps-detail.jpg" alt="Apps: time spent and what you saw in each app" width="244" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>Apps: time spent and what you saw in each app</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/favorites.jpg" alt="Favorites and notes" width="514" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/favorites-detail.jpg" alt="Favorites and notes" width="246" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>Favorites and notes</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/storage.jpg" alt="Storage: space used, time left and compression of old shots" width="517" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/storage-detail.jpg" alt="Storage: space used, time left and compression of old shots" width="243" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>Storage: space used, time left and compression of old shots</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/capture-settings.jpg" alt="Recording and text recognition settings" width="426" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/capture-settings-detail.jpg" alt="Recording and text recognition settings" width="334" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>Recording and text recognition settings</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/privacy.jpg" alt="Privacy: one-click blur and privacy mode" width="411" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/privacy-detail.jpg" alt="Privacy: one-click blur and privacy mode" width="349" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>Privacy: one-click blur and privacy mode</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/ai-services.jpg" alt="AI providers and models" width="393" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/ai-services-detail.jpg" alt="AI providers and models" width="367" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>AI providers and models</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/mcp-skills.jpg" alt="MCP tools and Skills" width="436" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/mcp-skills-detail.jpg" alt="MCP tools and Skills" width="324" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>MCP tools and Skills</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/onboarding.jpg" alt="First-run guide" width="487" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/onboarding-detail.jpg" alt="First-run guide" width="273" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>First-run guide</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/themes.jpg" alt="Light and dark themes" width="454" loading="lazy" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/en/themes-detail.jpg" alt="Light and dark themes" width="306" loading="lazy" /></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub>Light and dark themes</sub></td>
   </tr>
 </table>
 
