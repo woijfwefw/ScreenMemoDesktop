@@ -60,8 +60,13 @@ async function officialNode() {
     }
     await rename(partial, archive);
   }
+  // Windows 固定用系统自带的 bsdtar（System32\tar.exe，能解 zip）：PATH 里排在前面的若是 Git 带的 GNU tar
+  // （Git Bash、CI 的 bash 步骤），它把 "D:\…" 当成远程主机 "D" 去连，解压直接失败
+  const tar = process.platform === "win32"
+    ? join(process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows", "System32", "tar.exe")
+    : "tar";
   await new Promise((accept, reject) => {
-    const child = spawn("tar", ["-xf", archive, "-C", cacheDir], { cwd: appDir, stdio: "inherit" });
+    const child = spawn(tar, ["-xf", archive, "-C", cacheDir], { cwd: appDir, stdio: "inherit" });
     child.once("error", reject);
     child.once("exit", (code, signal) => {
       if (code === 0) accept();
