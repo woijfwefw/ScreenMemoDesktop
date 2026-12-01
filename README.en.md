@@ -24,15 +24,6 @@ Local-first smart screenshot memo and retrieval for your computer: automatic scr
 
 ScreenMemo Desktop is a local-first smart screenshot memo and retrieval tool. It automatically records what appears on your Windows or Mac screen, recognizes the text in it on your own computer, and helps you quickly recover clues and restore context later. It is the computer edition of [ScreenMemo for Android](https://github.com/woijfwefw/ScreenMemo) and works on its own, without a phone.
 
-- **Records on its own**: takes a screenshot of the main display every 5 seconds by default (adjustable from 1 to 60 seconds) and skips frames where nothing meaningful changed. It also notes the app in front and its window title.
-- **Reads text locally**: the PP-OCRv6 model recognizes the text in your screenshots on your computer.
-- **Find it again**: the search box in the title bar (Ctrl K / ⌘K) searches recognized text, window titles and your own notes, and the matching line is boxed in yellow when you open a result. **Timeline** lets you go back to any day, hour by hour.
-- **Moments and AI Assistant (optional)**: AI turns your screen activity into event cards. You can also ask questions in plain words; answers cite the screenshots they are based on and can include charts or tables.
-- **Apps, favorites and storage**: see how long you spent in each app and what you saw there, star screenshots and add notes, check disk usage, compress old screenshots and set an expiry.
-- **Privacy**: apps you exclude are never captured while they are in front; **Privacy mode** (off by default) blurs screenshots that may show passwords, verification codes, card numbers and the like; the **Privacy screen** button in the sidebar blurs every screenshot and all personal text in one click, for demos or sharing screenshots of the app.
-
-Screenshots, recognized text and the search index stay on your computer. AI is optional: only after you set up a model service are the selected screenshots and text sent, and only to the provider you chose.
-
 ### Start Building Your Personal Digital Memory Today
 
 **Why start now?**
