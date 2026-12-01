@@ -60,8 +60,14 @@ if (process.platform === "win32") {
 
 const configFile = join(appDir, "electron-builder.json");
 const electronDist = join(appDir, "node_modules", "electron", "dist");
-const config = existsSync(join(electronDist, "version"))
-  ? { extends: configFile, electronDist }
-  : configFile;
+const overrides = {};
+if (existsSync(join(electronDist, "version"))) overrides.electronDist = electronDist;
+// 没有 Apple 开发者证书时（CI 发版），SCREENMEMO_MAC_SIGN=adhoc 让 macOS 包做 ad-hoc 签名：
+// Apple 芯片上完全不签名的应用根本打不开，ad-hoc 签名后用户可在「隐私与安全性」里点「仍要打开」。
+// ad-hoc 签名配 hardenedRuntime 会因库校验启动失败，所以一并关掉（见 electron-builder 的 mac.identity 说明）。
+if (process.platform === "darwin" && process.env.SCREENMEMO_MAC_SIGN === "adhoc") {
+  overrides.mac = { identity: "-", hardenedRuntime: false };
+}
+const config = Object.keys(overrides).length > 0 ? { extends: configFile, ...overrides } : configFile;
 
 await build({ projectDir: appDir, config, publish: "never", dir: process.argv.includes("--dir") });
